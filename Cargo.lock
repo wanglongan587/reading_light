@@ -2726,6 +2726,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "glow-mobile-ffi"
+version = "0.1.5"
+dependencies = [
+ "glow-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "glow-reading"
 version = "0.1.5"
 dependencies = [

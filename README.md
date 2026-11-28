@@ -5,7 +5,7 @@
 ## 核心特性（Phase 0 — Phase 3）
 
 ### 1. 书房与多格式护眼重排
-- **多格式导入**：原生支持 **EPUB / TXT（UTF-8 & GB18030 自动识别）/ Markdown / HTML / Word (`.docx`) / PDF (`.pdf`)**，通过纯 Rust 重排引擎转为护眼可重排书页（PDF 支持 `FlateDecode`、`ToUnicode` CMap、UTF-16BE 元数据、跨页重复页眉页脚自动剔除与标题感知分章 TOC）。
+- **多格式导入**：原生支持 **EPUB / TXT（UTF-8 & GB18030 自动识别）/ Markdown / HTML / Word (`.docx`) / PDF (`.pdf`)**，通过纯 Rust 重排引擎转为护眼可重排书页（PDF 支持 `FlateDecode`、`ToUnicode` CMap、UTF-16BE 元数据、**学术论文双栏自动识别与自然阅读顺序重排**、跨页重复页眉页脚自动剔除与标题感知分章 TOC）。
 - **10 部内置「微光公版馆」+ OPDS 1.2**：开箱即读的 100% 合法公版与原创作品，支持分类筛选与情绪荐书；同时支持连接 Calibre / Komga / Kavita 等 OPDS 1.2 开放书源。
 - **慢读箱（Slow-Read Inbox）**：内置网页长文提纯剪藏器（自动剥离广告与侧边栏）、RSS 2.0 / Atom 1.0 慢读订阅、离线原创示范慢读流，以及逐篇勾选合订「微光周末慢读小报」EPUB。
 - **书架管理与定制**：支持阅读状态流转（想读 / 在读 / 已完读 / 搁置）、标签书单、内联书目编辑与自定义更换封面。
@@ -13,7 +13,7 @@
 ### 2. 沉浸阅读、纸边注脚与防剧透共读
 - **九套原创「微光空间」主题**：含六套原创水彩阅读空间与三套经典光影空间，支持昼夜自然光影随动、护眼暖光滤镜、DIY 实时 WCAG 对比度检验及 `.glowtheme` 主题包安全预检导入/导出。
 - **阅读器核心体验**：全书检索（`Ctrl+F`）、多色持久化划线与批注、书签、实时排版调音台、专注模式与 30 秒冷启动治愈引导。
-- **纸边注脚与跨书记忆**：内置 76 词条离线文学词典 + 纸边防剧透释义；选文回响通过本地 SQLite FTS5（CJK Bigram + BM25）离线召回跨书历史划线与手账记忆。
+- **纸边注脚与跨书记忆**：内置 112 词条离线文学与哲学词典（含古典意象与英文文学高频词）+ 纸边防剧透释义；选文回响通过本地 SQLite FTS5（CJK Bigram + BM25）离线召回跨书历史划线与手账记忆。
 - **防剧透 AI 共读（BYOK & 离线本地模型）**：支持 DeepSeek / 通义千问 / 硅基流动 / OpenAI / 本机离线 Ollama / LM Studio / llama.cpp 及自定义兼容 URL；严格按已读进度截断未来章节，提供前情提要、动态人物关系图谱、段落共读与完读信润色。
 
 ### 3. 声音、手账与知识流转
@@ -22,9 +22,10 @@
 - **反焦虑微光手账与知识导出**：融合心情随笔、选文回响、月度静读微光日历、跨时空重逢明信片、完读仪式高清票根 PNG 与手账隐私锁；支持一键导出 **Obsidian Vault**、单书 Markdown 与 **Notion CSV**。
 - **全界面中英双语（ZH-CN / EN-US）**：书房、阅读器与全部抽屉、手账、设置卡、引导/票根/主题预检弹窗及 WebView 划词浮层均支持一键中英切换。
 
-### 4. 零知识端到端加密同步与本地健康备份中心
+### 4. 零知识端到端加密同步、本地健康备份与移动端伴侣内核
 - **零知识端到端加密（E2EE）多端同步**：支持 **GitHub 私有仓库** 与 **本地同步盘目录（iCloud / OneDrive / 坚果云 / Syncthing）** 双向无损三向合并（含墓碑删除）；开启 E2EE 后，采用 `PBKDF2-HMAC-SHA256`（150,000 轮）+ `AES-256-GCM` 在本机加密快照与 `.epub.glowenc` 书籍原文（并脱敏 Git 提交信息与防降级校验），API Key、Token 与同步恢复密钥严格留在 `secrets.json`。
 - **本地健康诊断与完整备份中心**：内置 SQLite 完整性校验（`PRAGMA quick_check`）、FTS5 记忆索引重建、`VACUUM` 与冗余目录清理；支持一键导出/无损恢复便携式 `.glowbackup` 完整备份包（有同步密钥时自动全包加密）以及零隐私泄露的脱敏诊断报告 `.json`。
+- **移动端伴侣 C-ABI 内核桥（`crates/mobile-ffi`）**：零额外依赖的 panic-safe C-ABI + JSON 信封动态/静态库（`rlib`/`cdylib`/`staticlib`）与 C 头文件 `include/glow_mobile.h`，直接为 iOS (Swift)、Android (Kotlin/JNI) 与 Flutter (`dart:ffi`) 提供书架进度、通勤听书分段、离线纸边注脚、手账检索、每日重逢明信片小组件与零知识 E2EE 同步合并能力。
 
 ## 直接运行与发布
 
@@ -49,6 +50,7 @@ cargo run -p glow-reading --locked
 ```bash
 cargo fmt --all -- --check
 cargo test -p glow-core --locked
+cargo test -p glow-mobile-ffi --locked
 cargo test -p glow-reading --features ui-test --locked
 cargo build -p glow-reading --locked
 cargo run -p glow-core --example fixtures -- target/fixtures
@@ -58,7 +60,8 @@ GitHub Actions CI（`.github/workflows/ci.yml`）在 `windows-latest`、`macos-1
 
 ## 项目结构与数据目录
 
-- `crates/core`：多格式重排引擎（EPUB/TXT/MD/HTML/DOCX/PDF）、SQLite + FTS5 持久化、零知识 E2EE 加密、健康诊断与 `.glowbackup` 备份恢复、网页剪藏、RSS 慢读与周末小报、Obsidian/Notion 导出、公版馆、OPDS、离线词典、主题包与双语词表。
+- `crates/core`：多格式重排引擎（EPUB/TXT/MD/HTML/DOCX/PDF，含学术双栏重排）、SQLite + FTS5 持久化、零知识 E2EE 加密、健康诊断与 `.glowbackup` 备份恢复、网页剪藏、RSS 慢读与周末小报、Obsidian/Notion 导出、公版馆、OPDS、112 词条离线词典、主题包与双语词表。
+- `crates/mobile-ffi`：零额外依赖的 C-ABI + JSON 信封移动端伴侣内核（`include/glow_mobile.h`），供 iOS / Android / Flutter 复用 `glow-core` 书库、听书、手账、小组件与 E2EE 同步能力。
 - `crates/desktop`：GPUI 原生界面（模块化 `app/` 子模块）、WebView 桥接、双轨听书、程序化声景与深夜电台、AI 客户端、E2EE 同步客户端与 GPUI UI 回归测试。
 - `web`：TypeScript 阅读面、`epub.js` 渲染、划词浮层（双语）与位置/高亮/主题同步。
 - `assets`：原创短篇与场景插图、引用语料及来源说明。

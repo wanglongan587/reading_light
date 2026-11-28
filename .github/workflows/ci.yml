@@ -30,6 +30,7 @@ jobs:
         working-directory: web
       - run: cargo fmt --all -- --check
       - run: cargo test -p glow-core --locked
+      - run: cargo test -p glow-mobile-ffi --locked
       - run: cargo test -p glow-reading --features ui-test --locked
       - run: cargo build -p glow-reading --locked
       - run: cargo run -p glow-core --example fixtures -- target/fixtures
