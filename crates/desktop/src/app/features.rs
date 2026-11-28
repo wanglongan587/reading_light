@@ -80,6 +80,59 @@ impl ReadingApp {
             }
         }
 
+        // 3b. Poll gentle manual update check (latest.json)
+        if let Some(res) = self.update_rx.as_ref().map(|rx| rx.try_recv()) {
+            let en = self.locale().is_english();
+            match res {
+                Ok(Ok(outcome)) => {
+                    self.update_rx = None;
+                    let note = if outcome.has_update {
+                        if en {
+                            format!(
+                                "New release v{} is available (current v{}).",
+                                outcome.latest_version, outcome.current_version
+                            )
+                        } else {
+                            format!(
+                                "发现新版本 v{}（当前 v{}），可随时前往官方发布页下载。",
+                                outcome.latest_version, outcome.current_version
+                            )
+                        }
+                    } else if en {
+                        format!(
+                            "You are already on the latest version (v{}).",
+                            outcome.current_version
+                        )
+                    } else {
+                        format!(
+                            "当前已是最新版本（v{}），安心慢读即可。",
+                            outcome.current_version
+                        )
+                    };
+                    self.update_outcome = Some(outcome);
+                    self.update_note = Some(note.clone());
+                    self.notice = Some(note);
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    self.update_rx = None;
+                    let msg = if en {
+                        format!("Update check skipped or unavailable: {err}")
+                    } else {
+                        format!("未能获取更新清单（离线或尚未发布新版本）：{err}")
+                    };
+                    self.update_note = Some(msg.clone());
+                    self.notice = Some(msg);
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         // 4. Poll Multi-Device Sync execution
         if let Some(res) = self.sync_rx.as_ref().map(|rx| rx.try_recv()) {
             match res {
@@ -1731,6 +1784,77 @@ impl ReadingApp {
                     self.notice = Some(msg);
                 }
             }
+            Action::ToggleShortcuts => {
+                self.shortcuts_open = !self.shortcuts_open;
+                if self.shortcuts_open {
+                    self.palette_open = false;
+                    self.hide(cx);
+                } else {
+                    window.focus(&self.focus, cx);
+                }
+            }
+            Action::CloseShortcuts => {
+                self.shortcuts_open = false;
+                window.focus(&self.focus, cx);
+            }
+            Action::CheckForUpdates => {
+                if self.update_rx.is_some() {
+                    return Ok(());
+                }
+                let en = self.locale().is_english();
+                let (tx, rx) = mpsc::channel();
+                self.update_rx = Some(rx);
+                self.update_note = Some(
+                    self.tr(
+                        "正在静默拉取官方 latest.json 更新清单…",
+                        "Quietly checking official latest.json release manifest…",
+                    )
+                    .into(),
+                );
+                let current_version = env!("CARGO_PKG_VERSION").to_owned();
+                let manifest_url = update::DEFAULT_MANIFEST_URL.to_owned();
+                std::thread::spawn(move || {
+                    let result = (|| -> anyhow::Result<update::UpdateCheckOutcome> {
+                        let client = reqwest::blocking::Client::builder()
+                            .timeout(Duration::from_secs(8))
+                            .user_agent(format!("GlowReading/{current_version}"))
+                            .build()?;
+                        let resp = client.get(&manifest_url).send()?;
+                        let status = resp.status();
+                        if !status.is_success() {
+                            anyhow::bail!(if en {
+                                format!("HTTP {}", status.as_u16())
+                            } else {
+                                format!("远端返回状态码 {}", status.as_u16())
+                            });
+                        }
+                        let body = resp.text()?;
+                        update::evaluate_manifest_json(
+                            &body,
+                            &current_version,
+                            update::current_platform_keys(),
+                        )
+                    })();
+                    let _ = tx.send(result);
+                });
+            }
+            Action::OpenUpdateDownload => {
+                let target_url = self
+                    .update_outcome
+                    .as_ref()
+                    .map(|o| o.download_url.as_str())
+                    .unwrap_or(update::RELEASES_PAGE_URL);
+                if target_url.starts_with("https://") {
+                    cx.open_url(target_url);
+                    self.notice = Some(
+                        self.tr(
+                            "已在浏览器中打开微光阅读官方发布页。",
+                            "Opened the official Glow Reading release page in your browser.",
+                        )
+                        .into(),
+                    );
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -2180,7 +2304,8 @@ impl ReadingApp {
                     .collect();
 
                 // Prepare edges for background constellation canvas
-                let edge_data: Vec<((f32, f32), (f32, f32), u32, bool)> = cache
+                type GraphEdge = ((f32, f32), (f32, f32), u32, bool);
+                let edge_data: Vec<GraphEdge> = cache
                     .relations
                     .iter()
                     .filter_map(|rel| {
@@ -4450,6 +4575,108 @@ impl ReadingApp {
                         Action::ExportDiagnosticsReport,
                         cx,
                     )),
+            )
+            .child(
+                v_flex()
+                    .id("settings-update-strip")
+                    .debug_selector(|| "settings-update-strip".into())
+                    .pt_3()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(self.border_subtle())
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_family(self.display_font())
+                                            .text_color(rgb(hex(&t.text)))
+                                            .child(if en {
+                                                format!(
+                                                    "Version & Quiet Update Check · v{}",
+                                                    env!("CARGO_PKG_VERSION")
+                                                )
+                                            } else {
+                                                format!(
+                                                    "版本与静默检查更新 · 当前 v{}",
+                                                    env!("CARGO_PKG_VERSION")
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(self.tr(
+                                                "完全按需手动检查，启动时绝不弹窗打扰，也不发送任何设备标识。",
+                                                "Manual on-demand check only — never nags on startup and sends zero device telemetry.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        self.button_with_icon(
+                                            if self.update_rx.is_some() {
+                                                self.tr("检查中…", "Checking…")
+                                            } else {
+                                                self.tr("检查更新", "Check for Updates")
+                                            },
+                                            IconName::RefreshCw,
+                                            Action::CheckForUpdates,
+                                            cx,
+                                        )
+                                        .outline()
+                                        .disabled(self.update_rx.is_some()),
+                                    )
+                                    .when_some(
+                                        self.update_outcome
+                                            .as_ref()
+                                            .filter(|o| o.has_update),
+                                        |el, outcome| {
+                                            let label = if en {
+                                                format!("Download v{}", outcome.latest_version)
+                                            } else {
+                                                format!("前往下载 v{}", outcome.latest_version)
+                                            };
+                                            el.child(
+                                                self.button_with_icon(
+                                                    &label,
+                                                    IconName::Download,
+                                                    Action::OpenUpdateDownload,
+                                                    cx,
+                                                )
+                                                .primary(),
+                                            )
+                                        },
+                                    )
+                                    .child(self.button_with_icon(
+                                        self.tr("快捷键速查", "Shortcuts"),
+                                        IconName::Command,
+                                        Action::ToggleShortcuts,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .when_some(self.update_note.as_ref(), |el, note| {
+                        el.child(
+                            div()
+                                .text_size(px(11.))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.accent)))
+                                .child(note.clone()),
+                        )
+                    }),
             )
             .into_any_element()
     }

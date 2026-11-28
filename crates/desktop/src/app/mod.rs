@@ -30,7 +30,7 @@ use glow_core::{
     bridge::{ReaderEvent, SearchHit, TocEntry},
     catalog, clipper, diagnostics, dictionary, e2ee, echo, exporter, i18n,
     model::themes,
-    opds, rss,
+    opds, rss, update,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
@@ -54,11 +54,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-actions!(glow, [Escape, Import, Previous, Next, Search, Palette]);
+actions!(
+    glow,
+    [Escape, Import, Previous, Next, Search, Palette, Shortcuts]
+);
 
 type RediscoveryTarget = (String, String);
 type RediscoveryItem = (String, String, Option<RediscoveryTarget>);
 type DailyRediscovery = (String, String, Option<RediscoveryTarget>, usize);
+type ClipResult = anyhow::Result<(Vec<u8>, bool)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShelfFilter {
@@ -300,6 +304,11 @@ enum Action {
     ExportFullBackup,
     ImportFullBackup,
     ExportDiagnosticsReport,
+    // Pre-release polish: Keyboard Shortcuts Cheat-Sheet & Gentle Update Check
+    ToggleShortcuts,
+    CloseShortcuts,
+    CheckForUpdates,
+    OpenUpdateDownload,
 }
 
 struct PassageGenerated {
@@ -367,7 +376,7 @@ pub struct ReadingApp {
     opds_fetch_rx: Option<mpsc::Receiver<anyhow::Result<(String, opds::OpdsFeed)>>>,
     opds_import_rx: Option<mpsc::Receiver<anyhow::Result<Vec<u8>>>>,
     clip_url_input: Entity<InputState>,
-    clip_rx: Option<mpsc::Receiver<anyhow::Result<(Vec<u8>, bool)>>>,
+    clip_rx: Option<mpsc::Receiver<ClipResult>>,
     rss_name_input: Entity<InputState>,
     rss_url_input: Entity<InputState>,
     rss_active_title: String,
@@ -390,6 +399,7 @@ pub struct ReadingApp {
     palette_open: bool,
     palette_selected: usize,
     palette_input: Entity<InputState>,
+    shortcuts_open: bool,
     error: Option<String>,
     notice: Option<String>,
     confirm: Option<String>,
@@ -436,6 +446,9 @@ pub struct ReadingApp {
     sync_passphrase_input: Entity<InputState>,
     health_report: Option<diagnostics::HealthReport>,
     last_diagnostics_note: Option<String>,
+    update_rx: Option<mpsc::Receiver<anyhow::Result<update::UpdateCheckOutcome>>>,
+    update_outcome: Option<update::UpdateCheckOutcome>,
+    update_note: Option<String>,
     sync_rx: Option<mpsc::Receiver<anyhow::Result<sync_client::SyncOutcome>>>,
     sync_test_rx: Option<mpsc::Receiver<anyhow::Result<String>>>,
     custom_mood_worker_override: bool,
@@ -776,6 +789,7 @@ impl ReadingApp {
             palette_open: false,
             palette_selected: 0,
             palette_input,
+            shortcuts_open: false,
             error: None,
             notice: None,
             confirm: None,
@@ -821,6 +835,9 @@ impl ReadingApp {
             sync_passphrase_input,
             health_report: None,
             last_diagnostics_note: None,
+            update_rx: None,
+            update_outcome: None,
+            update_note: None,
             sync_rx: None,
             sync_test_rx: None,
             custom_mood_worker_override: false,
@@ -1100,7 +1117,11 @@ impl ReadingApp {
             < 480.
     }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open {
+        if self.shortcuts_open {
+            self.shortcuts_open = false;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else if self.palette_open {
             self.palette_open = false;
             window.focus(&self.focus, cx);
             cx.notify();
@@ -1404,6 +1425,9 @@ impl Render for ReadingApp {
             .on_action(cx.listener(|this, _: &Palette, window, cx| {
                 this.act(Action::TogglePalette, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &Shortcuts, window, cx| {
+                this.act(Action::ToggleShortcuts, window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &Import, window, cx| this.act(Action::Import, window, cx)),
             )
@@ -1496,6 +1520,9 @@ impl Render for ReadingApp {
         if self.palette_open {
             root = root.child(self.command_palette_modal(snap.clone(), cx));
         }
+        if self.shortcuts_open {
+            root = root.child(self.shortcuts_modal(snap.clone(), cx));
+        }
         root.child(prism::cursor_fx_overlay_canvas(snap))
     }
 }
@@ -1533,6 +1560,10 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-k", Palette, Some("GlowReading")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-k", Palette, Some("GlowReading")),
+        KeyBinding::new("ctrl-/", Shortcuts, Some("GlowReading")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-/", Shortcuts, Some("GlowReading")),
+        KeyBinding::new("f1", Shortcuts, Some("GlowReading")),
         KeyBinding::new("ctrl-o", Import, Some("GlowReading")),
         KeyBinding::new("ctrl-f", Search, Some("GlowReading")),
         KeyBinding::new("pageup", Previous, Some("GlowReading")),

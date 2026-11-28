@@ -17,6 +17,7 @@ pub mod rss;
 pub mod store;
 pub mod sync;
 pub mod theme;
+pub mod update;
 pub use db::{MemoryHit, MonthlyReadingSummary};
 pub use model::*;
 pub use store::Store;
