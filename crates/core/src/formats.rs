@@ -772,11 +772,189 @@ fn decode_hex_with_cmap(raw: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
     decode_pdf_string_bytes(raw)
 }
 
-fn extract_text_from_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
-    let mut out = String::new();
+#[derive(Debug, Clone)]
+struct PdfSpan {
+    x: f32,
+    y: f32,
+    text: String,
+    positioned: bool,
+}
+
+fn push_pdf_span(spans: &mut Vec<PdfSpan>, x: f32, y: f32, text: String, positioned: bool) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(prev) = spans.last_mut()
+        && prev.positioned == positioned
+        && (!positioned || ((prev.y - y).abs() <= 2.5 && (x - prev.x).abs() < 110.0))
+    {
+        if !prev.text.ends_with(' ') && !trimmed.starts_with(' ') {
+            let last_cjk = prev
+                .text
+                .chars()
+                .last()
+                .is_some_and(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            let next_cjk = trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+            if !(last_cjk && next_cjk) {
+                prev.text.push(' ');
+            }
+        }
+        prev.text.push_str(trimmed);
+        return;
+    }
+    spans.push(PdfSpan {
+        x,
+        y,
+        text: trimmed.to_owned(),
+        positioned,
+    });
+}
+
+fn order_pdf_spans_column_aware(spans: Vec<PdfSpan>) -> (String, bool) {
+    if spans.is_empty() {
+        return (String::new(), false);
+    }
+    let positioned_count = spans.iter().filter(|s| s.positioned).count();
+    if positioned_count < 6 || positioned_count * 2 < spans.len() {
+        let joined = spans
+            .into_iter()
+            .map(|s| s.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (joined, false);
+    }
+
+    let min_x = spans
+        .iter()
+        .filter(|s| s.positioned)
+        .map(|s| s.x)
+        .fold(f32::INFINITY, f32::min);
+    let max_x = spans
+        .iter()
+        .filter(|s| s.positioned)
+        .map(|s| s.x)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let x_spread = max_x - min_x;
+    if !x_spread.is_finite() || x_spread < 160.0 {
+        let joined = spans
+            .into_iter()
+            .map(|s| s.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (joined, false);
+    }
+
+    // Detect academic two-column layouts (e.g., IEEE / ACM / arXiv papers) where text starts
+    // cluster cleanly on the left half and right half across overlapping Y bands.
+    let split_x = min_x + x_spread * 0.5;
+    let mut left_spans: Vec<&PdfSpan> = Vec::new();
+    let mut right_spans: Vec<&PdfSpan> = Vec::new();
+    for sp in &spans {
+        if sp.x < split_x {
+            left_spans.push(sp);
+        } else {
+            right_spans.push(sp);
+        }
+    }
+
+    if left_spans.len() >= 3 && right_spans.len() >= 3 {
+        let mut left_xs: Vec<f32> = left_spans.iter().map(|s| s.x).collect();
+        let mut right_xs: Vec<f32> = right_spans.iter().map(|s| s.x).collect();
+        left_xs.sort_by(|a, b| a.total_cmp(b));
+        right_xs.sort_by(|a, b| a.total_cmp(b));
+        let left_med_x = left_xs[left_xs.len() / 2];
+        let right_min_x = right_xs[0];
+
+        let left_y_min = left_spans.iter().map(|s| s.y).fold(f32::INFINITY, f32::min);
+        let left_y_max = left_spans
+            .iter()
+            .map(|s| s.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let right_y_min = right_spans
+            .iter()
+            .map(|s| s.y)
+            .fold(f32::INFINITY, f32::min);
+        let right_y_max = right_spans
+            .iter()
+            .map(|s| s.y)
+            .fold(f32::NEG_INFINITY, f32::max);
+
+        let overlap_top = left_y_max.min(right_y_max);
+        let overlap_bottom = left_y_min.max(right_y_min);
+        let overlap_h = (overlap_top - overlap_bottom).max(0.0);
+        let max_col_h = (left_y_max - left_y_min)
+            .max(right_y_max - right_y_min)
+            .max(1.0);
+
+        if right_min_x - left_med_x >= 120.0 && overlap_h / max_col_h >= 0.35 {
+            // Separate full-width header/title lines above the columns and footers below both columns
+            let header_cutoff = overlap_top + 14.0;
+            let footer_cutoff = overlap_bottom - 14.0;
+
+            let mut headers: Vec<&PdfSpan> = Vec::new();
+            let mut col_left: Vec<&PdfSpan> = Vec::new();
+            let mut col_right: Vec<&PdfSpan> = Vec::new();
+            let mut footers: Vec<&PdfSpan> = Vec::new();
+
+            for sp in &spans {
+                if sp.y > header_cutoff {
+                    headers.push(sp);
+                } else if sp.y < footer_cutoff {
+                    footers.push(sp);
+                } else if sp.x < split_x {
+                    col_left.push(sp);
+                } else {
+                    col_right.push(sp);
+                }
+            }
+
+            let sort_top_down = |list: &mut Vec<&PdfSpan>| {
+                list.sort_by(|a, b| {
+                    let ay = (a.y / 3.0).round() as i32;
+                    let by = (b.y / 3.0).round() as i32;
+                    by.cmp(&ay).then_with(|| a.x.total_cmp(&b.x))
+                });
+            };
+            sort_top_down(&mut headers);
+            sort_top_down(&mut col_left);
+            sort_top_down(&mut col_right);
+            sort_top_down(&mut footers);
+
+            let mut ordered = Vec::with_capacity(spans.len());
+            for group in [headers, col_left, col_right, footers] {
+                for sp in group {
+                    ordered.push(sp.text.as_str());
+                }
+            }
+            return (ordered.join("\n"), true);
+        }
+    }
+
+    let joined = spans
+        .into_iter()
+        .map(|s| s.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (joined, false)
+}
+
+fn extract_text_from_content_stream(
+    stream: &[u8],
+    cmap: &HashMap<Vec<u8>, String>,
+) -> (String, bool) {
+    let mut spans: Vec<PdfSpan> = Vec::new();
     let mut i = 0usize;
     let mut in_text = false;
     let mut last_tokens: Vec<Vec<u8>> = Vec::new();
+    let mut num_stack: Vec<f32> = Vec::new();
+    let mut cur_x = 0.0_f32;
+    let mut cur_y = 0.0_f32;
+    let mut leading = 14.0_f32;
+    let mut has_pos = false;
 
     while i < stream.len() {
         let b = stream[i];
@@ -847,18 +1025,18 @@ fn extract_text_from_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, Strin
             if i < stream.len() && stream[i] == b']' {
                 i += 1;
             }
-            // Wait for TJ operator
             while i < stream.len() && stream[i].is_ascii_whitespace() {
                 i += 1;
             }
             if stream.get(i..i + 2) == Some(b"TJ") {
-                out.push_str(&joined);
+                push_pdf_span(&mut spans, cur_x, cur_y, joined, has_pos);
                 i += 2;
             }
+            num_stack.clear();
             continue;
         }
 
-        // Read operator word
+        // Read operator or numeric operand word
         let start = i;
         while i < stream.len()
             && !stream[i].is_ascii_whitespace()
@@ -874,23 +1052,78 @@ fn extract_text_from_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, Strin
             continue;
         }
         let op = &stream[start..i];
+        if in_text
+            && let Ok(word) = std::str::from_utf8(op)
+            && let Ok(val) = word.parse::<f32>()
+        {
+            num_stack.push(val);
+            if num_stack.len() > 12 {
+                num_stack.remove(0);
+            }
+            continue;
+        }
+
         match op {
             b"BT" => {
                 in_text = true;
+                cur_x = 0.0;
+                cur_y = 0.0;
+                has_pos = false;
                 last_tokens.clear();
+                num_stack.clear();
             }
             b"ET" => {
                 in_text = false;
                 last_tokens.clear();
-                if !out.ends_with('\n') && !out.is_empty() {
-                    out.push('\n');
+                num_stack.clear();
+            }
+            b"Tm" if in_text => {
+                if num_stack.len() >= 6 {
+                    let n = num_stack.len();
+                    cur_x = num_stack[n - 2];
+                    cur_y = num_stack[n - 1];
+                    has_pos = true;
                 }
+                last_tokens.clear();
+                num_stack.clear();
+            }
+            b"Td" if in_text => {
+                if num_stack.len() >= 2 {
+                    let n = num_stack.len();
+                    cur_x += num_stack[n - 2];
+                    cur_y += num_stack[n - 1];
+                    has_pos = true;
+                }
+                last_tokens.clear();
+                num_stack.clear();
+            }
+            b"TD" if in_text => {
+                if num_stack.len() >= 2 {
+                    let n = num_stack.len();
+                    let tx = num_stack[n - 2];
+                    let ty = num_stack[n - 1];
+                    leading = -ty;
+                    cur_x += tx;
+                    cur_y += ty;
+                    has_pos = true;
+                }
+                last_tokens.clear();
+                num_stack.clear();
+            }
+            b"TL" if in_text => {
+                if let Some(&tl) = num_stack.last() {
+                    leading = tl;
+                }
+                num_stack.clear();
+            }
+            b"T*" if in_text => {
+                cur_y -= if leading.abs() > 0.1 { leading } else { 14.0 };
+                last_tokens.clear();
+                num_stack.clear();
             }
             b"Tj" | b"'" | b"\"" if in_text => {
                 if op == b"'" || op == b"\"" {
-                    if !out.ends_with('\n') && !out.is_empty() {
-                        out.push('\n');
-                    }
+                    cur_y -= if leading.abs() > 0.1 { leading } else { 14.0 };
                 }
                 if let Some(tok) = last_tokens.pop() {
                     let s = if tok.first() == Some(&0x01) {
@@ -898,20 +1131,18 @@ fn extract_text_from_content_stream(stream: &[u8], cmap: &HashMap<Vec<u8>, Strin
                     } else {
                         decode_pdf_string_bytes(&tok)
                     };
-                    out.push_str(&s);
+                    push_pdf_span(&mut spans, cur_x, cur_y, s, has_pos);
                 }
                 last_tokens.clear();
+                num_stack.clear();
             }
-            b"Td" | b"TD" | b"T*" | b"Tm" if in_text => {
-                if !out.ends_with('\n') && !out.is_empty() {
-                    out.push('\n');
-                }
-                last_tokens.clear();
+            _ => {
+                num_stack.clear();
             }
-            _ => {}
         }
     }
-    out
+
+    order_pdf_spans_column_aware(spans)
 }
 
 fn is_pdf_heading(line: &str) -> bool {
@@ -1146,16 +1377,20 @@ pub fn pdf_to_epub(bytes: &[u8], fallback_title: &str) -> Result<NormalizedEpub>
         parse_cmap_unicode(s, &mut cmap);
     }
 
-    // Pass 2: extract cleaned raw lines per PDF page stream
+    // Pass 2: extract cleaned raw lines per PDF page stream (with academic 2-column detection)
     let mut raw_pages: Vec<Vec<String>> = Vec::new();
+    let mut two_column_pages = 0usize;
     for s in &streams {
         if find_bytes(s, b"BT").is_none() {
             continue;
         }
-        let extracted = extract_text_from_content_stream(s, &cmap);
+        let (extracted, was_two_col) = extract_text_from_content_stream(s, &cmap);
         let lines = clean_pdf_page_lines(&extracted);
         let total_chars: usize = lines.iter().map(|l| l.chars().count()).sum();
         if total_chars >= 4 {
+            if was_two_col {
+                two_column_pages += 1;
+            }
             raw_pages.push(lines);
         }
     }
@@ -1174,8 +1409,13 @@ pub fn pdf_to_epub(bytes: &[u8], fallback_title: &str) -> Result<NormalizedEpub>
     );
 
     let total_pages = page_blocks.len();
+    let col_note = if two_column_pages > 0 {
+        format!(" · 已智能重排 {two_column_pages} 页双栏版面")
+    } else {
+        String::new()
+    };
     let reflow_preface = format!(
-        "<p><em>PDF 护眼重排 · 原稿共 {total_pages} 页（已自动去除多余白边与重复页眉页脚，适配暖光纸面、划线与听书）</em></p><hr/>"
+        "<p><em>PDF 护眼重排 · 原稿共 {total_pages} 页{col_note}（已自动去除多余白边与重复页眉页脚，适配暖光纸面、划线与听书）</em></p><hr/>"
     );
 
     let detected_headings = page_blocks
@@ -1395,5 +1635,48 @@ fn breathe() {}
 
         let c1 = std::str::from_utf8(&files["c1.xhtml"]).unwrap();
         assert!(c1.contains("Second chapter unfolds slowly"));
+    }
+
+    #[test]
+    fn detects_and_reorders_two_column_academic_pdf_into_natural_reading_order() {
+        // Interleaved left/right column lines with Tm coordinates (as emitted by many LaTeX/arXiv PDFs)
+        let page = concat!(
+            "BT\n",
+            "1 0 0 1 120 760 Tm (Calm Typography for Long-Form Reading) Tj\n",
+            "1 0 0 1 60 700 Tm (LEFT-1 Deep reading needs a quiet room.) Tj\n",
+            "1 0 0 1 320 700 Tm (RIGHT-1 Experiments show softer margins help.) Tj\n",
+            "1 0 0 1 60 680 Tm (LEFT-2 Warm paper reduces visual fatigue.) Tj\n",
+            "1 0 0 1 320 680 Tm (RIGHT-2 Readers finish more chapters peacefully.) Tj\n",
+            "1 0 0 1 60 660 Tm (LEFT-3 Line height gives thoughts room to breathe.) Tj\n",
+            "1 0 0 1 320 660 Tm (RIGHT-3 Conclusion favors calm local-first tools.) Tj\n",
+            "ET\n"
+        );
+        let pdf = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Title (Two Column Paper) >>\nendobj\n2 0 obj\n<< /Length {} >>\nstream\n{page}endstream\nendobj\n%%EOF\n",
+            page.len()
+        );
+        let epub = pdf_to_epub(pdf.as_bytes(), "paper").unwrap();
+        let files = unpack(&epub.bytes).unwrap();
+        let c0 = std::str::from_utf8(&files["c0.xhtml"]).unwrap();
+
+        assert!(
+            c0.contains("双栏"),
+            "preface should note intelligent 2-column reflow: {c0}"
+        );
+        let pos_title = c0.find("Calm Typography").expect("title present");
+        let pos_l1 = c0.find("LEFT-1").expect("LEFT-1 present");
+        let pos_l2 = c0.find("LEFT-2").expect("LEFT-2 present");
+        let pos_l3 = c0.find("LEFT-3").expect("LEFT-3 present");
+        let pos_r1 = c0.find("RIGHT-1").expect("RIGHT-1 present");
+        let pos_r2 = c0.find("RIGHT-2").expect("RIGHT-2 present");
+        let pos_r3 = c0.find("RIGHT-3").expect("RIGHT-3 present");
+
+        assert!(pos_title < pos_l1);
+        assert!(pos_l1 < pos_l2 && pos_l2 < pos_l3);
+        assert!(
+            pos_l3 < pos_r1,
+            "all left-column lines must complete before right column begins"
+        );
+        assert!(pos_r1 < pos_r2 && pos_r2 < pos_r3);
     }
 }

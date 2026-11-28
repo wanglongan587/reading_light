@@ -2704,12 +2704,14 @@ name = "glow-core"
 version = "0.1.5"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "directories",
  "encoding_rs",
  "flate2",
  "html5ever 0.40.1",
  "markup5ever_rcdom 0.40.1+unofficial",
  "percent-encoding",
+ "ring",
  "roxmltree 0.20.0",
  "rusqlite",
  "serde",
@@ -2719,7 +2721,18 @@ dependencies = [
  "time",
  "ttf-parser",
  "uuid",
+ "zeroize",
  "zip",
+]
+
+[[package]]
+name = "glow-mobile-ffi"
+version = "0.1.5"
+dependencies = [
+ "glow-core",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

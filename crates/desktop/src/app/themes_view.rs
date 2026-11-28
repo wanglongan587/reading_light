@@ -535,7 +535,8 @@ impl ReadingApp {
             )
             .child(self.settings_ai_card(cx))
             .child(self.settings_tts_card(cx))
-            .child(self.settings_sync_card(cx));
+            .child(self.settings_sync_card(cx))
+            .child(self.settings_diagnostics_card(cx));
         if let Some(draft) = &self.draft {
             let pick_hex = |idx: usize, fallback: &str| -> String {
                 let raw = self.fields[idx].read(cx).value().trim().to_owned();

@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::Engine as _;
 use glow_core::{
-    State, SyncSettings,
+    State, SyncSettings, e2ee,
     model::now,
     store::atomic_write,
     sync::{MergeReport, SyncSnapshot, merge_state_with_snapshot},
@@ -21,6 +21,8 @@ pub struct SyncOutcome {
     pub books_uploaded: usize,
     #[allow(dead_code)]
     pub books_downloaded: usize,
+    #[allow(dead_code)]
+    pub encrypted: bool,
     pub summary: String,
 }
 
@@ -34,7 +36,7 @@ fn http_client() -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(45))
-        .user_agent("GlowReading/0.2")
+        .user_agent("GlowReading/2.0")
         .build()
         .map_err(|_| anyhow!("无法初始化同步网络连接"))
 }
@@ -110,9 +112,13 @@ pub fn test_github_connection(settings: &SyncSettings, token: &str) -> Result<St
         Ok(format!(
             "GitHub 私有仓库 {owner}/{repo}（分支 {branch}）连接成功，可安全开启多端同步！"
         ))
+    } else if settings.e2ee_enabled {
+        Ok(format!(
+            "仓库 {owner}/{repo} 连接成功（已开启零知识 E2EE 加密，仍建议改为 Private 私有仓库）。"
+        ))
     } else {
         Ok(format!(
-            "仓库 {owner}/{repo} 可连接，但当前是公开仓库！强烈建议先到 GitHub 将其改为 Private 私有仓库再同步私人日记。"
+            "仓库 {owner}/{repo} 可连接，但当前是公开仓库！强烈建议先改为 Private 私有仓库，或开启零知识端到端加密。"
         ))
     }
 }
@@ -139,16 +145,24 @@ pub fn test_sync_connection(settings: &SyncSettings, token: &str) -> Result<Stri
     }
 }
 
-/// Run a full Pull -> Conflict-Free Merge -> Push sync against either GitHub or a Sync Folder.
+/// Run a full Pull -> (Optional E2EE Decrypt) -> Conflict-Free Merge -> (Optional E2EE Encrypt) -> Push sync.
 pub fn run_sync(
     store_root: &Path,
     local_state: &State,
     settings: &SyncSettings,
     github_token: &str,
+    sync_passphrase: &str,
 ) -> Result<SyncOutcome> {
+    let pass = sync_passphrase.trim();
+    if settings.e2ee_enabled {
+        ensure!(
+            pass.chars().count() >= 6,
+            "已开启零知识端到端加密，请先填写至少 6 位同步密钥（或点击「生成高强度恢复密钥」）。"
+        );
+    }
     match settings.mode.as_str() {
-        "github" => sync_github(store_root, local_state, settings, github_token),
-        "folder" => sync_folder(store_root, local_state, settings),
+        "github" => sync_github(store_root, local_state, settings, github_token, pass),
+        "folder" => sync_folder(store_root, local_state, settings, pass),
         _ => Err(anyhow!("当前未开启多端同步，请先在设置中选择同步方式。")),
     }
 }
@@ -251,21 +265,22 @@ fn sync_github(
     local_state: &State,
     settings: &SyncSettings,
     token: &str,
+    passphrase: &str,
 ) -> Result<SyncOutcome> {
     let (owner, repo, branch) = validate_github_settings(settings, token)?;
     let token = token.trim();
     let base = github_base(settings);
     let client = http_client()?;
+    let pass_opt = (!passphrase.is_empty()).then_some(passphrase);
 
     let remote_file =
         github_get_file(&client, &base, &owner, &repo, &branch, SNAPSHOT_PATH, token)?;
 
-    let (mut merged_state, report, remote_sha) = match remote_file {
+    let (mut merged_state, mut report, remote_sha, remote_was_encrypted) = match remote_file {
         Some((bytes, sha)) => {
-            let remote_snap: SyncSnapshot =
-                serde_json::from_slice(&bytes).context("远端同步快照格式损坏")?;
+            let (remote_snap, was_enc) = e2ee::decrypt_or_parse_snapshot(&bytes, pass_opt)?;
             let (merged, report) = merge_state_with_snapshot(local_state, &remote_snap);
-            (merged, report, Some(sha))
+            (merged, report, Some(sha), was_enc)
         }
         None => (
             local_state.clone(),
@@ -274,8 +289,23 @@ fn sync_github(
                 ..Default::default()
             },
             None,
+            false,
         ),
     };
+
+    // Never silently downgrade an already-encrypted remote repository to plaintext
+    let should_encrypt = settings.e2ee_enabled || remote_was_encrypted;
+    if should_encrypt {
+        ensure!(
+            pass_opt.is_some(),
+            "远端同步仓库已启用端到端加密，请填写同步密钥后再同步。"
+        );
+        merged_state.sync.e2ee_enabled = true;
+        if !remote_was_encrypted && remote_sha.is_some() {
+            // Upgrade legacy plaintext remote snapshot to AES-256-GCM immediately
+            report.changed_remote = true;
+        }
+    }
 
     let mut books_uploaded = 0usize;
     let mut books_downloaded = 0usize;
@@ -283,42 +313,78 @@ fn sync_github(
     if settings.sync_books {
         for book in &merged_state.books {
             let local_epub = store_root.join("books").join(&book.id).join("book.epub");
-            let remote_path = format!("glow-sync/books/{}.epub", book.id);
+            let remote_enc_path = format!("glow-sync/books/{}.epub.glowenc", book.id);
+            let remote_plain_path = format!("glow-sync/books/{}.epub", book.id);
+            let upload_path = if should_encrypt {
+                &remote_enc_path
+            } else {
+                &remote_plain_path
+            };
             if local_epub.exists() {
                 if let Ok(meta) = fs::metadata(&local_epub)
                     && meta.len() <= MAX_SYNC_BOOK_BYTES
                 {
-                    // Check if remote already has this exact immutable content-addressed book ID
                     let exists = github_get_file(
                         &client,
                         &base,
                         &owner,
                         &repo,
                         &branch,
-                        &remote_path,
+                        upload_path,
                         token,
                     )?
                     .is_some();
                     if !exists {
-                        let bytes = fs::read(&local_epub)?;
+                        let raw = fs::read(&local_epub)?;
+                        let (payload, commit_msg) = if should_encrypt {
+                            let enc = e2ee::encrypt_bytes(
+                                &raw,
+                                passphrase,
+                                &e2ee::sync_book_aad(&book.id),
+                            )?;
+                            (enc, "sync(e2ee): upload encrypted book".to_owned())
+                        } else {
+                            (raw, format!("sync(book): {}", book.title))
+                        };
                         github_put_file(
                             &client,
                             &base,
                             &owner,
                             &repo,
                             &branch,
-                            &remote_path,
-                            &bytes,
+                            upload_path,
+                            &payload,
                             None,
-                            &format!("sync(book): {}", book.title),
+                            &commit_msg,
                             token,
                         )?;
                         books_uploaded += 1;
                     }
                 }
-            } else if let Some((bytes, _)) =
-                github_get_file(&client, &base, &owner, &repo, &branch, &remote_path, token)?
+            } else if should_encrypt
+                && let Some((enc_bytes, _)) = github_get_file(
+                    &client,
+                    &base,
+                    &owner,
+                    &repo,
+                    &branch,
+                    &remote_enc_path,
+                    token,
+                )?
             {
+                let plain =
+                    e2ee::decrypt_bytes(&enc_bytes, passphrase, &e2ee::sync_book_aad(&book.id))?;
+                atomic_write(&local_epub, &plain)?;
+                books_downloaded += 1;
+            } else if let Some((bytes, _)) = github_get_file(
+                &client,
+                &base,
+                &owner,
+                &repo,
+                &branch,
+                &remote_plain_path,
+                token,
+            )? {
                 atomic_write(&local_epub, &bytes)?;
                 books_downloaded += 1;
             }
@@ -327,12 +393,23 @@ fn sync_github(
 
     if remote_sha.is_none() || report.changed_remote {
         let next_snapshot = SyncSnapshot::from_state(&merged_state, device_name());
-        let bytes = serde_json::to_vec_pretty(&next_snapshot)?;
-        let commit_msg = format!(
-            "sync: Glow Reading {} ({})",
-            now().chars().take(19).collect::<String>(),
-            device_name()
-        );
+        let bytes = if should_encrypt {
+            e2ee::encrypt_snapshot(&next_snapshot, passphrase)?
+        } else {
+            serde_json::to_vec_pretty(&next_snapshot)?
+        };
+        let commit_msg = if should_encrypt {
+            format!(
+                "sync(e2ee): Glow Reading {}",
+                now().chars().take(19).collect::<String>()
+            )
+        } else {
+            format!(
+                "sync: Glow Reading {} ({})",
+                now().chars().take(19).collect::<String>(),
+                device_name()
+            )
+        };
         github_put_file(
             &client,
             &base,
@@ -353,6 +430,9 @@ fn sync_github(
             "（电子书上传 {books_uploaded} 本 / 下载 {books_downloaded} 本）"
         ));
     }
+    if should_encrypt {
+        summary.push_str(" [E2EE AES-256-GCM]");
+    }
     merged_state.sync.last_sync_at = Some(now());
     merged_state.sync.last_sync_summary = Some(summary.clone());
 
@@ -361,6 +441,7 @@ fn sync_github(
         report,
         books_uploaded,
         books_downloaded,
+        encrypted: should_encrypt,
         summary,
     })
 }
@@ -369,19 +450,20 @@ fn sync_folder(
     store_root: &Path,
     local_state: &State,
     settings: &SyncSettings,
+    passphrase: &str,
 ) -> Result<SyncOutcome> {
     let folder = settings.folder_path.trim();
     ensure!(!folder.is_empty(), "请先选择一个本地同步目录");
     let sync_root = Path::new(folder).join("glow-sync");
     fs::create_dir_all(&sync_root).context("无法创建同步目录")?;
     let snap_path = sync_root.join("snapshot.json");
+    let pass_opt = (!passphrase.is_empty()).then_some(passphrase);
 
-    let (mut merged_state, report, had_remote) = if snap_path.exists() {
+    let (mut merged_state, mut report, had_remote, remote_was_encrypted) = if snap_path.exists() {
         let bytes = fs::read(&snap_path).context("读取同步目录中的快照失败")?;
-        let remote_snap: SyncSnapshot =
-            serde_json::from_slice(&bytes).context("同步目录中的快照格式损坏")?;
+        let (remote_snap, was_enc) = e2ee::decrypt_or_parse_snapshot(&bytes, pass_opt)?;
         let (merged, report) = merge_state_with_snapshot(local_state, &remote_snap);
-        (merged, report, true)
+        (merged, report, true, was_enc)
     } else {
         (
             local_state.clone(),
@@ -390,8 +472,21 @@ fn sync_folder(
                 ..Default::default()
             },
             false,
+            false,
         )
     };
+
+    let should_encrypt = settings.e2ee_enabled || remote_was_encrypted;
+    if should_encrypt {
+        ensure!(
+            pass_opt.is_some(),
+            "同步目录中的快照已启用端到端加密，请先填写同步密钥后再同步。"
+        );
+        merged_state.sync.e2ee_enabled = true;
+        if !remote_was_encrypted && had_remote {
+            report.changed_remote = true;
+        }
+    }
 
     let mut books_uploaded = 0usize;
     let mut books_downloaded = 0usize;
@@ -400,26 +495,50 @@ fn sync_folder(
         fs::create_dir_all(&books_dir)?;
         for book in &merged_state.books {
             let local_epub = store_root.join("books").join(&book.id).join("book.epub");
-            let remote_epub = books_dir.join(format!("{}.epub", book.id));
-            if local_epub.exists() && !remote_epub.exists() {
+            let remote_enc = books_dir.join(format!("{}.epub.glowenc", book.id));
+            let remote_plain = books_dir.join(format!("{}.epub", book.id));
+            let upload_target = if should_encrypt {
+                &remote_enc
+            } else {
+                &remote_plain
+            };
+            if local_epub.exists() && !upload_target.exists() {
                 if let Ok(meta) = fs::metadata(&local_epub)
                     && meta.len() <= MAX_SYNC_BOOK_BYTES
                 {
-                    let bytes = fs::read(&local_epub)?;
-                    atomic_write(&remote_epub, &bytes)?;
+                    let raw = fs::read(&local_epub)?;
+                    let payload = if should_encrypt {
+                        e2ee::encrypt_bytes(&raw, passphrase, &e2ee::sync_book_aad(&book.id))?
+                    } else {
+                        raw
+                    };
+                    atomic_write(upload_target, &payload)?;
                     books_uploaded += 1;
                 }
-            } else if !local_epub.exists() && remote_epub.exists() {
-                let bytes = fs::read(&remote_epub)?;
-                atomic_write(&local_epub, &bytes)?;
-                books_downloaded += 1;
+            } else if !local_epub.exists() {
+                if should_encrypt && remote_enc.exists() {
+                    let enc = fs::read(&remote_enc)?;
+                    let plain =
+                        e2ee::decrypt_bytes(&enc, passphrase, &e2ee::sync_book_aad(&book.id))?;
+                    atomic_write(&local_epub, &plain)?;
+                    books_downloaded += 1;
+                } else if remote_plain.exists() {
+                    let bytes = fs::read(&remote_plain)?;
+                    atomic_write(&local_epub, &bytes)?;
+                    books_downloaded += 1;
+                }
             }
         }
     }
 
     if !had_remote || report.changed_remote {
         let next_snapshot = SyncSnapshot::from_state(&merged_state, device_name());
-        atomic_write(&snap_path, &serde_json::to_vec_pretty(&next_snapshot)?)?;
+        let bytes = if should_encrypt {
+            e2ee::encrypt_snapshot(&next_snapshot, passphrase)?
+        } else {
+            serde_json::to_vec_pretty(&next_snapshot)?
+        };
+        atomic_write(&snap_path, &bytes)?;
     }
 
     let mut summary = report.summary();
@@ -427,6 +546,9 @@ fn sync_folder(
         summary.push_str(&format!(
             "（电子书同步上传 {books_uploaded} 本 / 拉取 {books_downloaded} 本）"
         ));
+    }
+    if should_encrypt {
+        summary.push_str(" [E2EE AES-256-GCM]");
     }
     merged_state.sync.last_sync_at = Some(now());
     merged_state.sync.last_sync_summary = Some(summary.clone());
@@ -436,6 +558,7 @@ fn sync_folder(
         report,
         books_uploaded,
         books_downloaded,
+        encrypted: should_encrypt,
         summary,
     })
 }
@@ -479,8 +602,9 @@ mod tests {
             ..Default::default()
         };
 
-        let out_a = run_sync(&dir_a, &store_a.state, &settings, "").unwrap();
+        let out_a = run_sync(&dir_a, &store_a.state, &settings, "", "").unwrap();
         assert_eq!(out_a.books_uploaded, 1);
+        assert!(!out_a.encrypted);
 
         let mut store_b = glow_core::Store::open(dir_b.clone()).unwrap();
         store_b.state.journal.push(JournalEntry {
@@ -498,7 +622,7 @@ mod tests {
             favorite: false,
         });
 
-        let out_b = run_sync(&dir_b, &store_b.state, &settings, "").unwrap();
+        let out_b = run_sync(&dir_b, &store_b.state, &settings, "", "").unwrap();
         assert_eq!(out_b.books_downloaded, 1);
         assert_eq!(out_b.merged_state.books.len(), 1);
         assert_eq!(out_b.merged_state.journal.len(), 2);
@@ -507,7 +631,81 @@ mod tests {
     }
 
     #[test]
-    fn github_sync_handles_pull_merge_push_over_rest_api() {
+    fn e2ee_folder_sync_encrypts_snapshot_and_epub_and_blocks_wrong_passphrase() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_dir = tmp.path().join("cloud-drive");
+        let dir_a = tmp.path().join("pc-a");
+        let dir_b = tmp.path().join("pc-b");
+
+        let mut store_a = glow_core::Store::open(dir_a.clone()).unwrap();
+        store_a.install_sample().unwrap();
+        store_a
+            .record(
+                "mood",
+                "绝密午夜私人日记正文".into(),
+                Some("独处".into()),
+                EchoResult {
+                    quotes: vec![],
+                    reply: "放心，已端到端加密".into(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+
+        let pass = e2ee::generate_recovery_passphrase();
+        let settings = SyncSettings {
+            mode: "folder".into(),
+            folder_path: sync_dir.to_string_lossy().into_owned(),
+            sync_books: true,
+            e2ee_enabled: true,
+            ..Default::default()
+        };
+
+        let out_a = run_sync(&dir_a, &store_a.state, &settings, "", &pass).unwrap();
+        assert!(out_a.encrypted);
+        assert_eq!(out_a.books_uploaded, 1);
+        assert!(out_a.summary.contains("E2EE AES-256-GCM"));
+
+        // Verify cloud snapshot on disk is ciphertext and leaks zero plaintext
+        let raw_snap = fs::read(sync_dir.join("glow-sync").join("snapshot.json")).unwrap();
+        assert!(e2ee::is_encrypted_envelope(&raw_snap));
+        assert!(!String::from_utf8_lossy(&raw_snap).contains("绝密午夜私人日记正文"));
+
+        let book_id = &store_a.state.books[0].id;
+        let enc_book_path = sync_dir
+            .join("glow-sync")
+            .join("books")
+            .join(format!("{book_id}.epub.glowenc"));
+        assert!(enc_book_path.exists());
+        assert!(e2ee::is_encrypted_envelope(
+            &fs::read(&enc_book_path).unwrap()
+        ));
+
+        // Device B cannot decrypt with missing or wrong passphrase
+        let store_b = glow_core::Store::open(dir_b.clone()).unwrap();
+        let settings_b_plain = SyncSettings {
+            mode: "folder".into(),
+            folder_path: sync_dir.to_string_lossy().into_owned(),
+            sync_books: true,
+            e2ee_enabled: false,
+            ..Default::default()
+        };
+        assert!(run_sync(&dir_b, &store_b.state, &settings_b_plain, "", "").is_err());
+        assert!(run_sync(&dir_b, &store_b.state, &settings, "", "WRONG-KEY-1234").is_err());
+
+        // Device B decrypts cleanly with correct passphrase (even if local e2ee toggle wasn't flipped yet!)
+        let out_b = run_sync(&dir_b, &store_b.state, &settings_b_plain, "", &pass).unwrap();
+        assert!(out_b.encrypted);
+        assert!(out_b.merged_state.sync.e2ee_enabled);
+        assert_eq!(out_b.books_downloaded, 1);
+        assert_eq!(out_b.merged_state.journal.len(), 1);
+        assert_eq!(out_b.merged_state.journal[0].input, "绝密午夜私人日记正文");
+        assert!(dir_b.join("books").join(book_id).join("book.epub").exists());
+    }
+
+    #[test]
+    fn github_sync_handles_pull_merge_push_over_rest_api_with_e2ee() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -553,7 +751,13 @@ mod tests {
                 } else {
                     assert!(head.starts_with("PUT "));
                     let payload: Value = serde_json::from_slice(&buf[header_end..]).unwrap();
-                    assert!(payload["content"].as_str().is_some());
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(payload["content"].as_str().unwrap())
+                        .unwrap();
+                    assert!(
+                        e2ee::is_encrypted_envelope(&decoded),
+                        "GitHub E2EE push must upload an encrypted envelope"
+                    );
                     put_received = true;
                     let body = r#"{"content":{"sha":"abc123"}}"#;
                     write!(
@@ -576,9 +780,18 @@ mod tests {
             github_branch: "main".into(),
             github_api_base: format!("http://{addr}"),
             sync_books: false,
+            e2ee_enabled: true,
             ..Default::default()
         };
-        let outcome = run_sync(tmp.path(), &store.state, &settings, "ghp_test_token").unwrap();
+        let outcome = run_sync(
+            tmp.path(),
+            &store.state,
+            &settings,
+            "ghp_test_token",
+            "GLOW-TEST-PASS-2026",
+        )
+        .unwrap();
+        assert!(outcome.encrypted);
         assert!(outcome.merged_state.sync.last_sync_at.is_some());
         assert!(server.join().unwrap());
     }

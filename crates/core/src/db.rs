@@ -490,6 +490,33 @@ impl Database {
             daily_minutes: daily,
         })
     }
+
+    pub fn integrity_check(&self) -> Result<bool> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        Ok(result.eq_ignore_ascii_case("ok"))
+    }
+
+    pub fn fts_row_count(&self) -> Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM memory_fts", [], |row| row.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn schema_version(&self) -> Result<String> {
+        Ok(self
+            .get_meta("schema_version")?
+            .unwrap_or_else(|| SCHEMA_VERSION.to_string()))
+    }
+
+    pub fn optimize_and_rebuild_fts(&mut self, state: &State) -> Result<usize> {
+        self.save_state(state)?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        self.conn.execute_batch("VACUUM;")?;
+        self.fts_row_count()
+    }
 }
 
 fn is_cjk(ch: char) -> bool {

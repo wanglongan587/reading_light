@@ -485,6 +485,10 @@ pub struct SyncSettings {
     pub folder_path: String,
     pub sync_books: bool,
     pub auto_sync_on_exit: bool,
+    /// When true, snapshots and synced EPUB blobs are AEAD-encrypted locally with AES-256-GCM
+    /// before leaving the device (zero-knowledge sync).
+    #[serde(default)]
+    pub e2ee_enabled: bool,
     pub last_sync_at: Option<String>,
     pub last_sync_summary: Option<String>,
 }
@@ -500,18 +504,22 @@ impl Default for SyncSettings {
             folder_path: String::new(),
             sync_books: false,
             auto_sync_on_exit: false,
+            e2ee_enabled: false,
             last_sync_at: None,
             last_sync_summary: None,
         }
     }
 }
 
-/// Stored ONLY in local `secrets.json` — never written to `state.json` or sync snapshots!
+/// Stored ONLY in local `secrets.json` — never written to `state.json`, `glow.db`, or sync snapshots!
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LocalSecrets {
     pub ai_api_key: String,
     pub github_token: String,
+    /// User-held passphrase / recovery key for Zero-Knowledge E2EE Sync & encrypted `.glowbackup`.
+    #[serde(default)]
+    pub sync_passphrase: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
