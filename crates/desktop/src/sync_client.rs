@@ -211,6 +211,7 @@ fn github_get_file(
     Ok(Some((bytes, sha)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn github_put_file(
     client: &reqwest::blocking::Client,
     base: &str,

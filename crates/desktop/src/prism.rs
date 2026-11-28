@@ -545,7 +545,7 @@ pub fn ambient_stage_canvas(snap: MotionSnapshot, is_reader: bool) -> impl IntoE
 
                 // Floating ambient micro-starlight motes
                 for i in 0..14_usize {
-                    let seed = i as f32 * 1.618_034;
+                    let seed = i as f32 * std::f32::consts::GOLDEN_RATIO;
                     let mx = ox
                         + w * (0.20 + ((seed * 3.17).sin() * 0.5 + 0.5) * 0.76)
                         + (p * 0.5 + seed).sin() * 14.0
@@ -643,7 +643,7 @@ pub fn ambient_stage_canvas(snap: MotionSnapshot, is_reader: bool) -> impl IntoE
                         );
                         if !snap.reduced_motion {
                             for i in 0..10_usize {
-                                let seed = i as f32 * 1.618_034;
+                                let seed = i as f32 * std::f32::consts::GOLDEN_RATIO;
                                 let mx = ox
                                     + w * (0.22 + ((seed * 2.91).sin() * 0.5 + 0.5) * 0.72)
                                     + (p * 0.42 + seed).sin() * 14.0
@@ -866,7 +866,7 @@ pub fn ambient_stage_canvas(snap: MotionSnapshot, is_reader: bool) -> impl IntoE
                         );
                         if !snap.reduced_motion {
                             for i in 0..12_usize {
-                                let seed = i as f32 * 1.618_034;
+                                let seed = i as f32 * std::f32::consts::GOLDEN_RATIO;
                                 let mx = ox
                                     + w * (0.20 + ((seed * 3.17).sin() * 0.5 + 0.5) * 0.76)
                                     + (p * 0.45 + seed).sin() * 14.0
@@ -2085,7 +2085,7 @@ pub fn radio_ambient_room_canvas(
             if !snap.reduced_motion {
                 let mote_count = if pure_glow { 26usize } else { 22usize };
                 for i in 0..mote_count {
-                    let seed = i as f32 * 1.618_034;
+                    let seed = i as f32 * std::f32::consts::GOLDEN_RATIO;
                     let fx = ((seed * 0.73 + p * 0.008 * (1.0 + (i % 3) as f32 * 0.35))
                         .rem_euclid(1.0))
                         * w
@@ -2938,7 +2938,7 @@ pub fn radio_breathing_lamp_canvas(
             if !snap.reduced_motion {
                 let mote_count = if pure_glow { 16usize } else { 12usize };
                 for i in 0..mote_count {
-                    let seed = i as f32 * 1.618_034;
+                    let seed = i as f32 * std::f32::consts::GOLDEN_RATIO;
                     let angle = p * (0.14 + (i % 3) as f32 * 0.04) + seed * 3.1;
                     let orbit =
                         max_r * (0.98 + 0.34 * ((seed * 2.1).sin() * 0.5 + 0.5)) + level * 12.0;

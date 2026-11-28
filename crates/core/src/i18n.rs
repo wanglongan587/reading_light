@@ -56,7 +56,7 @@ pub fn book_status(locale: Locale, status: &str) -> &'static str {
     }
 }
 
-pub fn mood_name<'a>(locale: Locale, mood: &'a str) -> &'a str {
+pub fn mood_name(locale: Locale, mood: &str) -> &str {
     if matches!(locale, Locale::ZhCn) {
         return mood;
     }
@@ -75,7 +75,7 @@ pub fn mood_name<'a>(locale: Locale, mood: &'a str) -> &'a str {
     }
 }
 
-pub fn catalog_category<'a>(locale: Locale, category: &'a str) -> &'a str {
+pub fn catalog_category(locale: Locale, category: &str) -> &str {
     if matches!(locale, Locale::ZhCn) {
         return category;
     }
