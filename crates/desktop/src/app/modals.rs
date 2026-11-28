@@ -795,9 +795,21 @@ impl ReadingApp {
             ),
             (
                 "同步 · 立即执行多端双向同步",
-                "通过 GitHub 私有仓库或同步盘无损合并进度与手账",
+                "支持零知识 AES-256-GCM 端到端加密与冲突无损合并",
                 IconName::RefreshCw,
                 Action::RunSyncNow,
+            ),
+            (
+                "备份 · 导出完整备份包 (.glowbackup)",
+                "打包全部书库、划线、手账与主题（已设密钥时自动端到端加密）",
+                IconName::Download,
+                Action::ExportFullBackup,
+            ),
+            (
+                "诊断 · 重建记忆索引并优化本地数据库",
+                "运行 SQLite 完整性校验、FTS5 重建、VACUUM 与冗余目录清理",
+                IconName::ShieldCheck,
+                Action::RepairDatabase,
             ),
             (
                 if self.breathing_started.is_some() {

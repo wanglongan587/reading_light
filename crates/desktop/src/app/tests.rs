@@ -1952,3 +1952,106 @@ fn phase2_multiformat_slow_read_rss_digest_obsidian_export_and_bilingual_locale_
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 }
+
+#[gpui::test]
+fn phase3_e2ee_sync_diagnostics_repair_and_encrypted_backup_work(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("data");
+    let mut store = Store::open(store_dir.clone()).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    store
+        .add_highlight_styled(
+            &book_id,
+            "芳草鲜美，落英缤纷。".into(),
+            "epubcfi(/6/2!/4/2,/1:0,/1:10)".into(),
+            Some("amber".into()),
+            Some("春日桃花源".into()),
+        )
+        .unwrap();
+
+    // Seed an unreferenced orphan book folder to exercise health check + repair cleanup
+    let orphan_dir = store_dir.join("books").join("stale-orphan-book");
+    fs::create_dir_all(&orphan_dir).unwrap();
+    fs::write(orphan_dir.join("junk.bin"), vec![0x77u8; 2048]).unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Enable Zero-Knowledge E2EE Sync, generate CSPRNG recovery key, verify secret stays ONLY in secrets.json
+    let generated_key = app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::SelectSyncMode("folder".into()), window, cx);
+        app.act(Action::GenerateSyncPassphrase, window, cx);
+        assert!(app.store.state.sync.e2ee_enabled);
+        let key = app.sync_passphrase_input.read(cx).value().to_string();
+        assert!(key.starts_with("GLOW-"));
+        assert_eq!(
+            e2ee::passphrase_strength(&key),
+            e2ee::PassphraseStrength::Strong
+        );
+        let secrets = app.store.load_secrets();
+        assert_eq!(secrets.sync_passphrase, key);
+
+        // Confirm passphrase NEVER leaked into state.json or SyncSnapshot
+        let snap_json = serde_json::to_string(&glow_core::sync::SyncSnapshot::from_state(
+            &app.store.state,
+            "T".into(),
+        ))
+        .unwrap();
+        assert!(!snap_json.contains(&key));
+        key
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 2. Refresh health diagnostics -> detects orphan folder -> RepairDatabase cleans orphan & optimizes SQLite + FTS5
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::RefreshDiagnostics, window, cx);
+        let r = app.health_report.as_ref().expect("health report cached");
+        assert!(r.db_ok);
+        assert!(r.e2ee_enabled);
+        assert!(r.has_sync_passphrase);
+        assert_eq!(r.orphan_book_dirs, vec!["stale-orphan-book"]);
+
+        app.act(Action::RepairDatabase, window, cx);
+        assert!(!orphan_dir.exists());
+        let after = app.health_report.as_ref().unwrap();
+        assert!(after.orphan_book_dirs.is_empty());
+        assert!(after.db_ok);
+        assert!(after.fts_indexed_count >= 1);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 3. Export E2EE .glowbackup and verify lossless restore onto a clean Store
+    let backup_file = dir.path().join("study.glowbackup");
+    app.read_with(cx, |app, _| {
+        let exported = app
+            .store
+            .export_full_backup(&backup_file, Some(&generated_key))
+            .unwrap();
+        assert!(exported.encrypted);
+        assert_eq!(exported.book_count, 1);
+        assert_eq!(exported.book_files_included, 1);
+    });
+    let mut restored_store = Store::open(dir.path().join("restored-device")).unwrap();
+    assert!(restored_store.restore_backup(&backup_file, None).is_err());
+    let restored = restored_store
+        .restore_backup(&backup_file, Some(&generated_key))
+        .unwrap();
+    assert!(restored.encrypted);
+    assert_eq!(restored.books_added, 1);
+    assert_eq!(restored.book_files_restored, 1);
+    assert!(
+        !restored_store
+            .search_memories("芳草鲜美", 5)
+            .unwrap()
+            .is_empty()
+    );
+
+    // 4. Verify E2EE Sync & Diagnostics cards render cleanly in English too
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::SetLocale("en-US".into()), window, cx);
+        app.act(Action::RefreshDiagnostics, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}

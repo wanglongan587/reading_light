@@ -28,7 +28,7 @@ use glow_core::{
     AiSettings, BookCompanionCache, Bookmark, EchoResult, JournalEntry, LocalSecrets, Location,
     MemoryHit, SoundscapeMix, Store, Theme as ReadingTheme,
     bridge::{ReaderEvent, SearchHit, TocEntry},
-    catalog, clipper, dictionary, echo, exporter, i18n,
+    catalog, clipper, diagnostics, dictionary, e2ee, echo, exporter, i18n,
     model::themes,
     opds, rss,
 };
@@ -292,6 +292,14 @@ enum Action {
     ExportBookMarkdown(String),
     ReplaceBookCover(String),
     SetLocale(String),
+    // Phase 3 V2.0: Zero-Knowledge E2EE Sync & Local Health Diagnostics / Backup Center
+    ToggleSyncE2ee,
+    GenerateSyncPassphrase,
+    RefreshDiagnostics,
+    RepairDatabase,
+    ExportFullBackup,
+    ImportFullBackup,
+    ExportDiagnosticsReport,
 }
 
 struct PassageGenerated {
@@ -425,6 +433,9 @@ pub struct ReadingApp {
     sync_branch_input: Entity<InputState>,
     sync_api_base_input: Entity<InputState>,
     sync_token_input: Entity<InputState>,
+    sync_passphrase_input: Entity<InputState>,
+    health_report: Option<diagnostics::HealthReport>,
+    last_diagnostics_note: Option<String>,
     sync_rx: Option<mpsc::Receiver<anyhow::Result<sync_client::SyncOutcome>>>,
     sync_test_rx: Option<mpsc::Receiver<anyhow::Result<String>>>,
     custom_mood_worker_override: bool,
@@ -581,6 +592,7 @@ impl ReadingApp {
         let sync_branch_val = store.state.sync.github_branch.clone();
         let sync_api_val = store.state.sync.github_api_base.clone();
         let sync_token_val = secrets.github_token.clone();
+        let sync_passphrase_val = secrets.sync_passphrase.clone();
         let sync_owner_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("你的 GitHub 用户名");
             s.set_value(sync_owner_val, window, cx);
@@ -608,6 +620,14 @@ impl ReadingApp {
             s.set_value(sync_token_val, window, cx);
             s
         });
+        let sync_passphrase_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .placeholder("零知识端到端加密密钥（至少 6 位，或点击右侧生成恢复密钥）");
+            s.set_value(sync_passphrase_val, window, cx);
+            s
+        });
+        cx.observe(&sync_passphrase_input, |_, _, cx| cx.notify())
+            .detach();
         let radio_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("输入电台名或关键词，如 lofi、jazz、piano、sleep…")
@@ -798,6 +818,9 @@ impl ReadingApp {
             sync_branch_input,
             sync_api_base_input,
             sync_token_input,
+            sync_passphrase_input,
+            health_report: None,
+            last_diagnostics_note: None,
             sync_rx: None,
             sync_test_rx: None,
             custom_mood_worker_override: false,
@@ -1489,12 +1512,13 @@ impl Drop for ReadingApp {
             && self.store.state.sync.auto_sync_on_exit
             && self.store.state.sync.mode != "off"
         {
-            let token = self.store.load_secrets().github_token;
+            let secrets = self.store.load_secrets();
             if let Ok(outcome) = sync_client::run_sync(
                 &self.store.root,
                 &self.store.state,
                 &self.store.state.sync,
-                &token,
+                &secrets.github_token,
+                &secrets.sync_passphrase,
             ) {
                 self.store.state = outcome.merged_state;
                 let _ = self.store.save();

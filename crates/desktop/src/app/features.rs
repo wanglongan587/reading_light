@@ -87,6 +87,7 @@ impl ReadingApp {
                     self.sync_rx = None;
                     self.store.state = outcome.merged_state;
                     self.save();
+                    self.health_report = self.store.health_report().ok();
                     self.notice = Some(outcome.summary);
                     cx.notify();
                 }
@@ -711,9 +712,51 @@ impl ReadingApp {
                 self.store.state.sync.auto_sync_on_exit = !self.store.state.sync.auto_sync_on_exit;
                 self.save();
             }
+            Action::ToggleSyncE2ee => {
+                self.store.state.sync.e2ee_enabled = !self.store.state.sync.e2ee_enabled;
+                self.save();
+                self.health_report = self.store.health_report().ok();
+                self.notice = Some(if self.store.state.sync.e2ee_enabled {
+                    self.tr(
+                        "已开启零知识端到端加密（AES-256-GCM）：同步前将在本机加密所有快照与书籍。",
+                        "Zero-Knowledge E2EE (AES-256-GCM) enabled: snapshots and books are encrypted locally before upload.",
+                    )
+                    .into()
+                } else {
+                    self.tr(
+                        "已关闭新建同步的端到端加密（若远端已加密，仍会自动保持加密防降级）。",
+                        "E2EE toggled off for new syncs (already-encrypted remotes remain protected against downgrade).",
+                    )
+                    .into()
+                });
+            }
+            Action::GenerateSyncPassphrase => {
+                let key = e2ee::generate_recovery_passphrase();
+                self.sync_passphrase_input
+                    .update(cx, |s, cx| s.set_value(key.clone(), window, cx));
+                self.store.state.sync.e2ee_enabled = true;
+                self.sync_remote_inputs_to_store(cx)?;
+                self.health_report = self.store.health_report().ok();
+                self.notice = Some(if self.locale().is_english() {
+                    format!(
+                        "Generated strong E2EE recovery key and saved locally in secrets.json: {key} — store a copy safely for other devices."
+                    )
+                } else {
+                    format!(
+                        "已生成高强度零知识恢复密钥并保存至本机 secrets.json：{key}（请妥善抄录以便在其他设备解密）。"
+                    )
+                });
+            }
             Action::SaveSyncSettings => {
                 self.sync_remote_inputs_to_store(cx)?;
-                self.notice = Some("多端同步设置已保存（Token 仅存本机，绝不上传至仓库）。".into());
+                self.health_report = self.store.health_report().ok();
+                self.notice = Some(
+                    self.tr(
+                        "多端同步设置已保存（Token 与 E2EE 密钥仅存本机 secrets.json，绝不上传至云端）。",
+                        "Sync settings saved (Tokens & E2EE passphrase stay strictly local in secrets.json).",
+                    )
+                    .into(),
+                );
             }
             Action::TestSyncConnection => {
                 if self.sync_test_rx.is_some() {
@@ -724,7 +767,10 @@ impl ReadingApp {
                 let token = self.store.load_secrets().github_token;
                 let (tx, rx) = mpsc::channel();
                 self.sync_test_rx = Some(rx);
-                self.notice = Some("正在验证多端同步目标…".into());
+                self.notice = Some(
+                    self.tr("正在验证多端同步目标…", "Verifying sync destination…")
+                        .into(),
+                );
                 std::thread::spawn(move || {
                     let _ = tx.send(sync_client::test_sync_connection(&settings, &token));
                 });
@@ -739,18 +785,30 @@ impl ReadingApp {
                     settings.mode != "off",
                     "请先在「主题与设置 → 多端同步」中选择 GitHub 或同步文件夹"
                 );
-                let token = self.store.load_secrets().github_token;
+                let secrets = self.store.load_secrets();
+                let token = secrets.github_token;
+                let passphrase = secrets.sync_passphrase;
                 let root = self.store.root.clone();
                 let state_snapshot = self.store.state.clone();
                 let (tx, rx) = mpsc::channel();
                 self.sync_rx = Some(rx);
-                self.notice = Some("正在执行多端双向合并同步…".into());
+                self.notice = Some(if settings.e2ee_enabled {
+                    self.tr(
+                        "正在执行零知识端到端加密双向同步…",
+                        "Running Zero-Knowledge E2EE bidirectional sync…",
+                    )
+                    .into()
+                } else {
+                    self.tr("正在执行多端双向合并同步…", "Running bidirectional sync…")
+                        .into()
+                });
                 std::thread::spawn(move || {
                     let _ = tx.send(sync_client::run_sync(
                         &root,
                         &state_snapshot,
                         &settings,
                         &token,
+                        &passphrase,
                     ));
                 });
             }
@@ -1501,6 +1559,178 @@ impl ReadingApp {
                     i18n::Locale::EnUs => "Interface language switched to English.".into(),
                 });
             }
+            Action::RefreshDiagnostics => {
+                let report = self.store.health_report()?;
+                let msg = if self.locale().is_english() {
+                    format!(
+                        "Health check complete: SQLite {} · {} FTS5 memories · {} total footprint.",
+                        if report.db_ok { "OK" } else { "Warning" },
+                        report.fts_indexed_count,
+                        diagnostics::format_bytes(report.total_bytes)
+                    )
+                } else {
+                    format!(
+                        "健康诊断完成：SQLite {} · FTS5 索引 {} 条 · 本地总占用 {}。",
+                        if report.db_ok { "正常" } else { "需修复" },
+                        report.fts_indexed_count,
+                        diagnostics::format_bytes(report.total_bytes)
+                    )
+                };
+                self.health_report = Some(report);
+                self.last_diagnostics_note = Some(msg.clone());
+                self.notice = Some(msg);
+            }
+            Action::RepairDatabase => {
+                let repair = self.store.repair_and_optimize()?;
+                self.health_report = self.store.health_report().ok();
+                let msg = if self.locale().is_english() {
+                    format!(
+                        "Database optimized: SQLite {} · rebuilt {} FTS5 memories · removed {} orphan folder(s) (reclaimed {}).",
+                        if repair.db_ok { "OK" } else { "Warning" },
+                        repair.fts_indexed_count,
+                        repair.orphans_removed,
+                        diagnostics::format_bytes(repair.reclaimed_bytes)
+                    )
+                } else {
+                    format!(
+                        "数据库优化完成：SQLite {} · 重建 FTS5 记忆索引 {} 条 · 清理冗余目录 {} 个（释放 {}）。",
+                        if repair.db_ok { "正常" } else { "异常" },
+                        repair.fts_indexed_count,
+                        repair.orphans_removed,
+                        diagnostics::format_bytes(repair.reclaimed_bytes)
+                    )
+                };
+                self.last_diagnostics_note = Some(msg.clone());
+                self.notice = Some(msg);
+            }
+            Action::ExportFullBackup => {
+                self.sync_remote_inputs_to_store(cx)?;
+                let secrets = self.store.load_secrets();
+                let pass = if self.store.state.sync.e2ee_enabled
+                    || !secrets.sync_passphrase.trim().is_empty()
+                {
+                    let trimmed = secrets.sync_passphrase.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_owned())
+                    }
+                } else {
+                    None
+                };
+                self.hide(cx);
+                let filename = format!("glow-reading-backup-{}.glowbackup", today_ymd());
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_parent(window)
+                    .set_title(self.tr(
+                        "导出微光完整备份包 (.glowbackup)",
+                        "Export Full Glow Reading Backup (.glowbackup)",
+                    ))
+                    .set_file_name(&filename)
+                    .add_filter("Glow Backup", &["glowbackup"])
+                    .save_file()
+                {
+                    let report = self.store.export_full_backup(&dest, pass.as_deref())?;
+                    let msg = if self.locale().is_english() {
+                        format!(
+                            "Full backup saved ({}, {}, {} books, {} journal entries).",
+                            diagnostics::format_bytes(report.archive_bytes),
+                            if report.encrypted {
+                                "E2EE AES-256-GCM"
+                            } else {
+                                "Plain Archive"
+                            },
+                            report.book_count,
+                            report.journal_count
+                        )
+                    } else {
+                        format!(
+                            "完整备份已导出（{} · {} · {} 本书 / {} 篇手账）。",
+                            diagnostics::format_bytes(report.archive_bytes),
+                            if report.encrypted {
+                                "E2EE AES-256-GCM 加密"
+                            } else {
+                                "未加密明文包"
+                            },
+                            report.book_count,
+                            report.journal_count
+                        )
+                    };
+                    self.last_diagnostics_note = Some(msg.clone());
+                    self.notice = Some(msg);
+                }
+            }
+            Action::ImportFullBackup => {
+                self.sync_remote_inputs_to_store(cx)?;
+                let secrets = self.store.load_secrets();
+                let pass = (!secrets.sync_passphrase.trim().is_empty())
+                    .then(|| secrets.sync_passphrase.trim().to_owned());
+                self.hide(cx);
+                if let Some(src) = rfd::FileDialog::new()
+                    .set_parent(window)
+                    .set_title(self.tr(
+                        "选择微光完整备份包 (.glowbackup) 进行无损合并恢复",
+                        "Choose a .glowbackup Archive for Lossless Restore",
+                    ))
+                    .add_filter("Glow Backup", &["glowbackup", "zip"])
+                    .pick_file()
+                {
+                    let report = self.store.restore_backup(&src, pass.as_deref())?;
+                    self.health_report = self.store.health_report().ok();
+                    self.install_native_theme(cx);
+                    self.configure(cx);
+                    let msg = if self.locale().is_english() {
+                        format!(
+                            "Backup restored{}: +{} books, +{} journal entries, {} EPUB files restored.",
+                            if report.encrypted {
+                                " (E2EE decrypted)"
+                            } else {
+                                ""
+                            },
+                            report.books_added,
+                            report.journal_added,
+                            report.book_files_restored
+                        )
+                    } else {
+                        format!(
+                            "备份无损恢复完成{}：{}",
+                            if report.encrypted {
+                                "（已通过 E2EE 解密）"
+                            } else {
+                                ""
+                            },
+                            report.summary
+                        )
+                    };
+                    self.last_diagnostics_note = Some(msg.clone());
+                    self.notice = Some(msg);
+                }
+            }
+            Action::ExportDiagnosticsReport => {
+                let json = self.store.render_sanitized_diagnostics_json()?;
+                self.hide(cx);
+                let filename = format!("glow-diagnostics-{}.json", today_ymd());
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_parent(window)
+                    .set_title(self.tr(
+                        "导出脱敏健康诊断报告 (.json，不含书名/手账/密钥)",
+                        "Export Sanitized Diagnostics Report (.json, no titles/notes/secrets)",
+                    ))
+                    .set_file_name(&filename)
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+                {
+                    glow_core::store::atomic_write(&dest, json.as_bytes())?;
+                    let msg = self
+                        .tr(
+                            "已导出脱敏诊断报告（仅含系统、数据库与计数信息，不含书名、手账与任何密钥）。",
+                            "Exported sanitized diagnostics report (contains only OS, DB, and aggregate counts — no titles, notes, or secrets).",
+                        )
+                        .to_owned();
+                    self.last_diagnostics_note = Some(msg.clone());
+                    self.notice = Some(msg);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1541,6 +1771,12 @@ impl ReadingApp {
         };
         let mut secrets = self.store.load_secrets();
         secrets.github_token = self.sync_token_input.read(cx).value().trim().to_owned();
+        secrets.sync_passphrase = self
+            .sync_passphrase_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
         self.store.save_secrets(&secrets)?;
         self.save();
         Ok(())
@@ -3759,11 +3995,39 @@ impl ReadingApp {
         }
 
         if mode != "off" {
+            let en = self.locale().is_english();
+            let current_pass = self.sync_passphrase_input.read(cx).value();
+            let strength = e2ee::passphrase_strength(&current_pass);
+            let strength_color = match strength {
+                e2ee::PassphraseStrength::Strong => 0x28996b_u32,
+                e2ee::PassphraseStrength::Good => hex(&t.accent),
+                e2ee::PassphraseStrength::Weak => 0xc47b27_u32,
+                e2ee::PassphraseStrength::Empty => hex(&t.muted),
+            };
+
             card = card
                 .child(
                     h_flex()
                         .gap_3()
                         .flex_wrap()
+                        .child(
+                            self.button(
+                                if sync.e2ee_enabled {
+                                    self.tr(
+                                        "零知识端到端加密（AES-256-GCM）：已开",
+                                        "Zero-Knowledge E2EE (AES-256-GCM): On",
+                                    )
+                                } else {
+                                    self.tr(
+                                        "零知识端到端加密（AES-256-GCM）：已关",
+                                        "Zero-Knowledge E2EE (AES-256-GCM): Off",
+                                    )
+                                },
+                                Action::ToggleSyncE2ee,
+                                cx,
+                            )
+                            .toggled(sync.e2ee_enabled),
+                        )
                         .child(
                             self.button(
                                 if sync.sync_books {
@@ -3795,13 +4059,89 @@ impl ReadingApp {
                             .toggled(sync.auto_sync_on_exit),
                         ),
                 )
+                .when(sync.e2ee_enabled || !current_pass.trim().is_empty(), |el| {
+                    el.child(
+                        v_flex()
+                            .p_3p5()
+                            .gap_2p5()
+                            .rounded_xl()
+                            .bg(rgb(hex(&t.background)).opacity(if is_dark { 0.64 } else { 0.72 }))
+                            .border_1()
+                            .border_color(if sync.e2ee_enabled {
+                                Hsla::from(rgb(0x36c98e).opacity(0.45))
+                            } else {
+                                self.border_subtle()
+                            })
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.text)))
+                                            .child(self.tr(
+                                                "零知识同步密钥 / 恢复密钥（仅存本机 secrets.json，同时用于加密 .glowbackup）",
+                                                "Zero-Knowledge Sync Passphrase (Local secrets.json only · also encrypts .glowbackup)",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgb(strength_color).opacity(0.14))
+                                            .text_size(px(10.))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(strength_color))
+                                            .child(if en {
+                                                format!("Strength: {}", strength.label(true))
+                                            } else {
+                                                format!("密钥强度：{}", strength.label(false))
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(260.))
+                                            .child(Input::new(&self.sync_passphrase_input).w_full()),
+                                    )
+                                    .child(self.button_with_icon(
+                                        self.tr("生成高强度恢复密钥", "Generate Recovery Key"),
+                                        IconName::ShieldCheck,
+                                        Action::GenerateSyncPassphrase,
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_family(self.ui_font())
+                                    .line_height(relative(1.55))
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(self.tr(
+                                        "采用 PBKDF2-HMAC-SHA256（150,000 轮）+ AES-256-GCM 在本机加密快照与电子书原文，云端只看到密文且提交记录自动脱敏；请妥善保管密钥以便在新设备解密。",
+                                        "Encrypts snapshots and EPUBs locally with PBKDF2-HMAC-SHA256 (150,000 rounds) + AES-256-GCM before upload, with redacted commit logs. Keep a backup of your key for other devices.",
+                                    )),
+                            ),
+                    )
+                })
                 .when_some(sync.last_sync_summary.as_ref(), |el, sum| {
                     el.child(
                         div()
                             .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
-                            .child(if self.locale().is_english() {
+                            .child(if en {
                                 format!("Last sync summary: {sum}")
                             } else {
                                 format!("上次同步记录：{sum}")
@@ -3850,6 +4190,268 @@ impl ReadingApp {
         }
 
         card.into_any_element()
+    }
+
+    #[inline(never)]
+    pub(super) fn settings_diagnostics_card(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let is_dark = self.is_dark();
+        let en = self.locale().is_english();
+        let fallback_report;
+        let report = match &self.health_report {
+            Some(r) => r,
+            None => {
+                fallback_report = self.store.health_report().unwrap_or_default();
+                &fallback_report
+            }
+        };
+        let healthy = report.is_healthy();
+        let e2ee_ready = report.e2ee_enabled && report.has_sync_passphrase;
+
+        let stat_pill = |label: String, value: String, accent_tint: bool| {
+            v_flex()
+                .px_3p5()
+                .py_2p5()
+                .gap_0p5()
+                .rounded_xl()
+                .bg(if accent_tint {
+                    rgb(hex(&t.accent)).opacity(0.11)
+                } else {
+                    rgb(hex(&t.background)).opacity(if is_dark { 0.62 } else { 0.72 })
+                })
+                .border_1()
+                .border_color(self.border_subtle())
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_family(self.display_font())
+                        .text_color(if accent_tint {
+                            rgb(hex(&t.accent))
+                        } else {
+                            rgb(hex(&t.text))
+                        })
+                        .child(value),
+                )
+        };
+
+        let metrics_row = h_flex()
+            .gap_2p5()
+            .flex_wrap()
+            .child(stat_pill(
+                self.tr("SQLite 完整性", "SQLite Integrity").into(),
+                if report.db_ok {
+                    if en {
+                        format!("Healthy (v{})", report.schema_version)
+                    } else {
+                        format!("正常（v{}）", report.schema_version)
+                    }
+                } else {
+                    self.tr("建议立即修复", "Needs Repair").into()
+                },
+                report.db_ok,
+            ))
+            .child(stat_pill(
+                self.tr("FTS5 跨书记忆索引", "FTS5 Memory Index").into(),
+                if en {
+                    format!("{} entries", report.fts_indexed_count)
+                } else {
+                    format!("{} 条记忆", report.fts_indexed_count)
+                },
+                false,
+            ))
+            .child(stat_pill(
+                self.tr("书库 / 划线 / 手账", "Books / Notes / Journal")
+                    .into(),
+                format!(
+                    "{} / {} / {}",
+                    report.book_count, report.highlight_count, report.journal_count
+                ),
+                false,
+            ))
+            .child(stat_pill(
+                self.tr("本地数据总占用", "Local Disk Footprint").into(),
+                format!(
+                    "{} (DB {})",
+                    diagnostics::format_bytes(report.total_bytes),
+                    diagnostics::format_bytes(report.db_bytes)
+                ),
+                false,
+            ))
+            .child(stat_pill(
+                self.tr("零知识加密状态", "Zero-Knowledge Shield").into(),
+                if e2ee_ready {
+                    self.tr("AES-256-GCM 已就绪", "AES-256-GCM Ready").into()
+                } else if report.has_sync_passphrase {
+                    self.tr("备份加密密钥已设置", "Backup Key Ready").into()
+                } else {
+                    self.tr("仅本地离线模式", "Local-Only Mode").into()
+                },
+                e2ee_ready,
+            ));
+
+        v_flex()
+            .id("settings-diagnostics-card")
+            .p_5()
+            .gap_4()
+            .rounded_2xl()
+            .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.90 } else { 0.94 }))
+            .border_1()
+            .border_color(self.border_subtle())
+            .shadow_sm()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_start()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(self.studio_badge(
+                                "HEALTH & BACKUP",
+                                self.tr(
+                                    "LOCAL DIAGNOSTICS & PORTABLE ARCHIVE",
+                                    "LOCAL DIAGNOSTICS & PORTABLE ARCHIVE",
+                                ),
+                                true,
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(19.5))
+                                    .font_family(self.display_font())
+                                    .child(self.tr(
+                                        "本地健康诊断与完整备份中心",
+                                        "Local Health Diagnostics & Full Backup Center",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .bg(if healthy {
+                                rgb(0x36c98e).opacity(0.14)
+                            } else {
+                                rgb(0xc47b27).opacity(0.16)
+                            })
+                            .text_size(px(10.5))
+                            .font_family(self.ui_font())
+                            .text_color(if healthy {
+                                rgb(0x28996b)
+                            } else {
+                                rgb(0xc47b27)
+                            })
+                            .child(if healthy {
+                                self.tr("所有本地数据健康", "All Local Data Healthy")
+                            } else {
+                                self.tr("发现可修复项", "Action Recommended")
+                            }),
+                    ),
+            )
+            .child(metrics_row)
+            .when(
+                !report.orphan_book_dirs.is_empty() || !report.missing_book_titles.is_empty(),
+                |el| {
+                    el.child(
+                        div()
+                            .p_3()
+                            .rounded_xl()
+                            .bg(rgb(0xc47b27).opacity(0.10))
+                            .text_size(px(11.))
+                            .font_family(self.ui_font())
+                            .line_height(relative(1.55))
+                            .text_color(rgb(hex(&t.text)))
+                            .child(if en {
+                                format!(
+                                    "Detected {} orphan folder(s) ({} reclaimable) and {} book(s) missing local EPUB files.",
+                                    report.orphan_book_dirs.len(),
+                                    diagnostics::format_bytes(report.reclaimable_bytes),
+                                    report.missing_book_titles.len()
+                                )
+                            } else {
+                                format!(
+                                    "检测到 {} 个可清理的冗余书籍目录（可释放 {}），以及 {} 本缺失本地 EPUB 文件的书目。",
+                                    report.orphan_book_dirs.len(),
+                                    diagnostics::format_bytes(report.reclaimable_bytes),
+                                    report.missing_book_titles.len()
+                                )
+                            }),
+                    )
+                },
+            )
+            .when_some(self.last_diagnostics_note.as_ref(), |el, note| {
+                el.child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.accent)))
+                        .child(note.clone()),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_family(self.ui_font())
+                    .line_height(relative(1.6))
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(self.tr(
+                        "完整备份包（.glowbackup）包含你的全部书目、划线、手账、阅读记录、自定义主题与书房 EPUB 文件，绝不包含 API Key 或 Token；若已填写同步密钥，导出时将自动以 AES-256-GCM 全包端到端加密。恢复时采用无损合并，不会覆盖设备上的新笔记。",
+                        "Full backups (.glowbackup) bundle all books, highlights, journal entries, sessions, custom themes, and EPUBs — never API keys or tokens. When a sync passphrase is set, the backup is automatically AES-256-GCM encrypted. Restore performs a lossless merge.",
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_2p5()
+                    .flex_wrap()
+                    .child(
+                        self.button_with_icon(
+                            self.tr("导出完整备份 (.glowbackup)", "Export Full Backup (.glowbackup)"),
+                            IconName::Download,
+                            Action::ExportFullBackup,
+                            cx,
+                        )
+                        .primary(),
+                    )
+                    .child(
+                        self.button_with_icon(
+                            self.tr("从备份无损恢复", "Restore Backup"),
+                            IconName::Plus,
+                            Action::ImportFullBackup,
+                            cx,
+                        )
+                        .outline(),
+                    )
+                    .child(
+                        self.button_with_icon(
+                            self.tr("重建索引并优化数据库", "Rebuild Index & Optimize DB"),
+                            IconName::Sparkles,
+                            Action::RepairDatabase,
+                            cx,
+                        )
+                        .outline(),
+                    )
+                    .child(self.button_with_icon(
+                        self.tr("刷新健康诊断", "Refresh Health Check"),
+                        IconName::RefreshCw,
+                        Action::RefreshDiagnostics,
+                        cx,
+                    ))
+                    .child(self.button_with_icon(
+                        self.tr("导出脱敏诊断 (.json)", "Export Diagnostics (.json)"),
+                        IconName::ShieldCheck,
+                        Action::ExportDiagnosticsReport,
+                        cx,
+                    )),
+            )
+            .into_any_element()
     }
 }
 
