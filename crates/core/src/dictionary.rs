@@ -468,6 +468,224 @@ const ENTRIES: &[DictEntry] = &[
         brief: "清静恬淡的状态，偏重内心远离纷扰后的悠然。",
         literary_note: "比 quiet 更具文学气息，常形容长夜独坐读书的氛围。",
     },
+    // Expanded English literary, philosophical & aesthetic reading vocabulary
+    DictEntry {
+        headword: "palimpsest",
+        reading: "/ˈpæl.ɪmp.sest/",
+        brief: "重写羊皮纸；层层叠印着旧日痕迹却又承载新文字的事物或记忆。",
+        literary_note: "常用来比喻一座老城或个人记忆：旧经验并未彻底消失，而是隐约透出底色。",
+    },
+    DictEntry {
+        headword: "catharsis",
+        reading: "/kəˈθɑː.sɪs/",
+        brief: "情感宣泄后的澄明净化，经历深层共鸣后的轻盈释怀。",
+        literary_note: "源自亚里士多德《诗学》，指悲剧或动人文本带来的心灵洗涤。",
+    },
+    DictEntry {
+        headword: "halcyon",
+        reading: "/ˈhæl.si.ən/",
+        brief: "宁静晴朗、无风无浪的黄金时光。",
+        literary_note: "典出古希腊翠鸟筑巢令冬海平静的传说，多用来追忆温柔旧日。",
+    },
+    DictEntry {
+        headword: "chiaroscuro",
+        reading: "/kiˌɑː.rəˈskʊə.rəʊ/",
+        brief: "明暗对照法；光与影交错烘托出的立体层次与氛围。",
+        literary_note: "源自意大利语“明与暗”，既见于古典油画，也用于形容冷暖交织的叙事笔调。",
+    },
+    DictEntry {
+        headword: "aphorism",
+        reading: "/ˈæf.ə.rɪ.zəm/",
+        brief: "凝练而发人深省的格言、警句或断想。",
+        literary_note: "蒙田、帕斯卡与尼采等思想家皆善用简短 aphorism 留住一闪而过的洞见。",
+    },
+    DictEntry {
+        headword: "allegory",
+        reading: "/ˈæl.ə.ɡər.i/",
+        brief: "寓言体；借由表层故事或意象隐喻更深层的哲思与人心。",
+        literary_note: "阅读寓言时，表面情节与内在象征往往像两层并行展开的乐谱。",
+    },
+    DictEntry {
+        headword: "sublime",
+        reading: "/səˈblaɪm/",
+        brief: "崇高而令人生敬畏之美，宏大得让人一时失语。",
+        literary_note: "美学中常与雪山、星空、沧海相连，区别于小巧精致的精致之美。",
+    },
+    DictEntry {
+        headword: "pastoral",
+        reading: "/ˈpɑː.stər.əl/",
+        brief: "田园牧歌式的；描绘乡野、林泉与质朴慢生活的温和格调。",
+        literary_note: "与陶渊明田园诗意东西呼应，皆寄托远离繁杂尘嚣的向往。",
+    },
+    DictEntry {
+        headword: "contemplative",
+        reading: "/kənˈtem.plə.tɪv/",
+        brief: "沉思的、静观的；不急于下判断，而是安安静静凝望与体会。",
+        literary_note: "慢读本身就是一种 contemplative practice（静观练习）。",
+    },
+    DictEntry {
+        headword: "stoicism",
+        reading: "/ˈstəʊ.ɪ.sɪ.zəm/",
+        brief: "斯多葛主义；专注自己可掌控之事，对外在起伏保持清明与节制。",
+        literary_note: "马可·奥勒留《沉思录》的核心底色：温柔而坚定地安顿内心。",
+    },
+    DictEntry {
+        headword: "ineffable",
+        reading: "/ɪnˈef.ə.bəl/",
+        brief: "难以言喻的；美好或深邃得超越语言边界。",
+        literary_note: "读到极动人处却说不出评语的片刻，正是 ineffable 的质感。",
+    },
+    DictEntry {
+        headword: "liminal",
+        reading: "/ˈlɪm.ɪ.nəl/",
+        brief: "阈限的、过渡地带般的；处在旧阶段刚落幕、新阶段尚未完全展开之间。",
+        literary_note: "清晨未醒、列车穿隧道、合上一本书尚未翻开下一本，都是温柔的 liminal space。",
+    },
+    DictEntry {
+        headword: "serendipity",
+        reading: "/ˌser.ənˈdɪp.ə.ti/",
+        brief: "不期而遇的美好巧合、无意间拾得的惊喜。",
+        literary_note: "在旧书店随手抽出一本书、或某句划线恰巧接住今晚心情，都是阅读里的 serendipity。",
+    },
+    DictEntry {
+        headword: "nostalgia",
+        reading: "/nɒsˈtæl.dʒə/",
+        brief: "带着温柔微痛的怀旧与思乡之情。",
+        literary_note: "词源由希腊语“归途”与“隐痛”构成，常在旧纸香与雨声中悄然浮起。",
+    },
+    DictEntry {
+        headword: "zeitgeist",
+        reading: "/ˈzaɪt.ɡaɪst/",
+        brief: "时代精神；一个特定年代共同呼吸的思潮、审美与情绪底色。",
+        literary_note: "借自德语，阅读经典时能借由人物对话触摸百年前的 zeitgeist。",
+    },
+    DictEntry {
+        headword: "ascetic",
+        reading: "/əˈset.ɪk/",
+        brief: "克己简朴的、主动减少外物冗余以守住内心清明的。",
+        literary_note: "既可指清修苦行，也常用于形容极简克制的写作与生活美学。",
+    },
+    DictEntry {
+        headword: "labyrinth",
+        reading: "/ˈlæb.ə.rɪnθ/",
+        brief: "曲折深邃的迷宫，亦喻复杂交织的记忆、图书馆与命运。",
+        literary_note: "博尔赫斯笔下反复出现的核心意象：每一本书都是一座通向他处的迷宫。",
+    },
+    DictEntry {
+        headword: "resonance",
+        reading: "/ˈrez.ən.əns/",
+        brief: "共振、回响；文字与读者的真实生命经验产生同频震动。",
+        literary_note: "微光“文字的回响”便取此意：好句子隔着时空仍能与你轻轻共振。",
+    },
+    DictEntry {
+        headword: "patina",
+        reading: "/ˈpæt.ɪ.nə/",
+        brief: "包浆、岁月温润的旧泽；器物或书页经长久陪伴留下的柔和光泽。",
+        literary_note: "反复翻阅、留有批注的书，便在时光里养出了独属于你的 patina。",
+    },
+    DictEntry {
+        headword: "petrichor",
+        reading: "/ˈpet.rɪ.kɔːr/",
+        brief: "久旱逢雨后，雨滴落进干燥泥土与石阶时散发出的清冽泥土香。",
+        literary_note: "极受文学喜爱的造词，一闻到它便仿佛看见雨夜窗台与书灯。",
+    },
+    DictEntry {
+        headword: "sonder",
+        reading: "/ˈsɒn.dər/",
+        brief: "忽然意识到身旁每个擦肩而过的陌生人，都拥有同样丰沛复杂的完整人生。",
+        literary_note: "带来一种既谦卑又温柔的共情，让孤独在灯火阑珊处得到抚慰。",
+    },
+    DictEntry {
+        headword: "vernal",
+        reading: "/ˈvɜː.nəl/",
+        brief: "春日的、带着初生新绿与温和生机的。",
+        literary_note: "常见于古典英诗与自然随笔，如 vernal equinox（春分）与春风。",
+    },
+    DictEntry {
+        headword: "tapestry",
+        reading: "/ˈtæp.ə.stri/",
+        brief: "织锦挂毯；喻由众多细微人物、伏笔与时光编织而成的宏阔画卷。",
+        literary_note: "长篇小说往往像一张徐徐展开的 tapestry，读到后半程才看见完整花纹。",
+    },
+    DictEntry {
+        headword: "ethos",
+        reading: "/ˈiː.θɒs/",
+        brief: "精神气质、内在品格与价值底色。",
+        literary_note: "古希腊修辞三要素之一，强调言说者真诚可信的立身之本。",
+    },
+    DictEntry {
+        headword: "pathos",
+        reading: "/ˈpeɪ.θɒs/",
+        brief: "唤起深切怜悯、温柔共情与动容悲悯的艺术感染力。",
+        literary_note: "不靠煽情嘶喊，而靠克制细节让读者眼眶微微发热的力量。",
+    },
+    DictEntry {
+        headword: "logos",
+        reading: "/ˈləʊ.ɡɒs/",
+        brief: "理性、逻辑秩序与清晰言辞背后的内在法则。",
+        literary_note: "古希腊哲学中亦指贯穿万物的静默秩序。",
+    },
+    DictEntry {
+        headword: "wanderlust",
+        reading: "/ˈwɒn.də.lʌst/",
+        brief: "对远行、漫步与探索未知风景的温柔渴望。",
+        literary_note: "无法立刻启程时，翻开一本游记便能安抚心底的 wanderlust。",
+    },
+    DictEntry {
+        headword: "epilogue",
+        reading: "/ˈep.ɪ.lɒɡ/",
+        brief: "尾声、后记；在主线落幕后轻轻收束余韵的一段文字。",
+        literary_note: "像合上书页前的最后一次深呼吸，给人物与读者留出告别的时间。",
+    },
+    DictEntry {
+        headword: "soliloquy",
+        reading: "/səˈlɪl.ə.kwi/",
+        brief: "独白；无人打扰时向自己内心敞开的坦诚低语。",
+        literary_note: "戏剧中角色直面真心的时刻，也像深夜写给自己的私人手账。",
+    },
+    DictEntry {
+        headword: "cadence",
+        reading: "/ˈkeɪ.dəns/",
+        brief: "语调的起伏节律、句子的轻重缓急与收束韵味。",
+        literary_note: "好散文即便默读，也能在心里听见如呼吸般自然的 cadence。",
+    },
+    // Additional classical & East Asian aesthetic literary terms
+    DictEntry {
+        headword: "物哀",
+        reading: "wù āi",
+        brief: "面对花落月移与世间无常时，油然而生的细腻感动与温柔怜惜。",
+        literary_note: "并非消沉悲伤，而是因为懂得时光易逝，才更深切地热爱眼前片刻。",
+    },
+    DictEntry {
+        headword: "浮生",
+        reading: "fú shēng",
+        brief: "飘忽流转、如水上轻舟般短暂而轻盈的人生。",
+        literary_note: "“偷得浮生半日闲”道出在忙碌隙缝里为自己留一盏茶的珍贵。",
+    },
+    DictEntry {
+        headword: "风雅",
+        reading: "fēng yǎ",
+        brief: "不流于俗套的清雅审美与从容生活情致。",
+        literary_note: "原指《诗经》中的《国风》与《大雅》《小雅》，后泛指诗意格调。",
+    },
+    DictEntry {
+        headword: "淡泊",
+        reading: "dàn bó",
+        brief: "不急功近利、对外在名利保持舒缓距离的清净心境。",
+        literary_note: "“非淡泊无以明志，非宁静无以致远”点出安静与清醒之间的联系。",
+    },
+    DictEntry {
+        headword: "意象",
+        reading: "yì xiàng",
+        brief: "融入作者情思的具体物象，如孤灯、秋雨、扁舟与远山。",
+        literary_note: "诗文往往不直接言说悲喜，而是借一个安静的意象让读者自行会意。",
+    },
+    DictEntry {
+        headword: "知音",
+        reading: "zhī yīn",
+        brief: "无需多言便能听懂弦外之音的知己。",
+        literary_note: "跨时空读到百年前作者写下的一句话而心头一颤，也是一种纸页间的知音。",
+    },
 ];
 
 pub fn entry_count() -> usize {
@@ -565,10 +783,21 @@ fn clean_selection(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn resolves_exact_phrase_and_english_literary_footnotes_offline() {
-        assert!(entry_count() >= 75);
+        assert!(entry_count() >= 110);
+        let unique: HashSet<String> = ENTRIES
+            .iter()
+            .map(|e| e.headword.to_ascii_lowercase())
+            .collect();
+        assert_eq!(
+            unique.len(),
+            ENTRIES.len(),
+            "dictionary headwords must be unique"
+        );
+
         let exact = lookup("豁然开朗。").unwrap();
         assert_eq!(exact.headword, "豁然开朗");
         assert!(exact.literary_note.contains("桃花源记"));
@@ -583,6 +812,20 @@ mod tests {
         assert_eq!(lookup("人间有味是清欢").unwrap().headword, "清欢");
         assert_eq!(lookup("文字留下的余韵").unwrap().headword, "余韵");
         assert_eq!(lookup("quiet haven tonight").unwrap().headword, "haven");
+        assert_eq!(
+            lookup("a living palimpsest of memory").unwrap().headword,
+            "palimpsest"
+        );
+        assert_eq!(
+            lookup("halcyon summer evenings").unwrap().headword,
+            "halcyon"
+        );
+        assert_eq!(
+            lookup("chiaroscuro lighting").unwrap().headword,
+            "chiaroscuro"
+        );
+        assert_eq!(lookup("偷得浮生半日闲").unwrap().headword, "浮生");
+        assert_eq!(lookup("物哀之美").unwrap().headword, "物哀");
 
         assert!(lookup("   ").is_none());
     }
