@@ -241,6 +241,28 @@ impl Store {
         db.monthly_reading_summary(year_month)
     }
 
+    pub(crate) fn db_health_metrics(&self) -> Result<(bool, usize, String)> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
+        Ok((
+            db.integrity_check()?,
+            db.fts_row_count()?,
+            db.schema_version()?,
+        ))
+    }
+
+    pub(crate) fn db_optimize_and_rebuild(&mut self) -> Result<(bool, usize)> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
+        let fts_count = db.optimize_and_rebuild_fts(&self.state)?;
+        let ok = db.integrity_check()?;
+        Ok((ok, fts_count))
+    }
+
     pub fn load_secrets(&self) -> LocalSecrets {
         let path = self.root.join("secrets.json");
         fs::read(&path)
