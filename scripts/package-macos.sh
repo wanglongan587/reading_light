@@ -35,7 +35,7 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources/docs"
 
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/glow-reading"
 chmod +x "$APP_BUNDLE/Contents/MacOS/glow-reading"
-cp README.md LICENSE THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/"
+cp README.md CHANGELOG.md LICENSE THIRD_PARTY_NOTICES.md "$APP_BUNDLE/Contents/Resources/"
 cp assets/SOURCES.md assets/quotes.json assets/glow-icon.png "$APP_BUNDLE/Contents/Resources/"
 cp docs/ROADMAP.md docs/TRYOUT.md docs/VALIDATION.md "$APP_BUNDLE/Contents/Resources/docs/"
 

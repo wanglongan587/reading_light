@@ -1100,7 +1100,7 @@ fn open_online_stream(
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(9))
         .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("GlowReadingFM/0.1.5")
+        .user_agent(concat!("GlowReadingFM/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| anyhow!("无法创建电台连接：{e}"))?;
 

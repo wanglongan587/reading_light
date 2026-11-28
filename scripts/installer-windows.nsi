@@ -5,7 +5,7 @@ Unicode True
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.2.0"
+  !define APP_VERSION "2.0.0"
 !endif
 !ifndef STAGE_DIR
   !define STAGE_DIR "..\dist\windows-x64"
