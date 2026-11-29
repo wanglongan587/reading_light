@@ -74,16 +74,27 @@ try {
 
     if ($BuildInstaller) {
         $makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue
-        if ($makensis) {
-            $installerOut = Join-Path $distRoot "GlowReading-$appVersion-windows-x64-setup.exe"
-            & $makensis.Source "/DAPP_VERSION=$appVersion" "/DSTAGE_DIR=$stage" "/DOUT_FILE=$installerOut" 'scripts/installer-windows.nsi'
-            if ($LASTEXITCODE -ne 0) { throw 'NSIS installer build failed' }
-            Invoke-CodeSign $installerOut
-            (Get-FileHash -LiteralPath $installerOut -Algorithm SHA256).Hash | Set-Content -LiteralPath "$installerOut.sha256"
-            Write-Output $installerOut
+        $makensisPath = if ($makensis) {
+            $makensis.Source
         } else {
-            Write-Warning 'makensis.exe not found; skipped NSIS installer generation.'
+            @(
+                "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+                "${env:ProgramFiles}\NSIS\makensis.exe",
+                'C:\ProgramData\chocolatey\bin\makensis.exe'
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
         }
+        if (-not $makensisPath) {
+            throw 'makensis.exe not found; install NSIS (e.g. choco install nsis -y) so the Windows setup.exe installer can be built.'
+        }
+        $installerOut = Join-Path $distRoot "GlowReading-$appVersion-windows-x64-setup.exe"
+        & $makensisPath "/DAPP_VERSION=$appVersion" "/DSTAGE_DIR=$stage" "/DOUT_FILE=$installerOut" 'scripts/installer-windows.nsi'
+        if ($LASTEXITCODE -ne 0) { throw 'NSIS installer build failed' }
+        if (-not (Test-Path -LiteralPath $installerOut)) {
+            throw "NSIS exited cleanly but expected installer was not created: $installerOut"
+        }
+        Invoke-CodeSign $installerOut
+        (Get-FileHash -LiteralPath $installerOut -Algorithm SHA256).Hash | Set-Content -LiteralPath "$installerOut.sha256"
+        Write-Output $installerOut
     }
 
     python scripts/generate-update-manifest.py $distRoot

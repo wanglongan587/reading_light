@@ -1,4 +1,4 @@
-; Glow Reading (微光阅读) Windows Installer Script (NSIS 3+)
+﻿; Glow Reading (微光阅读) Windows Installer Script (NSIS 3+)
 ; Per-user installation — preserves user books, highlights, and SQLite database on upgrade/uninstall.
 
 Unicode True
