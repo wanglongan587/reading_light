@@ -1,0 +1,4 @@
+module GlowMobileFFI {
+    header "../../include/glow_mobile.h"
+    export *
+}
