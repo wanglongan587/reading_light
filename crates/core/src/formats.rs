@@ -492,7 +492,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 fn decode_pdf_string_bytes(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
         let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return String::from_utf16_lossy(&units);
@@ -576,7 +578,9 @@ fn parse_pdf_hex(data: &[u8], start: usize) -> Option<(Vec<u8>, usize)> {
                 hex_digits.push(0);
             }
             let out: Vec<u8> = hex_digits
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| (pair[0] << 4) | pair[1])
                 .collect();
             return Some((out, i + 1));
@@ -716,9 +720,11 @@ fn bytes_to_u32(b: &[u8]) -> u32 {
 }
 
 fn decode_utf16be_hex(raw: &[u8]) -> String {
-    if raw.len() >= 2 && raw.len() % 2 == 0 {
+    if raw.len() >= 2 && raw.len().is_multiple_of(2) {
         let units: Vec<u16> = raw
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
@@ -757,8 +763,8 @@ fn decode_hex_with_cmap(raw: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
         }
     }
     if raw.len() >= 2
-        && raw.len() % 2 == 0
-        && raw.chunks_exact(2).all(|c| {
+        && raw.len().is_multiple_of(2)
+        && raw.as_chunks::<2>().0.iter().all(|c| {
             let u = u16::from_be_bytes([c[0], c[1]]);
             (0x0020..=0x007E).contains(&u)
                 || (0x2000..=0x206F).contains(&u)

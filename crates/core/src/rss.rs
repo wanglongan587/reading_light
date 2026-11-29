@@ -41,10 +41,11 @@ fn child_text<'a>(node: roxmltree::Node<'a, 'a>, local_names: &[&str]) -> Option
 }
 
 fn strip_html_summary(raw: &str) -> String {
-    if raw.contains('<') && raw.contains('>') {
-        if let Ok(article) = clipper::extract_readable_article(raw, None) {
-            return article.plain_text.chars().take(180).collect();
-        }
+    if raw.contains('<')
+        && raw.contains('>')
+        && let Ok(article) = clipper::extract_readable_article(raw, None)
+    {
+        return article.plain_text.chars().take(180).collect();
     }
     raw.split_whitespace()
         .collect::<Vec<_>>()

@@ -282,7 +282,7 @@ pub fn spine_index_from_cfi(cfi: &str) -> Option<usize> {
         .collect::<String>()
         .parse()
         .ok()?;
-    if step_num >= 2 && step_num % 2 == 0 {
+    if step_num >= 2 && step_num.is_multiple_of(2) {
         Some((step_num / 2).saturating_sub(1))
     } else {
         None

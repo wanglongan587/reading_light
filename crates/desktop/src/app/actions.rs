@@ -798,8 +798,7 @@ impl ReadingApp {
                     .unwrap_or_else(|| "微光藏书".into());
                 let worker = self.echo_ai_worker;
                 let use_custom = self.custom_mood_worker_override
-                    || (worker as *const () as usize)
-                        != (mood::generate_passage as *const () as usize);
+                    || !std::ptr::eq(worker as *const (), mood::generate_passage as *const ());
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
                 let local_memories = self.echo_memories.clone();
@@ -896,7 +895,7 @@ impl ReadingApp {
                 let selected_mood = self.mood.clone();
                 let worker = self.mood_worker;
                 let use_custom = self.custom_mood_worker_override
-                    || (worker as *const () as usize) != (mood::generate as *const () as usize);
+                    || !std::ptr::eq(worker as *const (), mood::generate as *const ());
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
                 let (sender, receiver) = mpsc::channel();

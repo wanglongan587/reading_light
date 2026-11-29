@@ -906,7 +906,7 @@ mod tests {
                 20.0 * rms.log10()
             );
             assert!(
-                rms >= 0.14 && rms <= 0.38,
+                (0.14..=0.38).contains(&rms),
                 "{preset:?} loudness outside comfortable audible target: rms={rms}"
             );
         }

@@ -812,6 +812,18 @@ impl ReadingApp {
                 Action::RepairDatabase,
             ),
             (
+                "帮助 · 键盘快捷键速查表 (Ctrl+/ · F1)",
+                "查看全局导航、阅读翻页、全书检索与专注模式快捷键",
+                IconName::Command,
+                Action::ToggleShortcuts,
+            ),
+            (
+                "版本 · 手动检查新版本 (latest.json)",
+                "静默拉取官方发布清单，无弹窗打扰、零隐私上报",
+                IconName::RefreshCw,
+                Action::CheckForUpdates,
+            ),
+            (
                 if self.breathing_started.is_some() {
                     "仪式 · 结束 4-7-8 呼吸放松"
                 } else {
@@ -2002,6 +2014,269 @@ impl ReadingApp {
                                 Action::CancelImportThemePackage,
                                 cx,
                             )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    #[inline(never)]
+    pub(super) fn shortcuts_modal(&self, snap: MotionSnapshot, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let is_dark = self.is_dark();
+        let en = self.locale().is_english();
+        let mod_key = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl"
+        };
+
+        let render_group = |title: String, items: Vec<(String, String)>| {
+            let mut card = v_flex()
+                .flex_1()
+                .min_w(px(240.))
+                .p_3p5()
+                .gap_2()
+                .rounded_xl()
+                .bg(rgb(hex(&t.background)).opacity(if is_dark { 0.62 } else { 0.72 }))
+                .border_1()
+                .border_color(self.border_subtle())
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_family(self.display_font())
+                        .text_color(rgb(hex(&t.accent)))
+                        .child(title),
+                );
+            for (keys, desc) in items {
+                card = card.child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.text)))
+                                .child(desc),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .bg(rgb(hex(&t.paper)).opacity(0.92))
+                                .border_1()
+                                .border_color(self.border_strong())
+                                .text_size(px(10.5))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(keys),
+                        ),
+                );
+            }
+            card
+        };
+
+        let nav_group = render_group(
+            self.tr("全局与命令面板", "Global & Command Palette").into(),
+            vec![
+                (
+                    format!("{mod_key} + K"),
+                    self.tr("打开 / 关闭命令面板", "Toggle Command Palette")
+                        .into(),
+                ),
+                (
+                    format!("{mod_key} + / · F1"),
+                    self.tr("打开快捷键速查表", "Open Shortcuts Cheat-Sheet")
+                        .into(),
+                ),
+                (
+                    format!("{mod_key} + O"),
+                    self.tr("快速导入本地书籍", "Import Local Books").into(),
+                ),
+                (
+                    "Esc".into(),
+                    self.tr(
+                        "关闭当前弹窗 / 抽屉 / 专注模式",
+                        "Close Modal / Drawer / Focus",
+                    )
+                    .into(),
+                ),
+            ],
+        );
+
+        let reader_group = render_group(
+            self.tr("沉浸阅读与检索", "Immersive Reading & Search")
+                .into(),
+            vec![
+                (
+                    format!("{mod_key} + F"),
+                    self.tr("全书关键词检索", "Search Inside Book").into(),
+                ),
+                (
+                    "PageUp / ←".into(),
+                    self.tr("上一页", "Previous Page").into(),
+                ),
+                ("PageDown / →".into(), self.tr("下一页", "Next Page").into()),
+                (
+                    self.tr("拖入文件", "Drag & Drop").into(),
+                    self.tr(
+                        "导入 EPUB / TXT / PDF / DOCX / MD",
+                        "Import EPUB / TXT / PDF / DOCX / MD",
+                    )
+                    .into(),
+                ),
+            ],
+        );
+
+        let sound_group = render_group(
+            self.tr("声景、听书与手账", "Soundscapes, TTS & Journal")
+                .into(),
+            vec![
+                (
+                    format!("{mod_key} + K → 声景"),
+                    self.tr("一键开启/切换 6 轨自然声景", "Toggle 6-Track Soundscapes")
+                        .into(),
+                ),
+                (
+                    format!("{mod_key} + K → 听书"),
+                    self.tr("开启或暂停双轨伴听", "Play / Pause Dual-Track TTS")
+                        .into(),
+                ),
+                (
+                    format!("{mod_key} + K → 备份"),
+                    self.tr(
+                        "导出加密完整备份 (.glowbackup)",
+                        "Export Encrypted Backup (.glowbackup)",
+                    )
+                    .into(),
+                ),
+                (
+                    format!("{mod_key} + K → 呼吸"),
+                    self.tr(
+                        "启动 4-7-8 呼吸放松或静读光瓶",
+                        "Start 4-7-8 Breathing or Focus Jar",
+                    )
+                    .into(),
+                ),
+            ],
+        );
+
+        div()
+            .id("shortcuts-backdrop")
+            .debug_selector(|| "shortcuts-backdrop".into())
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .bg(rgb(0x060910).opacity(0.52))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.act(Action::CloseShortcuts, window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("shortcuts-dialog")
+                    .debug_selector(|| "shortcuts-dialog".into())
+                    .relative()
+                    .overflow_hidden()
+                    .w(px(660.))
+                    .max_w_full()
+                    .p_5()
+                    .gap_4()
+                    .rounded_2xl()
+                    .bg(rgb(hex(&t.paper)).opacity(0.98))
+                    .border_1()
+                    .border_color(self.border_strong())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .child(prism::prism_beam_horizontal(snap, 2.0, 0.5, false)),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(self.studio_badge(
+                                        "KEYBOARD SHORTCUTS",
+                                        if en {
+                                            "QUIET KEYBOARD NAVIGATION"
+                                        } else {
+                                            "静读快捷键速查表"
+                                        },
+                                        true,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(19.))
+                                            .font_family(self.display_font())
+                                            .child(self.tr(
+                                                "微光键盘快捷键",
+                                                "Glow Reading Keyboard Shortcuts",
+                                            )),
+                                    ),
+                            )
+                            .child(self.button_with_icon(
+                                self.tr("关闭", "Close"),
+                                IconName::X,
+                                Action::CloseShortcuts,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .flex_wrap()
+                            .items_stretch()
+                            .child(nav_group)
+                            .child(reader_group),
+                    )
+                    .child(sound_group)
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(if en {
+                                        format!(
+                                            "Glow Reading v{} · Tip: press Esc anytime to return to quiet reading.",
+                                            env!("CARGO_PKG_VERSION")
+                                        )
+                                    } else {
+                                        format!(
+                                            "微光阅读 v{} · 提示：随时按 Esc 即可退回安静阅读界面。",
+                                            env!("CARGO_PKG_VERSION")
+                                        )
+                                    }),
+                            )
+                            .child(
+                                self.button_with_icon(
+                                    self.tr("打开命令面板", "Open Command Palette"),
+                                    IconName::Command,
+                                    Action::TogglePalette,
+                                    cx,
+                                )
+                                .outline(),
+                            ),
                     ),
             )
             .into_any_element()

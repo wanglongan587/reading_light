@@ -77,22 +77,12 @@ impl Book {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct OpdsFeedConfig {
     pub id: String,
     pub name: String,
     pub url: String,
-}
-
-impl Default for OpdsFeedConfig {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            url: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -104,7 +94,7 @@ pub struct RssFeedConfig {
     pub added_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct CharacterNode {
     pub name: String,
@@ -113,19 +103,6 @@ pub struct CharacterNode {
     pub traits: Vec<String>,
     pub status: String,
     pub first_seen: String,
-}
-
-impl Default for CharacterNode {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            aliases: vec![],
-            role: String::new(),
-            traits: vec![],
-            status: String::new(),
-            first_seen: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -149,7 +126,7 @@ impl Default for CharacterRelation {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct BookCompanionCache {
     pub generated_at: String,
@@ -163,24 +140,6 @@ pub struct BookCompanionCache {
     pub resume_moment: String,
     pub characters: Vec<CharacterNode>,
     pub relations: Vec<CharacterRelation>,
-}
-
-impl Default for BookCompanionCache {
-    fn default() -> Self {
-        Self {
-            generated_at: String::new(),
-            progress_percent: 0,
-            cutoff_chapter: String::new(),
-            skipped_future_chapters: 0,
-            is_ai: false,
-            headline: String::new(),
-            story_summary: String::new(),
-            open_threads: vec![],
-            resume_moment: String::new(),
-            characters: vec![],
-            relations: vec![],
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

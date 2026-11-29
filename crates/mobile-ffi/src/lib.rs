@@ -138,8 +138,12 @@ pub extern "C" fn glow_mobile_open(data_dir: *const c_char) -> *mut GlowMobileHa
 }
 
 /// Flushes SQLite state and releases the opaque handle. Safe to call with `NULL`.
+///
+/// # Safety
+/// `handle` must either be `NULL` or a live pointer previously returned by `glow_mobile_open`
+/// that has not yet been closed.
 #[unsafe(no_mangle)]
-pub extern "C" fn glow_mobile_close(handle: *mut GlowMobileHandle) {
+pub unsafe extern "C" fn glow_mobile_close(handle: *mut GlowMobileHandle) {
     if handle.is_null() {
         return;
     }
@@ -153,8 +157,12 @@ pub extern "C" fn glow_mobile_close(handle: *mut GlowMobileHandle) {
 }
 
 /// Frees any UTF-8 C string returned by `glow_mobile_*` functions. Safe to call with `NULL`.
+///
+/// # Safety
+/// `ptr` must either be `NULL` or a C string pointer previously returned by a `glow_mobile_*`
+/// function that has not yet been freed.
 #[unsafe(no_mangle)]
-pub extern "C" fn glow_mobile_free_string(ptr: *mut c_char) {
+pub unsafe extern "C" fn glow_mobile_free_string(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
@@ -502,7 +510,7 @@ mod tests {
     fn take_json(ptr: *mut c_char) -> Value {
         assert!(!ptr.is_null());
         let text = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
-        glow_mobile_free_string(ptr);
+        unsafe { glow_mobile_free_string(ptr) };
         serde_json::from_str(&text).unwrap()
     }
 
@@ -605,9 +613,11 @@ mod tests {
         assert_eq!(health["data"]["sqlite"]["integrity_ok"], true);
         assert_eq!(health["data"]["counts"]["books"], 1);
 
-        glow_mobile_close(h_desktop);
-        glow_mobile_close(h_mobile);
-        glow_mobile_close(std::ptr::null_mut());
-        glow_mobile_free_string(std::ptr::null_mut());
+        unsafe {
+            glow_mobile_close(h_desktop);
+            glow_mobile_close(h_mobile);
+            glow_mobile_close(std::ptr::null_mut());
+            glow_mobile_free_string(std::ptr::null_mut());
+        }
     }
 }

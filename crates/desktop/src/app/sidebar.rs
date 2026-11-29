@@ -714,46 +714,77 @@ impl ReadingApp {
                                     .child("微光空间"),
                             )
                             .child(
-                                div()
-                                    .id("daylight-auto-pill")
-                                    .debug_selector(|| "daylight-auto-pill".into())
-                                    .cursor_pointer()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(if self.store.state.daylight_auto {
-                                        rgb(hex(&t.accent)).opacity(0.22)
-                                    } else {
-                                        rgb(hex(&t.paper)).opacity(0.55)
-                                    })
-                                    .border_1()
-                                    .border_color(if self.store.state.daylight_auto {
-                                        Hsla::from(rgb(hex(&t.accent)).opacity(0.55))
-                                    } else {
-                                        self.border_subtle()
-                                    })
-                                    .text_size(px(8.))
-                                    .font_family(self.ui_font())
-                                    .text_color(if self.store.state.daylight_auto {
-                                        rgb(hex(&t.accent))
-                                    } else {
-                                        rgb(hex(&t.muted))
-                                    })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.act(Action::ToggleDaylightAuto, window, cx);
-                                        }),
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id("shortcuts-help-pill")
+                                            .debug_selector(|| "shortcuts-help-pill".into())
+                                            .cursor_pointer()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(rgb(hex(&t.paper)).opacity(0.65))
+                                            .border_1()
+                                            .border_color(self.border_subtle())
+                                            .text_size(px(8.5))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.act(Action::ToggleShortcuts, window, cx);
+                                                }),
+                                            )
+                                            .child("?"),
                                     )
-                                    .child(format!(
-                                        "昼夜·{}{}",
-                                        circadian_daylight_stage().0,
-                                        if self.store.state.daylight_auto {
-                                            " ✓"
-                                        } else {
-                                            ""
-                                        }
-                                    )),
+                                    .child(
+                                        div()
+                                            .id("daylight-auto-pill")
+                                            .debug_selector(|| "daylight-auto-pill".into())
+                                            .cursor_pointer()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(if self.store.state.daylight_auto {
+                                                rgb(hex(&t.accent)).opacity(0.22)
+                                            } else {
+                                                rgb(hex(&t.paper)).opacity(0.55)
+                                            })
+                                            .border_1()
+                                            .border_color(if self.store.state.daylight_auto {
+                                                Hsla::from(rgb(hex(&t.accent)).opacity(0.55))
+                                            } else {
+                                                self.border_subtle()
+                                            })
+                                            .text_size(px(8.))
+                                            .font_family(self.ui_font())
+                                            .text_color(if self.store.state.daylight_auto {
+                                                rgb(hex(&t.accent))
+                                            } else {
+                                                rgb(hex(&t.muted))
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.act(
+                                                        Action::ToggleDaylightAuto,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(format!(
+                                                "昼夜·{}{}",
+                                                circadian_daylight_stage().0,
+                                                if self.store.state.daylight_auto {
+                                                    " ✓"
+                                                } else {
+                                                    ""
+                                                }
+                                            )),
+                                    ),
                             ),
                     )
                     .child(quick_swatches),

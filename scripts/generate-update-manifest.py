@@ -19,7 +19,7 @@ def read_workspace_version(root: Path) -> str:
     for line in cargo_toml.splitlines():
         if line.strip().startswith("version"):
             return line.split("=", 1)[1].strip().strip('"')
-    return "0.1.5"
+    return "2.0.0"
 
 
 def sha256_file(path: Path) -> str:
@@ -42,6 +42,10 @@ def classify_artifact(name: str) -> str | None:
         return "darwin-x86_64"
     if "macos" in lower and lower.endswith(".dmg"):
         return "darwin-universal"
+    if "linux" in lower and ("arm64" in lower or "aarch64" in lower) and lower.endswith(".tar.gz"):
+        return "linux-aarch64"
+    if "linux" in lower and ("x64" in lower or "x86_64" in lower) and lower.endswith(".tar.gz"):
+        return "linux-x86_64"
     return None
 
 

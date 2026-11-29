@@ -865,6 +865,7 @@ impl<S: Source<Item = f32>> Source for MeteredRadioSource<S> {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum RadioCommand {
     Tune {
         cmd_gen: u64,
@@ -1099,7 +1100,7 @@ fn open_online_stream(
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(9))
         .redirect(reqwest::redirect::Policy::limited(6))
-        .user_agent("GlowReadingFM/0.1.5")
+        .user_agent(concat!("GlowReadingFM/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| anyhow!("无法创建电台连接：{e}"))?;
 
@@ -1271,22 +1272,20 @@ fn radio_worker_loop(
                                     next_host_speak_at = Some(Instant::now());
                                 }
                             }
-                            RadioStationKind::LocalFolder => {
-                                if !local_tracks.is_empty() {
-                                    local_idx = (local_idx + 1) % local_tracks.len();
-                                    if let Some(pb) = active_playback.take() {
-                                        pb.stop_all();
-                                    }
-                                    active_playback = start_local_track_playback(
-                                        &local_tracks,
-                                        local_idx,
-                                        volume,
-                                        &audio_level,
-                                        &fade_multiplier,
-                                        false,
-                                        &status,
-                                    );
+                            RadioStationKind::LocalFolder if !local_tracks.is_empty() => {
+                                local_idx = (local_idx + 1) % local_tracks.len();
+                                if let Some(pb) = active_playback.take() {
+                                    pb.stop_all();
                                 }
+                                active_playback = start_local_track_playback(
+                                    &local_tracks,
+                                    local_idx,
+                                    volume,
+                                    &audio_level,
+                                    &fade_multiplier,
+                                    false,
+                                    &status,
+                                );
                             }
                             _ => {}
                         }
@@ -1723,26 +1722,25 @@ fn radio_worker_loop(
                         }
                     }
                 }
-                RadioStationKind::LocalFolder => {
+                RadioStationKind::LocalFolder
                     if !local_tracks.is_empty()
                         && active_playback
                             .as_ref()
-                            .is_some_and(|pb| pb.primary_sink.empty())
-                    {
-                        local_idx = (local_idx + 1) % local_tracks.len();
-                        if let Some(pb) = active_playback.take() {
-                            pb.stop_all();
-                        }
-                        active_playback = start_local_track_playback(
-                            &local_tracks,
-                            local_idx,
-                            volume,
-                            &audio_level,
-                            &fade_multiplier,
-                            false,
-                            &status,
-                        );
+                            .is_some_and(|pb| pb.primary_sink.empty()) =>
+                {
+                    local_idx = (local_idx + 1) % local_tracks.len();
+                    if let Some(pb) = active_playback.take() {
+                        pb.stop_all();
                     }
+                    active_playback = start_local_track_playback(
+                        &local_tracks,
+                        local_idx,
+                        volume,
+                        &audio_level,
+                        &fade_multiplier,
+                        false,
+                        &status,
+                    );
                 }
                 _ => {}
             }

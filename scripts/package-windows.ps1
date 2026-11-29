@@ -44,7 +44,7 @@ try {
     }
     $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
     $versionMatch = [regex]::Match($cargoToml, 'version\s*=\s*"([^"]+)"')
-    $appVersion = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { '0.1.5' }
+    $appVersion = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { '2.0.0' }
 
     $distRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'dist'))
     $stage = [IO.Path]::GetFullPath((Join-Path $distRoot 'windows-x64'))
@@ -58,7 +58,7 @@ try {
     Copy-Item -LiteralPath 'target/release/glow-reading.exe' -Destination $stage -Force
     Invoke-CodeSign (Join-Path $stage 'glow-reading.exe')
 
-    Copy-Item -LiteralPath 'README.md','LICENSE','THIRD_PARTY_NOTICES.md' -Destination $stage -Force
+    Copy-Item -LiteralPath 'README.md','CHANGELOG.md','LICENSE','THIRD_PARTY_NOTICES.md' -Destination $stage -Force
     Copy-Item -LiteralPath 'scripts/Launch-Glow.ps1' -Destination $stage -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $stage 'assets') | Out-Null
     Copy-Item -LiteralPath 'assets/SOURCES.md','assets/quotes.json','assets/glow.ico' -Destination (Join-Path $stage 'assets') -Force

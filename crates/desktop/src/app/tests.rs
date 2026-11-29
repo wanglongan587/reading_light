@@ -1211,7 +1211,7 @@ fn late_night_fm_radio_renders_tunes_pure_glow_custom_stream_and_background_stri
 
     // 6. Turning on reading soundscape smoothly stops background FM radio (mutual exclusion)
     app.update_in(cx, |app, window, cx| {
-        let _ = app.act(Action::Soundscape(SoundscapePreset::Rain), window, cx);
+        app.act(Action::Soundscape(SoundscapePreset::Rain), window, cx);
         assert!(!app.radio_status.playing);
         app.stop_audio_smoothly();
     });
@@ -2054,4 +2054,65 @@ fn phase3_e2ee_sync_diagnostics_repair_and_encrypted_backup_work(cx: &mut TestAp
         app.act(Action::RefreshDiagnostics, window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+#[gpui::test]
+fn pre_release_shortcuts_modal_and_update_check_strip_work(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Toggle Keyboard Shortcuts Cheat-Sheet via Action & verify dialog renders
+    app.update_in(cx, |app, window, cx| {
+        assert!(!app.shortcuts_open);
+        app.act(Action::ToggleShortcuts, window, cx);
+        assert!(app.shortcuts_open);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("shortcuts-dialog").is_some());
+
+    // 2. Escape cleanly closes shortcuts modal without mutating page
+    app.update_in(cx, |app, window, cx| {
+        app.handle_escape(window, cx);
+        assert!(!app.shortcuts_open);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("shortcuts-dialog").is_none());
+
+    // 3. Evaluate a simulated latest.json update manifest & verify settings update strip renders in ZH & EN
+    let manifest_json = r#"{
+        "schema_version": 1,
+        "version": "2.0.0",
+        "pub_date": "2026-11-28T18:00:00Z",
+        "notes_url": "https://github.com/wanglongan587/reading_light/releases/tag/v2.0.0",
+        "platforms": {
+            "linux-x86_64": {
+                "filename": "glow-reading-2.0.0-linux-x64.tar.gz",
+                "url": "https://github.com/wanglongan587/reading_light/releases/download/v2.0.0/glow-reading-2.0.0-linux-x64.tar.gz",
+                "sha256": "DEADBEEF",
+                "size": 10485760
+            }
+        }
+    }"#;
+    let outcome =
+        glow_core::update::evaluate_manifest_json(manifest_json, "0.1.5", &["linux-x86_64"])
+            .unwrap();
+    assert!(outcome.has_update);
+
+    app.update_in(cx, |app, window, cx| {
+        app.update_outcome = Some(outcome);
+        app.update_note = Some("发现新版本 v2.0.0".into());
+        app.act(Action::Page(Page::Themes), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("settings-update-strip").is_some());
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::SetLocale("en-US".into()), window, cx);
+        app.act(Action::ToggleShortcuts, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("shortcuts-dialog").is_some());
 }
