@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 ui-test = ["gpui-kit/test-support"]
+smoke-test = ["gpui-kit/test-support"]
 
 [dependencies]
 glow-core = { path = "../core" }

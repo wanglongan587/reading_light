@@ -32,6 +32,11 @@ const animationBook = await (async()=>{
 const brokenChapterZip=await JSZip.loadAsync(frontmatterBook);
 brokenChapterZip.remove('OEBPS/text/chapter1.xhtml');
 const brokenChapterBook=await brokenChapterZip.generateAsync({type:'nodebuffer',compression:'DEFLATE'});
+const rawPort = process.env.GLOW_E2E_PORT?.trim();
+const port = rawPort ? Number(rawPort) : 4178;
+if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+ throw new Error(`Invalid GLOW_E2E_PORT: ${process.env.GLOW_E2E_PORT}`);
+}
 http.createServer(async(req,res)=>{
  const pathname = new URL(req.url,'http://localhost').pathname;
  const route = pathname === '/external.epub' && publicBook
@@ -52,4 +57,4 @@ http.createServer(async(req,res)=>{
   if (!res.headersSent) res.writeHead(500);
   res.end();
  }
-}).listen(4178,'127.0.0.1');
+}).listen(port,'127.0.0.1');

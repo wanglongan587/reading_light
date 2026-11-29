@@ -163,7 +163,7 @@ impl ReadingApp {
         }
     }
     pub(super) fn schedule_motion_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.frame_scheduled || self.theme().reduced_motion || cfg!(test) || self.smoke {
+        if self.frame_scheduled || self.theme().reduced_motion || cfg!(test) || self.is_smoke() {
             return;
         }
         self.frame_scheduled = true;

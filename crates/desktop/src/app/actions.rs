@@ -151,6 +151,7 @@ impl ReadingApp {
             self.save();
         }
         self.recover_stalled_reader(window, cx);
+        #[cfg(feature = "smoke-test")]
         if self.smoke {
             self.smoke_tick(window, cx);
         }
@@ -231,6 +232,10 @@ impl ReadingApp {
             }
             "toc" => self.toc = event.entries,
             "location" => {
+                #[cfg(feature = "smoke-test")]
+                {
+                    self.smoke_location_seq = self.smoke_location_seq.wrapping_add(1);
+                }
                 if let Some(book) = self
                     .store
                     .state
@@ -797,7 +802,7 @@ impl ReadingApp {
                     .map(|b| b.title.clone())
                     .unwrap_or_else(|| "微光藏书".into());
                 let worker = self.echo_ai_worker;
-                let use_custom = self.custom_mood_worker_override
+                let use_custom = self.is_custom_mood_worker()
                     || !std::ptr::eq(worker as *const (), mood::generate_passage as *const ());
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
@@ -894,7 +899,7 @@ impl ReadingApp {
                 }
                 let selected_mood = self.mood.clone();
                 let worker = self.mood_worker;
-                let use_custom = self.custom_mood_worker_override
+                let use_custom = self.is_custom_mood_worker()
                     || !std::ptr::eq(worker as *const (), mood::generate as *const ());
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();

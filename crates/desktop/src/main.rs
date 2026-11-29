@@ -13,13 +13,26 @@ mod sync_client;
 mod tts;
 #[cfg(all(test, feature = "ui-test"))]
 extern crate gpui_kit as gpui;
+#[cfg(feature = "smoke-test")]
+pub(crate) static SMOKE_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 use gpui_kit::*;
 
 fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let Err(error) = run() {
         eprintln!("微光阅读启动失败：{error:#}");
-        if !std::env::args().any(|a| a == "--smoke-test" || a == "--check-mood") {
+        let suppress_dialog = {
+            #[cfg(feature = "smoke-test")]
+            {
+                std::env::args().any(|a| a == "--smoke-test" || a == "--check-mood")
+            }
+            #[cfg(not(feature = "smoke-test"))]
+            {
+                std::env::args().any(|a| a == "--check-mood")
+            }
+        };
+        if !suppress_dialog {
             rfd::MessageDialog::new()
                 .set_title("微光阅读")
                 .set_description(format!("启动失败：{error:#}"))
@@ -97,5 +110,9 @@ fn run() -> anyhow::Result<()> {
         .detach();
         cx.activate(true);
     });
+    #[cfg(feature = "smoke-test")]
+    if SMOKE_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+        anyhow::bail!("native smoke test failed");
+    }
     Ok(())
 }

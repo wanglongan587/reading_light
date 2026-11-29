@@ -7,6 +7,63 @@ async function open(page:Page,mode='scrolled',url='/book.epub',settings=theme){
  await command(page,{version:1,session:'test',request_id:1,kind:'open',url,theme:settings,mode});
  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='opened'))).toBeTruthy();
 }
+async function eventCount(page:Page,kind:string){
+ return page.evaluate(targetKind=>((window as any).__events??[]).filter((e:any)=>e.kind===targetKind).length,kind);
+}
+async function latestLocation(page:Page){
+ return page.evaluate(()=>((window as any).__events??[]).filter((e:any)=>e.kind==='location').at(-1)??null);
+}
+async function waitForSettledAnimations(page:Page){
+ await page.waitForFunction(()=>{
+  if(document.querySelector('#reader.page-settling'))return false;
+  const docs:Document[]=[document];
+  for(const iframe of document.querySelectorAll('iframe')){
+   try{
+    if(iframe.contentDocument)docs.push(iframe.contentDocument);
+   }catch{
+    // Ignore detached or inaccessible frames
+   }
+  }
+  return docs.every(doc=>{
+   if(doc.fonts&&doc.fonts.status==='loading')return false;
+   return doc
+    .getAnimations()
+    .filter(a=>a.timeline===doc.timeline&&a.effect?.getComputedTiming().endTime!==Infinity)
+    .every(a=>a.playState!=='running');
+  });
+ });
+}
+async function resizeAndWaitForReflow(page:Page,width:number,height:number){
+ await page.evaluate(({targetW,targetH})=>{
+  const container=document.querySelector<HTMLElement>('.epub-container');
+  (window as any).__glowResizeTargetLocCount=null;
+  if(!container)throw new Error('Missing .epub-container before resize');
+  const expectedW=`${targetW}px`;
+  const expectedH=`${targetH}px`;
+  const record=()=>{
+   const count=((window as any).__events??[]).filter((e:any)=>e.kind==='location').length;
+   (window as any).__glowResizeTargetLocCount=count+1;
+  };
+  if(container.style.width===expectedW&&container.style.height===expectedH){
+   record();
+   return;
+  }
+  const observer=new MutationObserver(()=>{
+   if(container.style.width===expectedW&&container.style.height===expectedH){
+    observer.disconnect();
+    record();
+   }
+  });
+  observer.observe(container,{attributes:true,attributeFilter:['style']});
+ },{targetW:width,targetH:height});
+ await page.setViewportSize({width,height});
+ await expect.poll(()=>page.evaluate(()=>{
+  const target=(window as any).__glowResizeTargetLocCount;
+  if(typeof target!=='number')return false;
+  return ((window as any).__events??[]).filter((e:any)=>e.kind==='location').length>=target;
+ })).toBe(true);
+ await waitForSettledAnimations(page);
+}
 test('real EPUB renders, exposes chapters, and selected text produces a located echo',async({page})=>{
  await open(page);
  const frame=page.frames().find(f=>f.parentFrame()!==null)!;
@@ -23,13 +80,23 @@ test('real EPUB renders, exposes chapters, and selected text produces a located 
 });
 test('pagination, reflow and position restore keep the same passage',async({page})=>{
  await open(page,'paginated');
+ const prevCfi=(await latestLocation(page))?.cfi;
  await command(page,{version:1,session:'test',request_id:2,kind:'next'});
- await page.waitForTimeout(700);
+ await expect.poll(async()=>(await latestLocation(page))?.cfi).toBeTruthy();
+ await expect.poll(async()=>(await latestLocation(page))?.cfi).not.toBe(prevCfi);
+ await waitForSettledAnimations(page);
  const cfi=await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='location').at(-1).cfi);
  expect(cfi).toMatch(/^epubcfi\(/);
+ const locBeforeConfigure=await eventCount(page,'location');
  await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,font_size:24},mode:'scrolled'});
- await page.setViewportSize({width:570,height:680});await page.waitForTimeout(600);
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeConfigure);
+ const firstAfterConfigure=page.frames().find(f=>f.parentFrame()!==null)!;
+ await expect(firstAfterConfigure.locator('body')).toHaveCSS('font-size','24px');
+ await resizeAndWaitForReflow(page,570,680);
+ const locBeforeLocate=await eventCount(page,'location');
  await command(page,{version:1,session:'test',request_id:4,kind:'locate',cfi});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeLocate);
+ await waitForSettledAnimations(page);
  await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
  const ids=[...cfi.matchAll(/\[([^\]]+)\]/g)].map(m=>m[1]);
  const anchorId=ids.find(id=>/^p\d+$/.test(id));
@@ -50,8 +117,11 @@ test('pagination, reflow and position restore keep the same passage',async({page
 });
 test('resizing after a page turn does not jump back to the chapter start',async({page})=>{
  await open(page,'paginated');
+ const prevCfi=(await latestLocation(page))?.cfi;
  await command(page,{version:1,session:'test',request_id:2,kind:'next'});
- await page.waitForTimeout(600);
+ await expect.poll(async()=>(await latestLocation(page))?.cfi).toBeTruthy();
+ await expect.poll(async()=>(await latestLocation(page))?.cfi).not.toBe(prevCfi);
+ await waitForSettledAnimations(page);
  const visible=async()=>{
   for(const frame of page.frames()){
    const text=await frame.evaluate(()=>{
@@ -67,8 +137,7 @@ test('resizing after a page turn does not jump back to the chapter start',async(
  };
  const before=await visible();
  expect(before.length).toBeGreaterThan(12);
- await page.setViewportSize({width:820,height:640});
- await page.waitForTimeout(1000);
+ await resizeAndWaitForReflow(page,820,640);
  expect(await visible()).toBe(before);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
 });
@@ -76,7 +145,8 @@ test('stale sessions and replayed commands cannot replace the current book',asyn
  await open(page);
  await command(page,{version:1,session:'old',request_id:999,kind:'open',url:'/missing.epub',theme});
  await command(page,{version:1,session:'test',request_id:1,kind:'open',url:'/missing.epub',theme});
- await page.waitForTimeout(200);
+ await command(page,{version:1,session:'test',request_id:2,kind:'search',query:'疲惫'});
+ await expect.poll(()=>eventCount(page,'search')).toBe(1);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
  await expect(page.locator('#status')).toHaveText('');
 });
@@ -87,7 +157,8 @@ test('closing and reopening restores a later page after initial layout settles',
   await command(page,{version:1,session:'test',request_id:step,kind:'next'});
   await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((event:any)=>event.kind==='location').at(-1)?.cfi)).not.toBe(previous);
  }
- await page.waitForTimeout(400);
+ await expect.poll(()=>latestLocation(page)).toMatchObject({cfi:expect.stringMatching(/^epubcfi\(/),progress:expect.any(Number)});
+ await waitForSettledAnimations(page);
  const saved=await page.evaluate(()=>(window as any).__events.filter((event:any)=>event.kind==='location').at(-1).cfi);
  const anchor=[...saved.matchAll(/\[(p\d+)\]/g)].at(-1)?.[1];
  expect(anchor).toBeTruthy();
@@ -95,16 +166,18 @@ test('closing and reopening restores a later page after initial layout settles',
  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((event:any)=>event.kind==='ready'))).toBeTruthy();
  await command(page,{version:1,session:'test',request_id:1,kind:'open',url:'/book.epub',theme,mode:'paginated',cfi:saved});
  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((event:any)=>event.kind==='opened'))).toBeTruthy();
- await page.waitForTimeout(1200);
+ await expect.poll(()=>latestLocation(page)).toMatchObject({cfi:expect.stringMatching(/^epubcfi\(/),progress:expect.any(Number)});
+ await waitForSettledAnimations(page);
  const visible=await page.frames().find(frame=>frame.parentFrame()!==null)!.evaluate(id=>{
   const bounds=document.getElementById(id!)!.getBoundingClientRect();
   return bounds.right>0&&bounds.left<innerWidth&&bounds.bottom>0&&bounds.top<innerHeight;
  },anchor);
  expect(visible).toBe(true);
 });
-test('reader makes no external requests and reports a missing book',async({page})=>{
- const external:string[]=[];page.on('request',r=>{if(/^https?:/.test(r.url())&&!r.url().startsWith('http://127.0.0.1:4178'))external.push(r.url());});
- await open(page);expect(external).toEqual([]);
+test('reader makes no external requests and reports a missing book',async({page,baseURL})=>{
+ const allowedOrigin=new URL(baseURL!).origin;
+ const external:string[]=[];page.on('request',r=>{if(/^https?:/.test(r.url())&&new URL(r.url()).origin!==allowedOrigin)external.push(r.url());});
+ await open(page);expect(new URL(page.url()).origin).toBe(allowedOrigin);expect(external).toEqual([]);
  await command(page,{version:1,session:'test',request_id:2,kind:'open',url:'/missing.epub',theme});
  await expect(page.locator('#status')).toContainText('暂时没有打开');
 });
@@ -120,9 +193,11 @@ test('clearing a selection prevents the keyboard shortcut from submitting old te
  });
  await expect(page.locator('#echo')).toBeVisible();
  await page.keyboard.press('Escape');
+ await expect.poll(()=>eventCount(page,'escape')).toBe(1);
  await expect(page.locator('#echo')).toBeHidden();
  await page.keyboard.press('Control+Enter');
- await page.waitForTimeout(100);
+ await waitForSettledAnimations(page);
+ await page.evaluate(()=>new Promise<void>(resolve=>requestAnimationFrame(()=>resolve())));
  expect(await page.evaluate(()=>(window as any).__events.filter((event:any)=>event.kind==='echo'))).toEqual([]);
 });
 

@@ -6,6 +6,7 @@ mod radio_view;
 mod reader;
 mod shelf;
 mod sidebar;
+#[cfg(feature = "smoke-test")]
 mod smoke;
 mod theme_meta;
 mod themes_view;
@@ -416,9 +417,22 @@ pub struct ReadingApp {
     last_save: Instant,
     reader_load_started: Option<Instant>,
     reader_retry_used: bool,
+    #[cfg(feature = "smoke-test")]
     smoke: bool,
+    #[cfg(feature = "smoke-test")]
     smoke_step: u8,
-    smoke_started: Instant,
+    #[cfg(feature = "smoke-test")]
+    smoke_global_started: Instant,
+    #[cfg(feature = "smoke-test")]
+    smoke_step_started: Instant,
+    #[cfg(feature = "smoke-test")]
+    smoke_render_count: u64,
+    #[cfg(feature = "smoke-test")]
+    smoke_target_render: u64,
+    #[cfg(feature = "smoke-test")]
+    smoke_location_seq: u64,
+    #[cfg(feature = "smoke-test")]
+    smoke_target_location_seq: u64,
     busy: bool,
     motion: MotionEngine,
     frame_scheduled: bool,
@@ -451,6 +465,7 @@ pub struct ReadingApp {
     update_note: Option<String>,
     sync_rx: Option<mpsc::Receiver<anyhow::Result<sync_client::SyncOutcome>>>,
     sync_test_rx: Option<mpsc::Receiver<anyhow::Result<String>>>,
+    #[cfg(any(test, feature = "smoke-test"))]
     custom_mood_worker_override: bool,
     // Glow FM Late-Night Radio state
     radio_player: Option<radio::RadioPlayer>,
@@ -707,6 +722,7 @@ impl ReadingApp {
             let stations = radio::all_stations(&store.state.radio.custom_stations);
             radio::station_by_id(&stations, &store.state.radio.current_station_id).frequency_mhz
         };
+        #[cfg(feature = "smoke-test")]
         let smoke = std::env::args().any(|a| a == "--smoke-test");
         let app = Self {
             store,
@@ -806,9 +822,22 @@ impl ReadingApp {
             last_save: Instant::now(),
             reader_load_started: None,
             reader_retry_used: false,
+            #[cfg(feature = "smoke-test")]
             smoke,
+            #[cfg(feature = "smoke-test")]
             smoke_step: 0,
-            smoke_started: Instant::now(),
+            #[cfg(feature = "smoke-test")]
+            smoke_global_started: Instant::now(),
+            #[cfg(feature = "smoke-test")]
+            smoke_step_started: Instant::now(),
+            #[cfg(feature = "smoke-test")]
+            smoke_render_count: 0,
+            #[cfg(feature = "smoke-test")]
+            smoke_target_render: 0,
+            #[cfg(feature = "smoke-test")]
+            smoke_location_seq: 0,
+            #[cfg(feature = "smoke-test")]
+            smoke_target_location_seq: 0,
             busy: false,
             motion: MotionEngine::new(),
             frame_scheduled: false,
@@ -840,6 +869,7 @@ impl ReadingApp {
             update_note: None,
             sync_rx: None,
             sync_test_rx: None,
+            #[cfg(any(test, feature = "smoke-test"))]
             custom_mood_worker_override: false,
             radio_player: None,
             radio_status: radio::RadioStatus::default(),
@@ -891,6 +921,26 @@ impl ReadingApp {
             .detach();
         }
         app
+    }
+    pub(super) fn is_smoke(&self) -> bool {
+        #[cfg(feature = "smoke-test")]
+        {
+            self.smoke
+        }
+        #[cfg(not(feature = "smoke-test"))]
+        {
+            false
+        }
+    }
+    pub(super) fn is_custom_mood_worker(&self) -> bool {
+        #[cfg(any(test, feature = "smoke-test"))]
+        {
+            self.custom_mood_worker_override
+        }
+        #[cfg(not(any(test, feature = "smoke-test")))]
+        {
+            false
+        }
     }
     fn theme(&self) -> &ReadingTheme {
         self.preview.as_ref().unwrap_or(&self.store.state.theme)
@@ -1258,6 +1308,10 @@ impl ReadingApp {
 
 impl Render for ReadingApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "smoke-test")]
+        {
+            self.smoke_render_count = self.smoke_render_count.wrapping_add(1);
+        }
         let t = self.theme().clone();
         let dark = self.is_dark();
         let is_prism = self.is_prism();
