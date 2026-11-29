@@ -46,6 +46,10 @@ def classify_artifact(name: str) -> str | None:
         return "linux-aarch64"
     if "linux" in lower and ("x64" in lower or "x86_64" in lower) and lower.endswith(".tar.gz"):
         return "linux-x86_64"
+    if ("arm64" in lower or "aarch64" in lower) and lower.endswith(".deb"):
+        return "linux-aarch64-deb"
+    if ("amd64" in lower or "x86_64" in lower or "x64" in lower) and lower.endswith(".deb"):
+        return "linux-x86_64-deb"
     return None
 
 

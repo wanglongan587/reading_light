@@ -81,7 +81,12 @@ pub fn current_platform_keys() -> &'static [&'static str] {
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        &["linux-x86_64", "linux-aarch64"]
+        &[
+            "linux-x86_64-deb",
+            "linux-x86_64",
+            "linux-aarch64-deb",
+            "linux-aarch64",
+        ]
     }
 }
 
