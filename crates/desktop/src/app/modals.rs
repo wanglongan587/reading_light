@@ -1307,6 +1307,7 @@ impl ReadingApp {
         };
         let mut list = v_flex()
             .id("palette-list")
+            .debug_selector(|| "palette-list".into())
             .overflow_y_scroll()
             .max_h(px(360.))
             .gap_1();
@@ -1316,6 +1317,7 @@ impl ReadingApp {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("cmd-{}", idx + 1)))
+                    .debug_selector(move || format!("palette-cmd-{idx}"))
                     .cursor_pointer()
                     .px_3()
                     .py_2()
@@ -1399,6 +1401,8 @@ impl ReadingApp {
         }
         div()
             .id("palette-overlay")
+            .debug_selector(|| "palette-overlay".into())
+            .occlude()
             .absolute()
             .inset_0()
             .flex()

@@ -2116,3 +2116,101 @@ fn pre_release_shortcuts_modal_and_update_check_strip_work(cx: &mut TestAppConte
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("shortcuts-dialog").is_some());
 }
+
+#[gpui::test]
+fn command_palette_blocks_background_panel_scroll(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // Switch to Themes page whose scroll container overflows vertically
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let scroll_down = |position| ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-120.))),
+        ..Default::default()
+    };
+
+    let heading_before = cx
+        .debug_bounds("themes-scroll-heading")
+        .expect("themes heading laid out");
+    // Verify the Themes page actually scrolls when no modal is open
+    cx.simulate_event(scroll_down(heading_before.center()));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let heading_after_direct_scroll = cx
+        .debug_bounds("themes-scroll-heading")
+        .expect("themes heading after scroll");
+    assert!(
+        f32::from(heading_after_direct_scroll.origin.y) < f32::from(heading_before.origin.y),
+        "expected themes page to scroll when palette is closed"
+    );
+
+    // Open the command palette
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::TogglePalette, window, cx);
+        assert!(app.palette_open);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let palette_list = cx
+        .debug_bounds("palette-list")
+        .expect("palette list laid out");
+    let cmd0_before = cx
+        .debug_bounds("palette-cmd-0")
+        .expect("first palette command laid out");
+    let heading_before_palette_scroll = cx
+        .debug_bounds("themes-scroll-heading")
+        .expect("themes heading while palette open");
+
+    // Scroll inside the command palette list: list scrolls, background main panel stays put
+    cx.simulate_event(scroll_down(palette_list.center()));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let cmd0_after = cx
+        .debug_bounds("palette-cmd-0")
+        .expect("first palette command after scroll");
+    let heading_after_list_scroll = cx
+        .debug_bounds("themes-scroll-heading")
+        .expect("themes heading after palette list scroll");
+    assert!(
+        f32::from(cmd0_after.origin.y) < f32::from(cmd0_before.origin.y),
+        "expected palette list itself to scroll"
+    );
+    assert_eq!(
+        heading_after_list_scroll.origin.y, heading_before_palette_scroll.origin.y,
+        "background panel must not scroll when scrolling inside palette list"
+    );
+
+    // Scroll on the darkened backdrop outside the dialog: background panel still stays put
+    let overlay_bounds = cx
+        .debug_bounds("palette-overlay")
+        .expect("palette overlay laid out");
+    let backdrop_pt = point(
+        px(f32::from(overlay_bounds.origin.x) + 24.0),
+        px(f32::from(overlay_bounds.bottom()) - 24.0),
+    );
+    cx.simulate_event(scroll_down(backdrop_pt));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let heading_after_backdrop_scroll = cx
+        .debug_bounds("themes-scroll-heading")
+        .expect("themes heading after backdrop scroll");
+    assert_eq!(
+        heading_after_backdrop_scroll.origin.y, heading_before_palette_scroll.origin.y,
+        "background panel must not scroll when scrolling on palette backdrop"
+    );
+
+    // Clicking the backdrop still closes the command palette cleanly
+    cx.simulate_click(backdrop_pt, Modifiers::default());
+    app.read_with(cx, |app, _| assert!(!app.palette_open));
+}

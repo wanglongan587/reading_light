@@ -295,17 +295,21 @@ impl ReadingApp {
                     .justify_between()
                     .items_start()
                     .gap_6()
-                    .child(self.heading(
-                        self.tr(
-                            "MAKE YOURSELF AT HOME · 空间与声景调音台",
-                            "MAKE YOURSELF AT HOME · SPACE & STUDIO SETTINGS",
-                        ),
-                        self.tr("把这里，变成喜欢的样子。", "Make This Reading Room Yours."),
-                        self.tr(
-                            "从原创手绘水彩般的温柔光影，到素纸晨光与星空棱镜；主题包不包含你的书和日记。",
-                            "Original hand-painted Glow Spaces, editorial paper, and dark sanctuaries. Theme packages never include your books or journal.",
-                        ),
-                    ))
+                    .child(
+                        div()
+                            .debug_selector(|| "themes-scroll-heading".into())
+                            .child(self.heading(
+                                self.tr(
+                                    "MAKE YOURSELF AT HOME · 空间与声景调音台",
+                                    "MAKE YOURSELF AT HOME · SPACE & STUDIO SETTINGS",
+                                ),
+                                self.tr("把这里，变成喜欢的样子。", "Make This Reading Room Yours."),
+                                self.tr(
+                                    "从原创手绘水彩般的温柔光影，到素纸晨光与星空棱镜；主题包不包含你的书和日记。",
+                                    "Original hand-painted Glow Spaces, editorial paper, and dark sanctuaries. Theme packages never include your books or journal.",
+                                ),
+                            )),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
