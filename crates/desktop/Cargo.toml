@@ -9,7 +9,7 @@ ui-test = ["gpui-kit/test-support"]
 smoke-test = ["gpui-kit/test-support"]
 
 [dependencies]
-glow-core = { path = "../core" }
+glow-core = { path = "../core", features = ["network"] }
 gpui-kit = "=0.9.0"
 gpui-webview = "=0.9.0"
 wry = { package = "lb-wry", version = "=0.53.3" }

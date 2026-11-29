@@ -241,6 +241,14 @@ impl Store {
         db.monthly_reading_summary(year_month)
     }
 
+    pub fn db_journal_mode(&self) -> Result<String> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
+        db.journal_mode()
+    }
+
     pub(crate) fn db_health_metrics(&self) -> Result<(bool, usize, String)> {
         let db = self
             .db

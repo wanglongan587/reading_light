@@ -12,11 +12,17 @@ pub mod formats;
 pub mod i18n;
 pub mod library;
 pub mod model;
+#[cfg(feature = "network")]
+pub mod mood;
 pub mod opds;
 pub mod rss;
 pub mod store;
 pub mod sync;
+#[cfg(feature = "network")]
+pub mod sync_client;
 pub mod theme;
+#[cfg(feature = "network")]
+pub mod tts;
 pub mod update;
 pub use db::{MemoryHit, MonthlyReadingSummary};
 pub use model::*;

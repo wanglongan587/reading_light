@@ -1,0 +1,34 @@
+[package]
+name = "glow-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+
+[[test]]
+name = "sync_e2ee_e2e"
+path = "tests/sync_e2ee_e2e.rs"
+
+[[test]]
+name = "ai_spoiler_e2e"
+path = "tests/ai_spoiler_e2e.rs"
+
+[[test]]
+name = "tts_opds_rss_e2e"
+path = "tests/tts_opds_rss_e2e.rs"
+
+[[test]]
+name = "lifecycle_restart_e2e"
+path = "tests/lifecycle_restart_e2e.rs"
+
+[dev-dependencies]
+anyhow = "1"
+base64 = "0.22"
+glow-core = { path = "../crates/core", features = ["network"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+zip = { version = "2", default-features = false, features = ["deflate"] }

@@ -157,6 +157,48 @@ pub fn parse_feed(xml_text: &str, base_url: &str) -> Result<OpdsFeed> {
     })
 }
 
+#[cfg(feature = "network")]
+pub fn fetch_feed(url: &str) -> Result<OpdsFeed> {
+    ensure!(valid_radio_stream_url(url), "OPDS 书源地址无效");
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("GlowReading/1.0 (OPDS 1.2)")
+        .build()?;
+    let resp = client.get(url).send()?;
+    ensure!(
+        resp.status().is_success(),
+        "服务器返回 HTTP {}",
+        resp.status().as_u16()
+    );
+    let xml = resp.text()?;
+    parse_feed(&xml, url)
+}
+
+#[cfg(feature = "network")]
+pub fn download_epub(epub_url: &str) -> Result<Vec<u8>> {
+    ensure!(valid_radio_stream_url(epub_url), "OPDS 电子书地址无效");
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(45))
+        .user_agent("GlowReading/1.0 (OPDS 1.2)")
+        .build()?;
+    let resp = client.get(epub_url).send()?;
+    ensure!(
+        resp.status().is_success(),
+        "下载返回 HTTP {}",
+        resp.status().as_u16()
+    );
+    let bytes = resp.bytes()?.to_vec();
+    ensure!(
+        bytes.len() as u64 <= crate::library::MAX_ARCHIVE,
+        "EPUB 文件超过 100 MB 限制"
+    );
+    Ok(bytes)
+}
+
 fn child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
     node.children()
         .find(|n| n.is_element() && n.tag_name().name() == tag)

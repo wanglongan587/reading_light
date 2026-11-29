@@ -1,8 +1,8 @@
-use anyhow::{Result, anyhow, ensure};
-use glow_core::{
+use crate::{
     AiSettings, BookCompanionCache, CharacterNode, CharacterRelation, EchoResult, LocalSecrets,
     MemoryHit, book_context::SpoilerSafeContext, model::now,
 };
+use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{fs, io::Read, path::Path, time::Duration};
 
@@ -21,10 +21,45 @@ pub struct Config {
     key: String,
 }
 
+#[derive(Debug, Clone)]
 pub struct Generated {
     pub input: String,
     pub mood: String,
     pub result: EchoResult,
+}
+
+pub fn take_matching_draft(
+    unsaved: &mut Option<Generated>,
+    input: &str,
+    mood: &str,
+) -> Option<Generated> {
+    let matches = unsaved
+        .as_ref()
+        .is_some_and(|pending| pending.input == input && pending.mood == mood);
+    if matches { unsaved.take() } else { None }
+}
+
+pub fn try_save_mood_draft(
+    store: &mut crate::Store,
+    unsaved: &mut Option<Generated>,
+    generated: Generated,
+) -> Result<Generated> {
+    match store.record(
+        "mood",
+        generated.input.clone(),
+        Some(generated.mood.clone()),
+        generated.result.clone(),
+        None,
+    ) {
+        Ok(()) => {
+            *unsaved = None;
+            Ok(generated)
+        }
+        Err(err) => {
+            *unsaved = Some(generated);
+            Err(err)
+        }
+    }
 }
 
 pub fn generate(text: &str, mood: &str) -> Result<EchoResult> {
@@ -416,6 +451,7 @@ fn normalized_base_url(settings: &AiSettings) -> String {
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::blocking::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs))

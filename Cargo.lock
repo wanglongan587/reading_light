@@ -2711,9 +2711,11 @@ dependencies = [
  "html5ever 0.40.1",
  "markup5ever_rcdom 0.40.1+unofficial",
  "percent-encoding",
+ "reqwest",
  "ring",
  "roxmltree 0.20.0",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2722,6 +2724,21 @@ dependencies = [
  "ttf-parser",
  "uuid",
  "zeroize",
+ "zip",
+]
+
+[[package]]
+name = "glow-e2e"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "glow-core",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "zip",
 ]
 

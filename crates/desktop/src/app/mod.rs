@@ -17,12 +17,12 @@ mod tests;
 use theme_meta::*;
 
 use crate::{
-    mood, platform,
+    platform,
     prism::{self, MotionEngine, MotionSnapshot, ThemeAtmosphere},
     quotecard::{self, CompletionTicketDraft, QuoteCardDraft, QuoteCardStyle},
     radio,
     soundscape::{ChimeSource, SoundscapeHandle, SoundscapePreset, SoundscapeSource},
-    sync_client, tts,
+    tts,
 };
 use anyhow::Context as _;
 use glow_core::{
@@ -31,7 +31,7 @@ use glow_core::{
     bridge::{ReaderEvent, SearchHit, TocEntry},
     catalog, clipper, diagnostics, dictionary, e2ee, echo, exporter, i18n,
     model::themes,
-    opds, rss, update,
+    mood, opds, rss, sync_client, update,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;

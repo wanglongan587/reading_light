@@ -981,22 +981,7 @@ impl ReadingApp {
                 self.opds_fetch_rx = Some(rx);
                 self.notice = Some(format!("正在连接 OPDS 书源 {url} …"));
                 std::thread::spawn(move || {
-                    let outcome = (|| -> anyhow::Result<(String, opds::OpdsFeed)> {
-                        let client = reqwest::blocking::Client::builder()
-                            .connect_timeout(Duration::from_secs(10))
-                            .timeout(Duration::from_secs(20))
-                            .user_agent("GlowReading/1.0 (OPDS 1.2)")
-                            .build()?;
-                        let resp = client.get(&url).send()?;
-                        anyhow::ensure!(
-                            resp.status().is_success(),
-                            "服务器返回 HTTP {}",
-                            resp.status().as_u16()
-                        );
-                        let xml = resp.text()?;
-                        let feed = opds::parse_feed(&xml, &url)?;
-                        Ok((url, feed))
-                    })();
+                    let outcome = opds::fetch_feed(&url).map(|feed| (url, feed));
                     let _ = tx.send(outcome);
                 });
             }
@@ -1014,25 +999,7 @@ impl ReadingApp {
                     self.opds_import_rx = Some(rx);
                     self.notice = Some(format!("正在下载《{}》…", entry.title));
                     std::thread::spawn(move || {
-                        let outcome = (|| -> anyhow::Result<Vec<u8>> {
-                            let client = reqwest::blocking::Client::builder()
-                                .connect_timeout(Duration::from_secs(10))
-                                .timeout(Duration::from_secs(45))
-                                .user_agent("GlowReading/1.0 (OPDS 1.2)")
-                                .build()?;
-                            let resp = client.get(&epub_url).send()?;
-                            anyhow::ensure!(
-                                resp.status().is_success(),
-                                "下载返回 HTTP {}",
-                                resp.status().as_u16()
-                            );
-                            let bytes = resp.bytes()?.to_vec();
-                            anyhow::ensure!(
-                                bytes.len() as u64 <= glow_core::library::MAX_ARCHIVE,
-                                "EPUB 文件超过 100 MB 限制"
-                            );
-                            Ok(bytes)
-                        })();
+                        let outcome = opds::download_epub(&epub_url);
                         let _ = tx.send(outcome);
                     });
                 } else if let Some(sub_url) = entry.subsection_url {
@@ -1388,23 +1355,7 @@ impl ReadingApp {
                 self.clip_rx = Some(rx);
                 self.notice = Some(format!("正在提纯网页长文 {url} …"));
                 std::thread::spawn(move || {
-                    let outcome = (|| -> anyhow::Result<(Vec<u8>, bool)> {
-                        let client = reqwest::blocking::Client::builder()
-                            .connect_timeout(Duration::from_secs(10))
-                            .timeout(Duration::from_secs(25))
-                            .user_agent("GlowReading/1.5 (SlowRead Clipper)")
-                            .build()?;
-                        let resp = client.get(&url).send()?;
-                        anyhow::ensure!(
-                            resp.status().is_success(),
-                            "网页返回状态码 HTTP {}",
-                            resp.status().as_u16()
-                        );
-                        let html = resp.text()?;
-                        let article = clipper::extract_readable_article(&html, Some(&url))?;
-                        let epub = clipper::article_to_epub(&article)?;
-                        Ok((epub, open_after))
-                    })();
+                    let outcome = clipper::fetch_to_epub(&url).map(|epub| (epub, open_after));
                     let _ = tx.send(outcome);
                 });
             }
@@ -1434,21 +1385,7 @@ impl ReadingApp {
                 self.rss_fetch_rx = Some(rx);
                 self.notice = Some(format!("正在拉取慢读订阅 {url} …"));
                 std::thread::spawn(move || {
-                    let outcome = (|| -> anyhow::Result<rss::RssFeed> {
-                        let client = reqwest::blocking::Client::builder()
-                            .connect_timeout(Duration::from_secs(10))
-                            .timeout(Duration::from_secs(20))
-                            .user_agent("GlowReading/1.5 (SlowRead RSS)")
-                            .build()?;
-                        let resp = client.get(&url).send()?;
-                        anyhow::ensure!(
-                            resp.status().is_success(),
-                            "订阅源返回 HTTP {}",
-                            resp.status().as_u16()
-                        );
-                        let xml = resp.text()?;
-                        rss::parse_feed(&xml, &url)
-                    })();
+                    let outcome = rss::fetch_feed(&url);
                     let _ = tx.send(outcome);
                 });
             }

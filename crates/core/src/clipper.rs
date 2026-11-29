@@ -622,6 +622,34 @@ pub fn article_to_epub(article: &ClippedArticle) -> Result<Vec<u8>> {
     pack(&files)
 }
 
+#[cfg(feature = "network")]
+pub fn fetch_and_extract(url: &str) -> Result<ClippedArticle> {
+    ensure!(
+        crate::model::valid_radio_stream_url(url),
+        "请输入以 http:// 或 https:// 开头的文章链接"
+    );
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(25))
+        .user_agent("GlowReading/1.5 (SlowRead Clipper)")
+        .build()?;
+    let resp = client.get(url).send()?;
+    ensure!(
+        resp.status().is_success(),
+        "网页返回状态码 HTTP {}",
+        resp.status().as_u16()
+    );
+    let html = resp.text()?;
+    extract_readable_article(&html, Some(url))
+}
+
+#[cfg(feature = "network")]
+pub fn fetch_to_epub(url: &str) -> Result<Vec<u8>> {
+    let article = fetch_and_extract(url)?;
+    article_to_epub(&article)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

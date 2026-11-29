@@ -498,6 +498,13 @@ impl Database {
         Ok(result.eq_ignore_ascii_case("ok"))
     }
 
+    pub fn journal_mode(&self) -> Result<String> {
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        Ok(mode)
+    }
+
     pub fn fts_row_count(&self) -> Result<usize> {
         let count: i64 = self
             .conn

@@ -80,6 +80,28 @@ pub fn parse_feed(xml_str: &str, feed_url: &str) -> Result<RssFeed> {
     }
 }
 
+#[cfg(feature = "network")]
+pub fn fetch_feed(url: &str) -> Result<RssFeed> {
+    ensure!(
+        crate::model::valid_radio_stream_url(url),
+        "RSS 订阅地址无效"
+    );
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::blocking::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("GlowReading/1.5 (SlowRead RSS)")
+        .build()?;
+    let resp = client.get(url).send()?;
+    ensure!(
+        resp.status().is_success(),
+        "订阅源返回 HTTP {}",
+        resp.status().as_u16()
+    );
+    let xml = resp.text()?;
+    parse_feed(&xml, url)
+}
+
 fn parse_rss2(root: roxmltree::Node<'_, '_>, feed_url: &str) -> Result<RssFeed> {
     let channel = root
         .children()

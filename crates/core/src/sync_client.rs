@@ -1,11 +1,11 @@
-use anyhow::{Context, Result, anyhow, ensure};
-use base64::Engine as _;
-use glow_core::{
+use crate::{
     State, SyncSettings, e2ee,
     model::now,
     store::atomic_write,
     sync::{MergeReport, SyncSnapshot, merge_state_with_snapshot},
 };
+use anyhow::{Context, Result, anyhow, ensure};
+use base64::Engine as _;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
@@ -15,13 +15,9 @@ const MAX_SYNC_BOOK_BYTES: u64 = 15 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct SyncOutcome {
     pub merged_state: State,
-    #[allow(dead_code)]
     pub report: MergeReport,
-    #[allow(dead_code)]
     pub books_uploaded: usize,
-    #[allow(dead_code)]
     pub books_downloaded: usize,
-    #[allow(dead_code)]
     pub encrypted: bool,
     pub summary: String,
 }
@@ -33,6 +29,7 @@ fn device_name() -> String {
 }
 
 fn http_client() -> Result<reqwest::blocking::Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(45))
@@ -567,7 +564,7 @@ fn sync_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glow_core::{EchoResult, JournalEntry};
+    use crate::{EchoResult, JournalEntry};
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -580,7 +577,7 @@ mod tests {
         let dir_a = tmp.path().join("pc-a");
         let dir_b = tmp.path().join("pc-b");
 
-        let mut store_a = glow_core::Store::open(dir_a.clone()).unwrap();
+        let mut store_a = crate::Store::open(dir_a.clone()).unwrap();
         store_a.install_sample().unwrap();
         store_a
             .record(
@@ -607,7 +604,7 @@ mod tests {
         assert_eq!(out_a.books_uploaded, 1);
         assert!(!out_a.encrypted);
 
-        let mut store_b = glow_core::Store::open(dir_b.clone()).unwrap();
+        let mut store_b = crate::Store::open(dir_b.clone()).unwrap();
         store_b.state.journal.push(JournalEntry {
             id: "entry-b".into(),
             created_at: now(),
@@ -638,7 +635,7 @@ mod tests {
         let dir_a = tmp.path().join("pc-a");
         let dir_b = tmp.path().join("pc-b");
 
-        let mut store_a = glow_core::Store::open(dir_a.clone()).unwrap();
+        let mut store_a = crate::Store::open(dir_a.clone()).unwrap();
         store_a.install_sample().unwrap();
         store_a
             .record(
@@ -684,7 +681,7 @@ mod tests {
         ));
 
         // Device B cannot decrypt with missing or wrong passphrase
-        let store_b = glow_core::Store::open(dir_b.clone()).unwrap();
+        let store_b = crate::Store::open(dir_b.clone()).unwrap();
         let settings_b_plain = SyncSettings {
             mode: "folder".into(),
             folder_path: sync_dir.to_string_lossy().into_owned(),
@@ -773,7 +770,7 @@ mod tests {
         });
 
         let tmp = tempfile::tempdir().unwrap();
-        let store = glow_core::Store::open(tmp.path().to_path_buf()).unwrap();
+        let store = crate::Store::open(tmp.path().to_path_buf()).unwrap();
         let settings = SyncSettings {
             mode: "github".into(),
             github_owner: "alice".into(),

@@ -890,9 +890,8 @@ impl ReadingApp {
                 }
                 let text = self.mood_input.read(cx).value().trim().to_string();
                 anyhow::ensure!(text.chars().count() <= 1000, "心情文字请控制在 1000 字以内");
-                if let Some(generated) = self.mood_unsaved.take()
-                    && generated.input == text
-                    && generated.mood == self.mood
+                if let Some(generated) =
+                    mood::take_matching_draft(&mut self.mood_unsaved, &text, &self.mood)
                 {
                     self.finish_mood(Ok(generated), window, cx);
                     return Ok(());
@@ -1395,20 +1394,14 @@ impl ReadingApp {
         match result {
             Err(error) => self.error = Some(error.to_string()),
             Ok(generated) => {
-                match self.store.record(
-                    "mood",
-                    generated.input.clone(),
-                    Some(generated.mood.clone()),
-                    generated.result.clone(),
-                    None,
-                ) {
+                match mood::try_save_mood_draft(&mut self.store, &mut self.mood_unsaved, generated)
+                {
                     Err(error) => {
                         self.error = Some(format!(
                             "回答已生成，但日记保存失败：{error}。请保留当前文字再次点击，重试保存不会重新生成。"
                         ));
-                        self.mood_unsaved = Some(generated);
                     }
-                    Ok(()) => {
+                    Ok(generated) => {
                         if self.mood_input.read(cx).value().trim() == generated.input {
                             self.mood_input
                                 .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1419,7 +1412,6 @@ impl ReadingApp {
                             generated.input
                         };
                         self.mood_reply = Some((input, generated.result));
-                        self.mood_unsaved = None;
                         self.error = None;
                         cx.on_next_frame(window, |_, _, cx| {
                             cx.notify();

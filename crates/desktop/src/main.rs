@@ -3,13 +3,11 @@
     windows_subsystem = "windows"
 )]
 mod app;
-mod mood;
 mod platform;
 mod prism;
 mod quotecard;
 mod radio;
 mod soundscape;
-mod sync_client;
 mod tts;
 #[cfg(all(test, feature = "ui-test"))]
 extern crate gpui_kit as gpui;
@@ -18,21 +16,32 @@ pub(crate) static SMOKE_FAILED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 use gpui_kit::*;
 
+fn should_suppress_dialog() -> bool {
+    let env_no_dialog = std::env::var("GLOW_NO_DIALOG")
+        .map(|v| {
+            let trimmed = v.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false);
+    if env_no_dialog {
+        return true;
+    }
+    std::env::args().any(|a| {
+        #[cfg(feature = "smoke-test")]
+        if a == "--smoke-test" {
+            return true;
+        }
+        a == "--no-dialog" || a == "--check-mood"
+    })
+}
+
 fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let Err(error) = run() {
         eprintln!("微光阅读启动失败：{error:#}");
-        let suppress_dialog = {
-            #[cfg(feature = "smoke-test")]
-            {
-                std::env::args().any(|a| a == "--smoke-test" || a == "--check-mood")
-            }
-            #[cfg(not(feature = "smoke-test"))]
-            {
-                std::env::args().any(|a| a == "--check-mood")
-            }
-        };
-        if !suppress_dialog {
+        if !should_suppress_dialog() {
             rfd::MessageDialog::new()
                 .set_title("微光阅读")
                 .set_description(format!("启动失败：{error:#}"))
@@ -44,7 +53,7 @@ fn main() {
 }
 fn run() -> anyhow::Result<()> {
     if std::env::args().any(|arg| arg == "--check-mood") {
-        let config = mood::Config::load()?;
+        let config = glow_core::mood::Config::load()?;
         for text in [
             "今天终于升职了，想和家人庆祝，但又怕新岗位做不好。",
             "我养了十年的猫去世了，回家看到空猫窝就忍不住哭。",
