@@ -28,7 +28,10 @@ use anyhow::Context as _;
 use glow_core::{
     AiSettings, BookCompanionCache, Bookmark, EchoResult, JournalEntry, LocalSecrets, Location,
     MemoryHit, SoundscapeMix, Store, Theme as ReadingTheme,
-    bridge::{ReaderEvent, SearchHit, TocEntry},
+    bridge::{
+        BRIDGE_PROTOCOL_VERSION, BridgeCommand, BridgeCommandEnvelope, BridgeEvent,
+        BridgeHighlight, BridgeTheme, EdgePosition, ReaderMode, SearchHit, TocEntry,
+    },
     catalog, clipper, diagnostics, dictionary, e2ee, echo, exporter, i18n,
     model::themes,
     mood, opds, rss, sync_client, update,
@@ -46,7 +49,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_webview::WebView;
 use rodio::Source;
-use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs,
@@ -1036,36 +1038,47 @@ impl ReadingApp {
             self.last_save = Instant::now();
         }
     }
-    fn send(&mut self, mut value: Value, cx: &App) {
+    fn send(&mut self, command: BridgeCommand, cx: &App) {
         self.request += 1;
-        value["version"] = json!(1);
-        value["session"] = json!(self.session);
-        value["request_id"] = json!(self.request);
+        let envelope = BridgeCommandEnvelope {
+            version: BRIDGE_PROTOCOL_VERSION,
+            session: self.session.clone(),
+            request_id: self.request,
+            command,
+        };
+        let payload = match serde_json::to_string(&envelope) {
+            Ok(payload) => payload,
+            Err(e) => {
+                self.error = Some(format!("阅读消息编码失败：{e}"));
+                return;
+            }
+        };
         if let Some(view) = &self.webview {
-            let script = format!("window.glowReceive({});", value);
+            let script = format!("window.glowReceive({});", payload);
             if let Err(e) = view.read(cx).raw().evaluate_script(&script) {
                 self.error = Some(format!("阅读消息未送达：{e}"));
             }
         }
     }
-    fn theme_json(&self) -> Value {
+    fn bridge_theme(&self) -> BridgeTheme {
         let t = self.theme();
-        let mut value = serde_json::to_value(t).unwrap();
-        if let Some(size) = self.store.state.reader_font_size {
-            value["font_size"] = json!(size);
+        BridgeTheme {
+            id: Some(t.id.clone()),
+            paper: t.paper.clone(),
+            text: t.text.clone(),
+            accent: t.accent.clone(),
+            font: t.font.clone(),
+            font_size: self.store.state.reader_font_size.unwrap_or(t.font_size),
+            line_height: self.store.state.reader_line_height.unwrap_or(t.line_height),
+            width: self.store.state.reader_width.unwrap_or(t.width),
+            font_url: t
+                .font_asset
+                .as_ref()
+                .map(|font| format!("{}/theme/{}/{}", platform::origin(), t.id, font)),
+            reduced_motion: t.reduced_motion,
+            warm_filter: Some(self.effective_warm_filter()),
+            locale: Some(self.locale().code().into()),
         }
-        if let Some(line_height) = self.store.state.reader_line_height {
-            value["line_height"] = json!(line_height);
-        }
-        if let Some(width) = self.store.state.reader_width {
-            value["width"] = json!(width);
-        }
-        if let Some(font) = &t.font_asset {
-            value["font_url"] = json!(format!("{}/theme/{}/{}", platform::origin(), t.id, font));
-        }
-        value["warm_filter"] = json!(self.effective_warm_filter());
-        value["locale"] = json!(self.locale().code());
-        value
     }
     fn active_soundscape_preset(&self) -> SoundscapePreset {
         self.store
@@ -1228,7 +1241,10 @@ impl ReadingApp {
     }
     fn configure(&mut self, cx: &App) {
         self.send(
-            json!({"kind":"configure","theme":self.theme_json(),"mode":self.store.state.mode}),
+            BridgeCommand::Configure {
+                theme: Some(self.bridge_theme()),
+                mode: Some(ReaderMode::from_state_str(&self.store.state.mode)),
+            },
             cx,
         );
     }

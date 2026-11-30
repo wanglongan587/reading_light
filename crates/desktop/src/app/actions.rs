@@ -106,44 +106,54 @@ impl ReadingApp {
             .unwrap_or_default();
         let changed = !messages.is_empty();
         for message in messages {
-            if let Ok(event) = glow_core::bridge::parse_event(&message, &self.session) {
-                if event.request_id <= self.last_event {
+            if let Ok(envelope) = glow_core::bridge::parse_event(&message, &self.session) {
+                if envelope.request_id <= self.last_event {
                     continue;
                 }
-                self.last_event = event.request_id;
-                if event.kind == "palette" {
-                    self.act(Action::TogglePalette, window, cx);
-                    continue;
-                }
-                if event.kind == "escape" {
-                    self.handle_escape(window, cx);
-                    continue;
-                }
-                let open_note = event.kind == "highlight" && event.open_note;
-                let celebrated_highlight = event.kind == "highlight";
-                self.event(event, cx);
-                if celebrated_highlight && self.error.is_none() {
-                    let origin = self.pet_celebration_origin(window);
-                    self.motion
-                        .trigger_pet_celebration(origin, self.theme().reduced_motion);
-                }
-                if open_note
-                    && self.error.is_none()
-                    && let Some(target_id) = self.highlight_note_target.clone()
-                {
-                    let existing = self
-                        .store
-                        .state
-                        .books
-                        .iter()
-                        .find(|b| Some(&b.id) == self.active_book.as_ref())
-                        .and_then(|b| b.highlights.iter().find(|h| h.id == target_id))
-                        .and_then(|h| h.note.clone())
-                        .unwrap_or_default();
-                    self.highlight_note_input
-                        .update(cx, |s, cx| s.set_value(existing, window, cx));
-                    let focus = self.highlight_note_input.read(cx).focus_handle(cx).clone();
-                    window.focus(&focus, cx);
+                self.last_event = envelope.request_id;
+                match envelope.event {
+                    BridgeEvent::Palette {} => {
+                        self.act(Action::TogglePalette, window, cx);
+                        continue;
+                    }
+                    BridgeEvent::Escape {} => {
+                        self.handle_escape(window, cx);
+                        continue;
+                    }
+                    event => {
+                        let open_note = matches!(
+                            event,
+                            BridgeEvent::Highlight {
+                                open_note: true,
+                                ..
+                            }
+                        );
+                        let celebrated_highlight = matches!(event, BridgeEvent::Highlight { .. });
+                        self.event(event, cx);
+                        if celebrated_highlight && self.error.is_none() {
+                            let origin = self.pet_celebration_origin(window);
+                            self.motion
+                                .trigger_pet_celebration(origin, self.theme().reduced_motion);
+                        }
+                        if open_note
+                            && self.error.is_none()
+                            && let Some(target_id) = self.highlight_note_target.clone()
+                        {
+                            let existing = self
+                                .store
+                                .state
+                                .books
+                                .iter()
+                                .find(|b| Some(&b.id) == self.active_book.as_ref())
+                                .and_then(|b| b.highlights.iter().find(|h| h.id == target_id))
+                                .and_then(|h| h.note.clone())
+                                .unwrap_or_default();
+                            self.highlight_note_input
+                                .update(cx, |s, cx| s.set_value(existing, window, cx));
+                            let focus = self.highlight_note_input.read(cx).focus_handle(cx).clone();
+                            window.focus(&focus, cx);
+                        }
+                    }
                 }
             }
         }
@@ -195,9 +205,17 @@ impl ReadingApp {
             }
         }
     }
-    pub(super) fn event(&mut self, event: ReaderEvent, cx: &mut Context<Self>) {
-        match event.kind.as_str() {
-            "ready" => {
+    fn bridge_highlight(highlight: &glow_core::Highlight) -> BridgeHighlight {
+        BridgeHighlight {
+            id: highlight.id.clone(),
+            cfi: highlight.cfi.clone(),
+            text: Some(highlight.text.clone()),
+            color: highlight.color.clone(),
+        }
+    }
+    pub(super) fn event(&mut self, event: BridgeEvent, cx: &mut Context<Self>) {
+        match event {
+            BridgeEvent::Ready {} => {
                 self.reader_load_started = Some(Instant::now());
                 let (cfi, highlights) = self
                     .store
@@ -210,28 +228,34 @@ impl ReadingApp {
                             book.location.as_ref().map(|location| location.cfi.clone()),
                             book.highlights
                                 .iter()
-                                .map(|highlight| {
-                                    json!({
-                                        "id": highlight.id,
-                                        "cfi": highlight.cfi,
-                                        "text": highlight.text,
-                                        "color": highlight.color,
-                                    })
-                                })
+                                .map(Self::bridge_highlight)
                                 .collect::<Vec<_>>(),
                         )
                     })
                     .unwrap_or_default();
-                self.send(json!({"kind":"open","url":format!("{}/book.epub",platform::origin()),"cfi":cfi,"highlights":highlights,"theme":self.theme_json(),"mode":self.store.state.mode}),cx);
+                self.send(
+                    BridgeCommand::Open {
+                        url: format!("{}/book.epub", platform::origin()),
+                        cfi,
+                        highlights: Some(highlights),
+                        theme: self.bridge_theme(),
+                        mode: Some(ReaderMode::from_state_str(&self.store.state.mode)),
+                    },
+                    cx,
+                );
             }
-            "opened" => {
+            BridgeEvent::Opened {} => {
                 self.error = None;
                 self.opened = true;
                 self.reader_load_started = None;
                 self.reader_retry_used = false;
             }
-            "toc" => self.toc = event.entries,
-            "location" => {
+            BridgeEvent::Toc { entries } => self.toc = entries,
+            BridgeEvent::Location {
+                cfi,
+                chapter,
+                progress,
+            } => {
                 #[cfg(feature = "smoke-test")]
                 {
                     self.smoke_location_seq = self.smoke_location_seq.wrapping_add(1);
@@ -245,21 +269,21 @@ impl ReadingApp {
                 {
                     book.location = Some(Location {
                         book_id: book.id.clone(),
-                        cfi: event.cfi,
+                        cfi,
                     });
-                    if let Some(progress) = event.progress {
+                    if let Some(progress) = progress {
                         book.progress = Some(progress.clamp(0.0, 1.0));
                     }
-                    if !event.chapter.is_empty() {
-                        book.chapter = Some(event.chapter.clone());
+                    if !chapter.is_empty() {
+                        book.chapter = Some(chapter);
                     }
                     book.updated_at = Some(glow_core::model::now());
                     self.dirty = true;
                 }
             }
-            "echo" => {
-                let result = echo::respond(&event.text, None);
-                let normalized_input = event.text.trim().to_owned();
+            BridgeEvent::Echo { text, cfi } => {
+                let result = echo::respond(&text, None);
+                let normalized_input = text.trim().to_owned();
                 self.echo_memories = self
                     .store
                     .recall_related_memories(&normalized_input, 6)
@@ -268,27 +292,31 @@ impl ReadingApp {
                     .filter(|hit| hit.excerpt.trim() != normalized_input)
                     .take(3)
                     .collect();
-                self.echo_input = event.text;
-                self.echo_cfi = event.cfi;
+                self.echo_input = text;
+                self.echo_cfi = cfi;
                 self.echo = Some(result);
                 self.echo_saved = false;
                 self.echo_ai_rx = None;
                 self.drawer = "echo".into();
                 self.spoilers.clear();
             }
-            "footnote" => {
-                let term = event.text.trim().to_owned();
+            BridgeEvent::Footnote { text, cfi: _ } => {
+                let term = text.trim().to_owned();
                 self.footnote_dict = dictionary::lookup(&term);
                 self.footnote_term = term;
                 self.footnote_ai_reply = None;
                 self.footnote_ai_rx = None;
                 self.drawer = "footnote".into();
             }
-            "highlight" => {
+            BridgeEvent::Highlight {
+                text,
+                cfi,
+                color,
+                open_note,
+            } => {
                 let Some(book_id) = self.active_book.clone() else {
                     return;
                 };
-                let cfi = event.cfi.clone();
                 let previous = self
                     .store
                     .state
@@ -297,29 +325,20 @@ impl ReadingApp {
                     .find(|b| b.id == book_id)
                     .and_then(|b| b.highlights.iter().find(|h| h.cfi == cfi))
                     .cloned();
-                let color = (!event.color.is_empty()).then_some(event.color);
-                match self.store.add_highlight_styled(
-                    &book_id,
-                    event.text,
-                    cfi.clone(),
-                    color,
-                    None,
-                ) {
+                let color = color.filter(|c| !c.is_empty());
+                match self
+                    .store
+                    .add_highlight_styled(&book_id, text, cfi.clone(), color, None)
+                {
                     Ok((highlight, inserted)) => {
                         self.error = None;
                         self.send(
-                            json!({
-                                "kind": "highlight",
-                                "highlight": {
-                                    "id": highlight.id,
-                                    "cfi": highlight.cfi,
-                                    "text": highlight.text,
-                                    "color": highlight.color,
-                                }
-                            }),
+                            BridgeCommand::Highlight {
+                                highlight: Self::bridge_highlight(&highlight),
+                            },
                             cx,
                         );
-                        if event.open_note {
+                        if open_note {
                             self.drawer = "highlights".into();
                             self.highlight_note_target = Some(highlight.id);
                             self.notice = Some("棱镜喵：已为你定位划线，写下此刻想法吧。".into());
@@ -334,24 +353,18 @@ impl ReadingApp {
                         // Roll back any optimistic highlight rendered by the WebView
                         if let Some(prev) = previous {
                             self.send(
-                                json!({
-                                    "kind": "highlight",
-                                    "highlight": {
-                                        "id": prev.id,
-                                        "cfi": prev.cfi,
-                                        "text": prev.text,
-                                        "color": prev.color,
-                                    }
-                                }),
+                                BridgeCommand::Highlight {
+                                    highlight: Self::bridge_highlight(&prev),
+                                },
                                 cx,
                             );
                         } else if !cfi.is_empty() {
-                            self.send(json!({"kind": "unhighlight", "cfi": cfi}), cx);
+                            self.send(BridgeCommand::Unhighlight { cfi }, cx);
                         }
                     }
                 }
             }
-            "copy" => {
+            BridgeEvent::Copy { text, cfi: _ } => {
                 let title = self
                     .store
                     .state
@@ -360,24 +373,24 @@ impl ReadingApp {
                     .find(|b| Some(&b.id) == self.active_book.as_ref())
                     .map(|b| b.title.as_str())
                     .unwrap_or("微光藏书");
-                let excerpt = format!("“{}”\n——《{}》", event.text.trim(), title);
+                let excerpt = format!("“{}”\n——《{}》", text.trim(), title);
                 cx.write_to_clipboard(ClipboardItem::new_string(excerpt));
                 self.notice = Some("已复制带书名出处的摘录到剪贴板。".into());
             }
-            "edge" => {
+            BridgeEvent::Edge { text } => {
                 if self.focus_mode && self.page == Page::Reader {
-                    match event.text.as_str() {
-                        "top" => {
+                    match text {
+                        EdgePosition::Top => {
                             self.zen_reveal_top = true;
                             self.zen_reveal_bottom = false;
                             self.zen_revealed_at = Some(Instant::now());
                         }
-                        "bottom" => {
+                        EdgePosition::Bottom => {
                             self.zen_reveal_bottom = true;
                             self.zen_reveal_top = false;
                             self.zen_revealed_at = Some(Instant::now());
                         }
-                        _ => {
+                        EdgePosition::None => {
                             if self
                                 .zen_revealed_at
                                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
@@ -389,11 +402,11 @@ impl ReadingApp {
                     }
                 }
             }
-            "search" => {
+            BridgeEvent::Search { text: _, results } => {
                 self.searching = false;
-                self.search_results = event.results;
+                self.search_results = results;
             }
-            "escape" => {
+            BridgeEvent::Escape {} => {
                 if self.palette_open {
                     self.palette_open = false;
                 } else if self.quote_card.is_some() {
@@ -408,12 +421,12 @@ impl ReadingApp {
                     self.zen_reveal_bottom = false;
                 }
             }
-            "error" => {
-                self.error = Some(event.text);
+            BridgeEvent::Error { text } => {
+                self.error = Some(text);
                 self.opened = false;
                 self.reader_load_started = None;
             }
-            _ => {}
+            BridgeEvent::Selection { .. } | BridgeEvent::Palette {} => {}
         }
     }
     pub(super) fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -542,8 +555,8 @@ impl ReadingApp {
                 self.configure(cx);
                 self.save();
             }
-            Action::Prev => self.send(json!({"kind":"prev"}), cx),
-            Action::Next => self.send(json!({"kind":"next"}), cx),
+            Action::Prev => self.send(BridgeCommand::Prev {}, cx),
+            Action::Next => self.send(BridgeCommand::Next {}, cx),
             Action::Focus => {
                 self.focus_mode = !self.focus_mode;
                 self.zen_reveal_top = false;
@@ -567,7 +580,7 @@ impl ReadingApp {
                 anyhow::ensure!(query.chars().count() <= 100, "搜索文字请控制在 100 字以内");
                 self.search_results.clear();
                 self.searching = true;
-                self.send(json!({"kind":"search","query":query}), cx);
+                self.send(BridgeCommand::Search { query }, cx);
             }
             Action::Highlights => {
                 self.highlight_note_target = None;
@@ -647,15 +660,9 @@ impl ReadingApp {
                     None,
                 )?;
                 self.send(
-                    json!({
-                        "kind": "highlight",
-                        "highlight": {
-                            "id": highlight.id,
-                            "cfi": highlight.cfi,
-                            "text": highlight.text,
-                            "color": highlight.color,
-                        }
-                    }),
+                    BridgeCommand::Highlight {
+                        highlight: Self::bridge_highlight(&highlight),
+                    },
                     cx,
                 );
                 if inserted {
@@ -681,15 +688,9 @@ impl ReadingApp {
                     None,
                 )?;
                 self.send(
-                    json!({
-                        "kind": "highlight",
-                        "highlight": {
-                            "id": highlight.id,
-                            "cfi": highlight.cfi,
-                            "text": highlight.text,
-                            "color": highlight.color,
-                        }
-                    }),
+                    BridgeCommand::Highlight {
+                        highlight: Self::bridge_highlight(&highlight),
+                    },
                     cx,
                 );
                 let origin = self.pet_celebration_origin(window);
@@ -711,15 +712,9 @@ impl ReadingApp {
                         .update_highlight(&book_id, &id, Some(Some(color)), None)?
                 {
                     self.send(
-                        json!({
-                            "kind": "highlight",
-                            "highlight": {
-                                "id": highlight.id,
-                                "cfi": highlight.cfi,
-                                "text": highlight.text,
-                                "color": highlight.color,
-                            }
-                        }),
+                        BridgeCommand::Highlight {
+                            highlight: Self::bridge_highlight(&highlight),
+                        },
                         cx,
                     );
                     self.notice = Some("已更新划线颜色。".into());
@@ -765,7 +760,7 @@ impl ReadingApp {
                     self.highlight_note_target = None;
                 }
                 if let Some(highlight) = self.store.remove_highlight(&book_id, &id)? {
-                    self.send(json!({"kind":"unhighlight","cfi":highlight.cfi}), cx);
+                    self.send(BridgeCommand::Unhighlight { cfi: highlight.cfi }, cx);
                     self.notice = Some("已删除这条划线，书页内容不受影响。".into());
                 }
             }
@@ -866,9 +861,15 @@ impl ReadingApp {
             Action::Locate(target) => {
                 self.send(
                     if target.starts_with("epubcfi(") {
-                        json!({"kind":"locate","cfi":target})
+                        BridgeCommand::Locate {
+                            cfi: Some(target),
+                            href: None,
+                        }
                     } else {
-                        json!({"kind":"locate","href":target})
+                        BridgeCommand::Locate {
+                            cfi: None,
+                            href: Some(target),
+                        }
                     },
                     cx,
                 );
@@ -877,7 +878,7 @@ impl ReadingApp {
             Action::CloseEcho => {
                 self.highlight_note_target = None;
                 self.drawer.clear();
-                self.send(json!({"kind":"restore"}), cx);
+                self.send(BridgeCommand::Restore {}, cx);
             }
             Action::Mood(mood) => self.mood = mood,
             Action::CancelMood => {

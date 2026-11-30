@@ -375,19 +375,10 @@ fn search_results_and_progress_update_native_reader_state(cx: &mut TestAppContex
             chapter: "第二章 风".into(),
         }];
         app.event(
-            ReaderEvent {
-                version: 1,
-                session: app.session.clone(),
-                request_id: 1,
-                kind: "location".into(),
-                text: String::new(),
+            BridgeEvent::Location {
                 cfi: "epubcfi(/6/4!/4/4,/1:0,/1:8)".into(),
-                color: String::new(),
-                open_note: false,
-                entries: vec![],
-                progress: Some(0.42),
                 chapter: "第二章 风".into(),
-                results: vec![],
+                progress: Some(0.42),
             },
             cx,
         );
@@ -424,10 +415,10 @@ fn reader_typography_overrides_apply_and_persist(cx: &mut TestAppContext) {
         assert_eq!(app.store.state.reader_font_size, Some(22.0));
         assert_eq!(app.store.state.reader_line_height, Some(2.0));
         assert_eq!(app.store.state.reader_width, Some(760));
-        let json = app.theme_json();
-        assert_eq!(json["font_size"], 22.0);
-        assert_eq!(json["line_height"], 2.0);
-        assert_eq!(json["width"], 760);
+        let theme = app.bridge_theme();
+        assert_eq!(theme.font_size, 22.0);
+        assert_eq!(theme.line_height, 2.0);
+        assert_eq!(theme.width, 760);
     });
     let reopened = Store::open(data).unwrap();
     assert_eq!(reopened.state.reader_font_size, Some(22.0));
@@ -495,19 +486,11 @@ fn direct_colored_highlights_notes_echo_and_ai_passage_work_without_journal_spam
         app.opened = true;
         // 1. Direct color highlight event does NOT pollute journal
         app.event(
-            ReaderEvent {
-                version: 1,
-                session: app.session.clone(),
-                request_id: 1,
-                kind: "highlight".into(),
-                text: "蓝天下的风轻轻吹过。".into(),
+            BridgeEvent::Highlight {
+                text: "蔚蓝天空下的风轻轻吹过。".into(),
                 cfi: cfi.into(),
-                color: "rose".into(),
+                color: Some("rose".into()),
                 open_note: true,
-                entries: vec![],
-                progress: None,
-                chapter: String::new(),
-                results: vec![],
             },
             cx,
         );
@@ -538,19 +521,9 @@ fn direct_colored_highlights_notes_echo_and_ai_passage_work_without_journal_spam
         );
         // 3. Casual echo does NOT pollute journal until explicitly saved or AI companion completes
         app.event(
-            ReaderEvent {
-                version: 1,
-                session: app.session.clone(),
-                request_id: 2,
-                kind: "echo".into(),
+            BridgeEvent::Echo {
                 text: "傍晚的风吹过林间小路。".into(),
                 cfi: cfi.into(),
-                color: String::new(),
-                open_note: false,
-                entries: vec![],
-                progress: None,
-                chapter: String::new(),
-                results: vec![],
             },
             cx,
         );
@@ -640,7 +613,7 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
         // Warm filter persists
         app.act(Action::ToggleWarmFilter, window, cx);
         assert!(app.store.state.warm_filter);
-        assert_eq!(app.theme_json()["warm_filter"], true);
+        assert_eq!(app.bridge_theme().warm_filter, Some(true));
         // 4-7-8 Breathing Ritual on Mood page
         app.act(Action::Page(Page::Mood), window, cx);
         app.act(Action::ToggleBreathing, window, cx);
@@ -678,38 +651,16 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
         app.act(Action::Focus, window, cx);
         assert!(app.focus_mode);
         app.event(
-            ReaderEvent {
-                version: 1,
-                session: app.session.clone(),
-                request_id: 1,
-                kind: "edge".into(),
-                text: "top".into(),
-                cfi: String::new(),
-                color: String::new(),
-                open_note: false,
-                entries: vec![],
-                progress: None,
-                chapter: String::new(),
-                results: vec![],
+            BridgeEvent::Edge {
+                text: EdgePosition::Top,
             },
             cx,
         );
         assert!(app.zen_reveal_top);
         // Immediate stale "none" from WebView mouseleave must NOT collapse revealed bar
         app.event(
-            ReaderEvent {
-                version: 1,
-                session: app.session.clone(),
-                request_id: 2,
-                kind: "edge".into(),
-                text: "none".into(),
-                cfi: String::new(),
-                color: String::new(),
-                open_note: false,
-                entries: vec![],
-                progress: None,
-                chapter: String::new(),
-                results: vec![],
+            BridgeEvent::Edge {
+                text: EdgePosition::None,
             },
             cx,
         );
@@ -848,7 +799,7 @@ fn stale_ai_passage_and_failed_note_event_preserve_active_state(cx: &mut TestApp
         let (tx, rx) = mpsc::sync_channel(4);
         app.rx = Some(rx);
         tx.send(
-            json!({
+            serde_json::json!({
                 "version": 1,
                 "session": "s1",
                 "request_id": 1,
@@ -1543,19 +1494,9 @@ fn phase1_footnote_cross_book_fts5_completion_ceremony_and_journal_lock_work(
     // 2. Paper-margin offline footnote lookup via WebView event
     app.update_in(cx, |app, _, cx| {
         app.event(
-            ReaderEvent {
-                version: 1,
-                session: app.session.clone(),
-                request_id: 10,
-                kind: "footnote".into(),
-                text: "豁然开朗。".into(),
-                cfi: String::new(),
-                color: String::new(),
-                open_note: false,
-                entries: vec![],
-                progress: None,
-                chapter: String::new(),
-                results: vec![],
+            BridgeEvent::Footnote {
+                text: "豁然开朗".into(),
+                cfi: None,
             },
             cx,
         );
@@ -1567,19 +1508,9 @@ fn phase1_footnote_cross_book_fts5_completion_ceremony_and_journal_lock_work(
     // 3. Cross-book FTS5 personal memory recall on echo event
     app.update_in(cx, |app, _, cx| {
         app.event(
-            ReaderEvent {
-                version: 1,
-                session: app.session.clone(),
-                request_id: 11,
-                kind: "echo".into(),
+            BridgeEvent::Echo {
                 text: "清风徐来，水波不兴。".into(),
                 cfi: "epubcfi(/6/2!/4/4,/1:0,/1:8)".into(),
-                color: String::new(),
-                open_note: false,
-                entries: vec![],
-                progress: None,
-                chapter: String::new(),
-                results: vec![],
             },
             cx,
         );
@@ -1882,7 +1813,7 @@ fn phase2_multiformat_slow_read_rss_digest_obsidian_export_and_bilingual_locale_
         app.act(Action::Page(Page::Themes), window, cx);
         app.act(Action::SetLocale("en-US".into()), window, cx);
         assert!(app.locale().is_english());
-        assert_eq!(app.theme_json()["locale"], "en-US");
+        assert_eq!(app.bridge_theme().locale.as_deref(), Some("en-US"));
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -1948,7 +1879,7 @@ fn phase2_multiformat_slow_read_rss_digest_obsidian_export_and_bilingual_locale_
         app.act(Action::Page(Page::Shelf), window, cx);
         app.act(Action::SetLocale("zh-CN".into()), window, cx);
         assert!(!app.locale().is_english());
-        assert_eq!(app.theme_json()["locale"], "zh-CN");
+        assert_eq!(app.bridge_theme().locale.as_deref(), Some("zh-CN"));
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 }

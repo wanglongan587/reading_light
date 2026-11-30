@@ -1,8 +1,12 @@
 import ePub from 'epubjs';
+import type { BridgeCommand, BridgeCommandEnvelope, BridgeEvent, BridgeEventEnvelope, BridgeHighlight, BridgeTheme, ReaderMode } from './bridge.generated';
 
-type Theme = { id?:string;paper:string;text:string;accent:string;font:string;font_size:number;line_height:number;width:number;font_url?:string;reduced_motion:boolean;warm_filter?:boolean;locale?:string };
-type Highlight = { id:string;cfi:string;text?:string;color?:string };
-type Command = { version:number;session:string;request_id:number;kind:string;url?:string;cfi?:string;href?:string;mode?:string;theme?:Theme;query?:string;text?:string;chapter?:string;highlight?:Highlight;highlights?:Highlight[] };
+/** Host → WebView payload; the discriminated union is generated from the Rust contract. */
+type Command = BridgeCommandEnvelope;
+type Theme = BridgeTheme;
+type Highlight = BridgeHighlight;
+type Mode = ReaderMode;
+
 declare global { interface Window { ipc?:{postMessage:(s:string)=>void}; glowReceive:(cmd:Command)=>void; __events?:unknown[] } }
 
 const HIGHLIGHT_COLORS: Record<string, string> = {
@@ -13,7 +17,7 @@ const HIGHLIGHT_COLORS: Record<string, string> = {
 };
 
 const session = new URLSearchParams(location.search).get('session') || 'test';
-let book:any, rendition:any, currentCfi='', mode='scrolled', theme:Theme;
+let book:any, rendition:any, currentCfi='', mode:Mode='scrolled', theme:Theme;
 let counter=0, lastCommand=0, selectedCfi='', selectedText='', disposed=false;
 let queue=Promise.resolve(); let relocating=false; let generation=0;
 let tocEntries:{label:string;href:string}[]=[], currentHref='', locationsReady=false, searchGeneration=0;
@@ -33,10 +37,10 @@ const footnoteBtn=document.querySelector<HTMLButtonElement>('#footnote-btn')!;
 const copyBtn=document.querySelector<HTMLButtonElement>('#copy-btn')!;
 const hlDots=Array.from(document.querySelectorAll<HTMLButtonElement>('.hl-dot'));
 
-function send(kind:string, extra:Record<string,unknown>={}) {
- const event={version:1,session,request_id:++counter,kind,...extra};
- if(window.ipc) window.ipc.postMessage(JSON.stringify(event));
- else (window.__events??=[]).push(event);
+function send(event:BridgeEvent){
+ const envelope:BridgeEventEnvelope={version:1,session,request_id:++counter,...event};
+ if(window.ipc) window.ipc.postMessage(JSON.stringify(envelope));
+ else (window.__events??=[]).push(envelope);
 }
 function hideEcho(){
  pill.hidden=true;
@@ -60,10 +64,10 @@ function failure(reason?:unknown){
  clearOpenWatchdog();
  if(reason instanceof Error)console.error(`[GLOW_READER] ${reason.message}`);
  status.textContent='这一页暂时没有打开。请返回书架后重试。';
- send('error',{text:status.textContent});
+ send({kind:'error',text:status.textContent??''});
 }
 function recoverNavigation(){
- if(readerFailed){readerFailed=false;status.textContent='';send('opened');}
+ if(readerFailed){readerFailed=false;status.textContent='';send({kind:'opened'});}
 }
 function triggerPageTransition(){
  if(theme?.reduced_motion)return;
@@ -165,7 +169,7 @@ function sendLocation(){
  if(!currentCfi)return;
  const progress=progressFor(currentCfi);
  updateProgressBar(progress);
- send('location',{cfi:currentCfi,chapter:chapterForHref(currentHref),...(progress===undefined?{}:{progress})});
+ send({kind:'location',cfi:currentCfi,chapter:chapterForHref(currentHref),...(progress===undefined?{}:{progress})});
 }
 function styles(){
  const value:Record<string,Record<string,string>>={
@@ -197,7 +201,7 @@ function reportEdge(y:number){
  else if(y>84&&y<innerHeight-84)edge='none';
  if(edge!==lastEdge){
   lastEdge=edge;
-  send('edge',{text:edge});
+  send({kind:'edge',text:edge});
  }
 }
 function updateCursorGlow(x:number,y:number){
@@ -305,12 +309,12 @@ async function prepareContent(content:any){
   const top=belowY+pillH>innerHeight-10&&aboveY>10?aboveY:belowY;
   pill.style.left=`${Math.max(10,Math.min(innerWidth-pillW-10,centerX))}px`;
   pill.style.top=`${Math.max(10,Math.min(innerHeight-pillH-10,top))}px`;
-  send('selection',{text:selectedText,cfi:selectedCfi});
+  send({kind:'selection',text:selectedText,cfi:selectedCfi});
  },20));
 }
 function onKey(e:KeyboardEvent){
- if(e.key==='Escape'){hideEcho();send('escape');return;}
- if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();hideEcho();send('palette');return;}
+ if(e.key==='Escape'){hideEcho();send({kind:'escape'});return;}
+ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();hideEcho();send({kind:'palette'});return;}
  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&selectedText){e.preventDefault();requestEcho();return;}
  if(mode==='paginated'&&['ArrowLeft','ArrowRight','PageUp','PageDown'].includes(e.key)){
   e.preventDefault();queue=queue.then(async()=>{
@@ -326,8 +330,8 @@ function clearIframeSelections(){
   try{content.document?.getSelection()?.removeAllRanges();}catch{}
  }
 }
-function requestEcho(){if(selectedText&&selectedCfi){send('echo',{text:selectedText,cfi:selectedCfi});hideEcho();}}
-function requestFootnote(){if(selectedText){send('footnote',{text:selectedText,cfi:selectedCfi});clearIframeSelections();hideEcho();}}
+function requestEcho(){if(selectedText&&selectedCfi){send({kind:'echo',text:selectedText,cfi:selectedCfi});hideEcho();}}
+function requestFootnote(){if(selectedText){send({kind:'footnote',text:selectedText,cfi:selectedCfi});clearIframeSelections();hideEcho();}}
 function requestHighlight(color:string|null,openNote:boolean){
  if(!selectedText||!selectedCfi)return;
  const existingIdx=bookHighlights.findIndex(h=>h.cfi===selectedCfi);
@@ -336,7 +340,7 @@ function requestHighlight(color:string|null,openNote:boolean){
  if(existingIdx>=0)bookHighlights[existingIdx]={...bookHighlights[existingIdx],color:resolvedColor};
  else bookHighlights.push(item);
  addHighlight(item);
- send('highlight',{text:selectedText,cfi:selectedCfi,color:resolvedColor,open_note:openNote});
+ send({kind:'highlight',text:selectedText,cfi:selectedCfi,color:resolvedColor,open_note:openNote});
  clearIframeSelections();
  hideEcho();
 }
@@ -347,7 +351,7 @@ function requestCopy(){
  if(!window.ipc){
   try{void navigator.clipboard?.writeText(text).catch(()=>{});}catch{}
  }
- send('copy',{text,cfi});
+ send({kind:'copy',text,cfi});
  clearIframeSelections();
  hideEcho();
 }
@@ -362,7 +366,7 @@ for(const dot of hlDots){
 }
 document.addEventListener('keydown',onKey);
 
-async function open(cmd:Command){
+async function open(cmd:Extract<Command,{kind:'open'}>){
  readerFailed=false;
  const own=++generation;searchGeneration++;clearOpenWatchdog();
  openWatchdog=setTimeout(()=>failure(new Error('打开书籍超时')),75000);
@@ -383,7 +387,7 @@ async function open(cmd:Command){
  }
  if(disposed||own!==generation)return;
  tocEntries=entries;bookHighlights=cmd.highlights??[];
- send('toc',{entries});
+ send({kind:'toc',entries});
  const mount=()=>{
   appliedHighlights.clear();
   clearTimeout(resizeTimer);
@@ -416,7 +420,7 @@ async function open(cmd:Command){
  await applyTheme();
  try{await withTimeout(captureLocation(),5000,'阅读位置');}catch{}
  if(disposed||own!==generation)return;
- status.textContent='';clearOpenWatchdog();send('opened');
+ status.textContent='';clearOpenWatchdog();send({kind:'opened'});
  void generateLocations(own);
 }
 async function captureLocation(){
@@ -496,14 +500,14 @@ async function searchBook(query:string){
   if(results.length>=80)break;
  }
  if(disposed||own!==searchGeneration)return;
- send('search',{text:value,results});
+ send({kind:'search',text:value,results});
 }
-async function reflow(cmd:Command){
+async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
  if(!rendition)return;
  const prevTheme=theme;
  const prevMode=mode;
- const nextTheme=cmd.theme??theme;
- const nextMode=cmd.mode||mode;
+ const nextTheme=('theme' in cmd&&cmd.theme)||theme;
+ const nextMode=('mode' in cmd&&cmd.mode)||mode;
  const modeChanged=nextMode!==prevMode;
  const layoutChanged=!!prevTheme&&!!nextTheme&&(
   nextTheme.font!==prevTheme.font
@@ -513,7 +517,7 @@ async function reflow(cmd:Command){
   ||nextTheme.font_url!==prevTheme.font_url
  );
  const needsLayout=cmd.kind==='restore'||modeChanged||layoutChanged;
- if(cmd.theme)theme=cmd.theme;
+ if('theme' in cmd&&cmd.theme)theme=cmd.theme;
  if(modeChanged){mode=nextMode;rendition.flow(mode==='paginated'?'paginated':'scrolled-doc');}
  await applyTheme();
  if(!needsLayout)return;
@@ -668,4 +672,4 @@ new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{
  queue=queue.then(()=>reflow({version:1,session,request_id:0,kind:'restore'})).catch(failure);
 },150);}).observe(reader);
 window.addEventListener('beforeunload',()=>{disposed=true;clearTimeout(resizeTimer);rendition?.destroy();book?.destroy();});
-send('ready');
+send({kind:'ready'});

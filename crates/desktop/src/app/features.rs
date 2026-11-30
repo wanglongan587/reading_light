@@ -191,13 +191,16 @@ impl ReadingApp {
                     let chapter = self.tts_status.chapter_title.clone();
                     self.tts_last_synced_segment = Some(seg_idx);
                     self.send(
-                        json!({"kind": "tts_highlight", "text": sentence, "chapter": chapter}),
+                        BridgeCommand::TtsHighlight {
+                            text: sentence,
+                            chapter: Some(chapter),
+                        },
                         cx,
                     );
                 }
             } else if !self.tts_status.active && self.tts_last_synced_segment.is_some() {
                 self.tts_last_synced_segment = None;
-                self.send(json!({"kind": "tts_clear"}), cx);
+                self.send(BridgeCommand::TtsClear {}, cx);
             }
             if changed {
                 cx.notify();
@@ -458,7 +461,7 @@ impl ReadingApp {
             Action::ToggleCompanion => {
                 if self.drawer == "companion" {
                     self.drawer.clear();
-                    self.send(json!({"kind":"restore"}), cx);
+                    self.send(BridgeCommand::Restore {}, cx);
                 } else {
                     self.drawer = "companion".into();
                     self.ensure_companion_preview()?;
@@ -540,7 +543,7 @@ impl ReadingApp {
             Action::ToggleTtsDrawer => {
                 if self.drawer == "tts" {
                     self.drawer.clear();
-                    self.send(json!({"kind":"restore"}), cx);
+                    self.send(BridgeCommand::Restore {}, cx);
                 } else {
                     self.drawer = "tts".into();
                 }
@@ -1050,7 +1053,7 @@ impl ReadingApp {
                 self.footnote_ai_rx = None;
                 if self.drawer == "footnote" {
                     self.drawer.clear();
-                    self.send(json!({"kind": "restore"}), cx);
+                    self.send(BridgeCommand::Restore {}, cx);
                 }
             }
             Action::OpenCompletionModal(book_id) => {
