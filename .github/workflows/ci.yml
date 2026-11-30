@@ -117,12 +117,13 @@ jobs:
       - name: Build glow-reading (spawned by the restart suite)
         run: cargo build -p glow-reading --locked
       - name: glow-e2e loopback and restart suites
-        run: cargo test -p glow-e2e --locked
+        shell: bash
+        run: cargo test -p glow-e2e --locked 2>&1 | tee target/e2e-test.log
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: e2e-integration-diagnostics
-          path: target/tmp
+          path: target/e2e-test.log
 
   gpui-ui:
     needs: changes
@@ -150,12 +151,13 @@ jobs:
           npm ci
           npm run build
       - name: UI tests
-        run: cargo test -p glow-reading --features ui-test --locked
+        shell: bash
+        run: cargo test -p glow-reading --features ui-test --locked 2>&1 | tee target/ui-test.log
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: gpui-ui-diagnostics
-          path: target/debug
+          path: target/ui-test.log
 
 
   web-e2e:
