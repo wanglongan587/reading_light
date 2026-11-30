@@ -1,12 +1,128 @@
+# Continuous integration for Glow Reading.
+#
+# Blocks (each a separate job so it can fail independently and only runs when its inputs change):
+#   changes         – classifies the diff into blocks (PR only; push to main runs everything)
+#   rust-crates     – rustfmt, clippy, glow-core / glow-mobile-ffi tests, fixtures, bridge contract drift
+#   e2e-integration – glow-e2e loopback-stub + restart suites (real HTTP sockets + child processes)
+#   gpui-ui         – GPUI UI regression tests (glow-reading --features ui-test, Linux only)
+#   web-e2e         – WebView reader Playwright suite (Chromium), 3 platforms
+#   smoke-windows   – native Windows smoke test with --features smoke-test
+#   ci-ok           – aggregate gate: the single required check for branch protection
+#
+# Path filters live in `changes`; a block runs when any of its paths match (PR) or always (main).
+
 name: Desktop checks
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-15, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      e2e: ${{ steps.filter.outputs.e2e }}
+      ui: ${{ steps.filter.outputs.ui }}
+      web: ${{ steps.filter.outputs.web }}
+      smoke: ${{ steps.filter.outputs.smoke }}
+    steps:
+      - name: Detect affected blocks
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@v3.0.2
+        with:
+          filters: |
+            shared:
+              &shared
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**'
+              - 'Taskfile.yml'
+              - '.github/workflows/ci.yml'
+            rust:
+              &rust
+              - *shared
+              - 'e2e/**'
+              - 'web/src/bridge.generated.ts'
+            e2e:
+              - *shared
+            ui:
+              - *shared
+              - 'web/**'
+            web:
+              - *shared
+              - 'web/**'
+            smoke:
+              - *shared
+              - 'scripts/smoke-windows.ps1'
+
+  rust-crates:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc g++ clang cmake pkg-config libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan-dev libxcb-shape0-dev libxcb-xfixes0-dev fonts-noto-cjk
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Unit tests (glow-core, glow-mobile-ffi)
+        run: |
+          cargo test -p glow-core --locked
+          cargo test -p glow-mobile-ffi --locked
+      - name: Fixture generator
+        run: cargo run -p glow-core --example fixtures -- target/fixtures
+      - name: Bridge contract drift
+        run: |
+          cargo run -q -p glow-core --example export_bridge -- web/src/bridge.generated.ts
+          git diff --exit-code -- web/src/bridge.generated.ts
+
+  e2e-integration:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.e2e == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@v2
+      - name: glow-e2e loopback and restart suites
+        run: cargo test -p glow-e2e --locked
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-integration-diagnostics
+          path: target/tmp
+
+  gpui-ui:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.ui == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,32 +133,96 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.100.0'
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Linux libraries
-        if: runner.os == 'Linux'
+      - name: Install Linux libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc g++ clang cmake pkg-config libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan-dev libxcb-shape0-dev libxcb-xfixes0-dev fonts-noto-cjk
-      - run: npm ci
+          sudo apt-get install -y --no-install-recommends gcc g++ clang cmake pkg-config libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan-dev libxcb-shape0-dev libxcb-xfixes0-dev fonts-noto-cjk
+      - name: Build web
         working-directory: web
-      - run: npm run build
-        working-directory: web
-      - run: cargo fmt --all -- --check
-      - name: Clippy lint check
-        if: runner.os == 'Linux'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test -p glow-core --locked
-      - run: cargo test -p glow-mobile-ffi --locked
-      - run: cargo test -p glow-reading --features ui-test --locked
-      - run: cargo build -p glow-reading --locked
-      - run: cargo run -p glow-core --example fixtures -- target/fixtures
-      - run: npx playwright install --with-deps chromium
-        working-directory: web
-      - run: npm test
-        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: UI tests
+        run: cargo test -p glow-reading --features ui-test --locked
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: diagnostics-${{ matrix.os }}
+          name: gpui-ui-diagnostics
+          path: target/debug
+
+
+  web-e2e:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Playwright suite
+        working-directory: web
+        run: npm test
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: web-e2e-diagnostics-${{ matrix.os }}
           path: web/test-results/
+
+  smoke-windows:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.smoke == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@v2
+      - name: Native smoke test
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-windows.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-windows-artifacts
+          path: target/smoke-check/artifacts/
+
+  ci-ok:
+    needs: [changes, rust-crates, e2e-integration, gpui-ui, web-e2e, smoke-windows]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check aggregated job results
+        env:
+          RESULTS: >-
+            changes=${{ needs.changes.result }}
+            rust-crates=${{ needs.rust-crates.result }}
+            e2e-integration=${{ needs.e2e-integration.result }}
+            gpui-ui=${{ needs.gpui-ui.result }}
+            web-e2e=${{ needs.web-e2e.result }}
+            smoke-windows=${{ needs.smoke-windows.result }}
+        run: |
+          echo "$RESULTS"
+          for entry in $RESULTS; do
+            result="${entry#*=}"
+            if [ "$result" = "failure" ] || [ "$result" = "cancelled" ]; then
+              echo "::error::Job ${entry%%=*} finished with result '$result'"
+              exit 1
+            fi
+          done

@@ -80,7 +80,10 @@ impl ReadingApp {
         match self.smoke_step {
             0 => {
                 self.store.state.privacy_seen = true;
-                if std::env::var_os("GLOW_SMOKE_FAKE_MOOD").is_some() {
+                // The native smoke test must be hermetic: it never calls a real AI provider.
+                // The mood worker is replaced with a deterministic fake unless the operator
+                // explicitly opts into the real one with GLOW_SMOKE_REAL_MOOD=1.
+                if std::env::var_os("GLOW_SMOKE_REAL_MOOD").is_none() {
                     self.custom_mood_worker_override = true;
                     self.mood_worker = |_, _| {
                         Ok(EchoResult {

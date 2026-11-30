@@ -47,23 +47,41 @@ cargo run -p glow-reading --locked
 
 ## 验证与测试
 
+所有本地入口都收口在根目录 `Taskfile.yml`（[task](https://taskfile.dev) 可选；没有它时直接执行对应命令）：
+
+```bash
+task test:core          # glow-core / glow-mobile-ffi 单元测试
+task test:ui            # GPUI UI 回归测试（glow-reading --features ui-test）
+task test:web           # WebView 阅读面 Playwright 套件（支持 GLOW_E2E_PORT / PW_CHROMIUM_PATH）
+task test:e2e           # glow-e2e 回环 Stub + 重启恢复集成测试
+task check:contracts    # Rust ↔ WebView 桥接契约漂移门禁（web/src/bridge.generated.ts）
+task smoke:win          # Windows 原生冒烟测试（--features smoke-test，产物归档到 target/smoke-check/artifacts）
+task test:all           # 以上全部
+```
+
+等价的原始命令：
+
 ```bash
 cargo fmt --all -- --check
 cargo test -p glow-core --locked
 cargo test -p glow-mobile-ffi --locked
 cargo test -p glow-reading --features ui-test --locked
+cargo test -p glow-e2e --locked
+cargo run -p glow-core --example export_bridge -- web/src/bridge.generated.ts && git diff --exit-code -- web/src/bridge.generated.ts
 cargo build -p glow-reading --locked
 cargo run -p glow-core --example fixtures -- target/fixtures
+cd web && npm ci && npm run build && npx playwright install chromium && npm test
 ```
 
-GitHub Actions CI（`.github/workflows/ci.yml`）在 `windows-latest`、`macos-15` 与 `ubuntu-24.04` 三平台自动执行上述检查与测试。
+GitHub Actions CI（`.github/workflows/ci.yml`）按路径过滤拆成 `rust-crates`、`e2e-integration`、`gpui-ui`、`web-e2e`（三平台）、`smoke-windows` 五个 job，由 `ci-ok` 聚合作为分支保护的唯一必需检查；`main` 推送全量运行，PR 只跑受影响的块。
 
 ## 项目结构与数据目录
 
 - `crates/core`：多格式重排引擎（EPUB/TXT/MD/HTML/DOCX/PDF，含学术双栏重排）、SQLite + FTS5 持久化、零知识 E2EE 加密、健康诊断与 `.glowbackup` 备份恢复、网页剪藏、RSS 慢读与周末小报、Obsidian/Notion 导出、公版馆、OPDS、112 词条离线词典、主题包与双语词表。
 - `crates/mobile-ffi`：零额外依赖的 C-ABI + JSON 信封移动端伴侣内核（`include/glow_mobile.h`），供 iOS / Android / Flutter 复用 `glow-core` 书库、听书、手账、小组件与 E2EE 同步能力。
 - `crates/desktop`：GPUI 原生界面（模块化 `app/` 子模块）、WebView 桥接、双轨听书、程序化声景与深夜电台、AI 客户端、E2EE 同步客户端与 GPUI UI 回归测试。
-- `web`：TypeScript 阅读面、`epub.js` 渲染、划词浮层（双语）与位置/高亮/主题同步。
+- `web`：TypeScript 阅读面、`epub.js` 渲染、划词浮层（双语）与位置/高亮/主题同步；`src/bridge.generated.ts` 由 `crates/core/src/bridge.rs` 经 ts-rs 生成，两端共享同一份桥接契约。
+- `e2e`：`glow-e2e` 集成测试 crate（`publish = false`）：本地回环 HTTP Stub + 真实客户端覆盖 E2EE 同步、防剧透 AI、TTS/OPDS/RSS 以及进程级重启（单实例锁、`state.json` → `glow.db` 迁移、`.glowbackup` 恢复）。
 - `assets`：原创短篇与场景插图、引用语料及来源说明。
 - `docs/ROADMAP.md`：Glow Reading 2.0 产品战略与演进蓝图。
 

@@ -1,0 +1,153 @@
+version: '3'
+
+# 微光阅读 · Glow Reading — unified local task entry points (mirrors .github/workflows/ci.yml).
+# Install: https://taskfile.dev/installation  (or `go install github.com/go-task/task/v3/cmd/task@latest`)
+# Usage: task <name>   |   task --list
+
+dotenv: ['.env.local']
+
+vars:
+  GLOW_E2E_PORT: '{{.GLOW_E2E_PORT | default "4178"}}'
+  PW_CHROMIUM_PATH: '{{.PW_CHROMIUM_PATH | default ""}}'
+  GLOW_TEST_BOOK: '{{.GLOW_TEST_BOOK | default ""}}'
+  GLOW_TEST_BROKEN_SPINE: '{{.GLOW_TEST_BROKEN_SPINE | default ""}}'
+
+tasks:
+  default:
+    cmds:
+      - task --list
+
+  ###################################################
+  ############## Install / build ####################
+  ###################################################
+
+  install:
+    desc: Install web dependencies (npm ci)
+    dir: web
+    cmds:
+      - npm ci
+
+  install:playwright:
+    desc: Install the Chromium build pinned by @playwright/test
+    dir: web
+    cmds:
+      - npx playwright install chromium
+
+  build:web:
+    desc: Type-check and bundle the WebView reader (tsc --noEmit + esbuild)
+    dir: web
+    cmds:
+      - npm run build
+
+  build:desktop:
+    desc: Debug-build the desktop binary (no test features)
+    cmds:
+      - task: build:web
+      - cargo build -p glow-reading --locked
+
+  build:release:
+    desc: Release-build the desktop binary and verify no smoke-test code leaked in
+    cmds:
+      - task: build:web
+      - cargo build -p glow-reading --release --locked
+
+  ###################################################
+  ############## Contracts (P2) #####################
+  ###################################################
+
+  contracts:generate:
+    desc: Regenerate web/src/bridge.generated.ts from crates/core/src/bridge.rs
+    cmds:
+      - cargo run -q -p glow-core --example export_bridge -- web/src/bridge.generated.ts
+
+  check:contracts:
+    desc: Fail when web/src/bridge.generated.ts drifts from the Rust bridge contract
+    cmds:
+      - task: contracts:generate
+      - git diff --exit-code -- web/src/bridge.generated.ts
+      - test -z "$(git status --porcelain -- web/src/bridge.generated.ts)"
+
+  ###################################################
+  ############## Quality gates ######################
+  ###################################################
+
+  fmt:check:
+    desc: rustfmt --check across the workspace
+    cmds:
+      - cargo fmt --all -- --check
+
+  lint:rust:
+    desc: clippy across the workspace with -D warnings
+    cmds:
+      - cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  lint:web:
+    desc: TypeScript type-check for the WebView reader
+    dir: web
+    cmds:
+      - npx tsc --noEmit
+
+  ###################################################
+  ############## Tests ##############################
+  ###################################################
+
+  test:core:
+    desc: glow-core and glow-mobile-ffi unit tests
+    cmds:
+      - cargo test -p glow-core --locked
+      - cargo test -p glow-mobile-ffi --locked
+
+  test:ui:
+    desc: GPUI UI regression tests (glow-reading --features ui-test)
+    cmds:
+      - task: build:web
+      - cargo test -p glow-reading --features ui-test --locked
+
+  test:web:
+    desc: WebView reader Playwright suite (Chromium; honors GLOW_E2E_PORT / PW_CHROMIUM_PATH)
+    dir: web
+    cmds:
+      - task: build:web
+      - npx playwright test
+
+  test:e2e:
+    desc: glow-e2e loopback-stub and restart integration suites
+    cmds:
+      - cargo test -p glow-e2e --locked
+
+  smoke:win:
+    desc: Native Windows smoke test (builds with --features smoke-test, archives to target/smoke-check/artifacts)
+    platforms: [windows]
+    cmds:
+      - powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-windows.ps1
+
+  fixtures:
+    desc: Generate synthetic EPUB/PDF fixtures under target/fixtures
+    cmds:
+      - cargo run -p glow-core --example fixtures -- target/fixtures
+
+  test:all:
+    desc: Every local check CI runs (fmt, clippy, contracts, core, ffi, ui, e2e, web)
+    cmds:
+      - task: fmt:check
+      - task: lint:rust
+      - task: lint:web
+      - task: check:contracts
+      - task: test:core
+      - task: test:e2e
+      - task: test:ui
+      - task: test:web
+
+  ci:
+    desc: Same gate as CI on Linux (everything except the Windows-only native smoke)
+    cmds:
+      - task: fmt:check
+      - task: lint:rust
+      - task: build:web
+      - task: check:contracts
+      - task: test:core
+      - task: test:e2e
+      - task: test:ui
+      - task: fixtures
+      - task: build:desktop
+      - task: test:web
