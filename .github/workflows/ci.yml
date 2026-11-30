@@ -90,7 +90,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Unit tests (glow-core, glow-mobile-ffi)
         run: |
-          cargo test -p glow-core --locked
+          cargo test -p glow-core --all-features --locked
           cargo test -p glow-mobile-ffi --locked
       - name: Fixture generator
         run: cargo run -p glow-core --example fixtures -- target/fixtures

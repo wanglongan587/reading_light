@@ -63,7 +63,7 @@ task test:all           # 以上全部
 
 ```bash
 cargo fmt --all -- --check
-cargo test -p glow-core --locked
+cargo test -p glow-core --all-features --locked
 cargo test -p glow-mobile-ffi --locked
 cargo test -p glow-reading --features ui-test --locked
 cargo test -p glow-e2e --locked

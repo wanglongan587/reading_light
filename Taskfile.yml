@@ -94,7 +94,7 @@ tasks:
   test:core:
     desc: glow-core and glow-mobile-ffi unit tests
     cmds:
-      - cargo test -p glow-core --locked
+      - cargo test -p glow-core --all-features --locked
       - cargo test -p glow-mobile-ffi --locked
 
   test:ui:
