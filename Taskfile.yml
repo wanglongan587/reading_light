@@ -111,8 +111,9 @@ tasks:
       - npx playwright test
 
   test:e2e:
-    desc: glow-e2e loopback-stub and restart integration suites
+    desc: glow-e2e loopback-stub and restart integration suites (builds glow-reading first)
     cmds:
+      - cargo build -p glow-reading --locked
       - cargo test -p glow-e2e --locked
 
   smoke:win:

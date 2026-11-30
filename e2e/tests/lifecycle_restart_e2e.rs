@@ -28,17 +28,10 @@ fn resolve_glow_reading_bin() -> PathBuf {
             return candidate;
         }
     }
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("e2e crate has workspace parent");
-    for profile in ["debug", "release"] {
-        let candidate = workspace_root.join("target").join(profile).join(&bin_name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
     panic!(
-        "glow-reading binary not found; build it first with `cargo build -p glow-reading --locked` or set GLOW_READING_BIN"
+        "glow-reading binary not found next to the test executable; \
+         build it into the same target directory with `cargo build -p glow-reading --locked` \
+         (or run `task test:e2e`), or point GLOW_READING_BIN at an explicit binary"
     );
 }
 
