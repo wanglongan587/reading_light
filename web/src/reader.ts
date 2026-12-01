@@ -59,9 +59,14 @@ function isDarkTheme(){
  return false;
 }
 function clearOpenWatchdog(){if(openWatchdog!==undefined){clearTimeout(openWatchdog);openWatchdog=undefined;}}
+let failureContext='';
 function failure(reason?:unknown){
  readerFailed=true;
  clearOpenWatchdog();
+ const detail=reason instanceof Error?reason.message:typeof reason==='string'?reason:'';
+ // Diagnostic trail for host-side smoke/CI failure dumps (issue #15): which
+ // command failed, on which page, with which underlying reason.
+ failureContext=`${detail}|cfi=${currentCfi}|href=${currentHref}|mode=${mode}|searchGen=${searchGeneration}`;
  if(reason instanceof Error)console.error(`[GLOW_READER] ${reason.message}`);
  status.textContent='这一页暂时没有打开。请返回书架后重试。';
  send({kind:'error',text:status.textContent??''});
@@ -623,6 +628,7 @@ window.glowReceive=(cmd)=>{
  lastCommand=cmd.request_id;
  queue=queue.then(async()=>{
   if(disposed)return;
+  failureContext=`cmd=${cmd.kind}`;
   switch(cmd.kind){
    case 'open':clearTtsHighlight();await open(cmd);break;
    case 'configure':await reflow(cmd);break;
@@ -660,6 +666,8 @@ window.glowReceive=(cmd)=>{
   }
  }).catch(failure);
 };
+// Read-only probe for native failure diagnostics; never part of the bridge.
+(window as any).__glowDebug=()=>({cfi:currentCfi,href:currentHref,mode,failed:readerFailed,searchGen:searchGeneration,lastFailure:failureContext,status:status.textContent});
 let resizeTimer:ReturnType<typeof setTimeout>;
 let lastObservedW=0, lastObservedH=0;
 new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{

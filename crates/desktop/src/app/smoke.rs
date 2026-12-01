@@ -34,7 +34,7 @@ impl ReadingApp {
 
     fn smoke_fail(&mut self, window: &mut Window, cx: &mut Context<Self>, tag: &str, msg: &str) {
         self.smoke_capture(window, tag);
-        self.smoke_dump_error_context(window, tag);
+        self.smoke_dump_error_context(window, cx, tag);
         eprintln!("GLOW_SMOKE_FAILED {msg}");
         crate::SMOKE_FAILED.store(true, Ordering::SeqCst);
         self.save();
@@ -44,7 +44,7 @@ impl ReadingApp {
     /// On failure, persist the raw reader context (current page/href/cfi,
     /// searching state, last WebView error) to stderr and the artifacts dir so
     /// CI failures can be traced back to the failing navigation (issue #15).
-    fn smoke_dump_error_context(&mut self, window: &Window, tag: &str) {
+    fn smoke_dump_error_context(&mut self, window: &Window, cx: &Context<Self>, tag: &str) {
         let active = self
             .store
             .state
@@ -81,6 +81,23 @@ impl ReadingApp {
             let path = dir.join(format!("{tag}-context.txt"));
             if let Err(err) = fs::write(&path, format!("{context}\n")) {
                 eprintln!("Native smoke context write error: {err}");
+            }
+        }
+        // Also pull the WebView-side failure trail (last failing command,
+        // underlying reason, current cfi/href). The callback arrives on the
+        // WebView thread, so write the artifact directly from there.
+        if let Some(view) = &self.webview {
+            let js = "window.ipc&&window.__glowDebug?JSON.stringify(window.__glowDebug()):'no-debug-probe'";
+            let path = dir.join(format!("{tag}-webview.txt"));
+            let result = view
+                .read(cx)
+                .raw()
+                .evaluate_script_with_callback(js, move |value| {
+                    eprintln!("GLOW_SMOKE_WEBVIEW_CONTEXT {value}");
+                    let _ = fs::write(&path, format!("{value}\n"));
+                });
+            if let Err(err) = result {
+                eprintln!("Native smoke webview context probe error: {err}");
             }
         }
     }
