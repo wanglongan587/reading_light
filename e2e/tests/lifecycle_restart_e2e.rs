@@ -19,13 +19,15 @@ fn resolve_glow_reading_bin() -> PathBuf {
         }
     }
     let bin_name = format!("glow-reading{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(deps_dir) = exe.parent()
-        && let Some(target_profile_dir) = deps_dir.parent()
-    {
-        let candidate = target_profile_dir.join(&bin_name);
-        if candidate.is_file() {
-            return candidate;
+    // Walk up from the test executable: old cargo layout puts it in
+    // target/<profile>/deps/, cargo >= 1.100 in target/<profile>/build/<pkg>/<hash>/out/.
+    // The binary lives directly under target/<profile>/ in both layouts.
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            let candidate = ancestor.join(&bin_name);
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
     panic!(
