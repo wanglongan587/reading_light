@@ -60,13 +60,15 @@ function isDarkTheme(){
 }
 function clearOpenWatchdog(){if(openWatchdog!==undefined){clearTimeout(openWatchdog);openWatchdog=undefined;}}
 let failureContext='';
+const failureLog:string[]=[];
 function failure(reason?:unknown){
+ failureLog.push(failureContext+'|'+(reason instanceof Error?reason.message:String(reason)));
  readerFailed=true;
  clearOpenWatchdog();
  const detail=reason instanceof Error?reason.message:typeof reason==='string'?reason:'';
  // Diagnostic trail for host-side smoke/CI failure dumps (issue #15): which
  // command failed, on which page, with which underlying reason.
- failureContext=`${detail}|cfi=${currentCfi}|href=${currentHref}|mode=${mode}|searchGen=${searchGeneration}`;
+ failureContext=`${failureContext}|${detail}|cfi=${currentCfi}|href=${currentHref}|mode=${mode}|searchGen=${searchGeneration}`;
  if(reason instanceof Error)console.error(`[GLOW_READER] ${reason.message}`);
  status.textContent='这一页暂时没有打开。请返回书架后重试。';
  send({kind:'error',text:status.textContent??''});
@@ -93,7 +95,19 @@ async function displayChapter(target?:string){
  const active=rendition;
  const section=book.spine.get(target);
  if(!section)throw new Error('未找到对应章节');
- await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,'章节内容');
+ failureContext+=`|display=${String(target).slice(0,120)}`;
+ // Retry transient chapter-load stalls (JSZip/parse promise starving under
+ // reflow/locations contention, issue #15). Only timeouts are retried; real
+ // load errors (e.g. missing file) fall through immediately so the
+ // broken-spine fallback stays fast.
+ try{
+  await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,'章节内容');
+ }catch(error){
+  if(!(error instanceof Error&&error.message.includes('加载超时')))throw error;
+  failureContext+='|load-retry';
+  try{section.unload();}catch{}
+  await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,'章节内容');
+ }
  let rejectDisplay:(reason:unknown)=>void=()=>{};
  const displayError=new Promise<never>((_,reject)=>{rejectDisplay=reject;});
  const onError=(reason:unknown)=>rejectDisplay(reason instanceof Error?reason:new Error('章节显示失败'));
@@ -521,12 +535,20 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
   ||nextTheme.width!==prevTheme.width
   ||nextTheme.font_url!==prevTheme.font_url
  );
- const needsLayout=cmd.kind==='restore'||modeChanged||layoutChanged;
+ // While the reader WebView is hidden (0x0, rAF paused) epub.js display
+ // chains cannot settle; defer layout to the ResizeObserver restore that
+ // fires when the reader becomes visible again (issue #15).
+ const hidden=reader.clientWidth<=0||reader.clientHeight<=0;
+ const needsLayout=!hidden&&(cmd.kind==='restore'||modeChanged||layoutChanged);
  if('theme' in cmd&&cmd.theme)theme=cmd.theme;
- if(modeChanged){mode=nextMode;rendition.flow(mode==='paginated'?'paginated':'scrolled-doc');}
+ if(modeChanged&&!hidden){
+  mode=nextMode;
+  failureContext+=`|flow=${mode}`;
+  rendition.flow(mode==='paginated'?'paginated':'scrolled-doc');
+ }
  await applyTheme();
+ if(hidden){pendingReflow=true;return;}
  if(!needsLayout)return;
- if(reader.clientWidth<=0||reader.clientHeight<=0){pendingReflow=true;return;}
  pendingReflow=false;
  const saved=currentCfi;relocating=true;hideEcho();
  try{
@@ -628,7 +650,7 @@ window.glowReceive=(cmd)=>{
  lastCommand=cmd.request_id;
  queue=queue.then(async()=>{
   if(disposed)return;
-  failureContext=`cmd=${cmd.kind}`;
+  failureContext=`cmd=${cmd.kind}#`+cmd.request_id;
   switch(cmd.kind){
    case 'open':clearTtsHighlight();await open(cmd);break;
    case 'configure':await reflow(cmd);break;
@@ -664,10 +686,10 @@ window.glowReceive=(cmd)=>{
     clearTtsHighlight();
     break;
   }
- }).catch(failure);
+ }).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 };
 // Read-only probe for native failure diagnostics; never part of the bridge.
-(window as any).__glowDebug=()=>({cfi:currentCfi,href:currentHref,mode,failed:readerFailed,searchGen:searchGeneration,lastFailure:failureContext,status:status.textContent});
+(window as any).__glowDebug=()=>({cfi:currentCfi,href:currentHref,mode,failed:readerFailed,searchGen:searchGeneration,lastFailure:failureContext,failures:failureLog.slice(-8),status:status.textContent});
 let resizeTimer:ReturnType<typeof setTimeout>;
 let lastObservedW=0, lastObservedH=0;
 new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{
@@ -677,7 +699,8 @@ new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{
  const heightChanged=h!==lastObservedH;
  lastObservedW=w; lastObservedH=h;
  if(!pendingReflow&&!widthChanged&&(mode==='scrolled'||!heightChanged))return;
- queue=queue.then(()=>reflow({version:1,session,request_id:0,kind:'restore'})).catch(failure);
+ failureContext='cmd=resize-restore';
+ queue=queue.then(()=>reflow({version:1,session,request_id:0,kind:'restore'})).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 },150);}).observe(reader);
 window.addEventListener('beforeunload',()=>{disposed=true;clearTimeout(resizeTimer);rendition?.destroy();book?.destroy();});
 send({kind:'ready'});
