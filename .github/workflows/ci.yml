@@ -176,12 +176,25 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Install Playwright Chromium
-        working-directory: web
-        run: npx playwright install --with-deps chromium
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@v2
+      # The Playwright suite consumes target/fixtures/*.epub (book, external,
+      # legacy-spine, broken-spine); generate them deterministically on the
+      # clean runner so no test is skipped for lack of samples (#11).
+      - name: Generate EPUB fixtures
+        run: cargo run -p glow-core --example fixtures --locked -- target/fixtures
+      # npm ci first: `npx playwright` must resolve the lockfile-pinned
+      # @playwright/test, otherwise it downloads browsers for the runner's
+      # preinstalled (older) Playwright and the suite fails with
+      # "Executable doesn't exist at …".
       - name: Install web dependencies
         working-directory: web
         run: npm ci
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
       - name: Playwright suite
         working-directory: web
         run: npm test

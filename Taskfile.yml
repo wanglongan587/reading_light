@@ -28,9 +28,10 @@ tasks:
       - npm ci
 
   install:playwright:
-    desc: Install the Chromium build pinned by @playwright/test
+    desc: Install web deps (npm ci) then the Chromium build pinned by @playwright/test
     dir: web
     cmds:
+      - npm ci
       - npx playwright install chromium
 
   build:web:
@@ -107,6 +108,7 @@ tasks:
     desc: WebView reader Playwright suite (Chromium; honors GLOW_E2E_PORT / PW_CHROMIUM_PATH)
     dir: web
     cmds:
+      - task: fixtures
       - task: build:web
       - npx playwright test
 
