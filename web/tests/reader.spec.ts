@@ -223,7 +223,10 @@ test('a valid chapter jump clears an earlier navigation failure',async({page})=>
 
 test('multi-chapter EPUB exposes its chapters and can navigate to a later chapter',async({page})=>{
  page.on('pageerror', error=>console.log('EXTERNAL_PAGE_ERROR',error.message));
- page.on('console', message=>{if(message.type()==='error')console.log('EXTERNAL_CONSOLE',message.text());});
+ // Known Playwright frame-instrumentation artifact (issue #12): its injected
+ // console/locator scripts are blocked by the sandboxed about:srcdoc book
+ // frames. The app itself injects no scripts there; keep all other errors.
+ page.on('console', message=>{if(message.type()==='error'&&!message.text().includes("Blocked script execution in 'about:srcdoc'"))console.log('EXTERNAL_CONSOLE',message.text());});
  await page.goto('/index.html?session=test');
  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='ready'))).toBeTruthy();
  await command(page,{version:1,session:'test',request_id:1,kind:'open',url:'/external.epub',theme,mode:'scrolled'});
@@ -242,7 +245,6 @@ test('multi-chapter EPUB exposes its chapters and can navigate to a later chapte
 });
 
 test('legacy full-screen spine EPUB opens and exposes its table of contents',async({page})=>{
- test.skip(!process.env.GLOW_TEST_BOOK,'GLOW_TEST_BOOK is required for the real-world EPUB regression');
  await page.goto('/index.html?session=test');
  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='ready'))).toBeTruthy();
  await command(page,{version:1,session:'test',request_id:1,kind:'open',url:'/external.epub',theme,mode:'scrolled'});
@@ -261,7 +263,6 @@ test('legacy full-screen spine EPUB opens and exposes its table of contents',asy
 });
 
 test('a broken first spine item falls back to a readable navigation entry',async({page})=>{
- test.skip(!process.env.GLOW_TEST_BROKEN_SPINE,'GLOW_TEST_BROKEN_SPINE is required for the fallback regression');
  await page.goto('/index.html?session=test');
  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='ready'))).toBeTruthy();
  await command(page,{version:1,session:'test',request_id:1,kind:'open',url:'/broken-spine.epub',theme,mode:'scrolled'});
