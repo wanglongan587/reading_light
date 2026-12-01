@@ -60,6 +60,7 @@ impl ReadingApp {
     pub(super) fn is_sky(&self) -> bool {
         self.theme().id == "forest"
     }
+    #[allow(dead_code)]
     pub(super) fn is_scenic_space(&self) -> bool {
         Self::is_scenic_space_id(&self.theme().id)
     }
@@ -290,21 +291,44 @@ impl ReadingApp {
     }
     pub(super) fn border_subtle(&self) -> Hsla {
         if self.is_prism() {
-            rgb(0xa5b4fc).opacity(0.14).into()
+            rgb(0xa5b4fc).opacity(0.18).into()
         } else if self.is_dark() {
-            rgb(0xffffff).opacity(0.11).into()
+            rgb(0xffffff).opacity(0.12).into()
         } else {
-            rgb(hex(&self.theme().text)).opacity(0.10).into()
+            rgb(hex(&self.theme().text)).opacity(0.11).into()
         }
     }
     pub(super) fn border_strong(&self) -> Hsla {
         if self.is_prism() {
-            rgb(0xc4b5fd).opacity(0.24).into()
+            rgb(0xc4b5fd).opacity(0.28).into()
         } else if self.is_dark() {
-            rgb(0xffffff).opacity(0.18).into()
+            rgb(0xffffff).opacity(0.20).into()
         } else {
-            rgb(hex(&self.theme().text)).opacity(0.16).into()
+            rgb(hex(&self.theme().text)).opacity(0.18).into()
         }
+    }
+    pub(super) fn card_surface(&self) -> Rgba {
+        rgb(hex(&self.theme().paper))
+    }
+    pub(super) fn subtle_surface(&self) -> Hsla {
+        let t = self.theme();
+        if self.is_dark() {
+            rgb(hex(&t.background)).opacity(0.92).into()
+        } else {
+            rgb(hex(&t.background)).opacity(0.85).into()
+        }
+    }
+    pub(super) fn hover_surface(&self) -> Hsla {
+        let t = self.theme();
+        rgb(hex(&t.accent))
+            .opacity(if self.is_dark() { 0.16 } else { 0.10 })
+            .into()
+    }
+    pub(super) fn active_surface(&self) -> Hsla {
+        let t = self.theme();
+        rgb(hex(&t.accent))
+            .opacity(if self.is_dark() { 0.24 } else { 0.16 })
+            .into()
     }
     pub(super) fn specular_line(&self) -> Div {
         div()
@@ -312,6 +336,7 @@ impl ReadingApp {
             .h(px(1.))
             .bg(rgb(0xffffff).opacity(if self.is_dark() { 0.14 } else { 0.62 }))
     }
+    #[allow(dead_code)]
     pub(super) fn frequency_for_theme(id: &str) -> &'static str {
         match id {
             "forest" => "FM 88.6",
@@ -384,19 +409,14 @@ impl ReadingApp {
             .px_2p5()
             .py_1()
             .rounded_full()
-            .bg(rgb(hex(&t.accent)).opacity(if self.is_prism() {
-                0.15
-            } else if self.is_dark() {
-                0.18
-            } else {
-                0.11
-            }))
+            .bg(rgb(hex(&t.accent)).opacity(if self.is_dark() { 0.18 } else { 0.11 }))
             .border_1()
-            .border_color(rgb(hex(&t.accent)).opacity(if self.is_prism() { 0.34 } else { 0.28 }))
+            .border_color(rgb(hex(&t.accent)).opacity(0.26))
             .child(div().size(px(6.)).rounded_full().bg(dot_color))
             .child(
                 div()
-                    .text_size(px(10.))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
                     .font_family(self.ui_font())
                     .text_color(rgb(hex(&t.accent)))
                     .child(format!("{code}  ·  {label}")),
@@ -407,6 +427,7 @@ impl ReadingApp {
             .label(label.to_owned())
             .ghost()
             .font_family(self.ui_font())
+            .text_size(px(12.5))
             .disabled(self.busy)
             .debug_selector({
                 let label = label.to_owned();
@@ -432,13 +453,12 @@ impl ReadingApp {
         cx: &Context<Self>,
     ) -> Div {
         let t = self.theme();
+        let accent_hex = hex(&t.accent);
         let style = ButtonCustomVariant::new(cx)
             .color(if active {
                 rgb(hex(&t.paper)).opacity(0.0).into()
             } else {
-                rgb(hex(&t.paper))
-                    .opacity(if self.is_dark() { 0.45 } else { 0.72 })
-                    .into()
+                rgb(hex(&t.paper)).into()
             })
             .foreground(if active {
                 rgb(hex(&t.paper)).into()
@@ -446,19 +466,23 @@ impl ReadingApp {
                 rgb(hex(&t.text)).into()
             })
             .hover(if active {
-                rgb(hex(&t.accent)).opacity(0.90).into()
+                shift_rgb(accent_hex, if self.is_dark() { 0.08 } else { -0.07 }).into()
             } else {
-                rgb(hex(&t.accent)).opacity(0.14).into()
+                self.hover_surface()
             })
-            .active(rgb(hex(&t.accent)).opacity(0.24).into());
+            .active(if active {
+                shift_rgb(accent_hex, if self.is_dark() { -0.08 } else { -0.14 }).into()
+            } else {
+                self.active_surface()
+            });
         let mut button = Button::new(SharedString::from(format!("pill-{label}-{action:?}")))
             .label(label.to_owned())
             .custom(style)
             .rounded(px(18.))
-            .h(px(32.))
-            .px_3()
+            .h(px(34.))
+            .px_3p5()
             .font_family(self.ui_font())
-            .text_size(px(12.))
+            .text_size(px(12.5))
             .toggled(active)
             .disabled(self.busy)
             .debug_selector({
@@ -473,17 +497,18 @@ impl ReadingApp {
             .rounded(px(18.))
             .border_1()
             .border_color(if active {
-                Hsla::from(rgb(hex(&t.accent)).opacity(0.92))
+                Hsla::from(rgb(accent_hex))
             } else {
                 self.border_subtle()
             })
-            .when(active, |this| this.bg(rgb(hex(&t.accent))).shadow_sm())
+            .when(active, |this| this.bg(rgb(accent_hex)).shadow_xs())
             .child(button)
     }
     pub(super) fn effective_warm_filter(&self) -> bool {
         self.store.state.warm_filter
             || (self.store.state.daylight_auto && circadian_daylight_stage().1)
     }
+    #[allow(dead_code)]
     pub(super) fn nav_button(
         &self,
         label: &str,
@@ -504,6 +529,7 @@ impl ReadingApp {
         cx: &Context<Self>,
     ) -> Div {
         let t = self.theme();
+        let accent_hex = hex(&t.accent);
         let foreground: Hsla = if active {
             rgb(hex(&t.paper)).into()
         } else {
@@ -511,11 +537,15 @@ impl ReadingApp {
         };
         let background: Hsla = rgb(hex(&t.paper)).opacity(0.0).into();
         let hover: Hsla = if active {
-            rgb(hex(&t.accent)).opacity(0.90).into()
+            shift_rgb(accent_hex, if self.is_dark() { 0.08 } else { -0.07 }).into()
         } else {
-            rgb(hex(&t.accent)).opacity(0.12).into()
+            self.hover_surface()
         };
-        let pressed: Hsla = rgb(hex(&t.accent)).opacity(0.22).into();
+        let pressed: Hsla = if active {
+            shift_rgb(accent_hex, if self.is_dark() { -0.08 } else { -0.14 }).into()
+        } else {
+            self.active_surface()
+        };
         let style = ButtonCustomVariant::new(cx)
             .color(background)
             .foreground(foreground)
@@ -525,11 +555,16 @@ impl ReadingApp {
             .label(label.to_owned())
             .icon(icon)
             .custom(style)
-            .rounded(px(11.))
+            .rounded(px(10.))
             .w_full()
-            .h(px(40.))
+            .h(px(38.))
             .font_family(self.ui_font())
             .text_size(px(13.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
             .toggled(active)
             .disabled(self.busy)
             .debug_selector({
@@ -540,36 +575,37 @@ impl ReadingApp {
         div()
             .relative()
             .w_full()
-            .rounded(px(11.))
+            .rounded(px(10.))
             .border_1()
             .border_color(if active {
-                rgb(hex(&t.accent)).opacity(0.65)
+                rgb(accent_hex).opacity(0.85)
             } else {
                 rgb(0x000000).opacity(0.0)
             })
-            .when(active, |this| this.bg(rgb(hex(&t.accent))).shadow_sm())
+            .when(active, |this| this.bg(rgb(accent_hex)).shadow_xs())
             .child(button)
             .when(active, |this| {
                 this.child(
                     div()
                         .absolute()
                         .left(px(5.))
-                        .top(px(11.))
+                        .top(px(10.))
                         .w(px(3.))
                         .h(px(18.))
                         .rounded_full()
-                        .bg(rgb(hex(&t.paper)).opacity(0.85)),
+                        .bg(rgb(hex(&t.paper)).opacity(0.92)),
                 )
             })
     }
     pub(super) fn mood_button(&self, mood: &str, active: bool, cx: &Context<Self>) -> Div {
         let t = self.theme();
+        let accent_hex = hex(&t.accent);
         let mood = mood.to_owned();
         let style = ButtonCustomVariant::new(cx)
             .color(if active {
                 rgb(hex(&t.paper)).opacity(0.0).into()
             } else {
-                rgb(hex(&t.background)).opacity(0.55).into()
+                rgb(hex(&t.paper)).into()
             })
             .foreground(if active {
                 rgb(hex(&t.paper)).into()
@@ -577,11 +613,15 @@ impl ReadingApp {
                 rgb(hex(&t.text)).into()
             })
             .hover(if active {
-                rgb(hex(&t.accent)).opacity(0.88).into()
+                shift_rgb(accent_hex, if self.is_dark() { 0.08 } else { -0.07 }).into()
             } else {
-                rgb(hex(&t.accent)).opacity(0.14).into()
+                self.hover_surface()
             })
-            .active(rgb(hex(&t.accent)).opacity(0.22).into());
+            .active(if active {
+                shift_rgb(accent_hex, if self.is_dark() { -0.08 } else { -0.14 }).into()
+            } else {
+                self.active_surface()
+            });
         let button = Button::new(SharedString::from(format!("mood-{mood}")))
             .label(mood.clone())
             .icon(IconName::Heart)
@@ -591,6 +631,7 @@ impl ReadingApp {
             .px_3p5()
             .font_family(self.ui_font())
             .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
             .toggled(active)
             .disabled(self.busy)
             .debug_selector({
@@ -604,35 +645,66 @@ impl ReadingApp {
             .rounded(px(20.))
             .border_1()
             .border_color(if active {
-                Hsla::from(rgb(hex(&t.accent)).opacity(0.95))
+                Hsla::from(rgb(accent_hex))
             } else {
                 self.border_subtle()
             })
-            .when(active, |this| this.bg(rgb(hex(&t.accent))).shadow_sm())
+            .when(active, |this| this.bg(rgb(accent_hex)).shadow_xs())
             .child(button)
     }
     pub(super) fn heading(&self, kicker: &str, title: &str, sub: &str) -> Div {
-        let freq = Self::frequency_for_theme(&self.theme().id);
         v_flex()
             .gap_2()
             .items_start()
-            .child(self.studio_badge(freq, kicker, true))
+            .when(!kicker.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&self.theme().accent)))
+                        .child(kicker.to_owned()),
+                )
+            })
             .child(
                 div()
-                    .text_size(px(28.))
-                    .font_family(self.display_font())
-                    .line_height(relative(1.22))
+                    .text_size(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_family(self.editorial_font())
+                    .line_height(relative(1.26))
+                    .text_color(rgb(hex(&self.theme().text)))
                     .child(title.to_owned()),
             )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .font_family(self.ui_font())
-                    .line_height(relative(1.6))
-                    .text_color(rgb(hex(&self.theme().muted)))
-                    .max_w(px(680.))
-                    .child(sub.to_owned()),
-            )
+            .when(!sub.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_size(px(13.))
+                        .font_family(self.ui_font())
+                        .line_height(relative(1.6))
+                        .text_color(rgb(hex(&self.theme().muted)))
+                        .max_w(px(680.))
+                        .child(sub.to_owned()),
+                )
+            })
+    }
+}
+
+pub(super) fn shift_rgb(hex_val: u32, delta: f32) -> Rgba {
+    let r = ((hex_val >> 16) & 0xff) as f32 / 255.0;
+    let g = ((hex_val >> 8) & 0xff) as f32 / 255.0;
+    let b = (hex_val & 0xff) as f32 / 255.0;
+    let adjust = |c: f32| {
+        if delta >= 0.0 {
+            (c + (1.0 - c) * delta).clamp(0.0, 1.0)
+        } else {
+            (c * (1.0 + delta)).clamp(0.0, 1.0)
+        }
+    };
+    Rgba {
+        r: adjust(r),
+        g: adjust(g),
+        b: adjust(b),
+        a: 1.0,
     }
 }
 

@@ -6,7 +6,7 @@ impl ReadingApp {
         i: usize,
         t: &ReadingTheme,
         active_theme: &ReadingTheme,
-        is_dark: bool,
+        _is_dark: bool,
         is_custom: bool,
         cx: &Context<Self>,
     ) -> Div {
@@ -85,7 +85,7 @@ impl ReadingApp {
                         )
                         .child(
                             div()
-                                .text_size(px(9.))
+                                .text_size(px(11.))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.muted)))
                                 .child("EDITORIAL PAPER"),
@@ -134,20 +134,20 @@ impl ReadingApp {
             .p_3p5()
             .gap_3()
             .rounded_2xl()
-            .bg(rgb(hex(&active_theme.paper)).opacity(if is_dark { 0.90 } else { 0.94 }))
+            .bg(self.card_surface())
             .border_1()
             .border_color(if active {
-                Hsla::from(rgb(hex(&active_theme.accent)).opacity(0.75))
+                Hsla::from(rgb(hex(&active_theme.accent)).opacity(0.85))
             } else {
                 self.border_subtle()
             })
-            .shadow_sm()
+            .shadow_xs()
             .hover(|style| {
                 style
                     .border_color(rgb(hex(&active_theme.accent)).opacity(0.62))
                     .shadow_md()
             })
-            .when(is_prism_card || active, |this| {
+            .when(is_prism_card || (active && self.is_prism()), |this| {
                 this.child(div().absolute().top_0().left_0().right_0().child(
                     prism::prism_beam_horizontal(snap.clone(), 2.0, i as f32 * 0.9, is_prism_card),
                 ))
@@ -173,7 +173,8 @@ impl ReadingApp {
                                 .bg(badge_bg)
                                 .border_1()
                                 .border_color(badge_border)
-                                .text_size(px(9.))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .font_family(self.ui_font())
                                 .text_color(badge_fg)
                                 .child(badge),
@@ -202,14 +203,15 @@ impl ReadingApp {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(px(16.5))
-                                            .font_family(self.display_font())
+                                            .text_size(px(15.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_family(self.ui_font())
                                             .text_color(rgb(hex(&active_theme.text)))
                                             .child(t.name.clone()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(px(11.))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&active_theme.muted)))
                                             .child(subtitle),
@@ -224,12 +226,13 @@ impl ReadingApp {
                                         .py_0p5()
                                         .rounded_full()
                                         .bg(rgb(hex(&active_theme.accent)).opacity(0.14))
-                                        .text_size(px(9.5))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&active_theme.accent)))
                                         .child(
                                             Icon::new(IconName::Check)
-                                                .size(px(10.))
+                                                .size(px(11.))
                                                 .text_color(rgb(hex(&active_theme.accent))),
                                         )
                                         .child("使用中"),
@@ -238,7 +241,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(12.))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&active_theme.muted)))
                             .child(mood_note),
@@ -360,7 +363,7 @@ impl ReadingApp {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&active_theme.accent)))
                                             .child("GLOW SPACE GALLERY"),
@@ -395,7 +398,7 @@ impl ReadingApp {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&active_theme.accent)))
                                     .child("CLASSIC & AMBIENT"),
@@ -420,7 +423,7 @@ impl ReadingApp {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&active_theme.accent)))
                                     .child("PERSONAL THEMES"),
@@ -445,12 +448,12 @@ impl ReadingApp {
                     .gap_3()
                     .p_4()
                     .rounded_2xl()
-                    .bg(rgb(hex(&active_theme.paper)).opacity(if is_dark { 0.88 } else { 0.92 }))
+                    .bg(self.card_surface())
                     .border_1()
                     .border_color(self.border_subtle())
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_2p5()
                             .items_center()
                             .flex_wrap()
                             .child(
@@ -465,9 +468,9 @@ impl ReadingApp {
                             .child(
                                 self.button_with_icon(
                                     if active_theme.reduced_motion {
-                                        self.tr("流光交互：已静谧", "Motion: Calm")
+                                        self.tr("流光动效：已静谧", "Motion: Calm")
                                     } else {
-                                        self.tr("流光交互：已开启", "Motion: Ambient")
+                                        self.tr("流光动效：已开启", "Motion: Ambient")
                                     },
                                     IconName::Sparkles,
                                     Action::ToggleFlow,
@@ -475,6 +478,43 @@ impl ReadingApp {
                                 )
                                 .outline(),
                             )
+                            .child(
+                                self.button_with_icon(
+                                    if self.store.state.show_companions {
+                                        self.tr("陪伴小宠：显示中", "Companions: On")
+                                    } else {
+                                        self.tr("陪伴小宠：已收起", "Companions: Off")
+                                    },
+                                    IconName::Heart,
+                                    Action::ToggleShowCompanions,
+                                    cx,
+                                )
+                                .outline(),
+                            )
+                            .child({
+                                let presence_label = if self.store.state.show_ambient_presence {
+                                    if self.locale().is_english() {
+                                        format!("Quiet Lamps: ~{} On", ambient_presence_count())
+                                    } else {
+                                        format!("微光陪伴：约 {} 盏", ambient_presence_count())
+                                    }
+                                } else {
+                                    self.tr("微光陪伴：纯粹独处", "Quiet Lamps: Solitude")
+                                        .to_owned()
+                                };
+                                div()
+                                    .id("ambient-presence-toggle")
+                                    .debug_selector(|| "ambient-presence-toggle".into())
+                                    .child(
+                                        self.button_with_icon(
+                                            &presence_label,
+                                            IconName::Sun,
+                                            Action::ToggleAmbientPresence,
+                                            cx,
+                                        )
+                                        .outline(),
+                                    )
+                            })
                             .child(
                                 h_flex()
                                     .gap_1()
@@ -688,7 +728,7 @@ impl ReadingApp {
                                             .items_center()
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(px(11.5))
                                                     .font_family(self.ui_font())
                                                     .text_color(rgb(hex(&live_muted)))
                                                     .child(if self.locale().is_english() {
@@ -703,7 +743,7 @@ impl ReadingApp {
                                                     .py_0p5()
                                                     .rounded_full()
                                                     .bg(rgb(hex(&live_accent)))
-                                                    .text_size(px(9.5))
+                                                    .text_size(px(11.))
                                                     .font_family(self.ui_font())
                                                     .text_color(rgb(hex(&live_paper)))
                                                     .child(self.tr("微光书签", "Glow Mark")),

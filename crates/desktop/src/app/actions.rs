@@ -120,6 +120,18 @@ impl ReadingApp {
                         self.handle_escape(window, cx);
                         continue;
                     }
+                    BridgeEvent::ZenAction { action } => {
+                        match action.as_str() {
+                            "exit_focus" => self.act(Action::Focus, window, cx),
+                            "toc" => self.act(Action::Toc, window, cx),
+                            "typography" => self.act(Action::Typography, window, cx),
+                            "search" => self.act(Action::Search, window, cx),
+                            "prev" => self.act(Action::Prev, window, cx),
+                            "next" => self.act(Action::Next, window, cx),
+                            _ => {}
+                        }
+                        continue;
+                    }
                     event => {
                         let open_note = matches!(
                             event,
@@ -432,7 +444,9 @@ impl ReadingApp {
                 self.opened = false;
                 self.reader_load_started = None;
             }
-            BridgeEvent::Selection { .. } | BridgeEvent::Palette {} => {}
+            BridgeEvent::Selection { .. }
+            | BridgeEvent::Palette {}
+            | BridgeEvent::ZenAction { .. } => {}
         }
     }
     pub(super) fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,9 +487,15 @@ impl ReadingApp {
                 }
                 let was_previewing = self.preview.is_some();
                 let entering_radio = page == Page::Radio && self.page != Page::Radio;
+                let changed_page = self.page != page;
                 self.page = page.clone();
                 self.preview = None;
                 self.draft = None;
+                self.theme_popover_open = false;
+                self.book_menu_id = None;
+                if changed_page {
+                    self.page_transition_at = Instant::now();
+                }
                 self.radio_dial_dragging = false;
                 self.radio_drag_mhz = None;
                 self.radio_vol_dragging = false;
@@ -568,13 +588,22 @@ impl ReadingApp {
                 self.zen_reveal_top = false;
                 self.zen_reveal_bottom = false;
                 self.zen_revealed_at = None;
+                if self.opened {
+                    self.configure(cx);
+                }
             }
-            Action::Toc => self.drawer = if self.drawer == "toc" { "" } else { "toc" }.into(),
+            Action::Toc => {
+                self.drawer = if self.drawer == "toc" { "" } else { "toc" }.into();
+                if !self.drawer.is_empty() {
+                    self.drawer_opened_at = Instant::now();
+                }
+            }
             Action::Search => {
                 if self.drawer == "search" {
                     self.drawer.clear();
                 } else {
                     self.drawer = "search".into();
+                    self.drawer_opened_at = Instant::now();
                     let focus = self.search_input.read(cx).focus_handle(cx).clone();
                     window.focus(&focus, cx);
                 }
@@ -1339,6 +1368,42 @@ impl ReadingApp {
             | Action::RadioPickLocalFolder
             | Action::RadioSetHostVoice(_)
             | Action::RadioSaveLineToJournal) => self.perform_radio(action, window, cx)?,
+            Action::ToggleThemePopover => {
+                self.theme_popover_open = !self.theme_popover_open;
+                self.book_menu_id = None;
+            }
+            Action::CloseThemePopover => {
+                self.theme_popover_open = false;
+            }
+            Action::OpenBookMenu(id) => {
+                if self.book_menu_id.as_deref() == Some(id.as_str()) {
+                    self.book_menu_id = None;
+                } else {
+                    self.book_menu_id = Some(id);
+                    self.theme_popover_open = false;
+                }
+            }
+            Action::CloseBookMenu => {
+                self.book_menu_id = None;
+            }
+            Action::ToggleReaderTools => {
+                self.drawer = if self.drawer == "tools" { "" } else { "tools" }.into();
+                if !self.drawer.is_empty() {
+                    self.drawer_opened_at = Instant::now();
+                }
+            }
+            Action::ToggleShowCompanions => {
+                self.store.state.show_companions = !self.store.state.show_companions;
+                self.save();
+                self.notice = Some(
+                    if self.store.state.show_companions {
+                        "已开启陪伴小宠彩蛋。"
+                    } else {
+                        "已收起陪伴小宠，界面回归纯净。"
+                    }
+                    .into(),
+                );
+            }
             other => self.perform_feature(other, window, cx)?,
         }
         Ok(())

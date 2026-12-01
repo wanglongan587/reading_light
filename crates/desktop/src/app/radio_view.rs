@@ -1003,7 +1003,7 @@ impl ReadingApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(primary_hex))
                                     .text_ellipsis()
@@ -1019,7 +1019,7 @@ impl ReadingApp {
                             .py_0p5()
                             .rounded_lg()
                             .bg(rgb(primary_hex).opacity(0.24))
-                            .text_size(px(8.5))
+                            .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(primary_hex))
                             .on_mouse_down(
@@ -1045,7 +1045,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(8.))
+                            .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(if playing_now {
@@ -1596,7 +1596,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(text_muted)
                                     .child(if self.radio_hide_sidebar {
@@ -1627,7 +1627,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(core)
                                     .child(status_badge),
@@ -1730,7 +1730,7 @@ impl ReadingApp {
             .child(
                 div()
                     .h(px(18.))
-                    .text_size(px(10.))
+                    .text_size(px(11.5))
                     .font_family(self.ui_font())
                     .text_color(text_muted.opacity(0.62))
                     .child(if self.radio_visual_mode == 0 {
@@ -1816,7 +1816,7 @@ impl ReadingApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(text_muted.opacity(0.75))
                             .text_ellipsis()
@@ -1845,7 +1845,7 @@ impl ReadingApp {
                                         .border_1()
                                         .border_color(rgb(0xffffff).opacity(0.11))
                                         .hover(|s| s.border_color(primary.opacity(0.55)))
-                                        .text_size(px(10.))
+                                        .text_size(px(11.5))
                                         .font_family(self.ui_font())
                                         .text_color(text_warm.opacity(0.86))
                                         .on_mouse_down(
@@ -1872,7 +1872,7 @@ impl ReadingApp {
                                     .border_1()
                                     .border_color(primary.opacity(0.32))
                                     .hover(|s| s.bg(primary.opacity(0.24)))
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(core)
                                     .on_mouse_down(
@@ -1944,7 +1944,7 @@ impl ReadingApp {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(9.5))
+                                .text_size(px(11.))
                                 .font_family(self.ui_font())
                                 .text_color(if active || previewed {
                                     core
@@ -1957,7 +1957,7 @@ impl ReadingApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(10.5))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(if active || previewed {
                                     text_warm
@@ -2086,7 +2086,7 @@ impl ReadingApp {
                             .bg(primary.opacity(0.16))
                             .border_1()
                             .border_color(primary.opacity(0.32))
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(core)
                             .child(current.kind.badge_label()),
@@ -2179,14 +2179,14 @@ impl ReadingApp {
                             .px_1()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(text_muted.opacity(0.76))
                                     .child("88.0 — 108.0 MHz  ·  按住指针左右拖动调频 / 滚轮切台"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(if self.radio_dial_dragging {
                                         core
@@ -2210,7 +2210,7 @@ impl ReadingApp {
                                 .into_iter()
                                 .map(|lbl| {
                                     div()
-                                        .text_size(px(9.))
+                                        .text_size(px(11.))
                                         .font_family(self.ui_font())
                                         .text_color(text_muted.opacity(0.68))
                                         .child(lbl)
@@ -2309,7 +2309,7 @@ impl ReadingApp {
                     } else {
                         rgb(0xffffff).opacity(0.10)
                     })
-                    .text_size(px(10.))
+                    .text_size(px(11.5))
                     .font_family(self.ui_font())
                     .text_color(if active { core } else { text_muted })
                     .on_mouse_down(
@@ -2358,7 +2358,7 @@ impl ReadingApp {
                             .border_1()
                             .border_color(rgb(0xffffff).opacity(0.12))
                             .hover(|s| s.border_color(primary.opacity(0.55)))
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(text_warm.opacity(0.88))
                             .on_mouse_down(
@@ -2539,7 +2539,7 @@ impl ReadingApp {
                                 div()
                                     .w(px(30.))
                                     .text_right()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(text_muted)
                                     .child(format!("{vol_pct}%")),
@@ -2814,7 +2814,7 @@ impl ReadingApp {
                                                             .py_0p5()
                                                             .rounded_full()
                                                             .bg(primary.opacity(0.14))
-                                                            .text_size(px(9.))
+                                                            .text_size(px(11.))
                                                             .font_family(self.ui_font())
                                                             .text_color(core)
                                                             .child(st.kind.badge_label()),
@@ -2822,7 +2822,7 @@ impl ReadingApp {
                                                     .when(!st.tags.is_empty(), |el| {
                                                         el.child(
                                                             div()
-                                                                .text_size(px(9.5))
+                                                                .text_size(px(11.))
                                                                 .font_family(self.ui_font())
                                                                 .text_color(
                                                                     text_muted.opacity(0.76),
@@ -2840,7 +2840,7 @@ impl ReadingApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(11.5))
                                                     .font_family(self.ui_font())
                                                     .text_color(text_muted)
                                                     .text_ellipsis()
@@ -2940,7 +2940,7 @@ impl ReadingApp {
                             } else {
                                 rgb(0xffffff).opacity(0.10)
                             })
-                            .text_size(px(10.5))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(if selected { core } else { text_muted })
                             .on_mouse_down(
@@ -2978,7 +2978,7 @@ impl ReadingApp {
                                     } else {
                                         rgb(0xffffff).opacity(0.06)
                                     })
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(if self.radio_only_favorites {
                                         core
@@ -3031,7 +3031,7 @@ impl ReadingApp {
                             .border_1()
                             .border_color(primary.opacity(0.32))
                             .hover(|s| s.bg(primary.opacity(0.24)))
-                            .text_size(px(10.5))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(core)
                             .on_mouse_down(
@@ -3071,7 +3071,7 @@ impl ReadingApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(text_muted)
                                             .text_ellipsis()
@@ -3098,7 +3098,7 @@ impl ReadingApp {
                                             .py_1()
                                             .rounded_lg()
                                             .bg(rgb(0xffffff).opacity(0.08))
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(text_warm)
                                             .on_mouse_down(
@@ -3121,7 +3121,7 @@ impl ReadingApp {
                                             .py_1()
                                             .rounded_lg()
                                             .bg(primary.opacity(0.24))
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(core)
                                             .on_mouse_down(
@@ -3336,7 +3336,7 @@ impl ReadingApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(text_muted)
                                             .child("精选治愈流 · 在线免费电台搜索 · 本地私藏磁带"),

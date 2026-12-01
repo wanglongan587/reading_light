@@ -1952,7 +1952,7 @@ impl ReadingApp {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(10.5))
+                        .text_size(px(11.5))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.accent)))
                         .child(shield_text),
@@ -2104,7 +2104,7 @@ impl ReadingApp {
                                 .items_center()
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(11.5))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.accent)))
                                         .child(if cache.is_ai {
@@ -2115,7 +2115,7 @@ impl ReadingApp {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(px(11.))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.muted)))
                                         .child(format!("{}%", cache.progress_percent)),
@@ -2147,7 +2147,7 @@ impl ReadingApp {
                         .border_color(rgb(hex(&t.accent)).opacity(0.24))
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.accent)))
                                 .child("上次停在这里的瞬间"),
@@ -2186,7 +2186,7 @@ impl ReadingApp {
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.16))
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.))
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(format!("{}", idx + 1)),
                             )
@@ -2358,7 +2358,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_ellipsis()
                                     .text_color(if selected {
@@ -2387,7 +2387,7 @@ impl ReadingApp {
                             .child(div().size(px(7.)).rounded_full().bg(rgb(col)))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(label),
@@ -2421,7 +2421,7 @@ impl ReadingApp {
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.14))
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(ch.role.clone()),
@@ -2430,7 +2430,7 @@ impl ReadingApp {
                 if !ch.aliases.is_empty() {
                     dossier = dossier.child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(format!("别称：{}", ch.aliases.join(" / "))),
@@ -2445,7 +2445,7 @@ impl ReadingApp {
                                 .py_0p5()
                                 .rounded_full()
                                 .bg(rgb(hex(&t.paper)).opacity(0.82))
-                                .text_size(px(10.))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.text)))
                                 .child(tr.clone()),
@@ -2576,7 +2576,7 @@ impl ReadingApp {
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.accent)))
                                 .child(status_label),
@@ -2609,7 +2609,7 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .text_ellipsis()
@@ -2617,7 +2617,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(if self.locale().is_english() {
@@ -2731,7 +2731,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(v.style),
@@ -2910,7 +2910,7 @@ impl ReadingApp {
                                 .py_0p5()
                                 .rounded_full()
                                 .bg(rgb(hex(&t.accent)).opacity(0.14))
-                                .text_size(px(9.5))
+                                .text_size(px(11.))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.accent)))
                                 .child(local_badge),
@@ -2919,7 +2919,7 @@ impl ReadingApp {
                 .child(track_row)
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(11.5))
                         .font_family(self.ui_font())
                         .line_height(relative(1.45))
                         .text_color(rgb(hex(&t.muted)))
@@ -2936,7 +2936,7 @@ impl ReadingApp {
                         .border_color(self.border_subtle())
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.muted)))
                                 .child(if cache_files == 0 {
@@ -3021,7 +3021,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(desc),
@@ -3087,7 +3087,7 @@ impl ReadingApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(px(11.))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.muted)))
                                             .child(preset.subtitle()),
@@ -3235,7 +3235,7 @@ impl ReadingApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.accent)))
                                             .child(if self.locale().is_english() {
@@ -3385,7 +3385,7 @@ impl ReadingApp {
                             .py_1()
                             .rounded_full()
                             .bg(rgb(hex(&t.accent)).opacity(0.12))
-                            .text_size(px(10.5))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.accent)))
                             .child(mood::provider_display_name(cur_provider)),
@@ -3475,7 +3475,7 @@ impl ReadingApp {
                             } else {
                                 self.border_subtle()
                             })
-                            .text_size(px(10.5))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(if selected {
                                 rgb(hex(&t.accent))
@@ -3501,7 +3501,7 @@ impl ReadingApp {
                         .border_color(self.border_subtle())
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.accent)))
                                 .child(self.tr(
@@ -3673,7 +3673,7 @@ impl ReadingApp {
                                     .py_1()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.12))
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(if self.locale().is_english() {
@@ -3690,7 +3690,7 @@ impl ReadingApp {
                                     .bg(rgb(hex(&t.background)).opacity(0.75))
                                     .border_1()
                                     .border_color(self.border_subtle())
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(if api_ready {
@@ -3907,7 +3907,7 @@ impl ReadingApp {
                                 .py_1()
                                 .rounded_full()
                                 .bg(rgb(0x36c98e).opacity(0.14))
-                                .text_size(px(10.))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(0x28996b))
                                 .child(if self.locale().is_english() {
@@ -4159,7 +4159,7 @@ impl ReadingApp {
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(rgb(strength_color).opacity(0.14))
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(strength_color))
                                             .child(if en {
@@ -4189,7 +4189,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .line_height(relative(1.55))
                                     .text_color(rgb(hex(&t.muted)))
@@ -4288,7 +4288,7 @@ impl ReadingApp {
                 .border_color(self.border_subtle())
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(11.5))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
                         .child(label),
@@ -4407,7 +4407,7 @@ impl ReadingApp {
                             } else {
                                 rgb(0xc47b27).opacity(0.16)
                             })
-                            .text_size(px(10.5))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(if healthy {
                                 rgb(0x28996b)
@@ -4552,7 +4552,7 @@ impl ReadingApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.muted)))
                                             .child(self.tr(

@@ -52,6 +52,12 @@ pub struct BridgeTheme {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub focus_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub book_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -214,6 +220,10 @@ pub enum BridgeEvent {
         #[serde(default)]
         text: String,
     },
+    ZenAction {
+        #[serde(default)]
+        action: String,
+    },
     Escape {},
 }
 
@@ -294,6 +304,7 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
         "selection" | "echo" | "footnote" | "copy" => &["kind", "text", "cfi"],
         "highlight" => &["kind", "text", "cfi", "color", "open_note"],
         "edge" | "error" => &["kind", "text"],
+        "zen_action" => &["kind", "action"],
         "location" => &["kind", "cfi", "chapter", "progress"],
         "toc" => &["kind", "entries"],
         "search" => &["kind", "text", "results"],
@@ -375,6 +386,15 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
         BridgeEvent::Error { text } => {
             ensure!(text.len() <= 16_384, "内容过长");
         }
+        BridgeEvent::ZenAction { action } => {
+            ensure!(
+                matches!(
+                    action.as_str(),
+                    "exit_focus" | "toc" | "typography" | "prev" | "next" | "search"
+                ),
+                "未知专注操作"
+            );
+        }
     }
 
     Ok(BridgeEventEnvelope {
@@ -403,6 +423,8 @@ mod tests {
             reduced_motion: true,
             warm_filter: Some(false),
             locale: Some("zh-CN".into()),
+            focus_mode: Some(false),
+            book_title: Some("在林间，慢慢来".into()),
         }
     }
 
@@ -712,9 +734,12 @@ mod tests {
             BridgeEvent::Error {
                 text: "读取失败".into(),
             },
+            BridgeEvent::ZenAction {
+                action: "exit_focus".into(),
+            },
             BridgeEvent::Escape {},
         ];
-        assert_eq!(events.len(), 14);
+        assert_eq!(events.len(), 15);
 
         for (idx, event) in events.into_iter().enumerate() {
             let envelope = BridgeEventEnvelope {

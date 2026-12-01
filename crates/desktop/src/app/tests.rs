@@ -293,7 +293,14 @@ fn shelf_removal_confirm_clears_cached_files(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    let bounds = cx.debug_bounds("移出").expect("remove button laid out");
+    let more_bounds = cx
+        .debug_bounds("book-more-0")
+        .expect("book card overflow menu button laid out");
+    cx.simulate_click(more_bounds.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let bounds = cx
+        .debug_bounds("remove")
+        .expect("remove menu item laid out");
     cx.simulate_click(bounds.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let bounds = cx.debug_bounds("确认").expect("confirmation laid out");
@@ -665,14 +672,25 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
             cx,
         );
         assert!(app.zen_reveal_top);
+        // Zero-reflow Zen mode passes focus_mode into WebView theme & clears edge after hysteresis window
+        assert_eq!(app.bridge_theme().focus_mode, Some(true));
+        app.zen_revealed_at = Some(Instant::now() - Duration::from_secs(1));
+        app.event(
+            BridgeEvent::Edge {
+                text: EdgePosition::None,
+            },
+            cx,
+        );
+        assert!(!app.zen_reveal_top);
+        // Reader Tools drawer & sidebar Quick Theme Switcher work cleanly
+        app.act(Action::ToggleReaderTools, window, cx);
+        assert_eq!(app.drawer, "tools");
+        app.act(Action::ToggleThemePopover, window, cx);
+        assert!(app.theme_popover_open);
+        app.act(Action::CloseThemePopover, window, cx);
+        assert!(!app.theme_popover_open);
     });
-    // Moving pointer across the 62px top toolbar (y = 60) keeps toolbar revealed via hysteresis
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.simulate_mouse_move(point(px(400.), px(60.)), None, Modifiers::default());
-    app.read_with(cx, |app, _| assert!(app.zen_reveal_top));
-    // Moving into center of reading area hides top toolbar
-    cx.simulate_mouse_move(point(px(400.), px(260.)), None, Modifiers::default());
-    app.read_with(cx, |app, _| assert!(!app.zen_reveal_top));
 
     app.update_in(cx, |app, window, cx| {
         // Journal filter & Markdown formatter

@@ -36,6 +36,10 @@ const noteBtn=document.querySelector<HTMLButtonElement>('#note-btn')!;
 const footnoteBtn=document.querySelector<HTMLButtonElement>('#footnote-btn')!;
 const copyBtn=document.querySelector<HTMLButtonElement>('#copy-btn')!;
 const hlDots=Array.from(document.querySelectorAll<HTMLButtonElement>('.hl-dot'));
+const zenTitle=document.querySelector<HTMLElement>('#zen-title');
+const zenChapter=document.querySelector<HTMLElement>('#zen-chapter');
+const zenPct=document.querySelector<HTMLElement>('#zen-pct');
+const zenBtns=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-zen-action]'));
 
 function send(event:BridgeEvent){
  const envelope:BridgeEventEnvelope={version:1,session,request_id:++counter,...event};
@@ -182,13 +186,17 @@ function progressFor(cfi:string){
 }
 function updateProgressBar(progress?:number){
  if(progress===undefined)return;
+ const pct=`${Math.round(progress*100)}%`;
  document.documentElement.style.setProperty('--progress',`${(progress*100).toFixed(2)}%`);
+ if(zenPct)zenPct.textContent=pct;
 }
 function sendLocation(){
  if(!currentCfi)return;
  const progress=progressFor(currentCfi);
+ const chapter=chapterForHref(currentHref);
  updateProgressBar(progress);
- send({kind:'location',cfi:currentCfi,chapter:chapterForHref(currentHref),...(progress===undefined?{}:{progress})});
+ if(zenChapter)zenChapter.textContent=chapter;
+ send({kind:'location',cfi:currentCfi,chapter,...(progress===undefined?{}:{progress})});
 }
 function styles(){
  const value:Record<string,Record<string,string>>={
@@ -215,17 +223,19 @@ function styleText(){
 let glowRaf=0, pendingX=0, pendingY=0;
 function reportEdge(y:number){
  let edge:'top'|'bottom'|'none'=lastEdge;
- if(y<=40)edge='top';
- else if(y>=innerHeight-40)edge='bottom';
+ if(y<=44)edge='top';
+ else if(y>=innerHeight-44)edge='bottom';
  else if(y>84&&y<innerHeight-84)edge='none';
  if(edge!==lastEdge){
   lastEdge=edge;
+  document.documentElement.dataset.zenTop=edge==='top'?'yes':'no';
+  document.documentElement.dataset.zenBottom=edge==='bottom'?'yes':'no';
   send({kind:'edge',text:edge});
  }
 }
 function updateCursorGlow(x:number,y:number){
  reportEdge(y);
- if(theme?.reduced_motion)return;
+ if(theme?.reduced_motion||theme?.id!=='prism')return;
  pendingX=x;pendingY=y;
  if(glowRaf)return;
  glowRaf=requestAnimationFrame(()=>{
@@ -236,16 +246,18 @@ function updateCursorGlow(x:number,y:number){
  });
 }
 function spawnRipple(x:number,y:number){
- if(theme?.reduced_motion)return;
+ if(theme?.reduced_motion||theme?.id!=='prism')return;
  const el=document.createElement('span');
  el.className='prism-ripple';
  el.style.left=`${x}px`;el.style.top=`${y}px`;
  document.body.append(el);
- setTimeout(()=>el.remove(),700);
+ setTimeout(()=>el.remove(),540);
 }
 document.addEventListener('mousemove',e=>updateCursorGlow(e.clientX,e.clientY),{passive:true});
 document.addEventListener('mouseleave',()=>{
  document.documentElement.style.setProperty('--glow-op','0');
+ document.documentElement.dataset.zenTop='no';
+ document.documentElement.dataset.zenBottom='no';
 });
 function isEnglish(){
  return (theme?.locale||'').toLowerCase().startsWith('en');
@@ -261,6 +273,19 @@ function applyLocale(){
  setLabel(footnoteBtn,'注脚','Footnote');
  setLabel(echo,'回响','Echo');
  setLabel(copyBtn,'复制','Copy');
+ const zenLabels:Record<string,[string,string]>={
+  toc:['目录','TOC'],
+  search:['搜索','Search'],
+  typography:['排版','Type'],
+  exit_focus:['退出专注','Exit Zen'],
+  prev:['上一页','Prev'],
+  next:['下一页','Next'],
+ };
+ for(const btn of zenBtns){
+  const key=btn.dataset.zenAction||'';
+  const pair=zenLabels[key];
+  if(pair)btn.textContent=en?pair[1]:pair[0];
+ }
 }
 async function applyTheme(){
  if(!theme)return;
@@ -268,10 +293,16 @@ async function applyTheme(){
  document.documentElement.dataset.theme=theme.id||'forest';
  document.documentElement.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
  document.documentElement.dataset.warmFilter=theme.warm_filter?'yes':'no';
+ document.documentElement.dataset.focus=theme.focus_mode?'yes':'no';
+ if(!theme.focus_mode){
+  document.documentElement.dataset.zenTop='no';
+  document.documentElement.dataset.zenBottom='no';
+ }
+ if(zenTitle&&theme.book_title)zenTitle.textContent=theme.book_title;
  document.documentElement.style.setProperty('--paper',theme.paper);
  document.documentElement.style.setProperty('--ink',theme.text);
  document.documentElement.style.setProperty('--accent',theme.accent);
- if(theme.reduced_motion)document.documentElement.style.setProperty('--glow-op','0');
+ if(theme.reduced_motion||theme.id!=='prism')document.documentElement.style.setProperty('--glow-op','0');
  if(rendition){
    for(const content of rendition.getContents()) await prepareContent(content);
    applyHighlights(bookHighlights);
@@ -382,6 +413,12 @@ noteBtn.addEventListener('click',()=>requestHighlight(null,true));
 copyBtn.addEventListener('click',requestCopy);
 for(const dot of hlDots){
  dot.addEventListener('click',()=>requestHighlight(dot.dataset.color||'amber',false));
+}
+for(const btn of zenBtns){
+ btn.addEventListener('click',()=>{
+  const action=btn.dataset.zenAction;
+  if(action)send({kind:'zen_action',action});
+ });
 }
 document.addEventListener('keydown',onKey);
 

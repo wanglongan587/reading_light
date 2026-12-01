@@ -339,10 +339,12 @@ impl ReadingApp {
                 self.smoke_capture(window, "themes");
                 self.act(Action::PickTheme(3), window, cx);
                 self.act(Action::Page(Page::Shelf), window, cx);
-                self.motion.on_mouse_move(point(px(620.), px(190.)), false);
-                self.motion.on_mouse_move(point(px(690.), px(210.)), false);
+                self.motion
+                    .on_mouse_move(point(px(620.), px(190.)), false, true);
+                self.motion
+                    .on_mouse_move(point(px(690.), px(210.)), false, true);
                 self.motion.on_click(point(px(680.), px(230.)), false, true);
-                self.motion.step(false, true);
+                self.motion.step(false, true, true);
                 self.smoke_advance(41, cx);
             }
             41 if self.smoke_render_count > self.smoke_target_render
@@ -351,9 +353,10 @@ impl ReadingApp {
             {
                 self.smoke_capture(window, "prism-shelf");
                 self.act(Action::Page(Page::Mood), window, cx);
-                self.motion.on_mouse_move(point(px(470.), px(260.)), false);
+                self.motion
+                    .on_mouse_move(point(px(470.), px(260.)), false, true);
                 self.motion.on_click(point(px(470.), px(260.)), false, true);
-                self.motion.step(false, true);
+                self.motion.step(false, true, true);
                 self.smoke_advance(42, cx);
             }
             42 if self.smoke_render_count > self.smoke_target_render

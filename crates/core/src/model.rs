@@ -623,7 +623,7 @@ impl Default for Theme {
             background: "#DCEBF8".into(),
             paper: "#F8FCFF".into(),
             text: "#1A324C".into(),
-            muted: "#4F6E8E".into(),
+            muted: "#425F7D".into(),
             accent: "#2573B8".into(),
             font: "SimSun, Songti SC, Noto Serif CJK SC, serif".into(),
             font_size: 20.0,
@@ -667,7 +667,7 @@ pub fn themes() -> Vec<Theme> {
             background: "#ECEAE4".into(),
             paper: "#FFFCF6".into(),
             text: "#2E2B27".into(),
-            muted: "#6B645B".into(),
+            muted: "#5C554D".into(),
             accent: "#8A5E3B".into(),
             ..Theme::default()
         },
@@ -677,7 +677,7 @@ pub fn themes() -> Vec<Theme> {
             background: "#111C1A".into(),
             paper: "#192825".into(),
             text: "#E8EFEA".into(),
-            muted: "#95ADA4".into(),
+            muted: "#9FB8AF".into(),
             accent: "#7CD4B0".into(),
             ..Theme::default()
         },
@@ -687,7 +687,7 @@ pub fn themes() -> Vec<Theme> {
             background: "#090A0F".into(),
             paper: "#121520".into(),
             text: "#EEF1FA".into(),
-            muted: "#8C96B0".into(),
+            muted: "#9CA7C4".into(),
             accent: "#9B87FF".into(),
             ..Theme::default()
         },
@@ -697,7 +697,7 @@ pub fn themes() -> Vec<Theme> {
             background: "#E1ECDF".into(),
             paper: "#F9FCF6".into(),
             text: "#1F3626".into(),
-            muted: "#4E6B56".into(),
+            muted: "#405C48".into(),
             accent: "#3D7A52".into(),
             ..Theme::default()
         },
@@ -707,7 +707,7 @@ pub fn themes() -> Vec<Theme> {
             background: "#F3E4DE".into(),
             paper: "#FFF9F5".into(),
             text: "#3B2427".into(),
-            muted: "#745458".into(),
+            muted: "#634549".into(),
             accent: "#B84B42".into(),
             ..Theme::default()
         },
@@ -717,7 +717,7 @@ pub fn themes() -> Vec<Theme> {
             background: "#EAE6F5".into(),
             paper: "#FCFBF7".into(),
             text: "#2B2740".into(),
-            muted: "#5F5A7A".into(),
+            muted: "#514B6D".into(),
             accent: "#63549E".into(),
             ..Theme::default()
         },
@@ -727,7 +727,7 @@ pub fn themes() -> Vec<Theme> {
             background: "#F4E9D8".into(),
             paper: "#FFFDF7".into(),
             text: "#3B2A1E".into(),
-            muted: "#755D4A".into(),
+            muted: "#634C3A".into(),
             accent: "#AE572A".into(),
             ..Theme::default()
         },
@@ -737,7 +737,7 @@ pub fn themes() -> Vec<Theme> {
             background: "#15121D".into(),
             paper: "#201B26".into(),
             text: "#F5E9D6".into(),
-            muted: "#BCA895".into(),
+            muted: "#C4B09D".into(),
             accent: "#E69F52".into(),
             ..Theme::default()
         },
@@ -826,6 +826,8 @@ pub struct State {
     #[serde(default)]
     pub show_ambient_presence: bool,
     #[serde(default)]
+    pub show_companions: bool,
+    #[serde(default)]
     pub opds_feeds: Vec<OpdsFeedConfig>,
     #[serde(default)]
     pub rss_feeds: Vec<RssFeedConfig>,
@@ -869,6 +871,7 @@ impl Default for State {
             daylight_auto: false,
             journal_locked: false,
             show_ambient_presence: true,
+            show_companions: false,
             opds_feeds: vec![],
             rss_feeds: vec![],
             next_ticket_no: 1,

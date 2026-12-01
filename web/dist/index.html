@@ -5,7 +5,24 @@
 <body>
 <div id="reading-progress" aria-hidden="true"><span id="reading-progress-fill"></span></div>
 <div id="paper-vignette" aria-hidden="true"></div>
+<header id="zen-bar" role="toolbar" aria-label="专注模式工具栏">
+ <div class="zen-meta">
+  <span id="zen-title">微光阅读</span>
+  <span id="zen-chapter"></span>
+ </div>
+ <div class="zen-actions">
+  <button class="zen-btn" type="button" data-zen-action="toc">目录</button>
+  <button class="zen-btn" type="button" data-zen-action="search">搜索</button>
+  <button class="zen-btn" type="button" data-zen-action="typography">排版</button>
+  <button class="zen-btn zen-btn-primary" type="button" data-zen-action="exit_focus">退出专注</button>
+ </div>
+</header>
 <main id="reader" aria-label="电子书正文"></main>
+<footer id="zen-bottom-bar" role="toolbar" aria-label="专注翻页栏">
+ <button class="zen-btn" type="button" data-zen-action="prev">上一页</button>
+ <span id="zen-pct">0%</span>
+ <button class="zen-btn" type="button" data-zen-action="next">下一页</button>
+</footer>
 <div id="warm-filter" aria-hidden="true"></div>
 <div id="status" role="status">正在铺开这一页…</div>
 <div id="selection-pill" role="toolbar" aria-label="选文微光工具条" hidden>

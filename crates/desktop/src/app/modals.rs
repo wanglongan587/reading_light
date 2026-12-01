@@ -139,7 +139,7 @@ impl ReadingApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.accent)))
                                             .child(if self.locale().is_english() {
@@ -151,7 +151,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(format!("{} · {}", book.author, book.era)),
@@ -478,7 +478,7 @@ impl ReadingApp {
                             .py_0p5()
                             .rounded_full()
                             .bg(rgb(accent_hex).opacity(0.14))
-                            .text_size(px(9.5))
+                            .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(accent_hex))
                             .child(tag_text),
@@ -517,7 +517,7 @@ impl ReadingApp {
                                     .border_color(rgb(accent_hex))
                                     .child(
                                         div()
-                                            .text_size(px(9.))
+                                            .text_size(px(11.))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(accent_hex))
                                             .child("读时批注"),
@@ -545,7 +545,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(muted_hex).opacity(0.78))
                             .child("微光阅读 · GLOW READING"),
@@ -1063,7 +1063,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(hint),
@@ -1186,7 +1186,7 @@ impl ReadingApp {
                                     .py_1()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.14))
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(format!("今日已读 {today_mins} 分钟")),
@@ -1366,7 +1366,7 @@ impl ReadingApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.5))
+                                                    .text_size(px(11.5))
                                                     .font_family(self.ui_font())
                                                     .text_color(rgb(hex(&t.muted)))
                                                     .child(desc),
@@ -1380,7 +1380,7 @@ impl ReadingApp {
                                         .py_0p5()
                                         .rounded(px(5.))
                                         .bg(rgb(hex(&t.accent)).opacity(0.18))
-                                        .text_size(px(9.5))
+                                        .text_size(px(11.))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.accent)))
                                         .child("Enter"),
@@ -1492,7 +1492,7 @@ impl ReadingApp {
                             .pt_1()
                             .border_t_1()
                             .border_color(self.border_subtle())
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child("↑ / ↓ 选择 · Enter 执行 · Esc 或点击空白处关闭"),
@@ -1727,7 +1727,7 @@ impl ReadingApp {
                     .py_0p5()
                     .rounded_full()
                     .bg(rgb(hex(&active.accent)).opacity(0.14))
-                    .text_size(px(10.))
+                    .text_size(px(11.5))
                     .font_family(self.ui_font())
                     .text_color(rgb(hex(&active.accent)))
                     .child(self.tr("含背景图片", "Includes Backdrop")),
@@ -1740,7 +1740,7 @@ impl ReadingApp {
                     .py_0p5()
                     .rounded_full()
                     .bg(rgb(hex(&active.accent)).opacity(0.14))
-                    .text_size(px(10.))
+                    .text_size(px(11.5))
                     .font_family(self.ui_font())
                     .text_color(rgb(hex(&active.accent)))
                     .child(self.tr("含定制字体", "Includes Custom Font")),
@@ -1753,7 +1753,7 @@ impl ReadingApp {
                     .py_0p5()
                     .rounded_full()
                     .bg(rgb(hex(&active.accent)).opacity(0.14))
-                    .text_size(px(10.))
+                    .text_size(px(11.5))
                     .font_family(self.ui_font())
                     .text_color(rgb(hex(&active.accent)))
                     .child(self.tr("含环境音素材", "Includes Soundscape")),
@@ -1766,7 +1766,7 @@ impl ReadingApp {
                     .py_0p5()
                     .rounded_full()
                     .bg(rgb(hex(&active.background)).opacity(0.75))
-                    .text_size(px(10.))
+                    .text_size(px(11.5))
                     .font_family(self.ui_font())
                     .text_color(rgb(hex(&active.muted)))
                     .child(self.tr("纯配色与排版主题包", "Palette & Typography Only")),
@@ -1802,7 +1802,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&active.muted)))
                             .child(format!("{label} {value}")),
@@ -1870,7 +1870,7 @@ impl ReadingApp {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&pt.muted)))
                                             .child(if self.locale().is_english() {
@@ -1885,7 +1885,7 @@ impl ReadingApp {
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(rgb(hex(&pt.accent)))
-                                            .text_size(px(9.5))
+                                            .text_size(px(11.))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&pt.paper)))
                                             .child(if self.locale().is_english() {
@@ -1979,7 +1979,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&active.muted)))
                                     .child(if self.locale().is_english() {
@@ -2072,7 +2072,7 @@ impl ReadingApp {
                                 .bg(rgb(hex(&t.paper)).opacity(0.92))
                                 .border_1()
                                 .border_color(self.border_strong())
-                                .text_size(px(10.5))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.muted)))
                                 .child(keys),
@@ -2257,7 +2257,7 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(if en {
@@ -2282,6 +2282,412 @@ impl ReadingApp {
                                 .outline(),
                             ),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// Clean quick theme switcher modal opened from the compact sidebar capsule.
+    pub(super) fn theme_switcher_modal(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let all = self.all_themes();
+        let mut grid = h_flex().gap_2p5().flex_wrap().items_stretch();
+        for (idx, preset) in all.iter().enumerate() {
+            let selected = t.id == preset.id;
+            let dot_hex = if preset.id == "prism" {
+                0x9b87ff
+            } else {
+                hex(&preset.accent)
+            };
+            let (_, _, note) = Self::theme_card_meta(&preset.id);
+            grid = grid.child(
+                div()
+                    .id(SharedString::from(format!("quick-theme-{idx}")))
+                    .debug_selector(move || format!("quick-theme-{idx}"))
+                    .cursor_pointer()
+                    .w(px(212.))
+                    .px_3()
+                    .py_2p5()
+                    .rounded_xl()
+                    .bg(if selected {
+                        rgb(hex(&t.accent)).opacity(if self.is_dark() { 0.22 } else { 0.12 })
+                    } else {
+                        rgb(hex(&t.background)).opacity(if self.is_dark() { 0.85 } else { 0.72 })
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        Hsla::from(rgb(hex(&t.accent)).opacity(0.85))
+                    } else {
+                        self.border_subtle()
+                    })
+                    .hover(|s| {
+                        s.bg(self.hover_surface())
+                            .border_color(rgb(hex(&t.accent)).opacity(0.60))
+                    })
+                    .active(|s| s.bg(self.active_surface()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::PickTheme(idx), window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(22.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(hex(&preset.paper)))
+                                    .border_2()
+                                    .border_color(rgb(dot_hex))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().size(px(8.)).rounded_full().bg(rgb(dot_hex))),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .font_family(self.ui_font())
+                                                    .text_color(rgb(hex(&t.text)))
+                                                    .text_ellipsis()
+                                                    .child(preset.name.clone()),
+                                            )
+                                            .when(selected, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(13.))
+                                                        .text_color(rgb(hex(&t.accent))),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .text_ellipsis()
+                                            .child(note),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+
+        div()
+            .id("theme-switcher-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(rgb(0x090b10).opacity(if self.is_dark() { 0.62 } else { 0.36 }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.act(Action::CloseThemePopover, window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("theme-switcher-dialog")
+                    .debug_selector(|| "theme-switcher-dialog".into())
+                    .w(px(484.))
+                    .max_w_full()
+                    .p_5()
+                    .gap_4()
+                    .rounded_2xl()
+                    .bg(self.card_surface())
+                    .border_1()
+                    .border_color(self.border_strong())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(16.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.text)))
+                                            .child(self.tr("切换阅读空间", "Switch Reading Space")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(self.tr(
+                                                "点击即刻预览九套护眼空间，全部通过 WCAG AA 清晰度校验",
+                                                "Preview all 9 high-contrast reading spaces instantly",
+                                            )),
+                                    ),
+                            )
+                            .child(self.button_with_icon(
+                                self.tr("完成", "Done"),
+                                IconName::X,
+                                Action::CloseThemePopover,
+                                cx,
+                            )),
+                    )
+                    .child(grid)
+                    .child(
+                        h_flex()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(self.border_subtle())
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(self.tr(
+                                        "需要 DIY 配色、导入主题包或配置同步？",
+                                        "Want custom colors, themes or sync?",
+                                    )),
+                            )
+                            .child(
+                                self.button_with_icon(
+                                    self.tr("打开空间设置", "Space Settings"),
+                                    IconName::Settings2,
+                                    Action::Page(Page::Themes),
+                                    cx,
+                                )
+                                .outline(),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Clean book action context menu modal (triggered via card `···` button or right-click).
+    pub(super) fn book_action_menu_modal(&self, book_id: &str, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let Some(book) = self.store.state.books.iter().find(|b| b.id == book_id) else {
+            return div().into_any_element();
+        };
+        let status = book.effective_status();
+        let status_label = i18n::book_status(self.locale(), status);
+        let id = book.id.clone();
+
+        let menu_row = |key: &'static str,
+                        label: String,
+                        icon: IconName,
+                        danger: bool,
+                        action: Action,
+                        cx: &Context<Self>| {
+            let fg = if danger {
+                rgb(if self.is_dark() { 0xf87171 } else { 0xb91c1c })
+            } else {
+                rgb(hex(&t.text))
+            };
+            let icon_color = if danger { fg } else { rgb(hex(&t.accent)) };
+            div()
+                .id(SharedString::from(format!("book-menu-{key}")))
+                .debug_selector(move || key.to_owned())
+                .cursor_pointer()
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .rounded_xl()
+                .hover(|s| {
+                    s.bg(if danger {
+                        rgb(0xdc2626)
+                            .opacity(if self.is_dark() { 0.22 } else { 0.10 })
+                            .into()
+                    } else {
+                        self.hover_surface()
+                    })
+                })
+                .active(|s| s.bg(self.active_surface()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.book_menu_id = None;
+                    this.act(action.clone(), window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .gap_2p5()
+                        .items_center()
+                        .child(Icon::new(icon).size(px(15.)).text_color(icon_color))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(self.ui_font())
+                                .text_color(fg)
+                                .child(label),
+                        ),
+                )
+        };
+
+        div()
+            .id("book-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(rgb(0x090b10).opacity(if self.is_dark() { 0.56 } else { 0.30 }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.act(Action::CloseBookMenu, window, cx);
+                }),
+            )
+            .child(
+                v_flex()
+                    .id("book-menu-dialog")
+                    .debug_selector(|| "book-menu-dialog".into())
+                    .w(px(332.))
+                    .max_w_full()
+                    .p_4()
+                    .gap_1()
+                    .rounded_2xl()
+                    .bg(self.card_surface())
+                    .border_1()
+                    .border_color(self.border_strong())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        h_flex()
+                            .pb_3()
+                            .mb_1()
+                            .border_b_1()
+                            .border_color(self.border_subtle())
+                            .justify_between()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.text)))
+                                            .text_ellipsis()
+                                            .child(book.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .text_ellipsis()
+                                            .child(book.author.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("book-menu-close")
+                                    .cursor_pointer()
+                                    .p_1()
+                                    .rounded_lg()
+                                    .hover(|s| s.bg(self.hover_surface()))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.act(Action::CloseBookMenu, window, cx);
+                                    }))
+                                    .child(
+                                        Icon::new(IconName::X)
+                                            .size(px(15.))
+                                            .text_color(rgb(hex(&t.muted))),
+                                    ),
+                            ),
+                    )
+                    .child(menu_row(
+                        "open",
+                        if book.location.is_some() {
+                            self.tr("继续阅读", "Continue Reading").to_owned()
+                        } else {
+                            self.tr("打开这本书", "Open Book").to_owned()
+                        },
+                        IconName::BookOpen,
+                        false,
+                        Action::Open(id.clone()),
+                        cx,
+                    ))
+                    .child(menu_row(
+                        "status",
+                        format!(
+                            "{}（{}）",
+                            self.tr("切换阅读状态", "Cycle Status"),
+                            status_label
+                        ),
+                        IconName::RefreshCw,
+                        false,
+                        Action::CycleBookStatus(id.clone()),
+                        cx,
+                    ))
+                    .child(menu_row(
+                        "edit",
+                        self.tr("编辑书目与标签", "Edit Title, Author & Tags")
+                            .to_owned(),
+                        IconName::PenLine,
+                        false,
+                        Action::EditBookMeta(id.clone()),
+                        cx,
+                    ))
+                    .child(menu_row(
+                        "cover",
+                        self.tr("更换自定义封面", "Replace Cover Image").to_owned(),
+                        IconName::Image,
+                        false,
+                        Action::ReplaceBookCover(id.clone()),
+                        cx,
+                    ))
+                    .child(menu_row(
+                        "finish",
+                        self.tr("完读仪式与纪念票根", "Completion Ceremony")
+                            .to_owned(),
+                        IconName::Sparkles,
+                        false,
+                        Action::OpenCompletionModal(id.clone()),
+                        cx,
+                    ))
+                    .child(menu_row(
+                        "export",
+                        self.tr("导出单书 Markdown", "Export Book Markdown")
+                            .to_owned(),
+                        IconName::Download,
+                        false,
+                        Action::ExportBookMarkdown(id.clone()),
+                        cx,
+                    ))
+                    .child(div().my_1p5().h(px(1.)).bg(self.border_subtle()))
+                    .child(menu_row(
+                        "remove",
+                        self.tr("移出书架", "Remove from Library").to_owned(),
+                        IconName::X,
+                        true,
+                        Action::Remove(id),
+                        cx,
+                    )),
             )
             .into_any_element()
     }

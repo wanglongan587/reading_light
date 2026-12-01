@@ -90,7 +90,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(format!(
@@ -148,7 +148,7 @@ impl ReadingApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(10.))
+                                                    .text_size(px(11.5))
                                                     .font_family(self.ui_font())
                                                     .text_color(rgb(hex(&t.accent)))
                                                     .child("当前书页焦点段落 · SELECTED PASSAGE"),
@@ -181,7 +181,7 @@ impl ReadingApp {
                             .border_color(self.border_subtle())
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(if self.opened {
@@ -204,57 +204,37 @@ impl ReadingApp {
             .iter()
             .find(|b| Some(&b.id) == self.active_book.as_ref());
         let title = book.map(|b| b.title.as_str()).unwrap_or("还没有打开书籍");
-        let author = book
-            .map(|b| b.author.as_str())
-            .unwrap_or("从书架选择一本书");
         let chapter = book
             .and_then(|b| b.chapter.as_deref())
             .filter(|c| !c.trim().is_empty());
         let progress = book
             .and_then(|book| book.progress)
             .map(|progress| progress.clamp(0.0, 1.0));
-        let controls = h_flex()
-            .gap_1()
-            .p_1()
-            .rounded_xl()
-            .bg(rgb(hex(&t.background)).opacity(if is_dark { 0.68 } else { 0.74 }))
-            .border_1()
-            .border_color(self.border_subtle())
-            .child(
+        let tts_live = self.tts_status.active && !self.tts_status.paused;
+        let radio_live = self.radio_status.playing && !self.radio_status.paused;
+        let mut controls = h_flex().gap_1().items_center();
+        if tts_live {
+            controls = controls.child(
                 self.button_with_icon(
-                    self.tr("AI 共读", "Companion"),
-                    IconName::WandSparkles,
-                    Action::ToggleCompanion,
-                    cx,
-                )
-                .toggled(self.drawer == "companion"),
-            )
-            .child(
-                self.button_with_icon(
-                    if self.tts_status.active && !self.tts_status.paused {
-                        self.tr("听书中", "Listening")
-                    } else {
-                        self.tr("听书", "Listen")
-                    },
+                    self.tr("听书中", "Listening"),
                     IconName::AudioLines,
                     Action::ToggleTtsDrawer,
                     cx,
                 )
-                .toggled(self.drawer == "tts" || self.tts_status.active),
-            )
-            .child(
+                .toggled(true),
+            );
+        } else if radio_live {
+            controls = controls.child(
                 self.button_with_icon(
-                    if self.radio_status.playing && !self.radio_status.paused {
-                        self.tr("电台中", "On Air")
-                    } else {
-                        self.tr("电台", "Radio")
-                    },
+                    self.tr("电台中", "On Air"),
                     IconName::Moon,
                     Action::Page(Page::Radio),
                     cx,
                 )
-                .toggled(self.radio_status.playing && !self.radio_status.paused),
-            )
+                .toggled(true),
+            );
+        }
+        controls = controls
             .child(
                 self.button_with_icon(self.tr("目录", "TOC"), IconName::ListTree, Action::Toc, cx)
                     .toggled(self.drawer == "toc"),
@@ -270,36 +250,22 @@ impl ReadingApp {
             )
             .child(
                 self.button_with_icon(
-                    self.tr("划线", "Highlights"),
+                    self.tr("排版", "Type"),
+                    IconName::AArrowDown,
+                    Action::Typography,
+                    cx,
+                )
+                .toggled(self.drawer == "type"),
+            )
+            .child(
+                self.button_with_icon(
+                    self.tr("划线", "Notes"),
                     IconName::Feather,
                     Action::Highlights,
                     cx,
                 )
                 .toggled(self.drawer == "highlights"),
             )
-            .child(
-                self.button_with_icon(
-                    self.tr("书签", "Marks"),
-                    IconName::Bookmark,
-                    Action::Bookmarks,
-                    cx,
-                )
-                .toggled(self.drawer == "bookmarks"),
-            )
-            .child(self.button_with_icon(
-                if self.store.state.mode == "scrolled" {
-                    self.tr("滚动", "Scroll")
-                } else {
-                    self.tr("翻页", "Paged")
-                },
-                if self.store.state.mode == "scrolled" {
-                    IconName::ScrollText
-                } else {
-                    IconName::Columns2
-                },
-                Action::Mode,
-                cx,
-            ))
             .child(
                 self.button_with_icon(
                     if self.focus_mode {
@@ -316,76 +282,77 @@ impl ReadingApp {
                     cx,
                 )
                 .toggled(self.focus_mode),
+            )
+            .child(
+                self.button_with_icon(
+                    self.tr("更多", "Tools"),
+                    IconName::Settings2,
+                    Action::ToggleReaderTools,
+                    cx,
+                )
+                .toggled(matches!(
+                    self.drawer.as_str(),
+                    "tools" | "companion" | "tts" | "bookmarks"
+                )),
             );
         let snap = self.motion_snapshot();
         let toolbar = h_flex()
             .relative()
-            .h(px(62.))
+            .h(px(56.))
             .px_5()
             .gap_3()
             .items_center()
-            .bg(rgb(hex(&t.paper)).opacity(0.96))
+            .bg(self.card_surface())
             .border_b_1()
             .border_color(self.border_subtle())
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .child(prism::prism_beam_horizontal(snap, 1.5, 0.4, false)),
-            )
+            .when(self.is_prism(), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .child(prism::prism_beam_horizontal(snap, 1.5, 0.4, false)),
+                )
+            })
             .child(self.button_with_icon(
                 self.tr("书架", "Study"),
                 IconName::ChevronLeft,
                 Action::Page(Page::Shelf),
                 cx,
             ))
+            .child(div().w(px(1.)).h(px(22.)).bg(self.border_subtle()))
             .child(
-                div()
-                    .w(px(1.))
-                    .h(px(24.))
-                    .bg(rgb(hex(&t.text)).opacity(0.12)),
-            )
-            .child(
-                v_flex()
+                h_flex()
+                    .flex_1()
                     .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_size(px(15.5))
-                                    .font_family(self.display_font())
-                                    .text_ellipsis()
-                                    .child(title.to_owned()),
-                            )
-                            .when_some(chapter, |this, ch| {
-                                this.child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(rgb(hex(&t.accent)).opacity(0.12))
-                                        .text_size(px(10.))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.accent)))
-                                        .child(ch.to_owned()),
-                                )
-                            }),
-                    )
+                    .gap_2()
+                    .items_center()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .font_family(self.ui_font())
-                            .text_color(rgb(hex(&t.muted)))
+                            .text_color(rgb(hex(&t.text)))
                             .text_ellipsis()
-                            .child(author.to_owned()),
-                    ),
+                            .child(title.to_owned()),
+                    )
+                    .when_some(chapter, |this, ch| {
+                        this.child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(rgb(hex(&t.accent)).opacity(0.12))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.accent)))
+                                .text_ellipsis()
+                                .child(ch.to_owned()),
+                        )
+                    }),
             )
-            .child(div().flex_1())
             .child(controls);
         let narrow = self.is_narrow_reader(window);
         let mut body = h_flex().flex_1().min_h_0().w_full();
@@ -403,36 +370,37 @@ impl ReadingApp {
             );
         }
         if !self.drawer.is_empty() {
-            let panel = div().h_full();
+            let drawer_fade = if t.reduced_motion || cfg!(test) || self.is_smoke() {
+                1.0
+            } else {
+                let raw = (self.drawer_opened_at.elapsed().as_secs_f32() / 0.15).clamp(0.0, 1.0);
+                0.84 + 0.16 * (1.0 - (1.0 - raw).powi(3))
+            };
+            let panel = div().h_full().opacity(drawer_fade);
             let panel = if narrow {
-                panel
-                    .flex_1()
-                    .min_w_0()
-                    .bg(rgb(hex(&t.paper)).opacity(0.98))
+                panel.flex_1().min_w_0().bg(self.card_surface())
             } else {
                 panel
                     .w(px(364.))
                     .flex_shrink_0()
-                    .bg(rgb(hex(&t.paper)).opacity(0.98))
+                    .bg(self.card_surface())
                     .border_l_1()
                     .border_color(self.border_subtle())
             };
             body = body.child(panel.child(self.reader_drawer(cx)));
         }
         let mut bottom = h_flex()
-            .h(px(54.))
+            .h(px(46.))
             .px_5()
-            .gap_2p5()
+            .gap_3()
             .items_center()
-            .bg(rgb(hex(&t.paper)).opacity(0.96))
+            .bg(self.card_surface())
             .border_t_1()
             .border_color(self.border_subtle())
             .child(
                 h_flex()
                     .gap_1()
-                    .p_0p5()
-                    .rounded_lg()
-                    .bg(rgb(hex(&t.background)).opacity(0.62))
+                    .items_center()
                     .child(self.button_with_icon(
                         self.tr("上一页", "Prev"),
                         IconName::ChevronLeft,
@@ -450,23 +418,23 @@ impl ReadingApp {
         if let Some(progress) = progress {
             bottom = bottom.child(
                 h_flex()
-                    .gap_2()
+                    .gap_2p5()
                     .items_center()
                     .px_3()
                     .py_1()
                     .rounded_full()
-                    .bg(rgb(hex(&t.background)).opacity(0.66))
+                    .bg(self.subtle_surface())
                     .border_1()
                     .border_color(self.border_subtle())
                     .child(
                         div()
-                            .w(px(96.))
-                            .h(px(3.5))
+                            .w(px(116.))
+                            .h(px(4.))
                             .rounded_full()
                             .bg(rgb(hex(&t.text)).opacity(0.12))
                             .child(
                                 div()
-                                    .w(px((96.0 * progress).max(3.0)))
+                                    .w(px((116.0 * progress).max(4.0)))
                                     .h_full()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent))),
@@ -474,27 +442,28 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.accent)))
                             .child(format!("{:.0}%", progress * 100.0)),
                     ),
             );
         }
-        let hint =
-            if let Some(message) = self.error.as_ref().or(self.notice.as_ref()) {
-                let color = if self.error.is_some() {
-                    0xb34f36
-                } else {
-                    hex(&t.accent)
-                };
+        if let Some(message) = self.error.as_ref().or(self.notice.as_ref()) {
+            let color = if self.error.is_some() {
+                0xb34f36
+            } else {
+                hex(&t.accent)
+            };
+            bottom = bottom.child(
                 h_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
                     .px_3()
                     .py_1()
                     .rounded_full()
-                    .bg(rgb(color).opacity(0.10))
+                    .bg(rgb(color).opacity(0.12))
                     .text_color(rgb(color))
                     .child(
                         Icon::new(if self.error.is_some() {
@@ -502,116 +471,42 @@ impl ReadingApp {
                         } else {
                             IconName::Sparkles
                         })
-                        .size(px(13.)),
+                        .size(px(13.5)),
                     )
                     .child(
                         div()
-                            .max_w(px(460.))
-                            .text_size(px(11.))
+                            .max_w(px(380.))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(self.ui_font())
                             .text_ellipsis()
                             .child(message.clone()),
-                    )
-                    .into_any_element()
-            } else {
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_full()
-                    .bg(rgb(hex(&t.accent)).opacity(0.08))
-                    .text_color(rgb(hex(&t.muted)))
-                    .child(
-                        Icon::new(IconName::Sparkles)
-                            .size(px(13.))
-                            .text_color(rgb(hex(&t.accent))),
-                    )
-                    .child(div().text_size(px(11.)).font_family(self.ui_font()).child(
-                        self.tr("选中文字，遇见回响", "Select text for an echo or footnote"),
-                    ))
-                    .into_any_element()
-            };
-        let timer_label = if let Some((_, rem)) = self.focus_timer_progress() {
-            if self.locale().is_english() {
-                format!("Focus {:02}:{:02}", rem / 60, rem % 60)
-            } else {
-                format!("静读 {:02}:{:02}", rem / 60, rem % 60)
-            }
-        } else {
-            self.tr("静读计时", "Focus Timer").to_owned()
-        };
-        bottom = bottom
-            .child(hint)
-            .child(self.pet_dock("reader-pet", cx))
-            .child(
+                    ),
+            );
+        }
+        bottom = bottom.child(div().flex_1());
+        if let Some((_, rem)) = self.focus_timer_progress() {
+            let timer_label = format!("{:02}:{:02}", rem / 60, rem % 60);
+            bottom = bottom.child(
                 self.button_with_icon(&timer_label, IconName::Timer, Action::ToggleTimerPicker, cx)
-                    .toggled(self.focus_timer_started.is_some() || self.focus_timer_picker_open),
-            )
-            .child(
-                self.button_with_icon(
-                    self.tr("排版", "Type"),
-                    IconName::AArrowDown,
-                    Action::Typography,
-                    cx,
-                )
-                .toggled(self.drawer == "type"),
-            )
-            .child(self.button_with_icon(
-                self.tr("留下书签", "Bookmark"),
-                IconName::Bookmark,
-                Action::Bookmark,
-                cx,
-            ));
-        if let Some(active_id) = self.active_book.clone() {
-            bottom = bottom.child(self.button_with_icon(
-                self.tr("完读仪式", "Finish Book"),
-                IconName::Sparkles,
-                Action::OpenCompletionModal(active_id),
-                cx,
-            ));
+                    .toggled(true),
+            );
         }
-        if book.is_some_and(|b| b.format == "txt") {
-            bottom = bottom
-                .child(
-                    div()
-                        .w(px(1.))
-                        .h(px(20.))
-                        .bg(rgb(hex(&t.text)).opacity(0.12)),
-                )
-                .child(self.button("UTF-8", Action::Encoding("UTF-8".into()), cx))
-                .child(self.button("GB18030", Action::Encoding("GB18030".into()), cx));
+        if self.store.state.show_companions {
+            bottom = bottom.child(self.pet_dock("reader-pet", cx));
         }
-        let show_top = !self.focus_mode || self.zen_reveal_top || !self.drawer.is_empty();
-        let show_bottom = !self.focus_mode || self.zen_reveal_bottom || !self.drawer.is_empty();
+        bottom = bottom.child(self.button_with_icon(
+            self.tr("留下书签", "Bookmark"),
+            IconName::Bookmark,
+            Action::Bookmark,
+            cx,
+        ));
+        // True zero-reflow focus mode: hide GPUI bars completely (WebView handles pure-CSS edge hover bar)
+        let show_top = !self.focus_mode || !self.drawer.is_empty();
+        let show_bottom = !self.focus_mode;
         let mut stage = v_flex().relative().size_full().bg(rgb(hex(&t.paper)));
         if show_top {
             stage = stage.child(toolbar);
-        } else {
-            // Whisper-quiet Zen top strip: keeps screen pure while offering an effortless hover/click exit
-            stage = stage.child(
-                h_flex()
-                    .h(px(30.))
-                    .px_4()
-                    .justify_between()
-                    .items_center()
-                    .bg(rgb(hex(&t.paper)).opacity(0.86))
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(hex(&t.muted)).opacity(0.68))
-                            .child(format!(
-                                "{title}  ·  禅意专注中（移至边缘显露工具栏 · Esc 退出）"
-                            )),
-                    )
-                    .child(self.button_with_icon(
-                        "退出专注",
-                        IconName::Minimize2,
-                        Action::Focus,
-                        cx,
-                    )),
-            );
         }
         // Spoiler-free reunion welcome strip when returning to a book already in progress
         if show_top
@@ -663,7 +558,7 @@ impl ReadingApp {
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.18))
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child("久别重逢 · 防剧透"),
@@ -708,6 +603,7 @@ impl ReadingApp {
     pub(super) fn reader_drawer(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let title = match self.drawer.as_str() {
+            "tools" => self.tr("阅读工具箱", "Reading Tools"),
             "companion" => self.tr("防剧透 AI 共读", "Spoiler-Free AI Companion"),
             "tts" => self.tr("微光双轨听书", "Dual-Track Audiobook"),
             "footnote" => self.tr("纸边注脚", "Paper-Margin Footnote"),
@@ -719,6 +615,10 @@ impl ReadingApp {
             _ => self.tr("文字的回响", "Text Echoes"),
         };
         let kicker = match self.drawer.as_str() {
+            "tools" => self.tr(
+                "READER TOOLS · 伴听、共读、书签与页面模式",
+                "READER TOOLS · COMPANION, AUDIO & MODE",
+            ),
             "companion" => self.tr(
                 "SPOILER-FREE AI · 前情提要与人物图谱",
                 "SPOILER-FREE AI · RECAP & CHARACTER GRAPH",
@@ -776,6 +676,9 @@ impl ReadingApp {
                     )),
             );
         match self.drawer.as_str() {
+            "tools" => {
+                content = content.child(self.drawer_tools(cx));
+            }
             "companion" => {
                 content = content.child(self.drawer_companion(cx));
             }
@@ -914,7 +817,7 @@ impl ReadingApp {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.5))
+                                        .text_size(px(11.5))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.muted)))
                                         .child(self.tr(
@@ -941,7 +844,7 @@ impl ReadingApp {
                                 .border_color(self.border_subtle())
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(11.5))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.accent)))
                                         .child(chapter),
@@ -1128,7 +1031,7 @@ impl ReadingApp {
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(rgb(hl_hex).opacity(0.18))
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hl_hex))
                                             .child(hl_label),
@@ -1137,7 +1040,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(display_time(&highlight.created_at)),
@@ -1175,14 +1078,14 @@ impl ReadingApp {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hl_hex))
                                             .child("写下读时批注"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(if note_chars > 1000 {
                                                 0xb34f36
@@ -1225,7 +1128,7 @@ impl ReadingApp {
                             .border_color(self.border_subtle())
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hl_hex))
                                     .child("读时批注 · NOTE"),
@@ -1488,7 +1391,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
@@ -1656,7 +1559,7 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(if self.locale().is_english() {
@@ -1673,7 +1576,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr("SQLite FTS5 离线检索", "Offline SQLite FTS5")),
@@ -1703,7 +1606,7 @@ impl ReadingApp {
                             .border_color(rgb(hex(&t.accent)).opacity(0.65))
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(label),
@@ -1725,7 +1628,7 @@ impl ReadingApp {
                                 |this, note| {
                                     this.child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.muted)))
                                             .child(if self.locale().is_english() {
@@ -1786,7 +1689,7 @@ impl ReadingApp {
                         )
                         .child(
                             div()
-                                .text_size(px(10.))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .line_height(relative(1.5))
                                 .text_color(rgb(hex(&t.muted)))
@@ -1821,7 +1724,7 @@ impl ReadingApp {
                 .border_color(rgb(hex(&t.accent)))
                 .child(
                     div()
-                        .text_size(px(10.))
+                        .text_size(px(11.5))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.accent)))
                         .child(self.tr(
@@ -1961,7 +1864,7 @@ impl ReadingApp {
                                     .bg(rgb(hex(&t.accent)).opacity(0.14))
                                     .border_1()
                                     .border_color(rgb(hex(&t.accent)).opacity(0.28))
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(if echo.demo {
@@ -2010,7 +1913,7 @@ impl ReadingApp {
                     .bg(rgb(hex(&t.background)).opacity(0.52))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.accent)))
                             .child("你留下的文字"),
@@ -2046,7 +1949,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(9.5))
+                            .text_size(px(11.))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child("LITERARY RESONANCE · 典籍回声"),
@@ -2088,7 +1991,7 @@ impl ReadingApp {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.))
+                                        .text_size(px(11.5))
                                         .font_family(self.ui_font())
                                         .line_height(relative(1.5))
                                         .text_color(rgb(hex(&t.muted)))
@@ -2153,5 +2056,283 @@ impl ReadingApp {
                     .line_height(relative(1.72))
                     .child(reply.to_owned()),
             )
+    }
+
+    /// WebView2-safe right-side Reader Tools Drawer grouping secondary reading features cleanly.
+    pub(super) fn drawer_tools(&self, cx: &Context<Self>) -> Div {
+        let t = self.theme();
+        let book = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| Some(&b.id) == self.active_book.as_ref());
+        let is_scrolled = self.store.state.mode == "scrolled";
+        let tts_active = self.tts_status.active && !self.tts_status.paused;
+        let radio_active = self.radio_status.playing && !self.radio_status.paused;
+
+        let tool_item = |id: &'static str,
+                         title: String,
+                         desc: String,
+                         icon: IconName,
+                         active: bool,
+                         action: Action,
+                         cx: &Context<Self>| {
+            div()
+                .id(SharedString::from(format!("reader-tool-{id}")))
+                .debug_selector(move || id.to_owned())
+                .cursor_pointer()
+                .w_full()
+                .p_3()
+                .rounded_xl()
+                .bg(if active {
+                    rgb(hex(&t.accent)).opacity(if self.is_dark() { 0.22 } else { 0.12 })
+                } else {
+                    rgb(hex(&t.background)).opacity(if self.is_dark() { 0.85 } else { 0.72 })
+                })
+                .border_1()
+                .border_color(if active {
+                    Hsla::from(rgb(hex(&t.accent)).opacity(0.65))
+                } else {
+                    self.border_subtle()
+                })
+                .hover(|s| {
+                    s.bg(self.hover_surface())
+                        .border_color(rgb(hex(&t.accent)).opacity(0.55))
+                })
+                .active(|s| s.bg(self.active_surface()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.act(action.clone(), window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .size(px(32.))
+                                .flex_shrink_0()
+                                .rounded_lg()
+                                .bg(rgb(hex(&t.accent)).opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(icon)
+                                        .size(px(16.))
+                                        .text_color(rgb(hex(&t.accent))),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.text)))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(desc),
+                                ),
+                        ),
+                )
+        };
+
+        let mut panel = v_flex()
+            .gap_4()
+            // Group 1: Companion & Audio
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr("共读与伴听", "COMPANION & AUDIO")),
+                    )
+                    .child(tool_item(
+                        "companion",
+                        self.tr("防剧透 AI 共读", "Spoiler-Free AI Companion")
+                            .to_owned(),
+                        self.tr(
+                            "按已读进度生成前情提要与人物图谱",
+                            "Recap & character graph without spoilers",
+                        )
+                        .to_owned(),
+                        IconName::WandSparkles,
+                        false,
+                        Action::ToggleCompanion,
+                        cx,
+                    ))
+                    .child(tool_item(
+                        "tts",
+                        if tts_active {
+                            self.tr("听书中 · 控制面板", "Audiobook Playing").to_owned()
+                        } else {
+                            self.tr("双轨听书朗读", "Audiobook Reader").to_owned()
+                        },
+                        self.tr(
+                            "离线系统语音或云端/Kokoro 逐句同步",
+                            "Offline or custom TTS with sentence sync",
+                        )
+                        .to_owned(),
+                        IconName::AudioLines,
+                        tts_active,
+                        Action::ToggleTtsDrawer,
+                        cx,
+                    ))
+                    .child(tool_item(
+                        "radio",
+                        if radio_active {
+                            self.tr("深夜电台 · 播放中", "Late-Night FM · On Air")
+                                .to_owned()
+                        } else {
+                            self.tr("深夜电台", "Late-Night FM").to_owned()
+                        },
+                        self.tr(
+                            "前往治愈电台与白噪音调频",
+                            "Open ambient radio & local streams",
+                        )
+                        .to_owned(),
+                        IconName::Moon,
+                        radio_active,
+                        Action::Page(Page::Radio),
+                        cx,
+                    )),
+            )
+            // Group 2: Layout, Bookmarks & Focus Timer
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr("页面与记号", "READING MODE & MARKS")),
+                    )
+                    .child(tool_item(
+                        "mode",
+                        if is_scrolled {
+                            self.tr(
+                                "阅读方式：连续滚动（点此切翻页）",
+                                "Mode: Scroll (Switch to Paged)",
+                            )
+                            .to_owned()
+                        } else {
+                            self.tr(
+                                "阅读方式：分页翻阅（点此切滚动）",
+                                "Mode: Paged (Switch to Scroll)",
+                            )
+                            .to_owned()
+                        },
+                        self.tr(
+                            "随时在瀑布流滚动与仿真分栏翻页间切换",
+                            "Switch between continuous scroll and paged",
+                        )
+                        .to_owned(),
+                        if is_scrolled {
+                            IconName::ScrollText
+                        } else {
+                            IconName::Columns2
+                        },
+                        false,
+                        Action::Mode,
+                        cx,
+                    ))
+                    .child(tool_item(
+                        "bookmarks",
+                        self.tr("查看全部书签", "View Bookmarks").to_owned(),
+                        self.tr(
+                            "管理与快速跳转本书留下的书签",
+                            "Jump to saved reading marks",
+                        )
+                        .to_owned(),
+                        IconName::Bookmark,
+                        false,
+                        Action::Bookmarks,
+                        cx,
+                    ))
+                    .child(tool_item(
+                        "timer",
+                        self.tr("静读计时器", "Quiet Focus Timer").to_owned(),
+                        self.tr(
+                            "设定专注时长与睡前柔缓熄灯",
+                            "Set quiet session timer & gentle fade",
+                        )
+                        .to_owned(),
+                        IconName::Timer,
+                        self.focus_timer_started.is_some(),
+                        Action::ToggleTimerPicker,
+                        cx,
+                    )),
+            );
+
+        if let Some(active_id) = self.active_book.clone() {
+            panel = panel.child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr("纪念与文档", "CEREMONY & FORMAT")),
+                    )
+                    .child(tool_item(
+                        "finish",
+                        self.tr("完读仪式与纪念票根", "Completion Ceremony")
+                            .to_owned(),
+                        self.tr(
+                            "生成高清完读票根 PNG 与私人完读信",
+                            "Generate completion ticket & reflection",
+                        )
+                        .to_owned(),
+                        IconName::Sparkles,
+                        false,
+                        Action::OpenCompletionModal(active_id),
+                        cx,
+                    )),
+            );
+        }
+
+        if book.is_some_and(|b| b.format == "txt") {
+            panel = panel.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .pt_1()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr("TXT 文本编码：", "TXT Encoding:")),
+                    )
+                    .child(
+                        self.button("UTF-8", Action::Encoding("UTF-8".into()), cx)
+                            .outline(),
+                    )
+                    .child(
+                        self.button("GB18030", Action::Encoding("GB18030".into()), cx)
+                            .outline(),
+                    ),
+            );
+        }
+
+        panel
     }
 }
