@@ -422,6 +422,12 @@ impl ReadingApp {
                 }
             }
             BridgeEvent::Error { text } => {
+                #[cfg(feature = "smoke-test")]
+                if self.smoke {
+                    // Keep the raw WebView error and the smoke step that
+                    // observed it for the failure diagnostics dump (#15).
+                    self.smoke_last_reader_error = Some((self.smoke_step, text.clone()));
+                }
                 self.error = Some(text);
                 self.opened = false;
                 self.reader_load_started = None;

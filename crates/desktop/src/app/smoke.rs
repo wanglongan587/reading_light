@@ -34,10 +34,55 @@ impl ReadingApp {
 
     fn smoke_fail(&mut self, window: &mut Window, cx: &mut Context<Self>, tag: &str, msg: &str) {
         self.smoke_capture(window, tag);
+        self.smoke_dump_error_context(window, tag);
         eprintln!("GLOW_SMOKE_FAILED {msg}");
         crate::SMOKE_FAILED.store(true, Ordering::SeqCst);
         self.save();
         cx.quit();
+    }
+
+    /// On failure, persist the raw reader context (current page/href/cfi,
+    /// searching state, last WebView error) to stderr and the artifacts dir so
+    /// CI failures can be traced back to the failing navigation (issue #15).
+    fn smoke_dump_error_context(&mut self, window: &Window, tag: &str) {
+        let active = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|book| Some(&book.id) == self.active_book.as_ref());
+        let cfi = active
+            .and_then(|book| book.location.as_ref())
+            .map(|location| location.cfi.as_str())
+            .unwrap_or("");
+        let chapter = active
+            .and_then(|book| book.chapter.as_deref())
+            .unwrap_or("");
+        let context = format!(
+            "step={} page={:?} drawer={} opened={} searching={} search_results={} mode={} font_size={:?} scale={} cfi={:?} chapter={:?} toc={} error={:?} last_reader_error={:?}",
+            self.smoke_step,
+            self.page,
+            self.drawer,
+            self.opened,
+            self.searching,
+            self.search_results.len(),
+            self.store.state.mode,
+            self.store.state.reader_font_size,
+            window.scale_factor(),
+            cfi,
+            chapter,
+            self.toc.len(),
+            self.error,
+            self.smoke_last_reader_error,
+        );
+        eprintln!("GLOW_SMOKE_CONTEXT {context}");
+        let dir = self.smoke_artifacts_dir();
+        if fs::create_dir_all(&dir).is_ok() {
+            let path = dir.join(format!("{tag}-context.txt"));
+            if let Err(err) = fs::write(&path, format!("{context}\n")) {
+                eprintln!("Native smoke context write error: {err}");
+            }
+        }
     }
 
     pub(super) fn smoke_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -172,11 +217,16 @@ impl ReadingApp {
                 self.act(Action::Mode, window, cx);
                 self.act(Action::TypeSize(1), window, cx);
                 self.act(Action::Typography, window, cx);
+                // Wait for the Mode/TypeSize reflow to report a settled page
+                // before searching: a whole-book search racing an in-flight
+                // reflow can unload the section being re-displayed (#15).
+                self.smoke_target_location_seq = self.smoke_location_seq;
                 self.smoke_advance(38, cx);
             }
             38 if self.smoke_render_count > self.smoke_target_render
                 && self.drawer == "type"
-                && self.store.state.reader_font_size.is_some() =>
+                && self.store.state.reader_font_size.is_some()
+                && self.smoke_location_seq > self.smoke_target_location_seq =>
             {
                 self.smoke_capture(window, "typography");
                 self.act(Action::Typography, window, cx);

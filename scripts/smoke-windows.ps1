@@ -39,7 +39,7 @@ try {
     New-Item -ItemType Directory -Force -Path $data | Out-Null
     New-Item -ItemType Directory -Force -Path $artifacts | Out-Null
     Get-ChildItem -LiteralPath $artifacts -Force -ErrorAction SilentlyContinue | Where-Object {
-        $_.Name -in @('stdout.log', 'stderr.log', 'last-crash.log') -or $_.Extension -eq '.png'
+        $_.Name -in @('stdout.log', 'stderr.log', 'last-crash.log') -or $_.Extension -in @('.png', '.txt')
     } | Remove-Item -Force -ErrorAction SilentlyContinue
     $staleCrashLog = Join-Path $data 'last-crash.log'
     if (Test-Path -LiteralPath $staleCrashLog) {

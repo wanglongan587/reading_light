@@ -435,6 +435,8 @@ pub struct ReadingApp {
     smoke_location_seq: u64,
     #[cfg(feature = "smoke-test")]
     smoke_target_location_seq: u64,
+    #[cfg(feature = "smoke-test")]
+    smoke_last_reader_error: Option<(u8, String)>,
     busy: bool,
     motion: MotionEngine,
     frame_scheduled: bool,
@@ -840,6 +842,8 @@ impl ReadingApp {
             smoke_location_seq: 0,
             #[cfg(feature = "smoke-test")]
             smoke_target_location_seq: 0,
+            #[cfg(feature = "smoke-test")]
+            smoke_last_reader_error: None,
             busy: false,
             motion: MotionEngine::new(),
             frame_scheduled: false,
