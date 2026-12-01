@@ -26,6 +26,7 @@ let ttsActiveCfi:string|null=null;
 let openWatchdog:ReturnType<typeof setTimeout>|undefined;
 let readerFailed=false;
 let pendingReflow=false;
+let pendingModeRemount=false;
 let lastEdge:'top'|'bottom'|'none'='none';
 
 const reader=document.querySelector<HTMLElement>('#reader')!;
@@ -422,8 +423,19 @@ for(const btn of zenBtns){
 }
 document.addEventListener('keydown',onKey);
 
+function mountRendition(){
+ if(!book)return;
+ appliedHighlights.clear();
+ clearTimeout(resizeTimer);
+ lastObservedW=reader.clientWidth;
+ lastObservedH=reader.clientHeight;
+ rendition=book.renderTo(reader,{width:'100%',height:'100%',flow:mode==='paginated'?'paginated':'scrolled-doc',manager:mode==='paginated'?'default':'continuous',spread:'none',allowScriptedContent:false});
+ rendition.hooks.content.register(prepareContent);
+ rendition.on('relocated',(location:any)=>{if(relocating)return;currentCfi=location.start.cfi;currentHref=location.start.href||'';sendLocation();});
+ applyHighlights(bookHighlights);
+}
 async function open(cmd:Extract<Command,{kind:'open'}>){
- readerFailed=false;
+ readerFailed=false;pendingReflow=false;pendingModeRemount=false;
  const own=++generation;searchGeneration++;clearOpenWatchdog();
  openWatchdog=setTimeout(()=>failure(new Error('打开书籍超时')),75000);
  status.textContent='正在铺开这一页…';hideEcho();
@@ -444,17 +456,7 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  if(disposed||own!==generation)return;
  tocEntries=entries;bookHighlights=cmd.highlights??[];
  send({kind:'toc',entries});
- const mount=()=>{
-  appliedHighlights.clear();
-  clearTimeout(resizeTimer);
-  lastObservedW=reader.clientWidth;
-  lastObservedH=reader.clientHeight;
-  rendition=book.renderTo(reader,{width:'100%',height:'100%',flow:mode==='paginated'?'paginated':'scrolled-doc',manager:mode==='paginated'?'default':'continuous',spread:'none',allowScriptedContent:false});
-  rendition.hooks.content.register(prepareContent);
-  rendition.on('relocated',(location:any)=>{if(relocating)return;currentCfi=location.start.cfi;currentHref=location.start.href||'';sendLocation();});
-  applyHighlights(bookHighlights);
- };
- mount();await applyTheme();
+ mountRendition();await applyTheme();
  status.textContent=entries.length?'目录已整理，正在找到你上次停留的页面…':'正在找到可阅读的正文…';
  const firstHref=firstReadableHref(entries,book);
  const requested=cmd.cfi||firstHref;
@@ -467,7 +469,7 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  if(!displayed){
   rendition?.destroy();rendition=undefined;
   if(disposed||own!==generation)return;
-  mount();await applyTheme();
+  mountRendition();await applyTheme();
   status.textContent='正在换一条路线进入正文…';
   const fallback=entries.find(entry=>entry.href!==requested)?.href||firstHref;
   if(!fallback)throw new Error('没有可显示的章节');
@@ -480,8 +482,9 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  void generateLocations(own);
 }
 async function captureLocation(){
- if(!rendition)return;
+ if(!rendition||relocating||!rendition.manager)return;
  await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+ if(!rendition||relocating||!rendition.manager)return;
  const raw=await rendition.manager.currentLocation();
  const location=rendition.located(raw);
  if(location?.start?.cfi){currentCfi=location.start.cfi;currentHref=location.start.href||currentHref;sendLocation();}
@@ -558,8 +561,11 @@ async function searchBook(query:string){
  if(disposed||own!==searchGeneration)return;
  send({kind:'search',text:value,results});
 }
+function isReaderHidden(){
+ return document.hidden||reader.clientWidth<=0||reader.clientHeight<=0;
+}
 async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
- if(!rendition)return;
+ if(!rendition||!book)return;
  const prevTheme=theme;
  const prevMode=mode;
  const nextTheme=('theme' in cmd&&cmd.theme)||theme;
@@ -572,27 +578,68 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
   ||nextTheme.width!==prevTheme.width
   ||nextTheme.font_url!==prevTheme.font_url
  );
- // While the reader WebView is hidden (0x0, rAF paused) epub.js display
- // chains cannot settle; defer layout to the ResizeObserver restore that
- // fires when the reader becomes visible again (issue #15).
- const hidden=reader.clientWidth<=0||reader.clientHeight<=0;
- const needsLayout=!hidden&&(cmd.kind==='restore'||modeChanged||layoutChanged);
+ // While the reader WebView is hidden (SW_HIDE -> document.hidden, or 0x0)
+ // Chromium pauses rAF/iframe paint so epub.js display chains cannot settle;
+ // defer layout until ResizeObserver or visibilitychange fires on show (#15).
+ const hidden=isReaderHidden();
+ const needsRemount=modeChanged||pendingModeRemount;
+ const needsLayout=!hidden&&(cmd.kind==='restore'||needsRemount||layoutChanged);
  if('theme' in cmd&&cmd.theme)theme=cmd.theme;
- if(modeChanged&&!hidden){
-  mode=nextMode;
-  failureContext+=`|flow=${mode}`;
-  rendition.flow(mode==='paginated'?'paginated':'scrolled-doc');
+ if(hidden){
+  if(modeChanged){mode=nextMode;pendingModeRemount=true;}
+  await applyTheme();
+  pendingReflow=true;
+  return;
  }
- await applyTheme();
- if(hidden){pendingReflow=true;return;}
- if(!needsLayout)return;
+ if(!needsLayout){
+  await applyTheme();
+  return;
+ }
  pendingReflow=false;
- const saved=currentCfi;relocating=true;hideEcho();
+ const saved=currentCfi;
+ relocating=true;
+ hideEcho();
  try{
-  rendition.resize(reader.clientWidth,reader.clientHeight);
-  if(saved)await displayChapter(saved);
+  if(needsRemount){
+   // Remount with matching manager ('default' for paginated, 'continuous' for scrolled)
+   // instead of calling rendition.flow(), which fires an unawaited internal display()
+   // on ContinuousViewManager and races with resize/display (issue #15).
+   mode=nextMode;
+   pendingModeRemount=false;
+   failureContext+=`|remount=${mode}`;
+   rendition.destroy();
+   rendition=undefined;
+   reader.replaceChildren();
+   mountRendition();
+   await applyTheme();
+   if(saved)await displayChapter(saved);
+   applyHighlights(bookHighlights);
+  }else{
+   await applyTheme();
+   rendition.resize(reader.clientWidth,reader.clientHeight);
+   if(saved){
+    try{
+     await displayChapter(saved);
+    }catch(error){
+     if(isReaderHidden()){pendingReflow=true;return;}
+     if(!(error instanceof Error&&error.message.includes('加载超时')))throw error;
+     failureContext+='|remount-retry';
+     rendition.destroy();
+     rendition=undefined;
+     reader.replaceChildren();
+     mountRendition();
+     await applyTheme();
+     await displayChapter(saved);
+     applyHighlights(bookHighlights);
+    }
+   }
+  }
+ }catch(error){
+  if(isReaderHidden()){pendingReflow=true;return;}
+  throw error;
  }finally{relocating=false;}
  await captureLocation();
+ recoverNavigation();
 }
 function clearTtsHighlight(){
  if(ttsActiveCfi&&rendition){
@@ -703,7 +750,7 @@ window.glowReceive=(cmd)=>{
     if(rendition){triggerPageTransition();await rendition.prev();await captureLocation();recoverNavigation();}
     break;
    case 'restore':await reflow(cmd);break;
-   case 'search':void searchBook(cmd.query||'');break;
+   case 'search':await searchBook(cmd.query||'');break;
    case 'highlight':
     if(cmd.highlight){
      const idx=bookHighlights.findIndex(item=>item.cfi===cmd.highlight!.cfi);
@@ -731,13 +778,16 @@ let resizeTimer:ReturnType<typeof setTimeout>;
 let lastObservedW=0, lastObservedH=0;
 new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{
  const w=reader.clientWidth, h=reader.clientHeight;
- if(!rendition||w<=0||h<=0)return;
+ if(!rendition||document.hidden||w<=0||h<=0)return;
  const widthChanged=w!==lastObservedW;
  const heightChanged=h!==lastObservedH;
  lastObservedW=w; lastObservedH=h;
  if(!pendingReflow&&!widthChanged&&(mode==='scrolled'||!heightChanged))return;
- failureContext='cmd=resize-restore';
- queue=queue.then(()=>reflow({version:1,session,request_id:0,kind:'restore'})).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
+ queue=queue.then(()=>{failureContext='cmd=resize-restore';return reflow({version:1,session,request_id:0,kind:'restore'});}).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 },150);}).observe(reader);
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden||!pendingReflow||!rendition)return;
+ queue=queue.then(()=>{failureContext='cmd=visibility-restore';return reflow({version:1,session,request_id:0,kind:'restore'});}).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
+});
 window.addEventListener('beforeunload',()=>{disposed=true;clearTimeout(resizeTimer);rendition?.destroy();book?.destroy();});
 send({kind:'ready'});
