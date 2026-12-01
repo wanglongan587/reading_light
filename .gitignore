@@ -1,4 +1,5 @@
 /target/
+/web/target/
 /tools/svg_render/target/
 /dist/
 /web/node_modules/
