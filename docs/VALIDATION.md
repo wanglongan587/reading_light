@@ -2,6 +2,15 @@
 
 日期：2026-11-14。环境：Windows x64、Rust 1.96.1 MSVC、GPUI Kit 0.9.0、WebView2、Microsoft Edge Playwright 通道。测试数据均位于 `target/` 隔离目录。书籍兼容验证使用隔离副本，真实 AI 验证只发送专门编写的测试文字，不发送个人书库或历史心情。
 
+## 2026-12-01 勘误与测试基建修复（issues #10–#14）
+
+- 0.1.4 中“已配置实际《百年孤独》及损坏 spine 样本，无跳过”仅为本机手工设置 `GLOW_TEST_BOOK` / `GLOW_TEST_BROKEN_SPINE` 的结果，CI 从未运行这两条回归（#11）。现已由 `crates/core/examples/fixtures.rs` 确定性合成 `legacy-spine.epub`（全屏封面 spine + 5 个原创公版风格章节）与 `broken-spine.epub`（首 spine 项缺失文件、nav 完整）替代：默认零环境变量 `npx playwright test` 为 **22 passed, 0 skipped**，CI 三平台同样运行；环境变量仍可覆盖为自备真实书。
+- Playwright 1.56.1 在 ESM（`type: module`）下测试/失败行号不映射回源文件（#10），已升级 `@playwright/test` → 1.65.1；CI `web-e2e` 改为先 `npm ci` 再 `npx playwright install --with-deps chromium`，避免安装 runner 预装旧版浏览器。
+- `Blocked script execution in 'about:srcdoc'` 批量控制台错误经三组对照实验定性为 **Playwright 帧插桩伪影**（原生 CDP 捕获为 0，书帧无脚本注入，#12）；`reader.spec.ts` 的 console 监听已过滤该已知伪影，其余 console error 与 pageerror 仍原样打印，应用 `error` 事件断言不变。
+- 误提交的 `web/target/fixtures/book.epub` 已从 Git 移除并忽略 `web/target/`（#13）；测试只消费仓库根 `target/fixtures`。
+- `resolve_glow_reading_bin` 改为沿 `current_exe()` 祖先目录向上查找，兼容 cargo ≥1.100 的 `target/debug/build/<pkg>/<hash>/out/` 测试布局（#14）。
+- 本机历史手工副本 `alice.epub` / `pride.epub`（`target/fixtures/`）已损坏（缺 EOCD/中央目录），不作为测试输入；`task fixtures` 会重新生成全部合成样本。
+
 ## 已验证
 
 ### 0.1.5 本轮增强

@@ -6,8 +6,10 @@ import JSZip from 'jszip';
 const routes={ '/index.html':['dist/index.html','text/html'], '/reader.js':['dist/reader.js','text/javascript'], '/reader.css':['dist/reader.css','text/css'], '/book.epub':['../target/fixtures/book.epub','application/epub+zip'] };
 const publicBook = process.env.GLOW_TEST_BOOK
  ? path.resolve(process.env.GLOW_TEST_BOOK)
- : fileURLToPath(new URL('../target/fixtures/external.epub',import.meta.url));
-const brokenSpineBook = process.env.GLOW_TEST_BROKEN_SPINE ? path.resolve(process.env.GLOW_TEST_BROKEN_SPINE) : null;
+ : fileURLToPath(new URL('../target/fixtures/legacy-spine.epub',import.meta.url));
+const brokenSpineBook = process.env.GLOW_TEST_BROKEN_SPINE
+ ? path.resolve(process.env.GLOW_TEST_BROKEN_SPINE)
+ : fileURLToPath(new URL('../target/fixtures/broken-spine.epub',import.meta.url));
 const frontmatterBook = await (async()=>{
  const zip=new JSZip();
  zip.file('mimetype','application/epub+zip',{compression:'STORE'});
