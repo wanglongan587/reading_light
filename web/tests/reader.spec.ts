@@ -447,5 +447,155 @@ test('miyazaki themes apply healing palettes and dark lantern blending cleanly',
  await expect(page.locator('html')).toHaveAttribute('data-warm-filter','yes');
  await expect(frame.locator('body')).toHaveCSS('background-color','rgb(32, 27, 38)');
  await expect(frame.locator('p').first()).toHaveCSS('color','rgb(245, 233, 214)');
+ await expect.poll(()=>page.locator('#paper-vignette').evaluate(el=>getComputedStyle(el).boxShadow)).toContain('inset');
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error'))).toEqual([]);
+});
+
+test('zen bars are inert outside focus mode, keyboard accessible in focus mode, and only buttons intercept pointers',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,id:'forest',focus_mode:false,book_title:'测试样书',locale:'zh-CN'});
+ // Outside focus mode, Zen bars must be hidden & inert so Tab+Enter cannot fire hidden Zen actions
+ await expect(page.locator('#zen-bar')).toBeHidden();
+ await expect(page.locator('#zen-bar')).toHaveAttribute('inert','');
+ await expect(page.locator('#zen-bottom-bar')).toBeHidden();
+ await expect(page.locator('#zen-bottom-bar')).toHaveAttribute('inert','');
+ await page.keyboard.press('Tab');
+ await page.keyboard.press('Enter');
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='zen_action'))).toEqual([]);
+
+ // Enter focus mode: reader box size stays identical (zero reflow)
+ const sizeBefore=await page.locator('#reader').boundingBox();
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,id:'forest',focus_mode:true,book_title:'测试样书',locale:'zh-CN'},mode:'scrolled'});
+ await expect(page.locator('html')).toHaveAttribute('data-focus','yes');
+ await expect(page.locator('#zen-bar')).not.toHaveAttribute('inert','');
+ await expect(page.locator('#zen-bottom-bar')).not.toHaveAttribute('inert','');
+
+ // Keyboard Tab / F6 reveals the Zen bar via :focus-within and Enter emits a valid zen_action
+ await page.keyboard.press('F6');
+ await expect.poll(()=>page.evaluate(()=>(document.activeElement as HTMLElement)?.dataset.zenAction)).toBe('toc');
+ await expect.poll(()=>page.locator('#zen-bar').evaluate(el=>getComputedStyle(el).opacity)).toBe('1');
+ await page.keyboard.press('Enter');
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='zen_action').at(-1)?.action)).toBe('toc');
+ await page.evaluate(()=>(document.activeElement as HTMLElement)?.blur());
+
+ // Hover top edge: buttons are hit-testable/clickable, while metadata (#zen-title) passes pointer through to EPUB iframe
+ await page.mouse.move(300,18);
+ await expect(page.locator('html')).toHaveAttribute('data-zen-top','yes');
+ const sizeAfter=await page.locator('#reader').boundingBox();
+ expect(sizeAfter).toEqual(sizeBefore);
+
+ const topHit=await page.evaluate(()=>{
+  const titleRect=document.querySelector('#zen-title')!.getBoundingClientRect();
+  const btn=document.querySelector<HTMLButtonElement>('#zen-bar .zen-btn[data-zen-action="search"]')!;
+  const btnRect=btn.getBoundingClientRect();
+  const atTitle=document.elementFromPoint(titleRect.left+titleRect.width/2,titleRect.top+titleRect.height/2);
+  const atBtn=document.elementFromPoint(btnRect.left+btnRect.width/2,btnRect.top+btnRect.height/2);
+  return {
+   titleHitId:atTitle?.id||'',
+   titleHitTag:atTitle?.tagName||'',
+   btnHitAction:(atBtn as HTMLElement|null)?.dataset.zenAction||'',
+  };
+ });
+ expect(topHit.titleHitId).not.toBe('zen-title');
+ expect(topHit.titleHitId).not.toBe('zen-bar');
+ expect(topHit.btnHitAction).toBe('search');
+ await page.locator('#zen-bar .zen-btn[data-zen-action="search"]').click();
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='zen_action').at(-1)?.action)).toBe('search');
+
+ // Bottom edge: #zen-pct passes through while prev/next buttons remain clickable
+ const vp=page.viewportSize()!;
+ await page.mouse.move(300,vp.height-16);
+ await expect(page.locator('html')).toHaveAttribute('data-zen-bottom','yes');
+ const bottomHit=await page.evaluate(()=>{
+  const pctRect=document.querySelector('#zen-pct')!.getBoundingClientRect();
+  const nextBtn=document.querySelector<HTMLButtonElement>('#zen-bottom-bar .zen-btn[data-zen-action="next"]')!;
+  const btnRect=nextBtn.getBoundingClientRect();
+  const atPct=document.elementFromPoint(pctRect.left+pctRect.width/2,pctRect.top+pctRect.height/2);
+  const atBtn=document.elementFromPoint(btnRect.left+btnRect.width/2,btnRect.top+btnRect.height/2);
+  return {
+   pctHitId:atPct?.id||'',
+   btnHitAction:(atBtn as HTMLElement|null)?.dataset.zenAction||'',
+  };
+ });
+ expect(bottomHit.pctHitId).not.toBe('zen-pct');
+ expect(bottomHit.pctHitId).not.toBe('zen-bottom-bar');
+ expect(bottomHit.btnHitAction).toBe('next');
+});
+
+test('zen edge re-entry works after mouseleave and focus toggle, reduced-motion disables zen-btn transitions, and locale updates aria-labels',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,id:'forest',focus_mode:true,reduced_motion:true,locale:'en-US'});
+ const vp=page.viewportSize()!;
+
+ // Bilingual accessible names & visible labels (EN -> ZH -> EN)
+ await expect(page.locator('#zen-bar')).toHaveAttribute('aria-label','Focus mode toolbar');
+ await expect(page.locator('#zen-bottom-bar')).toHaveAttribute('aria-label','Focus navigation bar');
+ await expect(page.locator('#zen-bar .zen-btn[data-zen-action="toc"]')).toHaveText('TOC');
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,id:'forest',focus_mode:true,reduced_motion:true,locale:'zh-CN'},mode:'scrolled'});
+ await expect(page.locator('#zen-bar')).toHaveAttribute('aria-label','专注模式工具栏');
+ await expect(page.locator('#zen-bottom-bar')).toHaveAttribute('aria-label','专注翻页栏');
+ await expect(page.locator('#zen-bar .zen-btn[data-zen-action="toc"]')).toHaveText('目录');
+
+ // Top edge -> mouseleave -> re-enter same top edge must re-reveal the bar
+ await page.mouse.move(300,16);
+ await expect(page.locator('html')).toHaveAttribute('data-zen-top','yes');
+ await page.evaluate(()=>document.dispatchEvent(new MouseEvent('mouseleave')));
+ await expect(page.locator('html')).toHaveAttribute('data-zen-top','no');
+ await page.mouse.move(300,16);
+ await expect(page.locator('html')).toHaveAttribute('data-zen-top','yes');
+
+ // Reduced motion disables .zen-btn transition duration & press scale transform
+ const btnAnim=await page.locator('#zen-bar .zen-btn[data-zen-action="toc"]').evaluate(el=>{
+  const cs=getComputedStyle(el);
+  return {transitionDuration:cs.transitionDuration};
+ });
+ expect(btnAnim.transitionDuration).toBe('0s');
+
+ // Bottom edge -> mouseleave -> re-enter same bottom edge
+ await page.mouse.move(300,vp.height-16);
+ await expect(page.locator('html')).toHaveAttribute('data-zen-bottom','yes');
+ await page.evaluate(()=>document.dispatchEvent(new MouseEvent('mouseleave')));
+ await expect(page.locator('html')).toHaveAttribute('data-zen-bottom','no');
+ await page.mouse.move(300,vp.height-16);
+ await expect(page.locator('html')).toHaveAttribute('data-zen-bottom','yes');
+
+ // Exit focus -> re-enter focus -> re-enter top edge
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,id:'forest',focus_mode:false,reduced_motion:true,locale:'en-US'},mode:'scrolled'});
+ await expect(page.locator('html')).toHaveAttribute('data-zen-top','no');
+ await expect(page.locator('html')).toHaveAttribute('data-zen-bottom','no');
+ await command(page,{version:1,session:'test',request_id:4,kind:'configure',theme:{...theme,id:'forest',focus_mode:true,reduced_motion:true,locale:'en-US'},mode:'scrolled'});
+ await page.mouse.move(300,16);
+ await expect(page.locator('html')).toHaveAttribute('data-zen-top','yes');
+});
+
+test('cancelling a whole-book search lets navigation proceed at the current chapter boundary without writing stale results',async({page})=>{
+ await open(page,'paginated','/external.epub');
+ const beforeCfi=(await latestLocation(page))?.cfi;
+ const searchBefore=await eventCount(page,'search');
+ const tocCount=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc')?.entries.length||0);
+ expect(tocCount).toBeGreaterThan(3);
+ // Instrument DOMParser to count how many chapters searchBook parses, then start a
+ // whole-book search, yield one microtask so chapter 0 load is in-flight, and cancel + turn page.
+ const parsedCount=await page.evaluate(async()=>{
+  let count=0;
+  const orig=DOMParser.prototype.parseFromString;
+  DOMParser.prototype.parseFromString=function(str:string,type:DOMParserSupportedType){
+   count++;
+   return orig.call(this,str,type);
+  };
+  try{
+   const recv=(window as any).glowReceive;
+   recv({version:1,session:'test',request_id:2,kind:'search',query:'zzzz-never-present-token-999'});
+   await Promise.resolve();
+   recv({version:1,session:'test',request_id:3,kind:'search',query:''});
+   recv({version:1,session:'test',request_id:4,kind:'next'});
+   await new Promise(r=>setTimeout(r,200));
+   return count;
+  }finally{
+   DOMParser.prototype.parseFromString=orig;
+  }
+ });
+ await expect.poll(async()=>(await latestLocation(page))?.cfi,{timeout:5000}).not.toBe(beforeCfi);
+ await waitForSettledAnimations(page);
+ expect(parsedCount).toBeLessThan(tocCount);
+ expect(await eventCount(page,'search')).toBe(searchBefore);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error'))).toEqual([]);
 });

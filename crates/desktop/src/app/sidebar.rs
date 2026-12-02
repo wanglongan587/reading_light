@@ -474,7 +474,7 @@ impl ReadingApp {
                                             .font_family(self.ui_font())
                                             .text_ellipsis()
                                             .text_color(rgb(hex(&t.text)))
-                                            .child(t.name.clone()),
+                                            .child(Self::theme_display_name(t, self.locale())),
                                     ),
                             ),
                     ),
@@ -495,9 +495,12 @@ impl ReadingApp {
                     .py_1()
                     .rounded_lg()
                     .bg(if self.store.state.daylight_auto {
-                        rgb(hex(&t.accent)).opacity(0.16)
+                        self.subtle_surface()
                     } else {
-                        rgb(0x000000).opacity(0.0)
+                        Hsla::from(rgb(0x000000).opacity(0.0))
+                    })
+                    .when(self.store.state.daylight_auto, |el| {
+                        el.border_1().border_color(self.border_subtle())
                     })
                     .hover(|s| s.bg(self.hover_surface()))
                     .active(|s| s.bg(self.active_surface()))
@@ -505,7 +508,7 @@ impl ReadingApp {
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(self.ui_font())
                     .text_color(if self.store.state.daylight_auto {
-                        rgb(hex(&t.accent))
+                        rgb(hex(&t.text))
                     } else {
                         rgb(hex(&t.muted))
                     })

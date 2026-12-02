@@ -30,7 +30,7 @@ use glow_core::{
     MemoryHit, SoundscapeMix, Store, Theme as ReadingTheme,
     bridge::{
         BRIDGE_PROTOCOL_VERSION, BridgeCommand, BridgeCommandEnvelope, BridgeEvent,
-        BridgeHighlight, BridgeTheme, EdgePosition, ReaderMode, SearchHit, TocEntry,
+        BridgeHighlight, BridgeTheme, EdgePosition, ReaderMode, SearchHit, TocEntry, ZenAction,
     },
     catalog, clipper, diagnostics, dictionary, e2ee, echo, exporter, i18n,
     model::themes,
@@ -319,6 +319,7 @@ enum Action {
     CloseBookMenu,
     ToggleReaderTools,
     ToggleShowCompanions,
+    ExitFocus,
 }
 
 struct PassageGenerated {
@@ -338,6 +339,11 @@ pub struct ReadingApp {
     last_event: u64,
     rx: Option<mpsc::Receiver<String>>,
     opened: bool,
+    last_sent_reader_config: Option<(BridgeTheme, ReaderMode)>,
+    #[cfg(all(test, feature = "ui-test"))]
+    sent_commands: Vec<BridgeCommand>,
+    #[cfg(all(test, feature = "ui-test"))]
+    motion_frame_requests: usize,
     toc: Vec<TocEntry>,
     drawer: String,
     focus_mode: bool,
@@ -446,6 +452,10 @@ pub struct ReadingApp {
     smoke_location_seq: u64,
     #[cfg(feature = "smoke-test")]
     smoke_target_location_seq: u64,
+    #[cfg(feature = "smoke-test")]
+    smoke_narrow_reflow_cfi: String,
+    #[cfg(feature = "smoke-test")]
+    smoke_expected_mode: String,
     #[cfg(feature = "smoke-test")]
     smoke_last_reader_error: Option<(u8, String)>,
     busy: bool,
@@ -749,6 +759,11 @@ impl ReadingApp {
             last_event: 0,
             rx: None,
             opened: false,
+            last_sent_reader_config: None,
+            #[cfg(all(test, feature = "ui-test"))]
+            sent_commands: vec![],
+            #[cfg(all(test, feature = "ui-test"))]
+            motion_frame_requests: 0,
             toc: vec![],
             drawer: String::new(),
             focus_mode: false,
@@ -857,6 +872,10 @@ impl ReadingApp {
             smoke_location_seq: 0,
             #[cfg(feature = "smoke-test")]
             smoke_target_location_seq: 0,
+            #[cfg(feature = "smoke-test")]
+            smoke_narrow_reflow_cfi: String::new(),
+            #[cfg(feature = "smoke-test")]
+            smoke_expected_mode: String::new(),
             #[cfg(feature = "smoke-test")]
             smoke_last_reader_error: None,
             busy: false,
@@ -1049,6 +1068,8 @@ impl ReadingApp {
         }
     }
     fn send(&mut self, command: BridgeCommand, cx: &App) {
+        #[cfg(all(test, feature = "ui-test"))]
+        self.sent_commands.push(command.clone());
         self.request += 1;
         let envelope = BridgeCommandEnvelope {
             version: BRIDGE_PROTOCOL_VERSION,
@@ -1198,6 +1219,16 @@ impl ReadingApp {
         f32::from(window.viewport_size().width) - if self.focus_mode { 0. } else { 236. } - 364.
             < 480.
     }
+    pub(super) fn has_visible_companion(&self) -> bool {
+        self.store.state.show_companions
+            && self.store.state.privacy_seen
+            && self.confirm.is_none()
+            && matches!(self.page, Page::Shelf | Page::Mood | Page::Reader)
+            && !(self.page == Page::Reader && self.focus_mode)
+    }
+    pub(super) fn should_track_pointer(&self) -> bool {
+        !self.theme().reduced_motion && (self.is_prism() || self.has_visible_companion())
+    }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.book_menu_id.is_some() {
             self.book_menu_id = None;
@@ -1261,16 +1292,19 @@ impl ReadingApp {
             self.act(Action::CloseEcho, window, cx);
             window.focus(&self.focus, cx);
         } else if self.focus_mode {
-            self.act(Action::Focus, window, cx);
+            self.act(Action::ExitFocus, window, cx);
         } else {
             self.act(Action::CloseEcho, window, cx);
         }
     }
     fn configure(&mut self, cx: &App) {
+        let theme = self.bridge_theme();
+        let mode = ReaderMode::from_state_str(&self.store.state.mode);
+        self.last_sent_reader_config = Some((theme.clone(), mode));
         self.send(
             BridgeCommand::Configure {
-                theme: Some(self.bridge_theme()),
-                mode: Some(ReaderMode::from_state_str(&self.store.state.mode)),
+                theme: Some(theme),
+                mode: Some(mode),
             },
             cx,
         );
@@ -1317,6 +1351,7 @@ impl ReadingApp {
         self.request = 0;
         self.last_event = 0;
         self.opened = false;
+        self.last_sent_reader_config = None;
         self.reader_load_started = Some(Instant::now());
         self.reader_retry_used = false;
         self.active_book = Some(id.into());
@@ -1366,8 +1401,7 @@ impl Render for ReadingApp {
                 || self.tts_status.active
                 || self.breathing_started.is_some()
                 || self.focus_timer_started.is_some());
-        let track_pointer = !t.reduced_motion
-            && (is_prism || self.page == Page::Mood || self.store.state.show_companions);
+        let track_pointer = self.should_track_pointer();
         let page_fade_progress = if t.reduced_motion || cfg!(test) || self.is_smoke() {
             1.0
         } else {
@@ -1503,8 +1537,7 @@ impl Render for ReadingApp {
                     }
                     should_notify = true;
                 }
-                let track_pointer = !reduced
-                    && (is_prism || this.page == Page::Mood || this.store.state.show_companions);
+                let track_pointer = this.should_track_pointer();
                 if track_pointer {
                     this.motion.on_mouse_move(event.position, reduced, is_prism);
                     this.schedule_motion_frame(window, cx);

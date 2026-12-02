@@ -83,7 +83,84 @@ impl ReadingApp {
             _ => None,
         }
     }
-    pub(super) fn theme_card_meta(id: &str) -> (&'static str, Option<&'static str>, &'static str) {
+    pub(super) fn theme_display_name(theme: &ReadingTheme, locale: i18n::Locale) -> String {
+        if !locale.is_english() {
+            return theme.name.clone();
+        }
+        let localized = match (theme.id.as_str(), theme.name.as_str()) {
+            ("forest", "晴空旧书房" | "林间暖光") => Some("Sunlit Study"),
+            ("paper", "素纸晨光" | "素纸") => Some("Morning Paper"),
+            ("night", "静夜台灯" | "静夜") => Some("Night Lamp"),
+            ("prism", "星空棱镜" | "黑曜棱镜") => Some("Starlight Prism"),
+            ("totoro", "夏风樟树下" | "龙猫林荫") => Some("Camphor Shade"),
+            ("spirited", "浅海晚风号" | "千寻海轨") => Some("Evening Tide"),
+            ("howl", "山谷秘密花园" | "哈尔花原") => Some("Meadow Breeze"),
+            ("kiki", "海港烘焙屋" | "魔女海镇") => Some("Harbor Bakery"),
+            ("lantern", "雨夜灯笼巷" | "汤屋灯夜") => Some("Lantern Alley"),
+            _ => None,
+        };
+        localized
+            .map(str::to_owned)
+            .unwrap_or_else(|| theme.name.clone())
+    }
+    pub(super) fn theme_card_meta(
+        id: &str,
+        locale: i18n::Locale,
+    ) -> (&'static str, Option<&'static str>, &'static str) {
+        if locale.is_english() {
+            return match id {
+                "forest" => (
+                    "SKY STUDY · 88.6 FM",
+                    Some("✦ Glow Space"),
+                    "Bright clouds & high-window desk, clear and airy",
+                ),
+                "totoro" => (
+                    "CAMPHOR SHADE · 90.2 FM",
+                    Some("✦ Glow Space"),
+                    "Ancient camphor shade & soft breeze, gentle on eyes",
+                ),
+                "spirited" => (
+                    "TWILIGHT SEA · 94.8 FM",
+                    Some("✦ Glow Space"),
+                    "Shallow twilight sea & distant lighthouse, unhurried dusk",
+                ),
+                "howl" => (
+                    "MEADOW BREEZE · 96.5 FM",
+                    Some("✦ Glow Space"),
+                    "Morning mist & alpine meadow, crisp and spacious",
+                ),
+                "kiki" => (
+                    "HARBOR BAKERY · 98.4 FM",
+                    Some("✦ Glow Space"),
+                    "Red-tile harbor & sunlit sill, warm everyday calm",
+                ),
+                "lantern" => (
+                    "LANTERN RAIN · 103.6 FM",
+                    Some("✦ Night Glow"),
+                    "Warm lanterns on a rainy alley, cozy late-night reading",
+                ),
+                "paper" => (
+                    "MORNING PAPER · 92.4 FM",
+                    None,
+                    "Classic warm uncoated paper, pure focus on text",
+                ),
+                "night" => (
+                    "NIGHT LAMP · 101.7 FM",
+                    None,
+                    "Low-glare deep ink night mode for quiet reading",
+                ),
+                "prism" => (
+                    "STARLIGHT PRISM · 108.0 FM",
+                    Some("✦ Cursor Shimmer"),
+                    "Starlight spectrum with interactive ambient shimmer",
+                ),
+                _ => (
+                    "PERSONAL SPACE · 96.0 FM",
+                    None,
+                    "Custom reading space crafted by you",
+                ),
+            };
+        }
         match id {
             "forest" => (
                 "SKY STUDY · 晴空旧书房 · 88.6 FM",
@@ -164,7 +241,14 @@ impl ReadingApp {
         }
     }
     pub(super) fn schedule_motion_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.frame_scheduled || self.theme().reduced_motion || cfg!(test) || self.is_smoke() {
+        if self.frame_scheduled || self.theme().reduced_motion {
+            return;
+        }
+        #[cfg(all(test, feature = "ui-test"))]
+        {
+            self.motion_frame_requests += 1;
+        }
+        if cfg!(test) || self.is_smoke() {
             return;
         }
         self.frame_scheduled = true;

@@ -2163,3 +2163,420 @@ fn command_palette_blocks_background_panel_scroll(cx: &mut TestAppContext) {
     cx.simulate_click(backdrop_pt, Modifiers::default());
     app.read_with(cx, |app, _| assert!(!app.palette_open));
 }
+
+#[gpui::test]
+fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::SetLocale("en-US".into()), window, cx);
+        app.act(Action::Page(Page::Themes), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let keys_bounds = cx
+        .debug_bounds("shortcuts-help-pill")
+        .expect("shortcuts pill laid out");
+    let heading_before = cx
+        .debug_bounds("themes-scroll-heading")
+        .expect("themes heading laid out");
+
+    // 1. Open Theme Switcher modal and exercise right-click, wheel, dialog click, and backdrop click over `Keys ?`
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleThemePopover, window, cx);
+        assert!(app.theme_popover_open);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Scroll over the darkened backdrop must NOT scroll the underlying Themes page
+    cx.simulate_event(ScrollEvent {
+        position: keys_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let heading_after_scroll = cx
+        .debug_bounds("themes-scroll-heading")
+        .expect("themes heading after modal scroll");
+    assert_eq!(heading_after_scroll.origin.y, heading_before.origin.y);
+
+    // Right-click on backdrop must NOT close or activate underlying controls
+    cx.simulate_mouse_down(
+        keys_bounds.center(),
+        MouseButton::Right,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        keys_bounds.center(),
+        MouseButton::Right,
+        Modifiers::default(),
+    );
+    app.read_with(cx, |app, _| {
+        assert!(app.theme_popover_open);
+        assert!(!app.shortcuts_open);
+    });
+
+    // Clicking inside the dialog picks a theme without leaking to underlying UI
+    let theme_1 = cx
+        .debug_bounds("quick-theme-1")
+        .expect("second theme tile laid out");
+    cx.simulate_click(theme_1.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(app.theme_popover_open);
+        assert_eq!(app.store.state.theme.id, "paper");
+        assert!(!app.shortcuts_open);
+    });
+
+    // Left-clicking the backdrop directly over `Keys ?` closes the modal WITHOUT opening Shortcuts
+    cx.simulate_click(keys_bounds.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(!app.theme_popover_open);
+        assert!(
+            !app.shortcuts_open,
+            "closing theme switcher backdrop must not click through to Keys ?"
+        );
+    });
+
+    // 2. Same check for Book Action Menu modal backdrop over `Keys ?`
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenBookMenu(book_id.clone()), window, cx);
+        assert!(app.book_menu_id.is_some());
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    cx.simulate_event(ScrollEvent {
+        position: keys_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
+        ..Default::default()
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.debug_bounds("themes-scroll-heading").unwrap().origin.y,
+        heading_before.origin.y
+    );
+
+    cx.simulate_click(keys_bounds.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(app.book_menu_id.is_none());
+        assert!(
+            !app.shortcuts_open,
+            "closing book menu backdrop must not click through to Keys ?"
+        );
+    });
+}
+
+#[gpui::test]
+fn theme_switcher_scrolls_and_stays_in_1024x720_bounds_with_many_custom_themes(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    store.state.locale = "en-US".into();
+    for i in 0..20 {
+        store.state.custom_themes.push(ReadingTheme {
+            id: format!("custom-{i}"),
+            name: format!("Custom Space {i}"),
+            ..ReadingTheme::default()
+        });
+    }
+    assert_eq!(themes().len() + 19, 28);
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    cx.simulate_window_resize(cx.window_handle(), size(px(1024.), px(720.)));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleThemePopover, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let dialog = cx
+        .debug_bounds("theme-switcher-dialog")
+        .expect("theme switcher dialog laid out");
+    assert!(
+        f32::from(dialog.origin.y) >= 0.0 && f32::from(dialog.bottom()) <= 720.0,
+        "dialog {:?} overflowed 1024x720 viewport",
+        dialog
+    );
+    let scroll_bounds = cx
+        .debug_bounds("theme-switcher-scroll")
+        .expect("theme switcher scroll container laid out");
+    assert!(
+        f32::from(scroll_bounds.size.height) > 100.0,
+        "scroll container must have usable height, got {:?}",
+        scroll_bounds
+    );
+
+    // Scroll down until the last custom theme tile is inside the scroll viewport and clickable
+    for _ in 0..12 {
+        cx.simulate_event(ScrollEvent {
+            position: scroll_bounds.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    let last_tile = cx
+        .debug_bounds("quick-theme-28")
+        .expect("last custom theme tile laid out");
+    assert!(
+        f32::from(last_tile.bottom()) <= f32::from(scroll_bounds.bottom()) + 2.0
+            && f32::from(last_tile.origin.y) >= f32::from(scroll_bounds.origin.y) - 2.0,
+        "last tile {:?} should be scrolled into view inside {:?}",
+        last_tile,
+        scroll_bounds
+    );
+    cx.simulate_click(last_tile.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.store.state.theme.id, "custom-19");
+    });
+}
+
+#[gpui::test]
+fn focus_mode_toggle_during_delayed_book_open_syncs_on_opened(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.opened = false;
+        app.focus_mode = false;
+        app.sent_commands.clear();
+
+        // Direction 1: Ready sends Open(focus_mode=false), user toggles Focus ON before Opened arrives
+        app.event(BridgeEvent::Ready {}, cx);
+        app.act(Action::Focus, window, cx);
+        assert!(app.focus_mode);
+        assert!(
+            !app.sent_commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::Configure { .. })),
+            "configure should wait until Opened"
+        );
+        app.event(BridgeEvent::Opened {}, cx);
+        let synced = app.sent_commands.iter().rev().find_map(|c| match c {
+            BridgeCommand::Configure { theme, .. } => theme.as_ref().and_then(|t| t.focus_mode),
+            _ => None,
+        });
+        assert_eq!(synced, Some(true));
+
+        // Direction 2: Ready sends Open(focus_mode=true), user toggles Focus OFF before Opened arrives
+        app.opened = false;
+        app.sent_commands.clear();
+        app.event(BridgeEvent::Ready {}, cx);
+        app.act(Action::Focus, window, cx);
+        assert!(!app.focus_mode);
+        app.event(BridgeEvent::Opened {}, cx);
+        let synced_back = app.sent_commands.iter().rev().find_map(|c| match c {
+            BridgeCommand::Configure { theme, .. } => theme.as_ref().and_then(|t| t.focus_mode),
+            _ => None,
+        });
+        assert_eq!(synced_back, Some(false));
+    });
+}
+
+#[gpui::test]
+fn zen_action_ignored_outside_focus_mode_and_exit_focus_is_idempotent(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id);
+        app.page = Page::Reader;
+        app.opened = true;
+        app.focus_mode = false;
+        app.session = "sess".into();
+        let (tx, rx) = mpsc::sync_channel(16);
+        app.rx = Some(rx);
+
+        // Outside focus mode, ZenAction::Toc and ZenAction::ExitFocus must be ignored
+        tx.send(r#"{"version":1,"session":"sess","request_id":1,"kind":"zen_action","action":"toc"}"#.into()).unwrap();
+        tx.send(r#"{"version":1,"session":"sess","request_id":2,"kind":"zen_action","action":"exit_focus"}"#.into()).unwrap();
+        app.tick(window, cx);
+        assert!(app.drawer.is_empty());
+        assert!(!app.focus_mode, "exit_focus outside focus mode must not toggle into focus");
+
+        // Idempotent Action::ExitFocus when already false
+        app.act(Action::ExitFocus, window, cx);
+        assert!(!app.focus_mode);
+
+        // Inside focus mode on Reader, ZenAction works and ExitFocus exits cleanly
+        app.focus_mode = true;
+        tx.send(r#"{"version":1,"session":"sess","request_id":3,"kind":"zen_action","action":"toc"}"#.into()).unwrap();
+        app.tick(window, cx);
+        assert_eq!(app.drawer, "toc");
+
+        tx.send(r#"{"version":1,"session":"sess","request_id":4,"kind":"zen_action","action":"exit_focus"}"#.into()).unwrap();
+        app.tick(window, cx);
+        assert!(!app.focus_mode);
+
+        // Duplicate exit_focus stays false
+        tx.send(r#"{"version":1,"session":"sess","request_id":5,"kind":"zen_action","action":"exit_focus"}"#.into()).unwrap();
+        app.tick(window, cx);
+        assert!(!app.focus_mode);
+    });
+}
+
+#[gpui::test]
+fn composited_reader_chapter_pill_and_bilingual_theme_meta_pass_wcag_and_i18n(
+    cx: &mut TestAppContext,
+) {
+    let to_linear = |c: u8| {
+        let s = c as f64 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let rel_lum =
+        |r: u8, g: u8, b: u8| 0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b);
+    let split = |c: u32| {
+        (
+            ((c >> 16) & 0xff) as u8,
+            ((c >> 8) & 0xff) as u8,
+            (c & 0xff) as u8,
+        )
+    };
+    let blend = |fg: u32, bg: u32, alpha: f64| {
+        let (fr, fg_, fb) = split(fg);
+        let (br, bg_, bb) = split(bg);
+        let mix = |a: u8, b: u8| (a as f64 * alpha + b as f64 * (1.0 - alpha)).round() as u8;
+        (mix(fr, br), mix(fg_, bg_), mix(fb, bb))
+    };
+    let contrast = |(r1, g1, b1): (u8, u8, u8), (r2, g2, b2): (u8, u8, u8)| {
+        let l1 = rel_lum(r1, g1, b1);
+        let l2 = rel_lum(r2, g2, b2);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    };
+
+    // Every built-in theme's composited chapter pill (`t.text` on `subtle_surface()` over `paper`) must pass WCAG AA >= 4.5
+    for preset in themes() {
+        let paper = hex(&preset.paper);
+        let bg = hex(&preset.background);
+        let text = hex(&preset.text);
+        let is_dark = glow_core::theme::color(&preset.paper).unwrap_or(0) <= 0x606060;
+        let alpha = if is_dark { 0.92 } else { 0.85 };
+        let composited_bg = blend(bg, paper, alpha);
+        let ratio = contrast(split(text), composited_bg);
+        assert!(
+            ratio >= 4.5,
+            "theme {} chapter pill contrast {:.2} < 4.5",
+            preset.id,
+            ratio
+        );
+
+        // Bilingual built-in name & description must have English copy without CJK leakage
+        let en_name = ReadingApp::theme_display_name(&preset, i18n::Locale::EnUs);
+        let (en_sub, _, en_note) = ReadingApp::theme_card_meta(&preset.id, i18n::Locale::EnUs);
+        assert!(
+            en_name.is_ascii(),
+            "theme {} EN name not ASCII: {en_name}",
+            preset.id
+        );
+        assert!(
+            en_sub.is_ascii()
+                || !en_sub
+                    .chars()
+                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+        );
+        assert!(
+            !en_note
+                .chars()
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
+            "theme {} EN note contains CJK: {en_note}",
+            preset.id
+        );
+    }
+
+    // Custom theme names are preserved verbatim in English locale
+    let custom = ReadingTheme {
+        id: "custom-mine".into(),
+        name: "我的自制书房".into(),
+        ..ReadingTheme::default()
+    };
+    assert_eq!(
+        ReadingApp::theme_display_name(&custom, i18n::Locale::EnUs),
+        "我的自制书房"
+    );
+    let _ = cx;
+}
+
+#[gpui::test]
+fn companions_toggle_and_pointer_tracking_match_visible_pet_scope(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    store.state.show_companions = false;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // With show_companions=false on Mood (non-Prism), mood-pet must NOT mount and pointer move must NOT schedule frames
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Mood), window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("mood-pet").is_none());
+    cx.simulate_mouse_move(point(px(420.), px(240.)), None, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(!app.has_visible_companion());
+        assert!(!app.should_track_pointer());
+        assert_eq!(
+            app.motion_frame_requests, 0,
+            "no motion frame should be scheduled on Mood when companions are off"
+        );
+    });
+
+    // Enable companions: Journal & Themes have NO mounted pet, so mouse move still schedules 0 frames
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleShowCompanions, window, cx);
+        assert!(app.store.state.show_companions);
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_mouse_move(point(px(420.), px(240.)), None, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(!app.has_visible_companion());
+        assert_eq!(
+            app.motion_frame_requests, 0,
+            "Journal has no visible pet so pointer movement must not schedule frames"
+        );
+    });
+
+    // On Mood with show_companions=true, mood-pet IS mounted and tracks pointer
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Mood), window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_mouse_move(point(px(460.), px(260.)), None, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(app.has_visible_companion());
+        assert!(app.motion_frame_requests > 0);
+    });
+}

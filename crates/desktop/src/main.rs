@@ -92,10 +92,26 @@ fn run() -> anyhow::Result<()> {
     application.with_assets(platform::Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys(app::bindings());
+        let initial_size = {
+            #[cfg(feature = "smoke-test")]
+            {
+                std::env::var("GLOW_SMOKE_START_SIZE")
+                    .ok()
+                    .and_then(|raw| {
+                        let (w, h) = raw.split_once('x')?;
+                        Some(size(px(w.trim().parse().ok()?), px(h.trim().parse().ok()?)))
+                    })
+                    .unwrap_or_else(|| size(px(1280.), px(820.)))
+            }
+            #[cfg(not(feature = "smoke-test"))]
+            {
+                size(px(1280.), px(820.))
+            }
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1280.), px(820.)),
+                initial_size,
                 cx,
             ))),
             window_min_size: Some(size(px(1024.), px(720.))),

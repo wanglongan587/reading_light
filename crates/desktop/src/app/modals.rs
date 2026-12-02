@@ -2298,7 +2298,8 @@ impl ReadingApp {
             } else {
                 hex(&preset.accent)
             };
-            let (_, _, note) = Self::theme_card_meta(&preset.id);
+            let (_, _, note) = Self::theme_card_meta(&preset.id, self.locale());
+            let display_name = Self::theme_display_name(preset, self.locale());
             grid = grid.child(
                 div()
                     .id(SharedString::from(format!("quick-theme-{idx}")))
@@ -2361,7 +2362,7 @@ impl ReadingApp {
                                                     .font_family(self.ui_font())
                                                     .text_color(rgb(hex(&t.text)))
                                                     .text_ellipsis()
-                                                    .child(preset.name.clone()),
+                                                    .child(display_name),
                                             )
                                             .when(selected, |row| {
                                                 row.child(
@@ -2386,6 +2387,8 @@ impl ReadingApp {
 
         div()
             .id("theme-switcher-backdrop")
+            .debug_selector(|| "theme-switcher-backdrop".into())
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
@@ -2393,18 +2396,22 @@ impl ReadingApp {
             .justify_center()
             .p_6()
             .bg(rgb(0x090b10).opacity(if self.is_dark() { 0.62 } else { 0.36 }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.act(Action::CloseThemePopover, window, cx);
-                }),
-            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.act(Action::CloseThemePopover, window, cx);
+            }))
             .child(
                 v_flex()
                     .id("theme-switcher-dialog")
                     .debug_selector(|| "theme-switcher-dialog".into())
+                    .occlude()
                     .w(px(484.))
                     .max_w_full()
+                    .max_h_full()
+                    .overflow_hidden()
                     .p_5()
                     .gap_4()
                     .rounded_2xl()
@@ -2415,8 +2422,18 @@ impl ReadingApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .justify_between()
                             .items_center()
                             .child(
@@ -2448,9 +2465,19 @@ impl ReadingApp {
                                 cx,
                             )),
                     )
-                    .child(grid)
+                    .child(
+                        div()
+                            .id("theme-switcher-scroll")
+                            .debug_selector(|| "theme-switcher-scroll".into())
+                            .flex_shrink(1.)
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .pr_1()
+                            .child(grid),
+                    )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .pt_2()
                             .border_t_1()
                             .border_color(self.border_subtle())
@@ -2542,6 +2569,8 @@ impl ReadingApp {
 
         div()
             .id("book-menu-backdrop")
+            .debug_selector(|| "book-menu-backdrop".into())
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
@@ -2549,18 +2578,22 @@ impl ReadingApp {
             .justify_center()
             .p_6()
             .bg(rgb(0x090b10).opacity(if self.is_dark() { 0.56 } else { 0.30 }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.act(Action::CloseBookMenu, window, cx);
-                }),
-            )
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.act(Action::CloseBookMenu, window, cx);
+            }))
             .child(
                 v_flex()
                     .id("book-menu-dialog")
                     .debug_selector(|| "book-menu-dialog".into())
+                    .occlude()
                     .w(px(332.))
                     .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
                     .p_4()
                     .gap_1()
                     .rounded_2xl()
@@ -2569,6 +2602,15 @@ impl ReadingApp {
                     .border_color(self.border_strong())
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(|_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(

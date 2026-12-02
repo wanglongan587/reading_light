@@ -1,11 +1,16 @@
 import ePub from 'epubjs';
-import type { BridgeCommand, BridgeCommandEnvelope, BridgeEvent, BridgeEventEnvelope, BridgeHighlight, BridgeTheme, ReaderMode } from './bridge.generated';
+import type { BridgeCommand, BridgeCommandEnvelope, BridgeEvent, BridgeEventEnvelope, BridgeHighlight, BridgeTheme, ReaderMode, ZenAction } from './bridge.generated';
 
 /** Host → WebView payload; the discriminated union is generated from the Rust contract. */
 type Command = BridgeCommandEnvelope;
 type Theme = BridgeTheme;
 type Highlight = BridgeHighlight;
 type Mode = ReaderMode;
+
+const ZEN_ACTIONS = new Set<ZenAction>(['exit_focus', 'toc', 'typography', 'prev', 'next', 'search']);
+function parseZenAction(value?: string): ZenAction | null {
+ return value && ZEN_ACTIONS.has(value as ZenAction) ? (value as ZenAction) : null;
+}
 
 declare global { interface Window { ipc?:{postMessage:(s:string)=>void}; glowReceive:(cmd:Command)=>void; __events?:unknown[] } }
 
@@ -28,15 +33,20 @@ let readerFailed=false;
 let pendingReflow=false;
 let pendingModeRemount=false;
 let lastEdge:'top'|'bottom'|'none'='none';
+let lastSentEdge:'top'|'bottom'|'none'='none';
+let locationSeq=0;
 
 const reader=document.querySelector<HTMLElement>('#reader')!;
 const status=document.querySelector<HTMLElement>('#status')!;
 const pill=document.querySelector<HTMLElement>('#selection-pill')!;
+const hlPalette=document.querySelector<HTMLElement>('.hl-palette');
 const echo=document.querySelector<HTMLButtonElement>('#echo')!;
 const noteBtn=document.querySelector<HTMLButtonElement>('#note-btn')!;
 const footnoteBtn=document.querySelector<HTMLButtonElement>('#footnote-btn')!;
 const copyBtn=document.querySelector<HTMLButtonElement>('#copy-btn')!;
 const hlDots=Array.from(document.querySelectorAll<HTMLButtonElement>('.hl-dot'));
+const zenBar=document.querySelector<HTMLElement>('#zen-bar')!;
+const zenBottomBar=document.querySelector<HTMLElement>('#zen-bottom-bar')!;
 const zenTitle=document.querySelector<HTMLElement>('#zen-title');
 const zenChapter=document.querySelector<HTMLElement>('#zen-chapter');
 const zenPct=document.querySelector<HTMLElement>('#zen-pct');
@@ -193,6 +203,7 @@ function updateProgressBar(progress?:number){
 }
 function sendLocation(){
  if(!currentCfi)return;
+ locationSeq++;
  const progress=progressFor(currentCfi);
  const chapter=chapterForHref(currentHref);
  updateProgressBar(progress);
@@ -222,6 +233,11 @@ function styleText(){
  return Object.entries(styles()).map(([selector,declarations])=>`${selector}{${Object.entries(declarations).map(([name,value])=>`${name}:${value}`).join(';')}}`).join('\n');
 }
 let glowRaf=0, pendingX=0, pendingY=0;
+function resetZenEdge(){
+ lastEdge='none';
+ document.documentElement.dataset.zenTop='no';
+ document.documentElement.dataset.zenBottom='no';
+}
 function reportEdge(y:number){
  let edge:'top'|'bottom'|'none'=lastEdge;
  if(y<=44)edge='top';
@@ -231,6 +247,9 @@ function reportEdge(y:number){
   lastEdge=edge;
   document.documentElement.dataset.zenTop=edge==='top'?'yes':'no';
   document.documentElement.dataset.zenBottom=edge==='bottom'?'yes':'no';
+ }
+ if(edge!==lastSentEdge){
+  lastSentEdge=edge;
   send({kind:'edge',text:edge});
  }
 }
@@ -257,8 +276,7 @@ function spawnRipple(x:number,y:number){
 document.addEventListener('mousemove',e=>updateCursorGlow(e.clientX,e.clientY),{passive:true});
 document.addEventListener('mouseleave',()=>{
  document.documentElement.style.setProperty('--glow-op','0');
- document.documentElement.dataset.zenTop='no';
- document.documentElement.dataset.zenBottom='no';
+ resetZenEdge();
 });
 function isEnglish(){
  return (theme?.locale||'').toLowerCase().startsWith('en');
@@ -266,15 +284,35 @@ function isEnglish(){
 function applyLocale(){
  const en=isEnglish();
  document.documentElement.lang=en?'en-US':'zh-CN';
- const setLabel=(btn:HTMLButtonElement,zh:string,enText:string)=>{
+ reader.setAttribute('aria-label',en?'Book content':'电子书正文');
+ zenBar.setAttribute('aria-label',en?'Focus mode toolbar':'专注模式工具栏');
+ zenBottomBar.setAttribute('aria-label',en?'Focus navigation bar':'专注翻页栏');
+ pill.setAttribute('aria-label',en?'Selection toolbar':'选文微光工具条');
+ hlPalette?.setAttribute('aria-label',en?'Highlight colors':'选择荧光笔颜色');
+ const dotLabels:Record<string,[string,string]>={
+  amber:['琥珀暖黄划线','Amber highlight'],
+  sage:['苔藓微绿划线','Sage highlight'],
+  rose:['樱雾淡粉划线','Rose highlight'],
+  prism:['棱镜暮紫划线','Prism highlight'],
+ };
+ for(const dot of hlDots){
+  const pair=dotLabels[dot.dataset.color||''];
+  if(pair){
+   const label=en?pair[1]:pair[0];
+   dot.title=label;
+   dot.setAttribute('aria-label',label);
+  }
+ }
+ const setLabel=(btn:HTMLButtonElement,zh:string,enText:string,zhAria:string,enAria:string)=>{
   const span=btn.querySelector('span');
   if(span)span.textContent=en?enText:zh;
+  btn.setAttribute('aria-label',en?enAria:zhAria);
  };
- setLabel(noteBtn,'批注','Note');
- setLabel(footnoteBtn,'注脚','Footnote');
- setLabel(echo,'回响','Echo');
- setLabel(copyBtn,'复制','Copy');
- const zenLabels:Record<string,[string,string]>={
+ setLabel(noteBtn,'批注','Note','添加随手批注','Add note');
+ setLabel(footnoteBtn,'注脚','Footnote','查看纸边注脚','View footnote');
+ setLabel(echo,'回响','Echo','为选中的文字寻找回响','Find echo for selection');
+ setLabel(copyBtn,'复制','Copy','复制摘录','Copy excerpt');
+ const zenLabels:Record<ZenAction,[string,string]>={
   toc:['目录','TOC'],
   search:['搜索','Search'],
   typography:['排版','Type'],
@@ -283,9 +321,11 @@ function applyLocale(){
   next:['下一页','Next'],
  };
  for(const btn of zenBtns){
-  const key=btn.dataset.zenAction||'';
-  const pair=zenLabels[key];
-  if(pair)btn.textContent=en?pair[1]:pair[0];
+  const key=parseZenAction(btn.dataset.zenAction);
+  if(key){
+   const pair=zenLabels[key];
+   btn.textContent=en?pair[1]:pair[0];
+  }
  }
 }
 async function applyTheme(){
@@ -294,10 +334,18 @@ async function applyTheme(){
  document.documentElement.dataset.theme=theme.id||'forest';
  document.documentElement.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
  document.documentElement.dataset.warmFilter=theme.warm_filter?'yes':'no';
- document.documentElement.dataset.focus=theme.focus_mode?'yes':'no';
- if(!theme.focus_mode){
-  document.documentElement.dataset.zenTop='no';
-  document.documentElement.dataset.zenBottom='no';
+ const focus=Boolean(theme.focus_mode);
+ document.documentElement.dataset.focus=focus?'yes':'no';
+ zenBar.hidden=!focus;
+ zenBar.inert=!focus;
+ zenBottomBar.hidden=!focus;
+ zenBottomBar.inert=!focus;
+ if(!focus){
+  resetZenEdge();
+  lastSentEdge='none';
+  if(document.activeElement instanceof HTMLElement&&(zenBar.contains(document.activeElement)||zenBottomBar.contains(document.activeElement))){
+   document.activeElement.blur();
+  }
  }
  if(zenTitle&&theme.book_title)zenTitle.textContent=theme.book_title;
  document.documentElement.style.setProperty('--paper',theme.paper);
@@ -366,9 +414,16 @@ async function prepareContent(content:any){
 function onKey(e:KeyboardEvent){
  if(e.key==='Escape'){hideEcho();send({kind:'escape'});return;}
  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();hideEcho();send({kind:'palette'});return;}
+ if(theme?.focus_mode&&(e.key==='F6'||(e.altKey&&e.key.toLowerCase()==='z'))){
+  e.preventDefault();
+  zenBar.querySelector<HTMLButtonElement>('.zen-btn')?.focus();
+  return;
+ }
  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&selectedText){e.preventDefault();requestEcho();return;}
  if(mode==='paginated'&&['ArrowLeft','ArrowRight','PageUp','PageDown'].includes(e.key)){
-  e.preventDefault();queue=queue.then(async()=>{
+  e.preventDefault();
+  searchGeneration++;
+  queue=queue.then(async()=>{
    triggerPageTransition();
    await (e.key==='ArrowLeft'||e.key==='PageUp'?rendition.prev():rendition.next());
    await captureLocation();
@@ -417,7 +472,8 @@ for(const dot of hlDots){
 }
 for(const btn of zenBtns){
  btn.addEventListener('click',()=>{
-  const action=btn.dataset.zenAction;
+  if(!theme?.focus_mode)return;
+  const action=parseZenAction(btn.dataset.zenAction);
   if(action)send({kind:'zen_action',action});
  });
 }
@@ -521,10 +577,9 @@ function rangeAtOffsets(doc:Document,nodes:{node:Text;start:number;end:number}[]
  range.setEnd(endNode.node,Math.max(0,Math.min(end-endNode.start,endNode.end-endNode.start)));
  return range;
 }
-async function searchBook(query:string){
+async function searchBook(query:string,own:number){
  const value=query.trim().slice(0,100);
- if(!book||!value)return;
- const own=++searchGeneration;
+ if(!book||!value||disposed||own!==searchGeneration)return;
  const needle=value.toLocaleLowerCase();
  const results:{cfi:string;excerpt:string;chapter:string}[]=[];
  const currentIndex=currentCfi?book.spine.get(currentCfi)?.index:-1;
@@ -553,6 +608,7 @@ async function searchBook(query:string){
   }catch(error){
    if(error instanceof Error)console.error(`[GLOW_READER] ${error.message}`);
   }
+  if(disposed||own!==searchGeneration)return;
   if(section.index!==currentIndex){
    try{section.unload();}catch{}
   }
@@ -732,6 +788,12 @@ async function highlightTtsSentence(sentence:string){
 window.glowReceive=(cmd)=>{
  if(cmd.version!==1||cmd.session!==session||!Number.isSafeInteger(cmd.request_id)||cmd.request_id<=lastCommand)return;
  lastCommand=cmd.request_id;
+ // Cancel any in-flight whole-book search synchronously at the current chapter
+ // boundary before chaining navigation/config/new-search onto the command queue.
+ let searchGenForCmd=0;
+ if(cmd.kind==='search'||cmd.kind==='open'||cmd.kind==='locate'||cmd.kind==='next'||cmd.kind==='prev'||cmd.kind==='configure'||cmd.kind==='restore'){
+  searchGenForCmd=++searchGeneration;
+ }
  queue=queue.then(async()=>{
   if(disposed)return;
   failureContext=`cmd=${cmd.kind}#`+cmd.request_id;
@@ -750,7 +812,7 @@ window.glowReceive=(cmd)=>{
     if(rendition){triggerPageTransition();await rendition.prev();await captureLocation();recoverNavigation();}
     break;
    case 'restore':await reflow(cmd);break;
-   case 'search':await searchBook(cmd.query||'');break;
+   case 'search':await searchBook(cmd.query||'',searchGenForCmd);break;
    case 'highlight':
     if(cmd.highlight){
      const idx=bookHighlights.findIndex(item=>item.cfi===cmd.highlight!.cfi);
@@ -773,7 +835,7 @@ window.glowReceive=(cmd)=>{
  }).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 };
 // Read-only probe for native failure diagnostics; never part of the bridge.
-(window as any).__glowDebug=()=>({cfi:currentCfi,href:currentHref,mode,failed:readerFailed,searchGen:searchGeneration,lastFailure:failureContext,failures:failureLog.slice(-8),status:status.textContent});
+(window as any).__glowDebug=()=>({cfi:currentCfi,href:currentHref,mode,failed:readerFailed,searchGen:searchGeneration,locationSeq,hidden:document.hidden,readerWidth:reader.clientWidth,readerHeight:reader.clientHeight,pendingReflow,pendingModeRemount,lastFailure:failureContext,failures:failureLog.slice(-8),status:status.textContent});
 let resizeTimer:ReturnType<typeof setTimeout>;
 let lastObservedW=0, lastObservedH=0;
 new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{

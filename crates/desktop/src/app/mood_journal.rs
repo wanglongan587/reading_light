@@ -166,13 +166,15 @@ impl ReadingApp {
             .flex_shrink_0()
             .pt(px(22.))
             .child(left_console)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(-2.))
-                    .right(px(20.))
-                    .child(self.pet_dock("mood-pet", cx)),
-            );
+            .when(self.store.state.show_companions, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(-2.))
+                        .right(px(20.))
+                        .child(self.pet_dock("mood-pet", cx)),
+                )
+            });
 
         let breathing_card = if let Some(started) = self.breathing_started {
             let elapsed = started.elapsed().as_secs_f32();

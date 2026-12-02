@@ -150,6 +150,17 @@ pub struct BridgeCommandEnvelope {
     pub command: BridgeCommand,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ZenAction {
+    ExitFocus,
+    Toc,
+    Typography,
+    Prev,
+    Next,
+    Search,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BridgeEvent {
@@ -221,8 +232,7 @@ pub enum BridgeEvent {
         text: String,
     },
     ZenAction {
-        #[serde(default)]
-        action: String,
+        action: ZenAction,
     },
     Escape {},
 }
@@ -244,6 +254,7 @@ pub fn render_typescript_bindings() -> String {
     let declarations = [
         ReaderMode::decl(&cfg),
         EdgePosition::decl(&cfg),
+        ZenAction::decl(&cfg),
         BridgeTheme::decl(&cfg),
         BridgeHighlight::decl(&cfg),
         TocEntry::decl(&cfg),
@@ -386,15 +397,7 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
         BridgeEvent::Error { text } => {
             ensure!(text.len() <= 16_384, "内容过长");
         }
-        BridgeEvent::ZenAction { action } => {
-            ensure!(
-                matches!(
-                    action.as_str(),
-                    "exit_focus" | "toc" | "typography" | "prev" | "next" | "search"
-                ),
-                "未知专注操作"
-            );
-        }
+        BridgeEvent::ZenAction { .. } => {}
     }
 
     Ok(BridgeEventEnvelope {
@@ -735,7 +738,7 @@ mod tests {
                 text: "读取失败".into(),
             },
             BridgeEvent::ZenAction {
-                action: "exit_focus".into(),
+                action: ZenAction::ExitFocus,
             },
             BridgeEvent::Escape {},
         ];
@@ -752,6 +755,42 @@ mod tests {
             let parsed = parse_event(&json_str, "sess-1").unwrap();
             assert_eq!(parsed, envelope);
         }
+    }
+
+    #[test]
+    fn zen_action_accepts_all_six_variants_and_rejects_invalid() {
+        let valid = [
+            ("exit_focus", ZenAction::ExitFocus),
+            ("toc", ZenAction::Toc),
+            ("typography", ZenAction::Typography),
+            ("prev", ZenAction::Prev),
+            ("next", ZenAction::Next),
+            ("search", ZenAction::Search),
+        ];
+        for (idx, (wire, expected)) in valid.iter().enumerate() {
+            let payload = format!(
+                r#"{{"version":1,"session":"s","request_id":{},"kind":"zen_action","action":"{wire}"}}"#,
+                idx + 1
+            );
+            let parsed = parse_event(&payload, "s").unwrap();
+            assert_eq!(parsed.event, BridgeEvent::ZenAction { action: *expected });
+        }
+        for bad in ["unknown", "", "EXIT_FOCUS", "delete_all"] {
+            let payload = format!(
+                r#"{{"version":1,"session":"s","request_id":99,"kind":"zen_action","action":"{bad}"}}"#
+            );
+            assert!(
+                parse_event(&payload, "s").is_err(),
+                "invalid zen_action {bad:?} must be rejected"
+            );
+        }
+        assert!(
+            parse_event(
+                r#"{"version":1,"session":"s","request_id":100,"kind":"zen_action"}"#,
+                "s"
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ impl ReadingApp {
         cx: &Context<Self>,
     ) -> Div {
         let active = active_theme.id == t.id;
-        let (subtitle, poster_badge, mood_note) = Self::theme_card_meta(&t.id);
+        let (subtitle, poster_badge, mood_note) = Self::theme_card_meta(&t.id, self.locale());
         let is_scenic_card = Self::is_scenic_space_id(&t.id);
         let is_prism_card = t.id == "prism";
         let swatches = h_flex()
@@ -207,7 +207,7 @@ impl ReadingApp {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&active_theme.text)))
-                                            .child(t.name.clone()),
+                                            .child(Self::theme_display_name(t, self.locale())),
                                     )
                                     .child(
                                         div()
@@ -225,17 +225,19 @@ impl ReadingApp {
                                         .px_2()
                                         .py_0p5()
                                         .rounded_full()
-                                        .bg(rgb(hex(&active_theme.accent)).opacity(0.14))
+                                        .bg(self.subtle_surface())
+                                        .border_1()
+                                        .border_color(self.border_subtle())
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&active_theme.accent)))
+                                        .text_color(rgb(hex(&active_theme.text)))
                                         .child(
                                             Icon::new(IconName::Check)
                                                 .size(px(11.))
                                                 .text_color(rgb(hex(&active_theme.accent))),
                                         )
-                                        .child("使用中"),
+                                        .child(self.tr("使用中", "Active")),
                                 )
                             }),
                     )

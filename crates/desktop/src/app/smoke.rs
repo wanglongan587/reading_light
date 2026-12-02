@@ -41,6 +41,18 @@ impl ReadingApp {
         cx.quit();
     }
 
+    fn smoke_log_webview_probe(&self, cx: &Context<Self>, tag: &'static str) {
+        if let Some(view) = &self.webview {
+            let js = "window.__glowDebug?JSON.stringify(window.__glowDebug()):'no-debug-probe'";
+            let _ = view
+                .read(cx)
+                .raw()
+                .evaluate_script_with_callback(js, move |value| {
+                    println!("GLOW_SMOKE webview_probe[{tag}] {value}");
+                });
+        }
+    }
+
     /// On failure, persist the raw reader context (current page/href/cfi,
     /// searching state, last WebView error) to stderr and the artifacts dir so
     /// CI failures can be traced back to the failing navigation (issue #15).
@@ -58,8 +70,9 @@ impl ReadingApp {
         let chapter = active
             .and_then(|book| book.chapter.as_deref())
             .unwrap_or("");
+        let vp = window.viewport_size();
         let context = format!(
-            "step={} page={:?} drawer={} opened={} searching={} search_results={} mode={} font_size={:?} scale={} cfi={:?} chapter={:?} toc={} error={:?} last_reader_error={:?}",
+            "step={} page={:?} drawer={} opened={} searching={} search_results={} mode={} font_size={:?} viewport={:.0}x{:.0} narrow={} scale={} loc_seq={} target_loc_seq={} cfi={:?} chapter={:?} toc={} error={:?} last_reader_error={:?}",
             self.smoke_step,
             self.page,
             self.drawer,
@@ -68,7 +81,12 @@ impl ReadingApp {
             self.search_results.len(),
             self.store.state.mode,
             self.store.state.reader_font_size,
+            f32::from(vp.width),
+            f32::from(vp.height),
+            self.is_narrow_reader(window),
             window.scale_factor(),
+            self.smoke_location_seq,
+            self.smoke_target_location_seq,
             cfi,
             chapter,
             self.toc.len(),
@@ -196,10 +214,15 @@ impl ReadingApp {
                 }
             }
             1 if self.opened => {
+                let vp = window.viewport_size();
                 println!(
-                    "GLOW_SMOKE opened toc={} scale={}",
+                    "GLOW_SMOKE opened toc={} scale={} viewport={:.0}x{:.0} narrow={} loc_seq={}",
                     self.toc.len(),
-                    window.scale_factor()
+                    window.scale_factor(),
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    self.is_narrow_reader(window),
+                    self.smoke_location_seq,
                 );
                 self.smoke_target_location_seq = self.smoke_location_seq;
                 if let Some(entry) = self.toc.get(3).or_else(|| self.toc.first()) {
@@ -229,24 +252,101 @@ impl ReadingApp {
                 && self.echo_saved =>
             {
                 self.smoke_capture(window, "echo-panel");
+                self.smoke_narrow_reflow_cfi = active_book
+                    .and_then(|b| b.location.as_ref())
+                    .map(|l| l.cfi.clone())
+                    .unwrap_or_default();
                 self.act(Action::Highlight, window, cx);
                 self.act(Action::Bookmark, window, cx);
                 self.act(Action::Mode, window, cx);
+                self.smoke_expected_mode = self.store.state.mode.clone();
                 self.act(Action::TypeSize(1), window, cx);
                 self.act(Action::Typography, window, cx);
-                // Wait for the Mode/TypeSize reflow to report a settled page
-                // before searching: a whole-book search racing an in-flight
-                // reflow can unload the section being re-displayed (#15).
+                // On wide viewports the WebView remains visible beside the
+                // typography drawer, so step 38 waits for the live reflow
+                // location. On narrow viewports (e.g. 1024x720) opening the
+                // drawer hides the WebView and defers reflow until close; step
+                // 38 captures typography and step 53 verifies restore after
+                // closing the drawer (issue #15 / PR #16).
                 self.smoke_target_location_seq = self.smoke_location_seq;
                 self.smoke_advance(38, cx);
             }
             38 if self.smoke_render_count > self.smoke_target_render
                 && self.drawer == "type"
                 && self.store.state.reader_font_size.is_some()
+                && !self.is_narrow_reader(window)
                 && self.smoke_location_seq > self.smoke_target_location_seq =>
             {
+                let vp = window.viewport_size();
+                let post_cfi = active_book
+                    .and_then(|b| b.location.as_ref())
+                    .map(|l| l.cfi.as_str())
+                    .unwrap_or("");
+                println!(
+                    "GLOW_SMOKE reflow_wide viewport={:.0}x{:.0} mode={} loc_seq={} cfi={:?}",
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    self.store.state.mode,
+                    self.smoke_location_seq,
+                    post_cfi,
+                );
+                self.smoke_log_webview_probe(cx, "reflow_wide");
                 self.smoke_capture(window, "typography");
                 self.act(Action::Typography, window, cx);
+                self.search_input.update(cx, |state, cx| {
+                    state.set_value("孤独", window, cx);
+                });
+                self.act(Action::Search, window, cx);
+                self.act(Action::SubmitSearch, window, cx);
+                self.smoke_advance(34, cx);
+            }
+            38 if self.smoke_render_count > self.smoke_target_render
+                && self.drawer == "type"
+                && self.store.state.reader_font_size.is_some()
+                && self.is_narrow_reader(window) =>
+            {
+                self.smoke_log_webview_probe(cx, "reflow_narrow_hidden");
+                self.smoke_capture(window, "typography");
+                self.act(Action::Typography, window, cx);
+                self.smoke_advance(53, cx);
+            }
+            53 if self.smoke_render_count > self.smoke_target_render
+                && self.drawer.is_empty()
+                && self.smoke_location_seq > self.smoke_target_location_seq =>
+            {
+                let vp = window.viewport_size();
+                let post_cfi = active_book
+                    .and_then(|b| b.location.as_ref())
+                    .map(|l| l.cfi.as_str())
+                    .unwrap_or("");
+                let pre_chapter = self.smoke_narrow_reflow_cfi.split('!').next().unwrap_or("");
+                let same_chapter = self.store.state.mode != "paginated"
+                    || pre_chapter.is_empty()
+                    || post_cfi.starts_with(pre_chapter);
+                if self.store.state.mode != self.smoke_expected_mode
+                    || post_cfi.is_empty()
+                    || !same_chapter
+                {
+                    let msg = format!(
+                        "narrow_restore_mismatch mode={} expected_mode={} pre_cfi={:?} post_cfi={:?}",
+                        self.store.state.mode,
+                        self.smoke_expected_mode,
+                        self.smoke_narrow_reflow_cfi,
+                        post_cfi
+                    );
+                    self.smoke_fail(window, cx, "failure-narrow-restore", &msg);
+                    return;
+                }
+                println!(
+                    "GLOW_SMOKE reflow_narrow viewport={:.0}x{:.0} mode={} loc_seq={} pre_cfi={:?} post_cfi={:?}",
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    self.store.state.mode,
+                    self.smoke_location_seq,
+                    self.smoke_narrow_reflow_cfi,
+                    post_cfi,
+                );
+                self.smoke_log_webview_probe(cx, "reflow_narrow_restored");
                 self.search_input.update(cx, |state, cx| {
                     state.set_value("孤独", window, cx);
                 });
@@ -282,6 +382,61 @@ impl ReadingApp {
                     || self.smoke_step_started.elapsed() > Duration::from_secs(2)) =>
             {
                 self.smoke_capture(window, "reader-1024");
+                if self.is_narrow_reader(window) {
+                    self.smoke_narrow_reflow_cfi = active_book
+                        .and_then(|b| b.location.as_ref())
+                        .map(|l| l.cfi.clone())
+                        .unwrap_or_default();
+                    // First open the drawer and let render() hide the WebView,
+                    // then send a typography change while hidden so deferred
+                    // restore is exercised deterministically.
+                    self.act(Action::Typography, window, cx);
+                    self.smoke_advance(54, cx);
+                } else {
+                    self.smoke_advance(13, cx);
+                }
+            }
+            54 if self.smoke_render_count > self.smoke_target_render && self.drawer == "type" => {
+                self.smoke_target_location_seq = self.smoke_location_seq;
+                self.act(Action::TypeSize(1), window, cx);
+                self.smoke_advance(56, cx);
+            }
+            56 if self.smoke_render_count > self.smoke_target_render
+                && self.drawer == "type"
+                && self.smoke_step_started.elapsed() >= Duration::from_millis(180) =>
+            {
+                self.act(Action::Typography, window, cx);
+                self.smoke_advance(55, cx);
+            }
+            55 if self.smoke_render_count > self.smoke_target_render
+                && self.drawer.is_empty()
+                && self.smoke_location_seq > self.smoke_target_location_seq =>
+            {
+                let vp = window.viewport_size();
+                let post_cfi = active_book
+                    .and_then(|b| b.location.as_ref())
+                    .map(|l| l.cfi.as_str())
+                    .unwrap_or("");
+                let pre_chapter = self.smoke_narrow_reflow_cfi.split('!').next().unwrap_or("");
+                let same_chapter = self.store.state.mode != "paginated"
+                    || pre_chapter.is_empty()
+                    || post_cfi.starts_with(pre_chapter);
+                if post_cfi.is_empty() || !same_chapter {
+                    let msg = format!(
+                        "narrow_1024_restore_mismatch mode={} pre_cfi={:?} post_cfi={:?}",
+                        self.store.state.mode, self.smoke_narrow_reflow_cfi, post_cfi
+                    );
+                    self.smoke_fail(window, cx, "failure-narrow-1024-restore", &msg);
+                    return;
+                }
+                println!(
+                    "GLOW_SMOKE narrow_1024_restore viewport={:.0}x{:.0} mode={} loc_seq={} cfi={:?}",
+                    f32::from(vp.width),
+                    f32::from(vp.height),
+                    self.store.state.mode,
+                    self.smoke_location_seq,
+                    post_cfi,
+                );
                 self.smoke_advance(13, cx);
             }
             13 => {
@@ -289,7 +444,8 @@ impl ReadingApp {
                 self.smoke_advance(14, cx);
             }
             14 if self.smoke_render_count > self.smoke_target_render
-                && f32::from(window.viewport_size().width) >= 1200.0
+                && (f32::from(window.viewport_size().width) >= 1200.0
+                    || self.smoke_step_started.elapsed() > Duration::from_secs(2))
                 && self.smoke_step_started.elapsed() >= Duration::from_millis(300) =>
             {
                 self.smoke_target_location_seq = self.smoke_location_seq;

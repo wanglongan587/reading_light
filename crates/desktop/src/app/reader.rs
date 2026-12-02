@@ -340,14 +340,17 @@ impl ReadingApp {
                     .when_some(chapter, |this, ch| {
                         this.child(
                             div()
+                                .id("reader-chapter-pill")
                                 .px_2()
                                 .py_0p5()
                                 .rounded_full()
-                                .bg(rgb(hex(&t.accent)).opacity(0.12))
+                                .bg(self.subtle_surface())
+                                .border_1()
+                                .border_color(self.border_subtle())
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(self.ui_font())
-                                .text_color(rgb(hex(&t.accent)))
+                                .text_color(rgb(hex(&t.text)))
                                 .text_ellipsis()
                                 .child(ch.to_owned()),
                         )

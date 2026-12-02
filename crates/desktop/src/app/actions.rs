@@ -121,14 +121,15 @@ impl ReadingApp {
                         continue;
                     }
                     BridgeEvent::ZenAction { action } => {
-                        match action.as_str() {
-                            "exit_focus" => self.act(Action::Focus, window, cx),
-                            "toc" => self.act(Action::Toc, window, cx),
-                            "typography" => self.act(Action::Typography, window, cx),
-                            "search" => self.act(Action::Search, window, cx),
-                            "prev" => self.act(Action::Prev, window, cx),
-                            "next" => self.act(Action::Next, window, cx),
-                            _ => {}
+                        if self.page == Page::Reader && self.focus_mode {
+                            match action {
+                                ZenAction::ExitFocus => self.act(Action::ExitFocus, window, cx),
+                                ZenAction::Toc => self.act(Action::Toc, window, cx),
+                                ZenAction::Typography => self.act(Action::Typography, window, cx),
+                                ZenAction::Search => self.act(Action::Search, window, cx),
+                                ZenAction::Prev => self.act(Action::Prev, window, cx),
+                                ZenAction::Next => self.act(Action::Next, window, cx),
+                            }
                         }
                         continue;
                     }
@@ -245,13 +246,16 @@ impl ReadingApp {
                         )
                     })
                     .unwrap_or_default();
+                let theme = self.bridge_theme();
+                let mode = ReaderMode::from_state_str(&self.store.state.mode);
+                self.last_sent_reader_config = Some((theme.clone(), mode));
                 self.send(
                     BridgeCommand::Open {
                         url: format!("{}/book.epub", platform::origin()),
                         cfi,
                         highlights: Some(highlights),
-                        theme: self.bridge_theme(),
-                        mode: Some(ReaderMode::from_state_str(&self.store.state.mode)),
+                        theme,
+                        mode: Some(mode),
                     },
                     cx,
                 );
@@ -261,6 +265,13 @@ impl ReadingApp {
                 self.opened = true;
                 self.reader_load_started = None;
                 self.reader_retry_used = false;
+                let current = (
+                    self.bridge_theme(),
+                    ReaderMode::from_state_str(&self.store.state.mode),
+                );
+                if self.last_sent_reader_config.as_ref() != Some(&current) {
+                    self.configure(cx);
+                }
             }
             BridgeEvent::Toc { entries } => self.toc = entries,
             BridgeEvent::Location {
@@ -592,6 +603,17 @@ impl ReadingApp {
                     self.configure(cx);
                 }
             }
+            Action::ExitFocus => {
+                if self.focus_mode {
+                    self.focus_mode = false;
+                    self.zen_reveal_top = false;
+                    self.zen_reveal_bottom = false;
+                    self.zen_revealed_at = None;
+                    if self.opened {
+                        self.configure(cx);
+                    }
+                }
+            }
             Action::Toc => {
                 self.drawer = if self.drawer == "toc" { "" } else { "toc" }.into();
                 if !self.drawer.is_empty() {
@@ -601,6 +623,15 @@ impl ReadingApp {
             Action::Search => {
                 if self.drawer == "search" {
                     self.drawer.clear();
+                    if self.searching {
+                        self.searching = false;
+                        self.send(
+                            BridgeCommand::Search {
+                                query: String::new(),
+                            },
+                            cx,
+                        );
+                    }
                 } else {
                     self.drawer = "search".into();
                     self.drawer_opened_at = Instant::now();
@@ -912,7 +943,17 @@ impl ReadingApp {
             }
             Action::CloseEcho => {
                 self.highlight_note_target = None;
+                let was_searching = self.searching;
+                self.searching = false;
                 self.drawer.clear();
+                if was_searching {
+                    self.send(
+                        BridgeCommand::Search {
+                            query: String::new(),
+                        },
+                        cx,
+                    );
+                }
                 self.send(BridgeCommand::Restore {}, cx);
             }
             Action::Mood(mood) => self.mood = mood,
