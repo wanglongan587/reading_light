@@ -1,4 +1,4 @@
-import ePub from 'epubjs';
+import ePub, { EpubCFI } from 'epubjs';
 import type { BridgeCommand, BridgeCommandEnvelope, BridgeEvent, BridgeEventEnvelope, BridgeHighlight, BridgeTheme, ReaderMode, ZenAction } from './bridge.generated';
 
 /** Host → WebView payload; the discriminated union is generated from the Rust contract. */
@@ -22,10 +22,12 @@ const HIGHLIGHT_COLORS: Record<string, string> = {
 };
 
 const session = new URLSearchParams(location.search).get('session') || 'test';
-let book:any, rendition:any, currentCfi='', mode:Mode='scrolled', theme:Theme;
+let book:any, rendition:any, currentCfi='', currentEndCfi='', mode:Mode='scrolled', theme:Theme;
+let displayedPage=0, displayedTotal=0;
 let counter=0, lastCommand=0, selectedCfi='', selectedText='', disposed=false;
 let queue=Promise.resolve(); let relocating=false; let generation=0;
 let tocEntries:{label:string;href:string}[]=[], currentHref='', locationsReady=false, searchGeneration=0;
+let pendingSearch:{gen:number;id?:number}|null=null;
 let bookHighlights:Highlight[]=[]; const appliedHighlights=new Map<string,string>();
 let ttsActiveCfi:string|null=null;
 let openWatchdog:ReturnType<typeof setTimeout>|undefined;
@@ -106,7 +108,7 @@ async function withTimeout<T>(task:Promise<T>,milliseconds:number,label:string):
   if(timer!==undefined)clearTimeout(timer);
  }
 }
-async function displayChapter(target?:string){
+async function displayChapter(target?:string,displayTimeoutMs=15000){
  const active=rendition;
  const section=book.spine.get(target);
  if(!section)throw new Error('未找到对应章节');
@@ -123,12 +125,14 @@ async function displayChapter(target?:string){
   try{section.unload();}catch{}
   await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,'章节内容');
  }
+ failureContext+='|loaded';
  let rejectDisplay:(reason:unknown)=>void=()=>{};
  const displayError=new Promise<never>((_,reject)=>{rejectDisplay=reject;});
  const onError=(reason:unknown)=>rejectDisplay(reason instanceof Error?reason:new Error('章节显示失败'));
  active.on('displayError',onError);
  try{
-  await withTimeout(Promise.race([active.display(target),displayError]),15000,'章节');
+  await withTimeout(Promise.race([active.display(target),displayError]),displayTimeoutMs,'章节');
+  failureContext+='|displayed';
  }finally{
   active.off('displayError',onError);
  }
@@ -422,7 +426,7 @@ function onKey(e:KeyboardEvent){
  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&selectedText){e.preventDefault();requestEcho();return;}
  if(mode==='paginated'&&['ArrowLeft','ArrowRight','PageUp','PageDown'].includes(e.key)){
   e.preventDefault();
-  searchGeneration++;
+  cancelPendingSearch();
   queue=queue.then(async()=>{
    triggerPageTransition();
    await (e.key==='ArrowLeft'||e.key==='PageUp'?rendition.prev():rendition.next());
@@ -479,6 +483,15 @@ for(const btn of zenBtns){
 }
 document.addEventListener('keydown',onKey);
 
+function recordLocationMeta(location:any){
+ if(!location?.start?.cfi)return false;
+ currentCfi=location.start.cfi;
+ currentEndCfi=location.end?.cfi||currentCfi;
+ currentHref=location.start.href||currentHref;
+ displayedPage=Number(location.start?.displayed?.page||0);
+ displayedTotal=Number(location.start?.displayed?.total||0);
+ return true;
+}
 function mountRendition(){
  if(!book)return;
  appliedHighlights.clear();
@@ -487,16 +500,16 @@ function mountRendition(){
  lastObservedH=reader.clientHeight;
  rendition=book.renderTo(reader,{width:'100%',height:'100%',flow:mode==='paginated'?'paginated':'scrolled-doc',manager:mode==='paginated'?'default':'continuous',spread:'none',allowScriptedContent:false});
  rendition.hooks.content.register(prepareContent);
- rendition.on('relocated',(location:any)=>{if(relocating)return;currentCfi=location.start.cfi;currentHref=location.start.href||'';sendLocation();});
+ rendition.on('relocated',(location:any)=>{if(relocating)return;if(recordLocationMeta(location))sendLocation();});
  applyHighlights(bookHighlights);
 }
 async function open(cmd:Extract<Command,{kind:'open'}>){
  readerFailed=false;pendingReflow=false;pendingModeRemount=false;
- const own=++generation;searchGeneration++;clearOpenWatchdog();
+ const own=++generation;clearOpenWatchdog();
  openWatchdog=setTimeout(()=>failure(new Error('打开书籍超时')),75000);
  status.textContent='正在铺开这一页…';hideEcho();
  document.documentElement.style.setProperty('--progress','0%');
- rendition?.destroy();book?.destroy();reader.replaceChildren();currentCfi='';currentHref='';selectedText='';selectedCfi='';locationsReady=false;appliedHighlights.clear();
+ rendition?.destroy();book?.destroy();reader.replaceChildren();currentCfi='';currentEndCfi='';currentHref='';displayedPage=0;displayedTotal=0;selectedText='';selectedCfi='';locationsReady=false;appliedHighlights.clear();
  theme=cmd.theme!;mode=cmd.mode||'scrolled';
  const response=await withTimeout(fetch(cmd.url!),15000,'书籍文件');if(!response.ok)throw new Error('book load');
  const data=await withTimeout(response.arrayBuffer(),30000,'书籍内容');if(disposed||own!==generation)return;
@@ -543,7 +556,7 @@ async function captureLocation(){
  if(!rendition||relocating||!rendition.manager)return;
  const raw=await rendition.manager.currentLocation();
  const location=rendition.located(raw);
- if(location?.start?.cfi){currentCfi=location.start.cfi;currentHref=location.start.href||currentHref;sendLocation();}
+ if(recordLocationMeta(location))sendLocation();
 }
 async function generateLocations(own:number){
  try{
@@ -577,9 +590,25 @@ function rangeAtOffsets(doc:Document,nodes:{node:Text;start:number;end:number}[]
  range.setEnd(endNode.node,Math.max(0,Math.min(end-endNode.start,endNode.end-endNode.start)));
  return range;
 }
-async function searchBook(query:string,own:number){
+function cancelPendingSearch(){
+ searchGeneration++;
+ const prev=pendingSearch;
+ pendingSearch=null;
+ if(prev){
+  send({kind:'search',results:[],cancelled:true,...(prev.id===undefined?{}:{search_id:prev.id})});
+ }
+}
+async function searchBook(query:string,own:number,searchId?:number){
  const value=query.trim().slice(0,100);
- if(!book||!value||disposed||own!==searchGeneration)return;
+ if(!book||!value||disposed||own!==searchGeneration){
+  if(pendingSearch?.gen===own){
+   pendingSearch=null;
+   if(!disposed&&value&&!book){
+    send({kind:'search',results:[],cancelled:true,...(searchId===undefined?{}:{search_id:searchId})});
+   }
+  }
+  return;
+ }
  const needle=value.toLocaleLowerCase();
  const results:{cfi:string;excerpt:string;chapter:string}[]=[];
  const currentIndex=currentCfi?book.spine.get(currentCfi)?.index:-1;
@@ -615,10 +644,38 @@ async function searchBook(query:string,own:number){
   if(results.length>=80)break;
  }
  if(disposed||own!==searchGeneration)return;
- send({kind:'search',text:value,results});
+ if(pendingSearch?.gen===own)pendingSearch=null;
+ send({kind:'search',text:value,results,cancelled:false,...(searchId===undefined?{}:{search_id:searchId})});
 }
 function isReaderHidden(){
  return document.hidden||reader.clientWidth<=0||reader.clientHeight<=0;
+}
+async function reanchorScrolled(saved:string){
+ if(!saved||!rendition||mode!=='scrolled')return;
+ // ContinuousViewManager fills adjacent chapters asynchronously after
+ // display(); wait one frame, apply theme styles to neighbor iframes, then
+ // re-pin the saved passage directly on .epub-container.scrollTop so
+ // prepended neighbor height changes never drift the reading position.
+ await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+ await applyTheme();
+ try{
+  const targetIdx=book.spine.get(saved)?.index;
+  const anchorId=[...saved.matchAll(/\[([^\]]+)\]/g)].map(m=>m[1]).find(id=>/^p\d+$/.test(id))||'';
+  const container=rendition.manager?.container as HTMLElement|undefined;
+  if(!container)return;
+  const containerRect=container.getBoundingClientRect();
+  for(const content of rendition.getContents()){
+   if(typeof targetIdx==='number'&&content.sectionIndex!==targetIdx)continue;
+   const frameRect=(content.window?.frameElement as HTMLElement|null)?.getBoundingClientRect();
+   if(!frameRect)continue;
+   const el=(anchorId&&content.document.getElementById(anchorId))||content.document.body?.firstElementChild||content.document.body;
+   if(!el)continue;
+   const elRect=el.getBoundingClientRect();
+   const targetTop=container.scrollTop+(frameRect.top-containerRect.top)+elRect.top;
+   container.scrollTop=Math.max(0,targetTop);
+   break;
+  }
+ }catch{}
 }
 async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
  if(!rendition||!book)return;
@@ -666,16 +723,48 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
    rendition.destroy();
    rendition=undefined;
    reader.replaceChildren();
+   // Yield one animation frame so WebView2 tears down the old iframe renderer
+   // before attaching a fresh srcdoc iframe; retry once cleanly if a transient
+   // srcdoc onload stall still occurs.
+   await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+   if(isReaderHidden()){pendingReflow=true;pendingModeRemount=true;return;}
    mountRendition();
    await applyTheme();
-   if(saved)await displayChapter(saved);
+   if(saved){
+    try{
+     await displayChapter(saved,5000);
+    }catch(error){
+     if(isReaderHidden()){pendingReflow=true;pendingModeRemount=true;return;}
+     if(!(error instanceof Error&&error.message.includes('加载超时')))throw error;
+     failureContext+='|remount-retry';
+     rendition?.destroy();
+     rendition=undefined;
+     reader.replaceChildren();
+     await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+     if(isReaderHidden()){pendingReflow=true;pendingModeRemount=true;return;}
+     mountRendition();
+     await applyTheme();
+     await displayChapter(saved,10000);
+    }
+    await reanchorScrolled(saved);
+   }
    applyHighlights(bookHighlights);
   }else{
    await applyTheme();
-   rendition.resize(reader.clientWidth,reader.clientHeight);
+   // Suppress epub.js's unawaited internal `this.display()` inside `onResized`
+   // when we are about to run our own awaited `displayChapter(saved)`, so two
+   // `display()` chains never collide on the cleared stage.
+   const prevLoc=rendition.location;
+   if(saved)rendition.location=undefined;
+   try{
+    rendition.resize(reader.clientWidth,reader.clientHeight);
+   }finally{
+    if(saved&&!rendition.location)rendition.location=prevLoc;
+   }
    if(saved){
     try{
-     await displayChapter(saved);
+     await displayChapter(saved,5000);
+     await reanchorScrolled(saved);
     }catch(error){
      if(isReaderHidden()){pendingReflow=true;return;}
      if(!(error instanceof Error&&error.message.includes('加载超时')))throw error;
@@ -683,9 +772,12 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
      rendition.destroy();
      rendition=undefined;
      reader.replaceChildren();
+     await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()));
+     if(isReaderHidden()){pendingReflow=true;return;}
      mountRendition();
      await applyTheme();
-     await displayChapter(saved);
+     await displayChapter(saved,10000);
+     await reanchorScrolled(saved);
      applyHighlights(bookHighlights);
     }
    }
@@ -789,10 +881,16 @@ window.glowReceive=(cmd)=>{
  if(cmd.version!==1||cmd.session!==session||!Number.isSafeInteger(cmd.request_id)||cmd.request_id<=lastCommand)return;
  lastCommand=cmd.request_id;
  // Cancel any in-flight whole-book search synchronously at the current chapter
- // boundary before chaining navigation/config/new-search onto the command queue.
+ // boundary and notify the host with its search_id before chaining commands.
  let searchGenForCmd=0;
+ let searchIdForCmd:number|undefined;
  if(cmd.kind==='search'||cmd.kind==='open'||cmd.kind==='locate'||cmd.kind==='next'||cmd.kind==='prev'||cmd.kind==='configure'||cmd.kind==='restore'){
-  searchGenForCmd=++searchGeneration;
+  cancelPendingSearch();
+  searchGenForCmd=searchGeneration;
+  if(cmd.kind==='search'&&(cmd.query||'').trim().length>0){
+   searchIdForCmd=cmd.search_id;
+   pendingSearch={gen:searchGenForCmd,id:searchIdForCmd};
+  }
  }
  queue=queue.then(async()=>{
   if(disposed)return;
@@ -812,7 +910,7 @@ window.glowReceive=(cmd)=>{
     if(rendition){triggerPageTransition();await rendition.prev();await captureLocation();recoverNavigation();}
     break;
    case 'restore':await reflow(cmd);break;
-   case 'search':await searchBook(cmd.query||'',searchGenForCmd);break;
+   case 'search':await searchBook(cmd.query||'',searchGenForCmd,searchIdForCmd);break;
    case 'highlight':
     if(cmd.highlight){
      const idx=bookHighlights.findIndex(item=>item.cfi===cmd.highlight!.cfi);
@@ -834,8 +932,104 @@ window.glowReceive=(cmd)=>{
   }
  }).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 };
-// Read-only probe for native failure diagnostics; never part of the bridge.
-(window as any).__glowDebug=()=>({cfi:currentCfi,href:currentHref,mode,failed:readerFailed,searchGen:searchGeneration,locationSeq,hidden:document.hidden,readerWidth:reader.clientWidth,readerHeight:reader.clientHeight,pendingReflow,pendingModeRemount,lastFailure:failureContext,failures:failureLog.slice(-8),status:status.textContent});
+function collectVisibleAnchors(filterSectionIdx?:number){
+ const ids:string[]=[];
+ if(!rendition)return ids;
+ const containerRect=reader.getBoundingClientRect();
+ for(const content of rendition.getContents()){
+  if(typeof filterSectionIdx==='number'&&content.sectionIndex!==filterSectionIdx)continue;
+  try{
+   const frameRect=(content.window.frameElement as HTMLElement|null)?.getBoundingClientRect();
+   if(!frameRect)continue;
+   for(const el of content.document.querySelectorAll('[id]')){
+    const id=el.id;
+    if(!id)continue;
+    const r=el.getBoundingClientRect();
+    const top=frameRect.top+r.top, bottom=frameRect.top+r.bottom;
+    const left=frameRect.left+r.left, right=frameRect.left+r.right;
+    if(bottom>containerRect.top&&top<containerRect.bottom&&right>containerRect.left&&left<containerRect.right){
+     ids.push(id);
+    }
+   }
+  }catch{}
+ }
+ return ids;
+}
+function checkRestoreState(preCfi:string,expectedMode:string){
+ const manager=String(rendition?.settings?.manager||'');
+ const expectedManager=expectedMode==='paginated'?'default':'continuous';
+ const targetIdx=preCfi?book?.spine?.get(preCfi)?.index:undefined;
+ const visibleAnchors=collectVisibleAnchors(typeof targetIdx==='number'?targetIdx:undefined);
+ const anchorMatches=[...preCfi.matchAll(/\[([^\]]+)\]/g)].map(m=>m[1]);
+ const preAnchorId=anchorMatches.find(id=>/^p\d+$/.test(id))||anchorMatches.at(-1)||'';
+ const anchorVisible=!!preAnchorId&&visibleAnchors.includes(preAnchorId);
+ let inCfiRange=false;
+ if(preCfi&&currentCfi&&currentEndCfi){
+  try{
+   const cmp=new EpubCFI();
+   inCfiRange=cmp.compare(preCfi,currentCfi)>=0&&cmp.compare(preCfi,currentEndCfi)<=0;
+  }catch{}
+ }
+ let adjacentPage=false;
+ if(preAnchorId&&rendition){
+  const containerRect=reader.getBoundingClientRect();
+  const viewW=Math.max(containerRect.width,reader.clientWidth,1);
+  const viewH=Math.max(containerRect.height,reader.clientHeight,1);
+  for(const content of rendition.getContents()){
+   if(typeof targetIdx==='number'&&content.sectionIndex!==targetIdx)continue;
+   try{
+    const el=content.document.getElementById(preAnchorId);
+    if(!el)continue;
+    const frameRect=(content.window.frameElement as HTMLElement|null)?.getBoundingClientRect();
+    if(!frameRect)continue;
+    const r=el.getBoundingClientRect();
+    const relLeft=frameRect.left+r.left-containerRect.left;
+    const relTop=frameRect.top+r.top-containerRect.top;
+    if(mode==='paginated'){
+     if(relLeft>=-viewW*1.15&&relLeft<=viewW*1.15)adjacentPage=true;
+    }else{
+     if(relTop>=-viewH*1.15&&relTop<=viewH*1.15)adjacentPage=true;
+    }
+   }catch{}
+  }
+ }
+ const preChapter=preCfi.split('!')[0]||'';
+ const sameChapter=!!preChapter&&currentCfi.startsWith(preChapter);
+ const modeOk=mode===expectedMode&&manager===expectedManager;
+ const rangeOk=Boolean(currentCfi&&currentEndCfi);
+ const positionOk=!preCfi
+  ||inCfiRange
+  ||anchorVisible
+  ||adjacentPage
+  ||(!preAnchorId&&sameChapter&&displayedPage<=2);
+ const settling=relocating||pendingReflow||pendingModeRemount;
+ const ok=!settling&&modeOk&&rangeOk&&positionOk&&!readerFailed;
+ return {
+  ok,
+  settling,
+  mode,
+  expectedMode,
+  manager,
+  expectedManager,
+  cfi:currentCfi,
+  endCfi:currentEndCfi,
+  displayedPage,
+  displayedTotal,
+  visibleAnchors,
+  preAnchorId,
+  inCfiRange,
+  anchorVisible,
+  adjacentPage,
+  sameChapter,
+  hidden:document.hidden,
+  readerWidth:reader.clientWidth,
+  readerHeight:reader.clientHeight,
+  locationSeq,
+ };
+}
+// Read-only probes for native smoke & failure diagnostics; never part of the bridge.
+(window as any).__glowDebug=()=>({cfi:currentCfi,endCfi:currentEndCfi,href:currentHref,mode,manager:String(rendition?.settings?.manager||''),displayedPage,displayedTotal,visibleAnchors:collectVisibleAnchors(),failed:readerFailed,searchGen:searchGeneration,locationSeq,hidden:document.hidden,readerWidth:reader.clientWidth,readerHeight:reader.clientHeight,pendingReflow,pendingModeRemount,lastFailure:failureContext,failures:failureLog.slice(-8),status:status.textContent});
+(window as any).__glowCheckRestore=checkRestoreState;
 let resizeTimer:ReturnType<typeof setTimeout>;
 let lastObservedW=0, lastObservedH=0;
 new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{

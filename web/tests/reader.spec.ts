@@ -566,15 +566,14 @@ test('zen edge re-entry works after mouseleave and focus toggle, reduced-motion 
  await expect(page.locator('html')).toHaveAttribute('data-zen-top','yes');
 });
 
-test('cancelling a whole-book search lets navigation proceed at the current chapter boundary without writing stale results',async({page})=>{
+test('cancelling a whole-book search via configure or keyboard notifies host with search_id and avoids stale results',async({page})=>{
  await open(page,'paginated','/external.epub');
  const beforeCfi=(await latestLocation(page))?.cfi;
- const searchBefore=await eventCount(page,'search');
  const tocCount=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc')?.entries.length||0);
  expect(tocCount).toBeGreaterThan(3);
- // Instrument DOMParser to count how many chapters searchBook parses, then start a
- // whole-book search, yield one microtask so chapter 0 load is in-flight, and cancel + turn page.
- const parsedCount=await page.evaluate(async()=>{
+
+ // 1. Host configure command cancels an in-flight search synchronously and emits cancelled:true with matching search_id
+ const parsedOnConfigure=await page.evaluate(async(t)=>{
   let count=0;
   const orig=DOMParser.prototype.parseFromString;
   DOMParser.prototype.parseFromString=function(str:string,type:DOMParserSupportedType){
@@ -583,19 +582,95 @@ test('cancelling a whole-book search lets navigation proceed at the current chap
   };
   try{
    const recv=(window as any).glowReceive;
-   recv({version:1,session:'test',request_id:2,kind:'search',query:'zzzz-never-present-token-999'});
+   recv({version:1,session:'test',request_id:2,kind:'search',query:'zzzz-never-present-token-999',search_id:101});
    await Promise.resolve();
-   recv({version:1,session:'test',request_id:3,kind:'search',query:''});
-   recv({version:1,session:'test',request_id:4,kind:'next'});
+   recv({version:1,session:'test',request_id:3,kind:'configure',theme:{...t,font_size:22},mode:'paginated'});
    await new Promise(r=>setTimeout(r,200));
    return count;
   }finally{
    DOMParser.prototype.parseFromString=orig;
   }
+ },theme);
+ expect(parsedOnConfigure).toBeLessThan(tocCount);
+ const cancel101=await page.evaluate(()=>((window as any).__events??[]).filter((e:any)=>e.kind==='search'&&e.search_id===101));
+ expect(cancel101).toHaveLength(1);
+ expect(cancel101[0].cancelled).toBe(true);
+ expect(cancel101[0].results).toEqual([]);
+
+ // 2. Keyboard ArrowRight inside reader also cancels an in-flight search, notifies host, and turns page
+ await page.evaluate(async()=>{
+  const recv=(window as any).glowReceive;
+  recv({version:1,session:'test',request_id:4,kind:'search',query:'zzzz-never-present-token-888',search_id:102});
+  await Promise.resolve();
+  document.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));
  });
  await expect.poll(async()=>(await latestLocation(page))?.cfi,{timeout:5000}).not.toBe(beforeCfi);
  await waitForSettledAnimations(page);
- expect(parsedCount).toBeLessThan(tocCount);
- expect(await eventCount(page,'search')).toBe(searchBefore);
+ const cancel102=await page.evaluate(()=>((window as any).__events??[]).filter((e:any)=>e.kind==='search'&&e.search_id===102));
+ expect(cancel102).toHaveLength(1);
+ expect(cancel102[0].cancelled).toBe(true);
+ expect(cancel102[0].results).toEqual([]);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error'))).toEqual([]);
+});
+
+test('hidden reflow mid-chapter verifies real WebView mode, manager, CFI range, and anchor preservation',async({page})=>{
+ await open(page,'paginated','/book.epub');
+ // Advance 3 pages into the chapter so preCfi is well past page 1
+ for(let req=2;req<=4;req++){
+  const prev=(await latestLocation(page))?.cfi;
+  await command(page,{version:1,session:'test',request_id:req,kind:'next'});
+  await expect.poll(async()=>(await latestLocation(page))?.cfi).not.toBe(prev);
+ }
+ await waitForSettledAnimations(page);
+ const preCfi=(await latestLocation(page))?.cfi;
+ expect(preCfi).toMatch(/\[p\d+\]/);
+
+ // Simulate SW_HIDE (document.hidden === true), switch paginated -> scrolled + font_size 22
+ await page.evaluate(()=>{
+  Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ });
+ const locBeforeHidden=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:5,kind:'configure',theme:{...theme,font_size:22},mode:'scrolled'});
+ await expect.poll(()=>page.evaluate(()=>(window as any).__glowDebug())).toMatchObject({
+  hidden:true,
+  pendingReflow:true,
+  pendingModeRemount:true,
+ });
+ expect(await eventCount(page,'location')).toBe(locBeforeHidden);
+
+ // Restore visibility and verify real WebView mode, manager, CFI range, and passage anchor
+ await page.evaluate(()=>{
+  Object.defineProperty(document,'hidden',{configurable:true,get:()=>false});
+  document.dispatchEvent(new Event('visibilitychange'));
+ });
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeHidden);
+ await waitForSettledAnimations(page);
+ const restoreScrolled=await page.evaluate(cfi=>(window as any).__glowCheckRestore(cfi,'scrolled'),preCfi);
+ expect(restoreScrolled.ok).toBe(true);
+ expect(restoreScrolled.mode).toBe('scrolled');
+ expect(restoreScrolled.manager).toBe('continuous');
+ expect(restoreScrolled.endCfi).toMatch(/^epubcfi\(/);
+ expect(restoreScrolled.anchorVisible||restoreScrolled.inCfiRange||restoreScrolled.adjacentPage).toBe(true);
+
+ // Now verify the reverse direction (scrolled -> paginated) while hidden preserves the anchor too
+ const preCfi2=(await latestLocation(page))?.cfi;
+ await page.evaluate(()=>{
+  Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+ });
+ const locBeforeHidden2=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:6,kind:'configure',theme:{...theme,font_size:20},mode:'paginated'});
+ await expect.poll(()=>page.evaluate(()=>(window as any).__glowDebug().pendingModeRemount)).toBe(true);
+ await page.evaluate(()=>{
+  Object.defineProperty(document,'hidden',{configurable:true,get:()=>false});
+  document.dispatchEvent(new Event('visibilitychange'));
+ });
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeHidden2);
+ await waitForSettledAnimations(page);
+ const restorePaginated=await page.evaluate(cfi=>(window as any).__glowCheckRestore(cfi,'paginated'),preCfi2);
+ expect(restorePaginated.ok).toBe(true);
+ expect(restorePaginated.mode).toBe('paginated');
+ expect(restorePaginated.manager).toBe('default');
+ expect(restorePaginated.endCfi).toMatch(/^epubcfi\(/);
+ expect(restorePaginated.anchorVisible||restorePaginated.inCfiRange||restorePaginated.adjacentPage).toBe(true);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error'))).toEqual([]);
 });

@@ -53,6 +53,49 @@ impl ReadingApp {
         }
     }
 
+    fn smoke_request_restore_probe(
+        &self,
+        cx: &Context<Self>,
+        tag: &'static str,
+        pre_cfi: &str,
+        expected_mode: &str,
+    ) {
+        if let Ok(mut slot) = self.smoke_restore_probe.lock() {
+            *slot = None;
+        }
+        if let Some(view) = &self.webview {
+            let pre_json = serde_json::to_string(pre_cfi).unwrap_or_else(|_| "\"\"".into());
+            let mode_json = serde_json::to_string(expected_mode).unwrap_or_else(|_| "\"\"".into());
+            let js = format!(
+                "window.__glowCheckRestore?JSON.stringify(window.__glowCheckRestore({pre_json},{mode_json})):'no-check-probe'"
+            );
+            let slot = self.smoke_restore_probe.clone();
+            let _ = view
+                .read(cx)
+                .raw()
+                .evaluate_script_with_callback(&js, move |value| {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some((tag.to_owned(), value));
+                    }
+                });
+        }
+    }
+
+    fn smoke_take_restore_probe(&self, expected_tag: &str) -> Option<serde_json::Value> {
+        let raw = {
+            let mut guard = self.smoke_restore_probe.lock().ok()?;
+            match guard.as_ref() {
+                Some((tag, _)) if tag == expected_tag => guard.take().map(|(_, v)| v)?,
+                _ => return None,
+            }
+        };
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        match parsed {
+            serde_json::Value::String(inner) => serde_json::from_str(&inner).ok(),
+            other => Some(other),
+        }
+    }
+
     /// On failure, persist the raw reader context (current page/href/cfi,
     /// searching state, last WebView error) to stderr and the artifacts dir so
     /// CI failures can be traced back to the failing navigation (issue #15).
@@ -175,6 +218,9 @@ impl ReadingApp {
                     };
                     println!("GLOW_SMOKE mock_mood");
                 }
+                if std::env::var_os("GLOW_SMOKE_REAL_AUDIO").is_none() {
+                    println!("GLOW_SMOKE mock_radio");
+                }
                 if let Some(path) = std::env::var_os("GLOW_SMOKE_IMPORT") {
                     match self.store.import_book(&PathBuf::from(path), None) {
                         Ok(id) => {
@@ -249,7 +295,8 @@ impl ReadingApp {
             }
             37 if self.smoke_render_count > self.smoke_target_render
                 && self.drawer == "echo"
-                && self.echo_saved =>
+                && self.echo_saved
+                && self.smoke_step_started.elapsed() >= Duration::from_millis(250) =>
             {
                 self.smoke_capture(window, "echo-panel");
                 self.smoke_narrow_reflow_cfi = active_book
@@ -277,28 +324,57 @@ impl ReadingApp {
                 && !self.is_narrow_reader(window)
                 && self.smoke_location_seq > self.smoke_target_location_seq =>
             {
-                let vp = window.viewport_size();
-                let post_cfi = active_book
-                    .and_then(|b| b.location.as_ref())
-                    .map(|l| l.cfi.as_str())
-                    .unwrap_or("");
-                println!(
-                    "GLOW_SMOKE reflow_wide viewport={:.0}x{:.0} mode={} loc_seq={} cfi={:?}",
-                    f32::from(vp.width),
-                    f32::from(vp.height),
-                    self.store.state.mode,
-                    self.smoke_location_seq,
-                    post_cfi,
+                self.smoke_request_restore_probe(
+                    cx,
+                    "reflow_wide",
+                    &self.smoke_narrow_reflow_cfi,
+                    &self.smoke_expected_mode,
                 );
-                self.smoke_log_webview_probe(cx, "reflow_wide");
-                self.smoke_capture(window, "typography");
-                self.act(Action::Typography, window, cx);
-                self.search_input.update(cx, |state, cx| {
-                    state.set_value("孤独", window, cx);
-                });
-                self.act(Action::Search, window, cx);
-                self.act(Action::SubmitSearch, window, cx);
-                self.smoke_advance(34, cx);
+                self.smoke_advance(57, cx);
+            }
+            57 => {
+                if let Some(probe) = self.smoke_take_restore_probe("reflow_wide") {
+                    let settling = probe
+                        .get("settling")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let mode_matches = probe.get("mode").and_then(|v| v.as_str())
+                        == Some(self.smoke_expected_mode.as_str());
+                    let manager_matches = probe.get("manager").and_then(|v| v.as_str())
+                        == probe.get("expectedManager").and_then(|v| v.as_str());
+                    if (settling || !mode_matches || !manager_matches)
+                        && self.smoke_step_started.elapsed() < Duration::from_secs(12)
+                    {
+                        self.smoke_request_restore_probe(
+                            cx,
+                            "reflow_wide",
+                            &self.smoke_narrow_reflow_cfi,
+                            &self.smoke_expected_mode,
+                        );
+                    } else if probe.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                        let msg = format!("wide_restore_probe_failed probe={probe}");
+                        self.smoke_fail(window, cx, "failure-wide-restore", &msg);
+                        return;
+                    } else {
+                        let vp = window.viewport_size();
+                        println!(
+                            "GLOW_SMOKE reflow_wide viewport={:.0}x{:.0} narrow={} loc_seq={} probe={probe}",
+                            f32::from(vp.width),
+                            f32::from(vp.height),
+                            self.is_narrow_reader(window),
+                            self.smoke_location_seq,
+                        );
+                        self.smoke_verified_wide_reflow = true;
+                        self.smoke_capture(window, "typography");
+                        self.act(Action::Typography, window, cx);
+                        self.search_input.update(cx, |state, cx| {
+                            state.set_value("孤独", window, cx);
+                        });
+                        self.act(Action::Search, window, cx);
+                        self.act(Action::SubmitSearch, window, cx);
+                        self.smoke_advance(34, cx);
+                    }
+                }
             }
             38 if self.smoke_render_count > self.smoke_target_render
                 && self.drawer == "type"
@@ -314,45 +390,55 @@ impl ReadingApp {
                 && self.drawer.is_empty()
                 && self.smoke_location_seq > self.smoke_target_location_seq =>
             {
-                let vp = window.viewport_size();
-                let post_cfi = active_book
-                    .and_then(|b| b.location.as_ref())
-                    .map(|l| l.cfi.as_str())
-                    .unwrap_or("");
-                let pre_chapter = self.smoke_narrow_reflow_cfi.split('!').next().unwrap_or("");
-                let same_chapter = self.store.state.mode != "paginated"
-                    || pre_chapter.is_empty()
-                    || post_cfi.starts_with(pre_chapter);
-                if self.store.state.mode != self.smoke_expected_mode
-                    || post_cfi.is_empty()
-                    || !same_chapter
-                {
-                    let msg = format!(
-                        "narrow_restore_mismatch mode={} expected_mode={} pre_cfi={:?} post_cfi={:?}",
-                        self.store.state.mode,
-                        self.smoke_expected_mode,
-                        self.smoke_narrow_reflow_cfi,
-                        post_cfi
-                    );
-                    self.smoke_fail(window, cx, "failure-narrow-restore", &msg);
-                    return;
-                }
-                println!(
-                    "GLOW_SMOKE reflow_narrow viewport={:.0}x{:.0} mode={} loc_seq={} pre_cfi={:?} post_cfi={:?}",
-                    f32::from(vp.width),
-                    f32::from(vp.height),
-                    self.store.state.mode,
-                    self.smoke_location_seq,
-                    self.smoke_narrow_reflow_cfi,
-                    post_cfi,
+                self.smoke_request_restore_probe(
+                    cx,
+                    "reflow_narrow",
+                    &self.smoke_narrow_reflow_cfi,
+                    &self.smoke_expected_mode,
                 );
-                self.smoke_log_webview_probe(cx, "reflow_narrow_restored");
-                self.search_input.update(cx, |state, cx| {
-                    state.set_value("孤独", window, cx);
-                });
-                self.act(Action::Search, window, cx);
-                self.act(Action::SubmitSearch, window, cx);
-                self.smoke_advance(34, cx);
+                self.smoke_advance(58, cx);
+            }
+            58 => {
+                if let Some(probe) = self.smoke_take_restore_probe("reflow_narrow") {
+                    let settling = probe
+                        .get("settling")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let mode_matches = probe.get("mode").and_then(|v| v.as_str())
+                        == Some(self.smoke_expected_mode.as_str());
+                    let manager_matches = probe.get("manager").and_then(|v| v.as_str())
+                        == probe.get("expectedManager").and_then(|v| v.as_str());
+                    if (settling || !mode_matches || !manager_matches)
+                        && self.smoke_step_started.elapsed() < Duration::from_secs(12)
+                    {
+                        self.smoke_request_restore_probe(
+                            cx,
+                            "reflow_narrow",
+                            &self.smoke_narrow_reflow_cfi,
+                            &self.smoke_expected_mode,
+                        );
+                    } else if probe.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                        let msg = format!("narrow_restore_probe_failed probe={probe}");
+                        self.smoke_fail(window, cx, "failure-narrow-restore", &msg);
+                        return;
+                    } else {
+                        let vp = window.viewport_size();
+                        println!(
+                            "GLOW_SMOKE reflow_narrow viewport={:.0}x{:.0} narrow={} loc_seq={} probe={probe}",
+                            f32::from(vp.width),
+                            f32::from(vp.height),
+                            self.is_narrow_reader(window),
+                            self.smoke_location_seq,
+                        );
+                        self.smoke_verified_narrow_reflow = true;
+                        self.search_input.update(cx, |state, cx| {
+                            state.set_value("孤独", window, cx);
+                        });
+                        self.act(Action::Search, window, cx);
+                        self.act(Action::SubmitSearch, window, cx);
+                        self.smoke_advance(34, cx);
+                    }
+                }
             }
             34 if !self.searching && !self.search_results.is_empty() => {
                 println!("GLOW_SMOKE search_results={}", self.search_results.len());
@@ -398,6 +484,7 @@ impl ReadingApp {
             }
             54 if self.smoke_render_count > self.smoke_target_render && self.drawer == "type" => {
                 self.smoke_target_location_seq = self.smoke_location_seq;
+                self.smoke_expected_mode = self.store.state.mode.clone();
                 self.act(Action::TypeSize(1), window, cx);
                 self.smoke_advance(56, cx);
             }
@@ -412,32 +499,44 @@ impl ReadingApp {
                 && self.drawer.is_empty()
                 && self.smoke_location_seq > self.smoke_target_location_seq =>
             {
-                let vp = window.viewport_size();
-                let post_cfi = active_book
-                    .and_then(|b| b.location.as_ref())
-                    .map(|l| l.cfi.as_str())
-                    .unwrap_or("");
-                let pre_chapter = self.smoke_narrow_reflow_cfi.split('!').next().unwrap_or("");
-                let same_chapter = self.store.state.mode != "paginated"
-                    || pre_chapter.is_empty()
-                    || post_cfi.starts_with(pre_chapter);
-                if post_cfi.is_empty() || !same_chapter {
-                    let msg = format!(
-                        "narrow_1024_restore_mismatch mode={} pre_cfi={:?} post_cfi={:?}",
-                        self.store.state.mode, self.smoke_narrow_reflow_cfi, post_cfi
-                    );
-                    self.smoke_fail(window, cx, "failure-narrow-1024-restore", &msg);
-                    return;
-                }
-                println!(
-                    "GLOW_SMOKE narrow_1024_restore viewport={:.0}x{:.0} mode={} loc_seq={} cfi={:?}",
-                    f32::from(vp.width),
-                    f32::from(vp.height),
-                    self.store.state.mode,
-                    self.smoke_location_seq,
-                    post_cfi,
+                self.smoke_request_restore_probe(
+                    cx,
+                    "narrow_1024",
+                    &self.smoke_narrow_reflow_cfi,
+                    &self.smoke_expected_mode,
                 );
-                self.smoke_advance(13, cx);
+                self.smoke_advance(59, cx);
+            }
+            59 => {
+                if let Some(probe) = self.smoke_take_restore_probe("narrow_1024") {
+                    let settling = probe
+                        .get("settling")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if settling && self.smoke_step_started.elapsed() < Duration::from_secs(12) {
+                        self.smoke_request_restore_probe(
+                            cx,
+                            "narrow_1024",
+                            &self.smoke_narrow_reflow_cfi,
+                            &self.smoke_expected_mode,
+                        );
+                    } else if probe.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                        let msg = format!("narrow_1024_restore_probe_failed probe={probe}");
+                        self.smoke_fail(window, cx, "failure-narrow-1024-restore", &msg);
+                        return;
+                    } else {
+                        let vp = window.viewport_size();
+                        println!(
+                            "GLOW_SMOKE narrow_1024_restore viewport={:.0}x{:.0} narrow={} loc_seq={} probe={probe}",
+                            f32::from(vp.width),
+                            f32::from(vp.height),
+                            self.is_narrow_reader(window),
+                            self.smoke_location_seq,
+                        );
+                        self.smoke_verified_narrow_reflow = true;
+                        self.smoke_advance(13, cx);
+                    }
+                }
             }
             13 => {
                 window.resize(size(px(1280.), px(820.)));
@@ -448,9 +547,97 @@ impl ReadingApp {
                     || self.smoke_step_started.elapsed() > Duration::from_secs(2))
                 && self.smoke_step_started.elapsed() >= Duration::from_millis(300) =>
             {
-                self.smoke_target_location_seq = self.smoke_location_seq;
-                self.act(Action::CloseEcho, window, cx);
-                self.smoke_advance(40, cx);
+                if !self.smoke_verified_wide_reflow {
+                    let vp = window.viewport_size();
+                    self.smoke_narrow_reflow_cfi = active_book
+                        .and_then(|b| b.location.as_ref())
+                        .map(|l| l.cfi.clone())
+                        .unwrap_or_default();
+                    self.smoke_wide_used_focus = false;
+                    if self.is_narrow_reader(window) {
+                        // On headless runners whose display caps the window below
+                        // 1080px (e.g. 1024x768), collapsing the 236px sidebar via
+                        // Focus mode opens a true wide side-by-side reader + drawer
+                        // layout (narrow == false, WebView >= 660px wide) so the
+                        // wide visible reflow branch is still genuinely verified.
+                        println!(
+                            "GLOW_SMOKE wide_via_focus viewport={:.0}x{:.0}",
+                            f32::from(vp.width),
+                            f32::from(vp.height),
+                        );
+                        self.smoke_wide_used_focus = true;
+                        self.act(Action::Focus, window, cx);
+                    }
+                    self.smoke_target_location_seq = self.smoke_location_seq;
+                    self.act(Action::Mode, window, cx);
+                    self.smoke_expected_mode = self.store.state.mode.clone();
+                    self.act(Action::TypeSize(1), window, cx);
+                    self.act(Action::Typography, window, cx);
+                    self.smoke_advance(60, cx);
+                } else {
+                    self.smoke_target_location_seq = self.smoke_location_seq;
+                    self.act(Action::CloseEcho, window, cx);
+                    self.smoke_advance(40, cx);
+                }
+            }
+            60 if self.smoke_render_count > self.smoke_target_render
+                && self.drawer == "type"
+                && !self.is_narrow_reader(window)
+                && self.smoke_location_seq > self.smoke_target_location_seq =>
+            {
+                self.smoke_request_restore_probe(
+                    cx,
+                    "reflow_wide_secondary",
+                    &self.smoke_narrow_reflow_cfi,
+                    &self.smoke_expected_mode,
+                );
+                self.smoke_advance(61, cx);
+            }
+            61 => {
+                if let Some(probe) = self.smoke_take_restore_probe("reflow_wide_secondary") {
+                    let settling = probe
+                        .get("settling")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let mode_matches = probe.get("mode").and_then(|v| v.as_str())
+                        == Some(self.smoke_expected_mode.as_str());
+                    let manager_matches = probe.get("manager").and_then(|v| v.as_str())
+                        == probe.get("expectedManager").and_then(|v| v.as_str());
+                    if (settling || !mode_matches || !manager_matches)
+                        && self.smoke_step_started.elapsed() < Duration::from_secs(12)
+                    {
+                        self.smoke_request_restore_probe(
+                            cx,
+                            "reflow_wide_secondary",
+                            &self.smoke_narrow_reflow_cfi,
+                            &self.smoke_expected_mode,
+                        );
+                    } else if probe.get("ok").and_then(|v| v.as_bool()) != Some(true)
+                        || probe.get("hidden").and_then(|v| v.as_bool()) != Some(false)
+                    {
+                        let msg = format!("wide_secondary_restore_probe_failed probe={probe}");
+                        self.smoke_fail(window, cx, "failure-wide-secondary-restore", &msg);
+                        return;
+                    } else {
+                        let vp = window.viewport_size();
+                        println!(
+                            "GLOW_SMOKE reflow_wide viewport={:.0}x{:.0} narrow={} via_focus={} loc_seq={} probe={probe}",
+                            f32::from(vp.width),
+                            f32::from(vp.height),
+                            self.is_narrow_reader(window),
+                            self.smoke_wide_used_focus,
+                            self.smoke_location_seq,
+                        );
+                        self.smoke_verified_wide_reflow = true;
+                        if self.smoke_wide_used_focus {
+                            self.act(Action::ExitFocus, window, cx);
+                            self.smoke_wide_used_focus = false;
+                        }
+                        self.smoke_target_location_seq = self.smoke_location_seq;
+                        self.act(Action::CloseEcho, window, cx);
+                        self.smoke_advance(40, cx);
+                    }
+                }
             }
             40 if self.smoke_location_seq > self.smoke_target_location_seq => {
                 self.act(Action::Page(Page::Shelf), window, cx);
@@ -647,6 +834,8 @@ impl ReadingApp {
                     && highlights > 0
                     && self.store.state.reader_font_size.is_some()
                     && !self.search_results.is_empty()
+                    && self.smoke_verified_wide_reflow
+                    && self.smoke_verified_narrow_reflow
                     && active_progress.is_some_and(|progress| (0.0..=1.0).contains(&progress))
                     && self
                         .mood_reply
@@ -659,19 +848,28 @@ impl ReadingApp {
                     })
                 {
                     println!(
+                        "GLOW_SMOKE branches wide={} narrow={}",
+                        self.smoke_verified_wide_reflow, self.smoke_verified_narrow_reflow
+                    );
+                    println!(
                         "GLOW_SMOKE_OK native_window webview epub toc selection echo search highlight typography progress mood_ai journal bookmark mode theme visibility location"
                     );
                     self.save();
                     cx.quit();
                 } else {
+                    let vp = window.viewport_size();
                     let msg = format!(
-                        "error={:?} has_location={} toc={} bookmarks={} highlights={} progress={:?}",
+                        "error={:?} has_location={} toc={} bookmarks={} highlights={} progress={:?} wide_ok={} narrow_ok={} viewport={:.0}x{:.0}",
                         self.error,
                         location.is_some(),
                         self.toc.len(),
                         bookmarks,
                         highlights,
-                        active_progress
+                        active_progress,
+                        self.smoke_verified_wide_reflow,
+                        self.smoke_verified_narrow_reflow,
+                        f32::from(vp.width),
+                        f32::from(vp.height),
                     );
                     self.smoke_fail(window, cx, "failure-final-assertions", &msg);
                 }

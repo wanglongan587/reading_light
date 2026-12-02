@@ -384,11 +384,13 @@ impl ReadingApp {
         self.radio_status.source_hint = init_hint;
         self.radio_status.error = None;
 
-        if cfg!(test) || self.theme().reduced_motion {
+        let use_real_radio = !cfg!(test)
+            && (!self.is_smoke() || std::env::var_os("GLOW_SMOKE_REAL_AUDIO").is_some());
+        if !use_real_radio || self.theme().reduced_motion {
             self.radio_dial_display_mhz = station.frequency_mhz;
         }
 
-        if !cfg!(test) {
+        if use_real_radio {
             let vol = self.store.state.radio.volume.clamp(0.05, 1.0);
             let host_voice = self.store.state.radio.host_voice.clone();
             let local_folder = self
@@ -413,6 +415,13 @@ impl ReadingApp {
                 with_static,
                 tts_cfg,
             );
+        } else {
+            // Deterministic virtual audio sink for unit tests and unattended
+            // smoke runs on headless runners without hardware audio devices.
+            self.radio_status.tuning = false;
+            self.radio_status.connecting = false;
+            self.radio_status.error = None;
+            self.radio_audio_level = 0.42;
         }
         self.schedule_motion_frame(window, cx);
     }

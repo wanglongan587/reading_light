@@ -124,6 +124,10 @@ pub enum BridgeCommand {
     Restore {},
     Search {
         query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        search_id: Option<u64>,
     },
     Highlight {
         highlight: BridgeHighlight,
@@ -226,6 +230,12 @@ pub enum BridgeEvent {
         text: Option<String>,
         #[serde(default)]
         results: Vec<SearchHit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        search_id: Option<u64>,
+        #[serde(default)]
+        cancelled: bool,
     },
     Error {
         #[serde(default)]
@@ -318,7 +328,7 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
         "zen_action" => &["kind", "action"],
         "location" => &["kind", "cfi", "chapter", "progress"],
         "toc" => &["kind", "entries"],
-        "search" => &["kind", "text", "results"],
+        "search" => &["kind", "text", "results", "search_id", "cancelled"],
         _ => anyhow::bail!("未知消息类型"),
     };
     for key in map.keys() {
@@ -379,7 +389,12 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
                 );
             }
         }
-        BridgeEvent::Search { text, results } => {
+        BridgeEvent::Search {
+            text,
+            results,
+            search_id: _,
+            cancelled: _,
+        } => {
             ensure!(
                 text.as_deref().is_none_or(|value| value.len() <= 16_384),
                 "内容过长"
@@ -649,6 +664,7 @@ mod tests {
             BridgeCommand::Restore {},
             BridgeCommand::Search {
                 query: "微光".into(),
+                search_id: Some(7),
             },
             BridgeCommand::Highlight {
                 highlight: sample_highlight(),
@@ -733,6 +749,8 @@ mod tests {
                     excerpt: "今天有些疲惫。".into(),
                     chapter: "第一章".into(),
                 }],
+                search_id: Some(7),
+                cancelled: false,
             },
             BridgeEvent::Error {
                 text: "读取失败".into(),
@@ -790,6 +808,24 @@ mod tests {
                 "s"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn search_event_preserves_search_id_and_cancelled_flag() {
+        let parsed = parse_event(
+            r#"{"version":1,"session":"s","request_id":5,"kind":"search","results":[],"search_id":42,"cancelled":true}"#,
+            "s",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.event,
+            BridgeEvent::Search {
+                text: None,
+                results: vec![],
+                search_id: Some(42),
+                cancelled: true,
+            }
         );
     }
 

@@ -2580,3 +2580,92 @@ fn companions_toggle_and_pointer_tracking_match_visible_pet_scope(cx: &mut TestA
         assert!(app.motion_frame_requests > 0);
     });
 }
+
+#[gpui::test]
+fn cancelled_search_re_enables_search_without_closing_drawer_and_ignores_stale_ids(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id);
+        app.page = Page::Reader;
+        app.opened = true;
+        app.act(Action::Search, window, cx);
+        app.search_input
+            .update(cx, |state, cx| state.set_value("微光", window, cx));
+        app.sent_commands.clear();
+
+        // Submit search #1 -> searching=true with search_id=Some(1)
+        app.act(Action::SubmitSearch, window, cx);
+        assert!(app.searching);
+        let first_id = app.active_search_id;
+        assert_eq!(
+            app.sent_commands.last(),
+            Some(&BridgeCommand::Search {
+                query: "微光".into(),
+                search_id: Some(first_id),
+            })
+        );
+
+        // WebView cancels search #1 (e.g. keyboard ArrowRight or configure) -> searching clears while drawer stays open
+        app.event(
+            BridgeEvent::Search {
+                text: None,
+                results: vec![],
+                search_id: Some(first_id),
+                cancelled: true,
+            },
+            cx,
+        );
+        assert!(
+            !app.searching,
+            "cancelled search must re-enable search button"
+        );
+        assert_eq!(app.drawer, "search");
+
+        // User can immediately submit search #2 without closing the drawer
+        app.act(Action::SubmitSearch, window, cx);
+        assert!(app.searching);
+        let second_id = app.active_search_id;
+        assert_ne!(second_id, first_id);
+
+        // A late stale cancel for search #1 must NOT cancel search #2
+        app.event(
+            BridgeEvent::Search {
+                text: None,
+                results: vec![],
+                search_id: Some(first_id),
+                cancelled: true,
+            },
+            cx,
+        );
+        assert!(
+            app.searching,
+            "stale cancel must not clear active search #2"
+        );
+
+        // Matching result for search #2 completes cleanly
+        app.event(
+            BridgeEvent::Search {
+                text: Some("微光".into()),
+                results: vec![SearchHit {
+                    cfi: "epubcfi(/6/2!/4/2)".into(),
+                    excerpt: "灯下的微光".into(),
+                    chapter: "第一章".into(),
+                }],
+                search_id: Some(second_id),
+                cancelled: false,
+            },
+            cx,
+        );
+        assert!(!app.searching);
+        assert_eq!(app.search_results.len(), 1);
+    });
+}

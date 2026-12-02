@@ -425,9 +425,19 @@ impl ReadingApp {
                     }
                 }
             }
-            BridgeEvent::Search { text: _, results } => {
+            BridgeEvent::Search {
+                text: _,
+                results,
+                search_id,
+                cancelled,
+            } => {
+                if search_id.is_some_and(|id| id != self.active_search_id) {
+                    return;
+                }
                 self.searching = false;
-                self.search_results = results;
+                if !cancelled {
+                    self.search_results = results;
+                }
             }
             BridgeEvent::Escape {} => {
                 if self.palette_open {
@@ -625,9 +635,11 @@ impl ReadingApp {
                     self.drawer.clear();
                     if self.searching {
                         self.searching = false;
+                        self.active_search_id = self.active_search_id.wrapping_add(1);
                         self.send(
                             BridgeCommand::Search {
                                 query: String::new(),
+                                search_id: None,
                             },
                             cx,
                         );
@@ -646,7 +658,15 @@ impl ReadingApp {
                 anyhow::ensure!(query.chars().count() <= 100, "搜索文字请控制在 100 字以内");
                 self.search_results.clear();
                 self.searching = true;
-                self.send(BridgeCommand::Search { query }, cx);
+                self.active_search_id = self.active_search_id.wrapping_add(1);
+                let search_id = self.active_search_id;
+                self.send(
+                    BridgeCommand::Search {
+                        query,
+                        search_id: Some(search_id),
+                    },
+                    cx,
+                );
             }
             Action::Highlights => {
                 self.highlight_note_target = None;
@@ -947,9 +967,11 @@ impl ReadingApp {
                 self.searching = false;
                 self.drawer.clear();
                 if was_searching {
+                    self.active_search_id = self.active_search_id.wrapping_add(1);
                     self.send(
                         BridgeCommand::Search {
                             query: String::new(),
+                            search_id: None,
                         },
                         cx,
                     );

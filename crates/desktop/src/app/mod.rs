@@ -353,6 +353,7 @@ pub struct ReadingApp {
     search_input: Entity<InputState>,
     search_results: Vec<SearchHit>,
     searching: bool,
+    active_search_id: u64,
     echo: Option<EchoResult>,
     echo_input: String,
     echo_cfi: String,
@@ -456,6 +457,14 @@ pub struct ReadingApp {
     smoke_narrow_reflow_cfi: String,
     #[cfg(feature = "smoke-test")]
     smoke_expected_mode: String,
+    #[cfg(feature = "smoke-test")]
+    smoke_verified_wide_reflow: bool,
+    #[cfg(feature = "smoke-test")]
+    smoke_verified_narrow_reflow: bool,
+    #[cfg(feature = "smoke-test")]
+    smoke_wide_used_focus: bool,
+    #[cfg(feature = "smoke-test")]
+    smoke_restore_probe: Arc<Mutex<Option<(String, String)>>>,
     #[cfg(feature = "smoke-test")]
     smoke_last_reader_error: Option<(u8, String)>,
     busy: bool,
@@ -773,6 +782,7 @@ impl ReadingApp {
             search_input,
             search_results: vec![],
             searching: false,
+            active_search_id: 0,
             echo: None,
             echo_input: String::new(),
             echo_cfi: String::new(),
@@ -876,6 +886,14 @@ impl ReadingApp {
             smoke_narrow_reflow_cfi: String::new(),
             #[cfg(feature = "smoke-test")]
             smoke_expected_mode: String::new(),
+            #[cfg(feature = "smoke-test")]
+            smoke_verified_wide_reflow: false,
+            #[cfg(feature = "smoke-test")]
+            smoke_verified_narrow_reflow: false,
+            #[cfg(feature = "smoke-test")]
+            smoke_wide_used_focus: false,
+            #[cfg(feature = "smoke-test")]
+            smoke_restore_probe: Arc::new(Mutex::new(None)),
             #[cfg(feature = "smoke-test")]
             smoke_last_reader_error: None,
             busy: false,
