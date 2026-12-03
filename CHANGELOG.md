@@ -2,6 +2,18 @@
 
 All notable changes to **微光阅读 · Glow Reading** are documented in this file.
 
+## [2.1.0] - 2026-12-03
+
+### Added & Improved
+- **CJK Typography Clarity & WCAG AA Contrast**: Eliminated sub-11px UI text across the desktop GPUI shell, upgraded font weights/contrast on light themes, made custom theme switcher scrollable, and synchronized full ZH-CN / EN-US localization across theme descriptions, reading spaces, and WebView Zen bar `aria-label`s.
+- **Native Micro-Interactions & Focus Ergonomics**: Refined GPUI modal backdrop occlusion (`.occlude()`), pointer tracking scope for companions, and WebView Zen mode focus bars (`inert`/`hidden` outside focus mode, button-only `pointer-events`, edge re-entry reset, `F6`/`Alt+Z` keyboard entry, and `reduced_motion` support).
+- **Bridge Contract SSOT & Type Safety**: Single-source-of-truth Rust ↔ TypeScript bridge definitions (`ZenAction`, `search_id`, `cancelled`) generated via `ts-rs`.
+
+### Fixed
+- **WebView2 & Reflow Reliability**: Deferred reflows and iframe style injection when the reader WebView is hidden (`document.hidden` / `0x0`), remounted `epub.js` renditions cleanly across `paginated` ↔ `scrolled` mode switches, anchored `ContinuousViewManager` scroll positions on remount, and added transient srcdoc stall recovery.
+- **Synchronous Search Cancellation**: Propagated whole-book search cancellation (`search_id` + `cancelled`) from both host commands and reader keyboard turns so the desktop search button re-enables immediately without closing the drawer.
+- **CI, Packaging & Smoke Hardening**: Added Linux `.deb` + Windows NSIS installer packaging, deterministic `glow-e2e` loopback/restart integration tests, and dual-path (wide + narrow) Windows native smoke verification.
+
 ## [2.0.0] - 2026-11-28
 
 Glow Reading 2.0 is a ground-up evolution into a complete **Local-First Healing Reading Sanctuary** across Windows, macOS, and Linux, backed by SQLite + FTS5, Zero-Knowledge E2EE Sync, multi-format eye-care reflow, and a shared mobile companion FFI core.

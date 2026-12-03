@@ -44,7 +44,7 @@ try {
     }
     $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
     $versionMatch = [regex]::Match($cargoToml, 'version\s*=\s*"([^"]+)"')
-    $appVersion = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { '2.0.0' }
+    $appVersion = if ($versionMatch.Success) { $versionMatch.Groups[1].Value } else { '2.1.0' }
 
     $distRoot = [IO.Path]::GetFullPath((Join-Path $projectRoot 'dist'))
     $stage = [IO.Path]::GetFullPath((Join-Path $distRoot 'windows-x64'))

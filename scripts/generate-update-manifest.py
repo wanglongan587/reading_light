@@ -19,7 +19,7 @@ def read_workspace_version(root: Path) -> str:
     for line in cargo_toml.splitlines():
         if line.strip().startswith("version"):
             return line.split("=", 1)[1].strip().strip('"')
-    return "2.0.0"
+    return "2.1.0"
 
 
 def sha256_file(path: Path) -> str:
