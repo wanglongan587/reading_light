@@ -32,6 +32,7 @@ pub struct PrismRipple {
     pub age: f32,
     pub duration: f32,
     pub hue_offset: f32,
+    #[allow(dead_code)]
     pub is_prism: bool,
 }
 
@@ -80,7 +81,9 @@ pub struct MotionSnapshot {
     pub idle_fade: f32,
     pub phase: f32,
     pub atmosphere: ThemeAtmosphere,
+    #[allow(dead_code)]
     pub is_prism: bool,
+    #[allow(dead_code)]
     pub is_sky: bool,
     pub is_dark: bool,
     pub accent: u32,
@@ -137,7 +140,7 @@ impl MotionEngine {
         }
     }
 
-    pub fn on_mouse_move(&mut self, pos: Point<Pixels>, reduced_motion: bool) {
+    pub fn on_mouse_move(&mut self, pos: Point<Pixels>, reduced_motion: bool, emit_prism_fx: bool) {
         self.pointer_target = pos;
         if !self.pointer_active {
             self.pointer_smooth = pos;
@@ -145,7 +148,7 @@ impl MotionEngine {
             self.pointer_active = true;
         }
         self.last_pointer_move = Instant::now();
-        if reduced_motion {
+        if reduced_motion || !emit_prism_fx {
             self.pointer_smooth = pos;
             self.pointer_halo = pos;
             return;
@@ -154,7 +157,7 @@ impl MotionEngine {
             Some(prev) => {
                 let dx = f32::from(pos.x) - f32::from(prev.x);
                 let dy = f32::from(pos.y) - f32::from(prev.y);
-                (dx * dx + dy * dy).sqrt() >= 18.0
+                (dx * dx + dy * dy).sqrt() >= 28.0
             }
             None => true,
         };
@@ -167,9 +170,9 @@ impl MotionEngine {
             self.trail.push_back(TrailSpark {
                 pos,
                 age: 0.0,
-                duration: 0.56,
+                duration: 0.44,
                 hue,
-                size: 4.5,
+                size: 3.4,
             });
         }
     }
@@ -177,7 +180,7 @@ impl MotionEngine {
     pub fn on_click(&mut self, pos: Point<Pixels>, reduced_motion: bool, is_prism: bool) {
         self.pointer_target = pos;
         self.last_pointer_move = Instant::now();
-        if reduced_motion {
+        if reduced_motion || !is_prism {
             return;
         }
         if self.ripples.len() >= MAX_RIPPLES {
@@ -186,7 +189,7 @@ impl MotionEngine {
         self.ripples.push(PrismRipple {
             origin: pos,
             age: 0.0,
-            duration: 0.76,
+            duration: 0.56,
             hue_offset: (self.phase * 0.22).rem_euclid(1.0),
             is_prism,
         });
@@ -224,7 +227,12 @@ impl MotionEngine {
 
     /// Advances spring physics, ripples, trail sparks, and ambient phase.
     /// Returns `true` when another animation frame is needed; drops cleanly to 0 FPS when idle.
-    pub fn step(&mut self, reduced_motion: bool, continuous_flow: bool) -> bool {
+    pub fn step(
+        &mut self,
+        reduced_motion: bool,
+        continuous_flow: bool,
+        track_pointer: bool,
+    ) -> bool {
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_frame)
@@ -246,39 +254,58 @@ impl MotionEngine {
         }
 
         // Advance continuous wave phase
-        self.phase = (self.phase + dt * 1.42) % (std::f32::consts::TAU * 64.0);
+        if continuous_flow || track_pointer {
+            self.phase = (self.phase + dt * 1.42) % (std::f32::consts::TAU * 64.0);
+        }
 
-        // Tier-1 fast damped spring for primary cursor spotlight
-        let tx = f32::from(self.pointer_target.x);
-        let ty = f32::from(self.pointer_target.y);
-        let mut sx = f32::from(self.pointer_smooth.x);
-        let mut sy = f32::from(self.pointer_smooth.y);
-        let (mut vx, mut vy) = self.pointer_vel;
-        let stiffness_1 = 175.0_f32;
-        let damping_1 = 21.0_f32;
-        let ax = (tx - sx) * stiffness_1 - vx * damping_1;
-        let ay = (ty - sy) * stiffness_1 - vy * damping_1;
-        vx += ax * dt;
-        vy += ay * dt;
-        sx += vx * dt;
-        sy += vy * dt;
-        self.pointer_smooth = point(px(sx), px(sy));
-        self.pointer_vel = (vx, vy);
+        let mut spring_moving = false;
+        if track_pointer {
+            // Tier-1 fast damped spring for primary cursor spotlight (Prism theme only)
+            let tx = f32::from(self.pointer_target.x);
+            let ty = f32::from(self.pointer_target.y);
+            let mut sx = f32::from(self.pointer_smooth.x);
+            let mut sy = f32::from(self.pointer_smooth.y);
+            let (mut vx, mut vy) = self.pointer_vel;
+            let stiffness_1 = 175.0_f32;
+            let damping_1 = 21.0_f32;
+            let ax = (tx - sx) * stiffness_1 - vx * damping_1;
+            let ay = (ty - sy) * stiffness_1 - vy * damping_1;
+            vx += ax * dt;
+            vy += ay * dt;
+            sx += vx * dt;
+            sy += vy * dt;
+            self.pointer_smooth = point(px(sx), px(sy));
+            self.pointer_vel = (vx, vy);
 
-        // Tier-2 slower damped spring for chromatic dispersion lag halo
-        let mut hx = f32::from(self.pointer_halo.x);
-        let mut hy = f32::from(self.pointer_halo.y);
-        let (mut hvx, mut hvy) = self.pointer_halo_vel;
-        let stiffness_2 = 46.0_f32;
-        let damping_2 = 12.5_f32;
-        let hax = (tx - hx) * stiffness_2 - hvx * damping_2;
-        let hay = (ty - hy) * stiffness_2 - hvy * damping_2;
-        hvx += hax * dt;
-        hvy += hay * dt;
-        hx += hvx * dt;
-        hy += hvy * dt;
-        self.pointer_halo = point(px(hx), px(hy));
-        self.pointer_halo_vel = (hvx, hvy);
+            // Tier-2 slower damped spring for chromatic dispersion lag halo
+            let mut hx = f32::from(self.pointer_halo.x);
+            let mut hy = f32::from(self.pointer_halo.y);
+            let (mut hvx, mut hvy) = self.pointer_halo_vel;
+            let stiffness_2 = 46.0_f32;
+            let damping_2 = 12.5_f32;
+            let hax = (tx - hx) * stiffness_2 - hvx * damping_2;
+            let hay = (ty - hy) * stiffness_2 - hvy * damping_2;
+            hvx += hax * dt;
+            hvy += hay * dt;
+            hx += hvx * dt;
+            hy += hvy * dt;
+            self.pointer_halo = point(px(hx), px(hy));
+            self.pointer_halo_vel = (hvx, hvy);
+
+            spring_moving = (tx - sx).abs() > 0.45
+                || (ty - sy).abs() > 0.45
+                || (tx - hx).abs() > 0.6
+                || (ty - hy).abs() > 0.6
+                || vx.abs() > 2.5
+                || vy.abs() > 2.5;
+        } else {
+            self.pointer_smooth = self.pointer_target;
+            self.pointer_halo = self.pointer_target;
+            self.pointer_vel = (0.0, 0.0);
+            self.pointer_halo_vel = (0.0, 0.0);
+            self.trail.clear();
+            self.ripples.clear();
+        }
 
         // Advance cursor trail sparks
         for spark in &mut self.trail {
@@ -317,18 +344,13 @@ impl MotionEngine {
         }
         self.pet_sparks.retain(|s| s.age < s.duration);
 
-        let spring_moving = (tx - sx).abs() > 0.45
-            || (ty - sy).abs() > 0.45
-            || (tx - hx).abs() > 0.6
-            || (ty - hy).abs() > 0.6
-            || vx.abs() > 2.5
-            || vy.abs() > 2.5;
         let fx_active = !self.trail.is_empty()
             || !self.ripples.is_empty()
             || !self.pet_sparks.is_empty()
             || self.pet_jump < -0.1
             || self.pet_vel.abs() > 0.4;
-        let recently_moved = self.last_pointer_move.elapsed() < Duration::from_millis(1600);
+        let recently_moved =
+            track_pointer && self.last_pointer_move.elapsed() < Duration::from_millis(1200);
 
         continuous_flow || spring_moving || fx_active || recently_moved
     }
@@ -468,32 +490,32 @@ pub fn ambient_stage_canvas(snap: MotionSnapshot, is_reader: bool) -> impl IntoE
             let px_norm = ((f32::from(snap.pointer_smooth.x) - ox) / w - 0.5).clamp(-0.6, 0.6);
             let py_norm = ((f32::from(snap.pointer_smooth.y) - oy) / h - 0.5).clamp(-0.6, 0.6);
 
-            // 1. Obsidian Prism atmospheric parallax nebulae & dot-matrix
+            // 1. Obsidian Prism atmospheric parallax nebulae & dot-matrix (Prism theme only)
             if snap.is_prism && !is_reader {
                 let p = snap.phase;
-                // Subtle optical dot-matrix on bottom-left & top-right (echoing obsidian-prism UI)
-                let spacing = 22.0_f32;
-                let cols = 10_usize;
-                let rows = 8_usize;
+                // Subtle optical dot-matrix on bottom-left
+                let spacing = 24.0_f32;
+                let cols = 8_usize;
+                let rows = 6_usize;
                 for row in 0..rows {
                     for col in 0..cols {
-                        let gx = ox + 242.0 + col as f32 * spacing;
+                        let gx = ox + 252.0 + col as f32 * spacing;
                         let gy = oy + h - 24.0 - row as f32 * spacing;
                         let edge_fade =
                             (1.0 - col as f32 / cols as f32) * (1.0 - row as f32 / rows as f32);
                         let dx = gx - f32::from(snap.pointer_smooth.x);
                         let dy = gy - f32::from(snap.pointer_smooth.y);
-                        let near = (1.0 - (dx * dx + dy * dy).sqrt() / 220.0).clamp(0.0, 1.0);
+                        let near = (1.0 - (dx * dx + dy * dy).sqrt() / 200.0).clamp(0.0, 1.0);
                         let pulse =
-                            0.72 + 0.28 * (p * 1.1 + col as f32 * 0.45 + row as f32 * 0.35).sin();
+                            0.74 + 0.26 * (p * 0.9 + col as f32 * 0.45 + row as f32 * 0.35).sin();
                         let alpha =
-                            (0.05 + 0.14 * edge_fade * pulse + 0.28 * near).clamp(0.0, 0.45);
-                        let dot_color = if near > 0.15 {
-                            spectral_color(0.45 + near * 0.3 + p * 0.04, alpha)
+                            (0.04 + 0.11 * edge_fade * pulse + 0.22 * near).clamp(0.0, 0.36);
+                        let dot_color = if near > 0.18 {
+                            spectral_color(0.45 + near * 0.28 + p * 0.04, alpha)
                         } else {
                             Hsla::from(rgb(0x8fa8ff).opacity(alpha))
                         };
-                        let r = 1.1 + near * 0.9;
+                        let r = 1.1 + near * 0.7;
                         window.paint_quad(PaintQuad {
                             bounds: Bounds::new(
                                 point(px(gx - r), px(gy - r)),
@@ -510,548 +532,49 @@ pub fn ambient_stage_canvas(snap: MotionSnapshot, is_reader: bool) -> impl IntoE
 
                 // Flowing parallax aurora clouds
                 let orb1 = point(
-                    px(ox + w * (0.34 + 0.07 * (p * 0.32).sin()) - px_norm * 36.0),
-                    px(oy + h * (0.20 + 0.05 * (p * 0.27).cos()) - py_norm * 24.0),
+                    px(ox + w * (0.34 + 0.06 * (p * 0.28).sin()) - px_norm * 28.0),
+                    px(oy + h * (0.20 + 0.04 * (p * 0.24).cos()) - py_norm * 18.0),
                 );
                 let orb2 = point(
-                    px(ox + w * (0.76 + 0.06 * (p * 0.25 + 1.8).cos()) - px_norm * 44.0),
-                    px(oy + h * (0.30 + 0.06 * (p * 0.31 + 0.9).sin()) - py_norm * 28.0),
-                );
-                let orb3 = point(
-                    px(ox + w * (0.62 + 0.08 * (p * 0.22 + 3.4).sin()) + px_norm * 26.0),
-                    px(oy + h * (0.78 + 0.05 * (p * 0.29).cos()) + py_norm * 20.0),
+                    px(ox + w * (0.76 + 0.05 * (p * 0.22 + 1.8).cos()) - px_norm * 34.0),
+                    px(oy + h * (0.30 + 0.05 * (p * 0.26 + 0.9).sin()) - py_norm * 22.0),
                 );
                 paint_glow_orb(
                     window,
                     orb1,
-                    82.0,
-                    185.0,
-                    Hsla::from(rgb(0x7c3aed).opacity(0.18)),
+                    78.0,
+                    175.0,
+                    Hsla::from(rgb(0x7c3aed).opacity(0.14)),
                 );
                 paint_glow_orb(
                     window,
                     orb2,
-                    76.0,
-                    175.0,
-                    Hsla::from(rgb(0x0ea5e9).opacity(0.16)),
+                    72.0,
+                    165.0,
+                    Hsla::from(rgb(0x0ea5e9).opacity(0.12)),
+                );
+            }
+
+            // 2. Mouse-following optical spotlight (Prism theme only, gentle and non-distracting)
+            if snap.is_prism && !is_reader && !snap.reduced_motion && snap.idle_fade > 0.02 {
+                let speed_boost = (snap.pointer_speed / 650.0).clamp(0.0, 0.30);
+                let intensity = snap.idle_fade * 0.65;
+                let hue_shift =
+                    (snap.phase * 0.05 + f32::from(snap.pointer_smooth.x) * 0.0005).rem_euclid(1.0);
+                paint_glow_orb(
+                    window,
+                    snap.pointer_halo,
+                    40.0,
+                    125.0,
+                    spectral_color(hue_shift + 0.44, (0.16 + speed_boost * 0.08) * intensity),
                 );
                 paint_glow_orb(
                     window,
-                    orb3,
-                    68.0,
-                    165.0,
-                    Hsla::from(rgb(0xf59e0b).opacity(0.11)),
+                    snap.pointer_smooth,
+                    28.0,
+                    92.0,
+                    spectral_color(hue_shift + 0.70, (0.14 + speed_boost * 0.08) * intensity),
                 );
-
-                // Floating ambient micro-starlight motes
-                for i in 0..14_usize {
-                    let seed = i as f32 * std::f32::consts::GOLDEN_RATIO;
-                    let mx = ox
-                        + w * (0.20 + ((seed * 3.17).sin() * 0.5 + 0.5) * 0.76)
-                        + (p * 0.5 + seed).sin() * 14.0
-                        - px_norm * 16.0;
-                    let travel = ((p * 0.032 + seed * 0.37).rem_euclid(1.0)) * h;
-                    let my = oy + h - travel;
-                    let twinkle = 0.35 + 0.65 * ((p * 1.6 + seed * 2.3).sin() * 0.5 + 0.5);
-                    let r = 1.2 + (i % 3) as f32 * 0.45;
-                    let color = spectral_color((i as f32 / 14.0) + p * 0.03, 0.28 * twinkle);
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            point(px(mx - r), px(my - r)),
-                            size(px(r * 2.0), px(r * 2.0)),
-                        ),
-                        corner_radii: Corners::all(px(r)),
-                        background: color.into(),
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::default(),
-                    });
-                }
-            } else if !is_reader {
-                // Original hand-painted atmospheric lighting & gentle floating motes
-                let p = if snap.reduced_motion { 0.0 } else { snap.phase };
-                match snap.atmosphere {
-                    ThemeAtmosphere::Sky => {
-                        let cloud1 = point(
-                            px(ox + w * (0.28 + 0.04 * (p * 0.16).sin()) - px_norm * 24.0),
-                            px(oy + h * 0.16 - py_norm * 14.0),
-                        );
-                        let cloud2 = point(
-                            px(ox + w * (0.78 + 0.05 * (p * 0.14 + 1.5).cos()) - px_norm * 32.0),
-                            px(oy + h * 0.24 - py_norm * 18.0),
-                        );
-                        let cloud3 = point(
-                            px(ox + w * (0.64 + 0.04 * (p * 0.12 + 3.0).sin()) + px_norm * 20.0),
-                            px(oy + h * 0.84 + py_norm * 12.0),
-                        );
-                        paint_glow_orb(
-                            window,
-                            cloud1,
-                            96.0,
-                            180.0,
-                            Hsla::from(rgb(0xffffff).opacity(0.42)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            cloud2,
-                            108.0,
-                            195.0,
-                            Hsla::from(rgb(0xffffff).opacity(0.38)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            cloud3,
-                            92.0,
-                            170.0,
-                            Hsla::from(rgb(0x93c5fd).opacity(0.24)),
-                        );
-                    }
-                    ThemeAtmosphere::Totoro => {
-                        // Dappled camphor forest sunbeams & gentle drifting woodland spores
-                        let sun1 = point(
-                            px(ox + w * (0.30 + 0.03 * (p * 0.14).sin()) - px_norm * 22.0),
-                            px(oy + h * 0.18 - py_norm * 14.0),
-                        );
-                        let canopy2 = point(
-                            px(ox + w * (0.76 + 0.04 * (p * 0.12 + 1.4).cos()) - px_norm * 28.0),
-                            px(oy + h * 0.28 - py_norm * 16.0),
-                        );
-                        let moss3 = point(
-                            px(ox + w * (0.62 + 0.03 * (p * 0.10 + 2.6).sin()) + px_norm * 18.0),
-                            px(oy + h * 0.82 + py_norm * 10.0),
-                        );
-                        paint_glow_orb(
-                            window,
-                            sun1,
-                            92.0,
-                            185.0,
-                            Hsla::from(rgb(0xfff5cc).opacity(0.36)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            canopy2,
-                            102.0,
-                            190.0,
-                            Hsla::from(rgb(0xa7ddb0).opacity(0.26)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            moss3,
-                            88.0,
-                            165.0,
-                            Hsla::from(rgb(0xdff5d8).opacity(0.32)),
-                        );
-                        if !snap.reduced_motion {
-                            for i in 0..10_usize {
-                                let seed = i as f32 * std::f32::consts::GOLDEN_RATIO;
-                                let mx = ox
-                                    + w * (0.22 + ((seed * 2.91).sin() * 0.5 + 0.5) * 0.72)
-                                    + (p * 0.42 + seed).sin() * 14.0
-                                    - px_norm * 14.0;
-                                let travel = ((p * 0.022 + seed * 0.31).rem_euclid(1.0)) * h;
-                                let my = oy + h - travel;
-                                let pulse =
-                                    0.40 + 0.60 * ((p * 1.3 + seed * 2.1).sin() * 0.5 + 0.5);
-                                let r = 1.6 + (i % 3) as f32 * 0.55;
-                                let mote = if i % 2 == 0 {
-                                    Hsla::from(rgb(0xfff1a8).opacity(0.45 * pulse))
-                                } else {
-                                    Hsla::from(rgb(0x7cc48b).opacity(0.32 * pulse))
-                                };
-                                window.paint_quad(PaintQuad {
-                                    bounds: Bounds::new(
-                                        point(px(mx - r), px(my - r)),
-                                        size(px(r * 2.0), px(r * 2.0)),
-                                    ),
-                                    corner_radii: Corners::all(px(r)),
-                                    background: mote.into(),
-                                    border_widths: Edges::default(),
-                                    border_color: transparent_black(),
-                                    border_style: BorderStyle::default(),
-                                });
-                            }
-                        }
-                    }
-                    ThemeAtmosphere::Spirited => {
-                        // Soft apricot-rose twilight sky blooms & subtle mirror-water glints
-                        let glow1 = point(
-                            px(ox + w * (0.28 + 0.04 * (p * 0.13).sin()) - px_norm * 22.0),
-                            px(oy + h * 0.22 - py_norm * 14.0),
-                        );
-                        let glow2 = point(
-                            px(ox + w * (0.76 + 0.04 * (p * 0.11 + 1.6).cos()) - px_norm * 30.0),
-                            px(oy + h * 0.26 - py_norm * 16.0),
-                        );
-                        let glow3 = point(
-                            px(ox + w * (0.58 + 0.05 * (p * 0.10 + 3.1).sin()) + px_norm * 18.0),
-                            px(oy + h * 0.80 + py_norm * 12.0),
-                        );
-                        paint_glow_orb(
-                            window,
-                            glow1,
-                            98.0,
-                            190.0,
-                            Hsla::from(rgb(0xffd7c4).opacity(0.38)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            glow2,
-                            102.0,
-                            190.0,
-                            Hsla::from(rgb(0xf6bcc5).opacity(0.30)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            glow3,
-                            94.0,
-                            175.0,
-                            Hsla::from(rgb(0xb2c9eb).opacity(0.24)),
-                        );
-                        if !snap.reduced_motion {
-                            for i in 0..8_usize {
-                                let seed = i as f32 * 2.13;
-                                let rx = ox
-                                    + w * (0.24 + ((seed * 1.9).sin() * 0.5 + 0.5) * 0.70)
-                                    + (p * 0.30 + seed).sin() * 18.0;
-                                let ry = oy + h * (0.62 + (i as f32 / 8.0) * 0.30);
-                                let shimmer = 0.25 + 0.75 * ((p * 1.2 + seed).sin() * 0.5 + 0.5);
-                                let rw = 16.0 + (i % 3) as f32 * 10.0;
-                                window.paint_quad(PaintQuad {
-                                    bounds: Bounds::new(
-                                        point(px(rx), px(ry)),
-                                        size(px(rw), px(2.0)),
-                                    ),
-                                    corner_radii: Corners::all(px(1.0)),
-                                    background: Hsla::from(rgb(0xfff0d9).opacity(0.32 * shimmer))
-                                        .into(),
-                                    border_widths: Edges::default(),
-                                    border_color: transparent_black(),
-                                    border_style: BorderStyle::default(),
-                                });
-                            }
-                        }
-                    }
-                    ThemeAtmosphere::Howl => {
-                        // Luminous alpine spring sky & gently drifting pastel wildflowers
-                        let cloud1 = point(
-                            px(ox + w * (0.30 + 0.04 * (p * 0.15).sin()) - px_norm * 24.0),
-                            px(oy + h * 0.18 - py_norm * 14.0),
-                        );
-                        let cloud2 = point(
-                            px(ox + w * (0.78 + 0.04 * (p * 0.13 + 1.3).cos()) - px_norm * 28.0),
-                            px(oy + h * 0.26 - py_norm * 16.0),
-                        );
-                        let bloom3 = point(
-                            px(ox + w * (0.64 + 0.04 * (p * 0.11 + 2.8).sin()) + px_norm * 18.0),
-                            px(oy + h * 0.84 + py_norm * 12.0),
-                        );
-                        paint_glow_orb(
-                            window,
-                            cloud1,
-                            96.0,
-                            185.0,
-                            Hsla::from(rgb(0xd4cbf7).opacity(0.32)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            cloud2,
-                            102.0,
-                            190.0,
-                            Hsla::from(rgb(0xffffff).opacity(0.40)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            bloom3,
-                            90.0,
-                            170.0,
-                            Hsla::from(rgb(0xfff1ba).opacity(0.28)),
-                        );
-                        if !snap.reduced_motion {
-                            for i in 0..10_usize {
-                                let seed = i as f32 * 1.732;
-                                let drift = (p * 0.026 + seed * 0.29).rem_euclid(1.0);
-                                let mx = ox + w * (0.18 + drift * 0.78);
-                                let my = oy
-                                    + h * (0.12 + ((seed * 2.4).sin() * 0.5 + 0.5) * 0.76)
-                                    + (p * 0.8 + seed).sin() * 14.0;
-                                let petal = match i % 3 {
-                                    0 => Hsla::from(rgb(0xf9c8d6).opacity(0.46)),
-                                    1 => Hsla::from(rgb(0xffffff).opacity(0.55)),
-                                    _ => Hsla::from(rgb(0xd8cdfa).opacity(0.44)),
-                                };
-                                window.paint_quad(PaintQuad {
-                                    bounds: Bounds::new(
-                                        point(px(mx), px(my)),
-                                        size(px(5.0), px(3.0)),
-                                    ),
-                                    corner_radii: Corners::all(px(1.5)),
-                                    background: petal.into(),
-                                    border_widths: Edges::default(),
-                                    border_color: transparent_black(),
-                                    border_style: BorderStyle::default(),
-                                });
-                            }
-                        }
-                    }
-                    ThemeAtmosphere::Kiki => {
-                        // Warm sunlit Mediterranean afternoon coastal glow & sea breeze glints
-                        let sun1 = point(
-                            px(ox + w * (0.30 + 0.04 * (p * 0.14).sin()) - px_norm * 22.0),
-                            px(oy + h * 0.18 - py_norm * 14.0),
-                        );
-                        let coast2 = point(
-                            px(ox + w * (0.76 + 0.04 * (p * 0.12 + 1.5).cos()) - px_norm * 28.0),
-                            px(oy + h * 0.26 - py_norm * 16.0),
-                        );
-                        let sea3 = point(
-                            px(ox + w * (0.60 + 0.04 * (p * 0.10 + 3.0).sin()) + px_norm * 18.0),
-                            px(oy + h * 0.82 + py_norm * 12.0),
-                        );
-                        paint_glow_orb(
-                            window,
-                            sun1,
-                            96.0,
-                            185.0,
-                            Hsla::from(rgb(0xffe7ba).opacity(0.40)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            coast2,
-                            98.0,
-                            185.0,
-                            Hsla::from(rgb(0xf5c4a2).opacity(0.28)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            sea3,
-                            92.0,
-                            175.0,
-                            Hsla::from(rgb(0xbae6fd).opacity(0.24)),
-                        );
-                    }
-                    ThemeAtmosphere::Lantern => {
-                        // Cozy night lantern glow & gently rising warm fireflies
-                        let lamp1 = point(
-                            px(ox + w * (0.32 + 0.04 * (p * 0.14).sin()) - px_norm * 24.0),
-                            px(oy + h * 0.22 - py_norm * 14.0),
-                        );
-                        let lamp2 = point(
-                            px(ox + w * (0.76 + 0.05 * (p * 0.12 + 1.8).cos()) - px_norm * 32.0),
-                            px(oy + h * 0.30 - py_norm * 18.0),
-                        );
-                        let river3 = point(
-                            px(ox + w * (0.64 + 0.04 * (p * 0.11 + 3.2).sin()) + px_norm * 20.0),
-                            px(oy + h * 0.80 + py_norm * 14.0),
-                        );
-                        paint_glow_orb(
-                            window,
-                            lamp1,
-                            84.0,
-                            180.0,
-                            Hsla::from(rgb(0x6d4c8c).opacity(0.16)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            lamp2,
-                            86.0,
-                            185.0,
-                            Hsla::from(rgb(0xf5b962).opacity(0.16)),
-                        );
-                        paint_glow_orb(
-                            window,
-                            river3,
-                            74.0,
-                            165.0,
-                            Hsla::from(rgb(0xd96b4e).opacity(0.12)),
-                        );
-                        if !snap.reduced_motion {
-                            for i in 0..12_usize {
-                                let seed = i as f32 * std::f32::consts::GOLDEN_RATIO;
-                                let mx = ox
-                                    + w * (0.20 + ((seed * 3.17).sin() * 0.5 + 0.5) * 0.76)
-                                    + (p * 0.45 + seed).sin() * 14.0
-                                    - px_norm * 16.0;
-                                let travel = ((p * 0.025 + seed * 0.37).rem_euclid(1.0)) * h;
-                                let my = oy + h - travel;
-                                let twinkle =
-                                    0.35 + 0.65 * ((p * 1.4 + seed * 2.3).sin() * 0.5 + 0.5);
-                                let r = 1.4 + (i % 3) as f32 * 0.5;
-                                let col = if i % 3 == 0 {
-                                    Hsla::from(rgb(0xf7b267).opacity(0.42 * twinkle))
-                                } else {
-                                    Hsla::from(rgb(0xfde4a6).opacity(0.46 * twinkle))
-                                };
-                                window.paint_quad(PaintQuad {
-                                    bounds: Bounds::new(
-                                        point(px(mx - r), px(my - r)),
-                                        size(px(r * 2.0), px(r * 2.0)),
-                                    ),
-                                    corner_radii: Corners::all(px(r)),
-                                    background: col.into(),
-                                    border_widths: Edges::default(),
-                                    border_color: transparent_black(),
-                                    border_style: BorderStyle::default(),
-                                });
-                            }
-                        }
-                    }
-                    ThemeAtmosphere::Prism | ThemeAtmosphere::Classic => {}
-                }
-            }
-
-            // 2. Mouse-following optical spotlight & chromatic dispersion aura
-            if !snap.reduced_motion && snap.idle_fade > 0.02 {
-                let speed_boost = (snap.pointer_speed / 550.0).clamp(0.0, 0.45);
-                let reader_scale = if is_reader { 0.42 } else { 1.0 };
-                let intensity = snap.idle_fade * reader_scale;
-
-                if snap.is_prism {
-                    let hue_shift = (snap.phase * 0.06
-                        + f32::from(snap.pointer_smooth.x) * 0.00055)
-                        .rem_euclid(1.0);
-                    // Lagging Violet-Rose dispersion halo
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_halo,
-                        46.0,
-                        145.0,
-                        spectral_color(hue_shift + 0.44, (0.22 + speed_boost * 0.12) * intensity),
-                    );
-                    // Leading Cyan-Sapphire spotlight
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_smooth,
-                        34.0,
-                        108.0,
-                        spectral_color(hue_shift + 0.70, (0.20 + speed_boost * 0.14) * intensity),
-                    );
-                    // Warm Gold-Amber optical core glint
-                    let mid = point(
-                        px(
-                            (f32::from(snap.pointer_smooth.x) + f32::from(snap.pointer_halo.x))
-                                * 0.5,
-                        ),
-                        px(
-                            (f32::from(snap.pointer_smooth.y) + f32::from(snap.pointer_halo.y))
-                                * 0.5,
-                        ),
-                    );
-                    paint_glow_orb(
-                        window,
-                        mid,
-                        18.0,
-                        58.0,
-                        spectral_color(hue_shift, (0.17 + speed_boost * 0.12) * intensity),
-                    );
-                } else if snap.is_sky {
-                    // Sunlit sky-blue & cloud-white cursor aura for Laputa theme
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_smooth,
-                        36.0,
-                        118.0,
-                        Hsla::from(rgb(0x38bdf8).opacity(0.11 * intensity)),
-                    );
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_halo,
-                        28.0,
-                        94.0,
-                        Hsla::from(rgb(0xffffff).opacity(0.26 * intensity)),
-                    );
-                } else if snap.atmosphere == ThemeAtmosphere::Totoro {
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_smooth,
-                        36.0,
-                        116.0,
-                        Hsla::from(rgb(0x5fa370).opacity(0.11 * intensity)),
-                    );
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_halo,
-                        28.0,
-                        92.0,
-                        Hsla::from(rgb(0xfff4c2).opacity(0.24 * intensity)),
-                    );
-                } else if snap.atmosphere == ThemeAtmosphere::Spirited {
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_smooth,
-                        36.0,
-                        116.0,
-                        Hsla::from(rgb(0xd97365).opacity(0.11 * intensity)),
-                    );
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_halo,
-                        28.0,
-                        92.0,
-                        Hsla::from(rgb(0xffebd6).opacity(0.25 * intensity)),
-                    );
-                } else if snap.atmosphere == ThemeAtmosphere::Howl {
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_smooth,
-                        36.0,
-                        116.0,
-                        Hsla::from(rgb(0x8b7acc).opacity(0.11 * intensity)),
-                    );
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_halo,
-                        28.0,
-                        92.0,
-                        Hsla::from(rgb(0xfff5cc).opacity(0.24 * intensity)),
-                    );
-                } else if snap.atmosphere == ThemeAtmosphere::Kiki {
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_smooth,
-                        36.0,
-                        116.0,
-                        Hsla::from(rgb(0xd98752).opacity(0.11 * intensity)),
-                    );
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_halo,
-                        28.0,
-                        92.0,
-                        Hsla::from(rgb(0xfff4d9).opacity(0.25 * intensity)),
-                    );
-                } else if snap.atmosphere == ThemeAtmosphere::Lantern {
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_smooth,
-                        36.0,
-                        120.0,
-                        Hsla::from(rgb(0xe69f52).opacity(0.17 * intensity)),
-                    );
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_halo,
-                        24.0,
-                        88.0,
-                        Hsla::from(rgb(0xfde6a8).opacity(0.13 * intensity)),
-                    );
-                } else {
-                    // Subtle warm reading lamplight following the cursor in Paper/Night
-                    let aura_alpha = if snap.is_dark { 0.15 } else { 0.09 } * intensity;
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_smooth,
-                        32.0,
-                        112.0,
-                        Hsla::from(rgb(snap.accent).opacity(aura_alpha)),
-                    );
-                    paint_glow_orb(
-                        window,
-                        snap.pointer_halo,
-                        22.0,
-                        84.0,
-                        Hsla::from(rgb(0xf4c97a).opacity(aura_alpha * 0.55)),
-                    );
-                }
             }
         },
     )
@@ -1070,82 +593,51 @@ pub fn cursor_fx_overlay_canvas(snap: MotionSnapshot) -> impl IntoElement {
                 return;
             }
 
-            // 1. Cursor stardust wake sparks
-            for spark in &snap.trail {
-                let progress = (spark.age / spark.duration).clamp(0.0, 1.0);
-                let fade = (1.0 - progress).powi(2);
-                let r = spark.size * (0.45 + 0.55 * (1.0 - progress));
-                let drift_y = -progress * 10.0;
-                let center = point(spark.pos.x, px(f32::from(spark.pos.y) + drift_y));
-                let color = if snap.is_prism {
-                    spectral_color(spark.hue, fade * 0.68)
-                } else {
-                    Hsla::from(rgb(snap.accent).opacity(fade * 0.34))
-                };
-                if snap.is_prism {
-                    paint_glow_orb(window, center, r * 0.7, 12.0, color.opacity(0.65));
+            // 1. Cursor stardust wake sparks (Prism theme only)
+            if snap.is_prism {
+                for spark in &snap.trail {
+                    let progress = (spark.age / spark.duration).clamp(0.0, 1.0);
+                    let fade = (1.0 - progress).powi(2);
+                    let r = spark.size * (0.45 + 0.55 * (1.0 - progress));
+                    let drift_y = -progress * 8.0;
+                    let center = point(spark.pos.x, px(f32::from(spark.pos.y) + drift_y));
+                    let color = spectral_color(spark.hue, fade * 0.42);
+                    window.paint_quad(PaintQuad {
+                        bounds: Bounds::new(
+                            point(
+                                px(f32::from(center.x) - r * 0.5),
+                                px(f32::from(center.y) - r * 0.5),
+                            ),
+                            size(px(r), px(r)),
+                        ),
+                        corner_radii: Corners::all(px(r * 0.5)),
+                        background: color.into(),
+                        border_widths: Edges::default(),
+                        border_color: transparent_black(),
+                        border_style: BorderStyle::default(),
+                    });
                 }
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(
-                        point(
-                            px(f32::from(center.x) - r * 0.5),
-                            px(f32::from(center.y) - r * 0.5),
-                        ),
-                        size(px(r), px(r)),
-                    ),
-                    corner_radii: Corners::all(px(r * 0.5)),
-                    background: color.into(),
-                    border_widths: Edges::default(),
-                    border_color: transparent_black(),
-                    border_style: BorderStyle::default(),
-                });
-            }
 
-            // 2. Click optical prism ripples
-            for ripple in &snap.ripples {
-                let t = (ripple.age / ripple.duration).clamp(0.0, 1.0);
-                let eased = 1.0 - (1.0 - t).powi(3);
-                let fade = (1.0 - t).powi(2);
-                let outer_r = 10.0 + eased * if ripple.is_prism { 86.0 } else { 64.0 };
-                let ring_color = if ripple.is_prism {
-                    spectral_color(ripple.hue_offset + t * 0.45, fade * 0.72)
-                } else {
-                    Hsla::from(rgb(snap.accent).opacity(fade * 0.42))
-                };
-                let outer_bounds = Bounds::new(
-                    point(
-                        px(f32::from(ripple.origin.x) - outer_r),
-                        px(f32::from(ripple.origin.y) - outer_r),
-                    ),
-                    size(px(outer_r * 2.0), px(outer_r * 2.0)),
-                );
-                window.paint_quad(PaintQuad {
-                    bounds: outer_bounds,
-                    corner_radii: Corners::all(px(outer_r)),
-                    background: transparent_black().into(),
-                    border_widths: Edges::all(px(if ripple.is_prism { 1.6 } else { 1.2 })),
-                    border_color: ring_color,
-                    border_style: BorderStyle::Solid,
-                });
-
-                // Inner chromatic dispersion ring in Prism mode
-                if ripple.is_prism {
-                    let inner_r = outer_r * 0.66;
-                    let inner_color =
-                        spectral_color(ripple.hue_offset + 0.52 + t * 0.35, fade * 0.52);
-                    let inner_bounds = Bounds::new(
+                // 2. Gentle click optical ripples (Prism theme only)
+                for ripple in &snap.ripples {
+                    let t = (ripple.age / ripple.duration).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - t).powi(3);
+                    let fade = (1.0 - t).powi(2);
+                    let outer_r = 8.0 + eased * 44.0;
+                    let ring_color = spectral_color(ripple.hue_offset + t * 0.35, fade * 0.36);
+                    let outer_bounds = Bounds::new(
                         point(
-                            px(f32::from(ripple.origin.x) - inner_r),
-                            px(f32::from(ripple.origin.y) - inner_r),
+                            px(f32::from(ripple.origin.x) - outer_r),
+                            px(f32::from(ripple.origin.y) - outer_r),
                         ),
-                        size(px(inner_r * 2.0), px(inner_r * 2.0)),
+                        size(px(outer_r * 2.0), px(outer_r * 2.0)),
                     );
                     window.paint_quad(PaintQuad {
-                        bounds: inner_bounds,
-                        corner_radii: Corners::all(px(inner_r)),
+                        bounds: outer_bounds,
+                        corner_radii: Corners::all(px(outer_r)),
                         background: transparent_black().into(),
-                        border_widths: Edges::all(px(1.1)),
-                        border_color: inner_color,
+                        border_widths: Edges::all(px(1.2)),
+                        border_color: ring_color,
                         border_style: BorderStyle::Solid,
                     });
                 }
@@ -1192,6 +684,10 @@ pub fn prism_beam_horizontal(
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
+            let rainbow = snap.is_prism || always_rainbow;
+            if !rainbow {
+                return;
+            }
             let w = f32::from(bounds.size.width);
             if !w.is_finite() || w < 4.0 {
                 return;
@@ -1220,7 +716,6 @@ pub fn prism_beam_horizontal(
                 drift
             };
 
-            let rainbow = snap.is_prism || always_rainbow;
             let segments: usize = 8;
             let seg_w = w / segments as f32;
             let boost = 0.72 + proximity * 0.28;
@@ -1305,6 +800,9 @@ pub fn prism_rail_vertical(snap: MotionSnapshot) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
+            if !snap.is_prism {
+                return;
+            }
             let h = f32::from(bounds.size.height).max(1.0);
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);

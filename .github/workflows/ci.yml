@@ -118,7 +118,9 @@ jobs:
         run: cargo build -p glow-reading --locked
       - name: glow-e2e loopback and restart suites
         shell: bash
-        run: cargo test -p glow-e2e --locked 2>&1 | tee target/e2e-test.log
+        run: |
+          mkdir -p target
+          cargo test -p glow-e2e --locked 2>&1 | tee target/e2e-test.log
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -152,7 +154,9 @@ jobs:
           npm run build
       - name: UI tests
         shell: bash
-        run: cargo test -p glow-reading --features ui-test --locked 2>&1 | tee target/ui-test.log
+        run: |
+          mkdir -p target
+          cargo test -p glow-reading --features ui-test --locked 2>&1 | tee target/ui-test.log
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

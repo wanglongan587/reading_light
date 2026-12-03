@@ -30,7 +30,7 @@ use glow_core::{
     MemoryHit, SoundscapeMix, Store, Theme as ReadingTheme,
     bridge::{
         BRIDGE_PROTOCOL_VERSION, BridgeCommand, BridgeCommandEnvelope, BridgeEvent,
-        BridgeHighlight, BridgeTheme, EdgePosition, ReaderMode, SearchHit, TocEntry,
+        BridgeHighlight, BridgeTheme, EdgePosition, ReaderMode, SearchHit, TocEntry, ZenAction,
     },
     catalog, clipper, diagnostics, dictionary, e2ee, echo, exporter, i18n,
     model::themes,
@@ -312,6 +312,14 @@ enum Action {
     CloseShortcuts,
     CheckForUpdates,
     OpenUpdateDownload,
+    // Visual & Ergonomics Redesign: Quick Theme Switcher, Book Card Menu, Reader Tools Drawer, Optional Companions
+    ToggleThemePopover,
+    CloseThemePopover,
+    OpenBookMenu(String),
+    CloseBookMenu,
+    ToggleReaderTools,
+    ToggleShowCompanions,
+    ExitFocus,
 }
 
 struct PassageGenerated {
@@ -331,6 +339,11 @@ pub struct ReadingApp {
     last_event: u64,
     rx: Option<mpsc::Receiver<String>>,
     opened: bool,
+    last_sent_reader_config: Option<(BridgeTheme, ReaderMode)>,
+    #[cfg(all(test, feature = "ui-test"))]
+    sent_commands: Vec<BridgeCommand>,
+    #[cfg(all(test, feature = "ui-test"))]
+    motion_frame_requests: usize,
     toc: Vec<TocEntry>,
     drawer: String,
     focus_mode: bool,
@@ -340,6 +353,7 @@ pub struct ReadingApp {
     search_input: Entity<InputState>,
     search_results: Vec<SearchHit>,
     searching: bool,
+    active_search_id: u64,
     echo: Option<EchoResult>,
     echo_input: String,
     echo_cfi: String,
@@ -403,6 +417,10 @@ pub struct ReadingApp {
     palette_selected: usize,
     palette_input: Entity<InputState>,
     shortcuts_open: bool,
+    theme_popover_open: bool,
+    book_menu_id: Option<String>,
+    page_transition_at: Instant,
+    drawer_opened_at: Instant,
     error: Option<String>,
     notice: Option<String>,
     confirm: Option<String>,
@@ -435,6 +453,18 @@ pub struct ReadingApp {
     smoke_location_seq: u64,
     #[cfg(feature = "smoke-test")]
     smoke_target_location_seq: u64,
+    #[cfg(feature = "smoke-test")]
+    smoke_narrow_reflow_cfi: String,
+    #[cfg(feature = "smoke-test")]
+    smoke_expected_mode: String,
+    #[cfg(feature = "smoke-test")]
+    smoke_verified_wide_reflow: bool,
+    #[cfg(feature = "smoke-test")]
+    smoke_verified_narrow_reflow: bool,
+    #[cfg(feature = "smoke-test")]
+    smoke_wide_used_focus: bool,
+    #[cfg(feature = "smoke-test")]
+    smoke_restore_probe: Arc<Mutex<Option<(String, String)>>>,
     #[cfg(feature = "smoke-test")]
     smoke_last_reader_error: Option<(u8, String)>,
     busy: bool,
@@ -738,6 +768,11 @@ impl ReadingApp {
             last_event: 0,
             rx: None,
             opened: false,
+            last_sent_reader_config: None,
+            #[cfg(all(test, feature = "ui-test"))]
+            sent_commands: vec![],
+            #[cfg(all(test, feature = "ui-test"))]
+            motion_frame_requests: 0,
             toc: vec![],
             drawer: String::new(),
             focus_mode: false,
@@ -747,6 +782,7 @@ impl ReadingApp {
             search_input,
             search_results: vec![],
             searching: false,
+            active_search_id: 0,
             echo: None,
             echo_input: String::new(),
             echo_cfi: String::new(),
@@ -810,6 +846,10 @@ impl ReadingApp {
             palette_selected: 0,
             palette_input,
             shortcuts_open: false,
+            theme_popover_open: false,
+            book_menu_id: None,
+            page_transition_at: Instant::now() - Duration::from_secs(1),
+            drawer_opened_at: Instant::now() - Duration::from_secs(1),
             error: None,
             notice: None,
             confirm: None,
@@ -842,6 +882,18 @@ impl ReadingApp {
             smoke_location_seq: 0,
             #[cfg(feature = "smoke-test")]
             smoke_target_location_seq: 0,
+            #[cfg(feature = "smoke-test")]
+            smoke_narrow_reflow_cfi: String::new(),
+            #[cfg(feature = "smoke-test")]
+            smoke_expected_mode: String::new(),
+            #[cfg(feature = "smoke-test")]
+            smoke_verified_wide_reflow: false,
+            #[cfg(feature = "smoke-test")]
+            smoke_verified_narrow_reflow: false,
+            #[cfg(feature = "smoke-test")]
+            smoke_wide_used_focus: false,
+            #[cfg(feature = "smoke-test")]
+            smoke_restore_probe: Arc::new(Mutex::new(None)),
             #[cfg(feature = "smoke-test")]
             smoke_last_reader_error: None,
             busy: false,
@@ -961,31 +1013,17 @@ impl ReadingApp {
         if self.theme().font_asset.is_some() {
             return self.theme().font.clone().into();
         }
-        if !matches!(
-            self.theme().id.as_str(),
-            "forest"
-                | "paper"
-                | "night"
-                | "prism"
-                | "totoro"
-                | "spirited"
-                | "howl"
-                | "kiki"
-                | "lantern"
-        ) {
-            return self
-                .theme()
-                .font
-                .split(',')
-                .next()
-                .unwrap_or("serif")
-                .trim()
-                .into();
+        // Use crisp native screen sans for UI & card titles to prevent blurry CJK strokes on Windows
+        self.ui_font()
+    }
+    fn editorial_font(&self) -> SharedString {
+        if self.theme().font_asset.is_some() {
+            return self.theme().font.clone().into();
         }
         if cfg!(target_os = "windows") {
-            "KaiTi".into()
+            "SimSun".into()
         } else if cfg!(target_os = "macos") {
-            "STKaiti".into()
+            "Songti SC".into()
         } else {
             "Noto Serif CJK SC".into()
         }
@@ -1001,6 +1039,7 @@ impl ReadingApp {
     }
     fn install_native_theme(&self, cx: &mut App) {
         let t = self.theme();
+        let dark = self.is_dark();
         if let Some(font) = &t.font_asset
             && let Ok(bytes) = fs::read(self.store.root.join("themes").join(&t.id).join(font))
         {
@@ -1017,22 +1056,26 @@ impl ReadingApp {
             None,
             cx,
         );
+        let accent_hex = hex(&t.accent);
+        let primary_base: Hsla = rgb(accent_hex).into();
+        let primary_hover: Hsla = shift_rgb(accent_hex, if dark { 0.08 } else { -0.07 }).into();
+        let primary_active: Hsla = shift_rgb(accent_hex, if dark { -0.08 } else { -0.14 }).into();
         let kit = KitTheme::global_mut(cx);
         kit.colors.background = rgb(hex(&t.background)).into();
         kit.colors.foreground = rgb(hex(&t.text)).into();
-        kit.colors.primary = rgb(hex(&t.accent)).into();
+        kit.colors.primary = primary_base;
         kit.colors.primary_foreground = rgb(hex(&t.paper)).into();
-        kit.colors.button_primary = kit.colors.primary;
+        kit.colors.button_primary = primary_base;
         kit.colors.button_primary_foreground = kit.colors.primary_foreground;
-        kit.tokens.button_primary = kit.colors.primary.into();
-        kit.tokens.button_primary_hover = kit.colors.primary.into();
-        kit.tokens.button_primary_active = kit.colors.primary.into();
+        kit.tokens.button_primary = primary_base.into();
+        kit.tokens.button_primary_hover = primary_hover.into();
+        kit.tokens.button_primary_active = primary_active.into();
         kit.colors.button_foreground = rgb(hex(&t.text)).into();
         kit.colors.muted_foreground = rgb(hex(&t.muted)).into();
         kit.colors.accent = rgb(hex(&t.background)).into();
         kit.colors.accent_foreground = rgb(hex(&t.text)).into();
         kit.radius = px(10.);
-        kit.font_size = px(15.);
+        kit.font_size = px(14.);
     }
     fn save(&mut self) {
         if let Err(e) = self.store.save() {
@@ -1043,6 +1086,8 @@ impl ReadingApp {
         }
     }
     fn send(&mut self, command: BridgeCommand, cx: &App) {
+        #[cfg(all(test, feature = "ui-test"))]
+        self.sent_commands.push(command.clone());
         self.request += 1;
         let envelope = BridgeCommandEnvelope {
             version: BRIDGE_PROTOCOL_VERSION,
@@ -1066,6 +1111,13 @@ impl ReadingApp {
     }
     fn bridge_theme(&self) -> BridgeTheme {
         let t = self.theme();
+        let book_title = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| Some(&b.id) == self.active_book.as_ref())
+            .map(|b| b.title.clone());
         BridgeTheme {
             id: Some(t.id.clone()),
             paper: t.paper.clone(),
@@ -1082,6 +1134,8 @@ impl ReadingApp {
             reduced_motion: t.reduced_motion,
             warm_filter: Some(self.effective_warm_filter()),
             locale: Some(self.locale().code().into()),
+            focus_mode: Some(self.focus_mode),
+            book_title,
         }
     }
     fn active_soundscape_preset(&self) -> SoundscapePreset {
@@ -1180,11 +1234,29 @@ impl ReadingApp {
         }
     }
     fn is_narrow_reader(&self, window: &Window) -> bool {
-        f32::from(window.viewport_size().width) - if self.focus_mode { 0. } else { 224. } - 364.
+        f32::from(window.viewport_size().width) - if self.focus_mode { 0. } else { 236. } - 364.
             < 480.
     }
+    pub(super) fn has_visible_companion(&self) -> bool {
+        self.store.state.show_companions
+            && self.store.state.privacy_seen
+            && self.confirm.is_none()
+            && matches!(self.page, Page::Shelf | Page::Mood | Page::Reader)
+            && !(self.page == Page::Reader && self.focus_mode)
+    }
+    pub(super) fn should_track_pointer(&self) -> bool {
+        !self.theme().reduced_motion && (self.is_prism() || self.has_visible_companion())
+    }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shortcuts_open {
+        if self.book_menu_id.is_some() {
+            self.book_menu_id = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else if self.theme_popover_open {
+            self.theme_popover_open = false;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else if self.shortcuts_open {
             self.shortcuts_open = false;
             window.focus(&self.focus, cx);
             cx.notify();
@@ -1238,16 +1310,19 @@ impl ReadingApp {
             self.act(Action::CloseEcho, window, cx);
             window.focus(&self.focus, cx);
         } else if self.focus_mode {
-            self.act(Action::Focus, window, cx);
+            self.act(Action::ExitFocus, window, cx);
         } else {
             self.act(Action::CloseEcho, window, cx);
         }
     }
     fn configure(&mut self, cx: &App) {
+        let theme = self.bridge_theme();
+        let mode = ReaderMode::from_state_str(&self.store.state.mode);
+        self.last_sent_reader_config = Some((theme.clone(), mode));
         self.send(
             BridgeCommand::Configure {
-                theme: Some(self.bridge_theme()),
-                mode: Some(ReaderMode::from_state_str(&self.store.state.mode)),
+                theme: Some(theme),
+                mode: Some(mode),
             },
             cx,
         );
@@ -1294,6 +1369,7 @@ impl ReadingApp {
         self.request = 0;
         self.last_event = 0;
         self.opened = false;
+        self.last_sent_reader_config = None;
         self.reader_load_started = Some(Instant::now());
         self.reader_retry_used = false;
         self.active_book = Some(id.into());
@@ -1343,9 +1419,30 @@ impl Render for ReadingApp {
                 || self.tts_status.active
                 || self.breathing_started.is_some()
                 || self.focus_timer_started.is_some());
-        let needs_frame = self.motion.step(t.reduced_motion, continuous_flow);
+        let track_pointer = self.should_track_pointer();
+        let page_fade_progress = if t.reduced_motion || cfg!(test) || self.is_smoke() {
+            1.0
+        } else {
+            let elapsed = self.page_transition_at.elapsed().as_secs_f32();
+            let raw = (elapsed / 0.16).clamp(0.0, 1.0);
+            1.0 - (1.0 - raw).powi(3)
+        };
+        let drawer_fade_progress = if t.reduced_motion || cfg!(test) || self.is_smoke() {
+            1.0
+        } else {
+            let elapsed = self.drawer_opened_at.elapsed().as_secs_f32();
+            let raw = (elapsed / 0.15).clamp(0.0, 1.0);
+            1.0 - (1.0 - raw).powi(3)
+        };
+        let transition_active = !t.reduced_motion
+            && !cfg!(test)
+            && !self.is_smoke()
+            && (page_fade_progress < 0.999 || drawer_fade_progress < 0.999);
+        let needs_frame = self
+            .motion
+            .step(t.reduced_motion, continuous_flow, track_pointer);
         let radio_needs_frame = self.step_radio_motion(t.reduced_motion);
-        if needs_frame || radio_needs_frame {
+        if needs_frame || radio_needs_frame || transition_active {
             self.schedule_motion_frame(window, cx);
         }
         let snap = self.motion_snapshot();
@@ -1360,6 +1457,9 @@ impl Render for ReadingApp {
             && !self.mixer_open
             && !self.radio_drawer_open
             && !self.palette_open
+            && !self.shortcuts_open
+            && !self.theme_popover_open
+            && self.book_menu_id.is_none()
             && self.store.state.privacy_seen
             && (self.drawer.is_empty() || !narrow);
         if let Some(view) = &self.webview {
@@ -1416,7 +1516,17 @@ impl Render for ReadingApp {
                     ),
             );
         }
-        main = main.child(div().flex_1().min_h_0().child(page));
+        main = main.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .opacity(if self.page == Page::Reader {
+                    1.0
+                } else {
+                    0.82 + 0.18 * page_fade_progress
+                })
+                .child(page),
+        );
         let mut root = h_flex()
             .relative()
             .id("glow-app")
@@ -1427,13 +1537,15 @@ impl Render for ReadingApp {
             .text_color(rgb(hex(&t.text)))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let reduced = this.theme().reduced_motion;
-                this.motion.on_mouse_move(event.position, reduced);
+                let is_prism = this.is_prism();
+                let mut should_notify = false;
                 if this.radio_dial_dragging {
                     if event.pressed_button == Some(MouseButton::Left) {
                         this.update_radio_dial_drag(event.position, window, cx);
                     } else {
                         this.finish_radio_dial_drag(window, cx);
                     }
+                    should_notify = true;
                 }
                 if this.radio_vol_dragging {
                     if event.pressed_button == Some(MouseButton::Left) {
@@ -1441,33 +1553,17 @@ impl Render for ReadingApp {
                     } else {
                         this.finish_radio_vol_drag(cx);
                     }
+                    should_notify = true;
                 }
-                if this.focus_mode && this.page == Page::Reader {
-                    let y = f32::from(event.position.y);
-                    let h = f32::from(window.viewport_size().height).max(1.0);
-                    // Hysteresis covers the full 62px top toolbar and 54px bottom toolbar once revealed
-                    let next_top = if this.zen_reveal_top {
-                        y <= 78.0
-                    } else {
-                        y <= 44.0
-                    };
-                    let next_bottom = if this.zen_reveal_bottom {
-                        y >= h - 70.0
-                    } else {
-                        y >= h - 44.0
-                    };
-                    if (next_top && !this.zen_reveal_top)
-                        || (next_bottom && !this.zen_reveal_bottom)
-                    {
-                        this.zen_revealed_at = Some(Instant::now());
-                    }
-                    this.zen_reveal_top = next_top;
-                    this.zen_reveal_bottom = next_bottom;
-                }
-                if !reduced {
+                let track_pointer = this.should_track_pointer();
+                if track_pointer {
+                    this.motion.on_mouse_move(event.position, reduced, is_prism);
                     this.schedule_motion_frame(window, cx);
+                    should_notify = true;
                 }
-                cx.notify();
+                if should_notify {
+                    cx.notify();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1484,11 +1580,11 @@ impl Render for ReadingApp {
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 let reduced = this.theme().reduced_motion;
                 let is_prism = this.is_prism();
-                this.motion.on_click(event.position, reduced, is_prism);
-                if !reduced {
+                if is_prism && !reduced {
+                    this.motion.on_click(event.position, reduced, is_prism);
                     this.schedule_motion_frame(window, cx);
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 this.handle_escape(window, cx);
@@ -1545,28 +1641,30 @@ impl Render for ReadingApp {
         ] {
             root = root.child(img(preload).absolute().size(px(1.)).opacity(0.001));
         }
-        if let Some(scene) = Self::scene_asset_for(&t.id) {
+        if self.page != Page::Reader
+            && let Some(scene) = Self::scene_asset_for(&t.id)
+        {
             root = root.child(
                 img(scene)
                     .absolute()
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .opacity(if self.page == Page::Reader {
-                        0.03
-                    } else if is_prism {
-                        0.16
+                    .opacity(if is_prism {
+                        0.10
                     } else if dark {
-                        0.11
+                        0.05
                     } else {
-                        0.075
+                        0.035
                     }),
             );
         }
-        // Ambient GPU optical stage: parallax aurora, dot-matrix, and mouse-following chromatic spotlight
-        root = root.child(prism::ambient_stage_canvas(
-            snap.clone(),
-            self.page == Page::Reader,
-        ));
+        // Ambient GPU optical stage: active only in Prism theme
+        if is_prism {
+            root = root.child(prism::ambient_stage_canvas(
+                snap.clone(),
+                self.page == Page::Reader,
+            ));
+        }
         let hide_sidebar = (self.focus_mode && self.page == Page::Reader)
             || (self.page == Page::Radio && (self.radio_pure_glow || self.radio_hide_sidebar));
         if !hide_sidebar {
@@ -1597,7 +1695,16 @@ impl Render for ReadingApp {
         if self.shortcuts_open {
             root = root.child(self.shortcuts_modal(snap.clone(), cx));
         }
-        root.child(prism::cursor_fx_overlay_canvas(snap))
+        if self.theme_popover_open {
+            root = root.child(self.theme_switcher_modal(cx));
+        }
+        if let Some(book_id) = self.book_menu_id.clone() {
+            root = root.child(self.book_action_menu_modal(&book_id, cx));
+        }
+        if is_prism || !snap.pet_sparks.is_empty() {
+            root = root.child(prism::cursor_fx_overlay_canvas(snap));
+        }
+        root
     }
 }
 impl Drop for ReadingApp {

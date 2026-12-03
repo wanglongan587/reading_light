@@ -120,6 +120,19 @@ impl ReadingApp {
                         self.handle_escape(window, cx);
                         continue;
                     }
+                    BridgeEvent::ZenAction { action } => {
+                        if self.page == Page::Reader && self.focus_mode {
+                            match action {
+                                ZenAction::ExitFocus => self.act(Action::ExitFocus, window, cx),
+                                ZenAction::Toc => self.act(Action::Toc, window, cx),
+                                ZenAction::Typography => self.act(Action::Typography, window, cx),
+                                ZenAction::Search => self.act(Action::Search, window, cx),
+                                ZenAction::Prev => self.act(Action::Prev, window, cx),
+                                ZenAction::Next => self.act(Action::Next, window, cx),
+                            }
+                        }
+                        continue;
+                    }
                     event => {
                         let open_note = matches!(
                             event,
@@ -233,13 +246,16 @@ impl ReadingApp {
                         )
                     })
                     .unwrap_or_default();
+                let theme = self.bridge_theme();
+                let mode = ReaderMode::from_state_str(&self.store.state.mode);
+                self.last_sent_reader_config = Some((theme.clone(), mode));
                 self.send(
                     BridgeCommand::Open {
                         url: format!("{}/book.epub", platform::origin()),
                         cfi,
                         highlights: Some(highlights),
-                        theme: self.bridge_theme(),
-                        mode: Some(ReaderMode::from_state_str(&self.store.state.mode)),
+                        theme,
+                        mode: Some(mode),
                     },
                     cx,
                 );
@@ -249,6 +265,13 @@ impl ReadingApp {
                 self.opened = true;
                 self.reader_load_started = None;
                 self.reader_retry_used = false;
+                let current = (
+                    self.bridge_theme(),
+                    ReaderMode::from_state_str(&self.store.state.mode),
+                );
+                if self.last_sent_reader_config.as_ref() != Some(&current) {
+                    self.configure(cx);
+                }
             }
             BridgeEvent::Toc { entries } => self.toc = entries,
             BridgeEvent::Location {
@@ -402,9 +425,19 @@ impl ReadingApp {
                     }
                 }
             }
-            BridgeEvent::Search { text: _, results } => {
+            BridgeEvent::Search {
+                text: _,
+                results,
+                search_id,
+                cancelled,
+            } => {
+                if search_id.is_some_and(|id| id != self.active_search_id) {
+                    return;
+                }
                 self.searching = false;
-                self.search_results = results;
+                if !cancelled {
+                    self.search_results = results;
+                }
             }
             BridgeEvent::Escape {} => {
                 if self.palette_open {
@@ -432,7 +465,9 @@ impl ReadingApp {
                 self.opened = false;
                 self.reader_load_started = None;
             }
-            BridgeEvent::Selection { .. } | BridgeEvent::Palette {} => {}
+            BridgeEvent::Selection { .. }
+            | BridgeEvent::Palette {}
+            | BridgeEvent::ZenAction { .. } => {}
         }
     }
     pub(super) fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
@@ -473,9 +508,15 @@ impl ReadingApp {
                 }
                 let was_previewing = self.preview.is_some();
                 let entering_radio = page == Page::Radio && self.page != Page::Radio;
+                let changed_page = self.page != page;
                 self.page = page.clone();
                 self.preview = None;
                 self.draft = None;
+                self.theme_popover_open = false;
+                self.book_menu_id = None;
+                if changed_page {
+                    self.page_transition_at = Instant::now();
+                }
                 self.radio_dial_dragging = false;
                 self.radio_drag_mhz = None;
                 self.radio_vol_dragging = false;
@@ -568,13 +609,44 @@ impl ReadingApp {
                 self.zen_reveal_top = false;
                 self.zen_reveal_bottom = false;
                 self.zen_revealed_at = None;
+                if self.opened {
+                    self.configure(cx);
+                }
             }
-            Action::Toc => self.drawer = if self.drawer == "toc" { "" } else { "toc" }.into(),
+            Action::ExitFocus => {
+                if self.focus_mode {
+                    self.focus_mode = false;
+                    self.zen_reveal_top = false;
+                    self.zen_reveal_bottom = false;
+                    self.zen_revealed_at = None;
+                    if self.opened {
+                        self.configure(cx);
+                    }
+                }
+            }
+            Action::Toc => {
+                self.drawer = if self.drawer == "toc" { "" } else { "toc" }.into();
+                if !self.drawer.is_empty() {
+                    self.drawer_opened_at = Instant::now();
+                }
+            }
             Action::Search => {
                 if self.drawer == "search" {
                     self.drawer.clear();
+                    if self.searching {
+                        self.searching = false;
+                        self.active_search_id = self.active_search_id.wrapping_add(1);
+                        self.send(
+                            BridgeCommand::Search {
+                                query: String::new(),
+                                search_id: None,
+                            },
+                            cx,
+                        );
+                    }
                 } else {
                     self.drawer = "search".into();
+                    self.drawer_opened_at = Instant::now();
                     let focus = self.search_input.read(cx).focus_handle(cx).clone();
                     window.focus(&focus, cx);
                 }
@@ -586,7 +658,15 @@ impl ReadingApp {
                 anyhow::ensure!(query.chars().count() <= 100, "搜索文字请控制在 100 字以内");
                 self.search_results.clear();
                 self.searching = true;
-                self.send(BridgeCommand::Search { query }, cx);
+                self.active_search_id = self.active_search_id.wrapping_add(1);
+                let search_id = self.active_search_id;
+                self.send(
+                    BridgeCommand::Search {
+                        query,
+                        search_id: Some(search_id),
+                    },
+                    cx,
+                );
             }
             Action::Highlights => {
                 self.highlight_note_target = None;
@@ -883,7 +963,19 @@ impl ReadingApp {
             }
             Action::CloseEcho => {
                 self.highlight_note_target = None;
+                let was_searching = self.searching;
+                self.searching = false;
                 self.drawer.clear();
+                if was_searching {
+                    self.active_search_id = self.active_search_id.wrapping_add(1);
+                    self.send(
+                        BridgeCommand::Search {
+                            query: String::new(),
+                            search_id: None,
+                        },
+                        cx,
+                    );
+                }
                 self.send(BridgeCommand::Restore {}, cx);
             }
             Action::Mood(mood) => self.mood = mood,
@@ -1339,6 +1431,42 @@ impl ReadingApp {
             | Action::RadioPickLocalFolder
             | Action::RadioSetHostVoice(_)
             | Action::RadioSaveLineToJournal) => self.perform_radio(action, window, cx)?,
+            Action::ToggleThemePopover => {
+                self.theme_popover_open = !self.theme_popover_open;
+                self.book_menu_id = None;
+            }
+            Action::CloseThemePopover => {
+                self.theme_popover_open = false;
+            }
+            Action::OpenBookMenu(id) => {
+                if self.book_menu_id.as_deref() == Some(id.as_str()) {
+                    self.book_menu_id = None;
+                } else {
+                    self.book_menu_id = Some(id);
+                    self.theme_popover_open = false;
+                }
+            }
+            Action::CloseBookMenu => {
+                self.book_menu_id = None;
+            }
+            Action::ToggleReaderTools => {
+                self.drawer = if self.drawer == "tools" { "" } else { "tools" }.into();
+                if !self.drawer.is_empty() {
+                    self.drawer_opened_at = Instant::now();
+                }
+            }
+            Action::ToggleShowCompanions => {
+                self.store.state.show_companions = !self.store.state.show_companions;
+                self.save();
+                self.notice = Some(
+                    if self.store.state.show_companions {
+                        "已开启陪伴小宠彩蛋。"
+                    } else {
+                        "已收起陪伴小宠，界面回归纯净。"
+                    }
+                    .into(),
+                );
+            }
             other => self.perform_feature(other, window, cx)?,
         }
         Ok(())

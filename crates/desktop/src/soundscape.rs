@@ -34,6 +34,7 @@ impl SoundscapePreset {
     ];
 
     /// Compact 4-channel bar shown directly in the sidebar quick strip.
+    #[allow(dead_code)]
     pub const SIDEBAR_QUICK: [Self; 4] = [Self::Rain, Self::Fireplace, Self::Breeze, Self::Cosmos];
 
     #[allow(dead_code)]
@@ -92,6 +93,7 @@ impl SoundscapePreset {
         }
     }
 
+    #[allow(dead_code)]
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Rain => "细雨",

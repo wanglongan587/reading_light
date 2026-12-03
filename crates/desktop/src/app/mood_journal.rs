@@ -18,26 +18,20 @@ impl ReadingApp {
             .p_5()
             .gap_4()
             .rounded_2xl()
-            .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.90 } else { 0.94 }))
+            .bg(self.card_surface())
             .border_1()
-            .border_color(self.border_strong())
-            .shadow_md()
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .child(prism::prism_beam_horizontal(snap.clone(), 2.0, 0.3, false)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .child(prism::prism_beam_horizontal(snap.clone(), 2.0, 1.9, false)),
-            )
+            .border_color(self.border_subtle())
+            .shadow_sm()
+            .when(self.is_prism(), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .child(prism::prism_beam_horizontal(snap.clone(), 2.0, 0.3, false)),
+                )
+            })
             .child(
                 v_flex()
                     .gap_2()
@@ -47,7 +41,8 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(self.tr(
@@ -57,7 +52,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(12.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(if self.locale().is_english() {
@@ -81,7 +76,7 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(12.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
@@ -91,7 +86,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child({
@@ -151,7 +146,7 @@ impl ReadingApp {
                 )
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.5))
                         .font_family(self.ui_font())
                         .line_height(relative(1.5))
                         .text_color(rgb(hex(&t.muted)))
@@ -171,13 +166,15 @@ impl ReadingApp {
             .flex_shrink_0()
             .pt(px(22.))
             .child(left_console)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(-2.))
-                    .right(px(20.))
-                    .child(self.pet_dock("mood-pet", cx)),
-            );
+            .when(self.store.state.show_companions, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(-2.))
+                        .right(px(20.))
+                        .child(self.pet_dock("mood-pet", cx)),
+                )
+            });
 
         let breathing_card = if let Some(started) = self.breathing_started {
             let elapsed = started.elapsed().as_secs_f32();
@@ -275,7 +272,7 @@ impl ReadingApp {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(10.))
+                                                .text_size(px(11.5))
                                                 .font_family(self.ui_font())
                                                 .text_color(rgb(hex(&t.muted)))
                                                 .child(if self.locale().is_english() {
@@ -392,7 +389,7 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(self.tr(
@@ -402,7 +399,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
@@ -599,7 +596,7 @@ impl ReadingApp {
                     } else {
                         self.border_subtle()
                     })
-                    .text_size(px(9.))
+                    .text_size(px(11.))
                     .font_family(self.ui_font())
                     .text_color(if mins >= 40 {
                         rgb(hex(&t.paper))
@@ -653,7 +650,7 @@ impl ReadingApp {
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.14))
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(if en {
@@ -675,7 +672,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(
@@ -756,7 +753,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(
@@ -816,7 +813,7 @@ impl ReadingApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.accent)))
                                             .child(if en {
@@ -1078,7 +1075,7 @@ impl ReadingApp {
                                 .py_0p5()
                                 .rounded_full()
                                 .bg(rgb(badge_bg).opacity(0.16))
-                                .text_size(px(10.5))
+                                .text_size(px(11.5))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(badge_text))
                                 .child(if entry.kind == "ticket" {

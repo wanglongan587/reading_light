@@ -4,16 +4,8 @@ impl ReadingApp {
     pub(super) fn shelf(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let is_dark = self.is_dark();
-        let (hud_hex, hud_gold, hud_wave_tint) = self.theme_hud_palette();
+        let (hud_hex, hud_gold, _) = self.theme_hud_palette();
         let cover_colors = self.theme_cover_palette();
-        let total_highlights: usize = self
-            .store
-            .state
-            .books
-            .iter()
-            .map(|b| b.highlights.len())
-            .sum();
-        let total_journal = self.store.state.journal.len();
         let query = self.shelf_search.read(cx).value().trim().to_lowercase();
         let filtered_books: Vec<(usize, &glow_core::Book)> = self
             .store
@@ -46,46 +38,37 @@ impl ReadingApp {
             let colors = cover_colors;
             let status = b.effective_status();
             let reading_label = if let Some(no) = b.completion_ticket_no {
-                format!("已完读 · NO.{no:04}")
+                format!("已完读 · #{no:03}")
             } else if status == "paused" {
-                "已搁置".to_owned()
+                self.tr("已搁置", "Paused").to_owned()
             } else if let Some(progress) = b.progress {
-                format!(
-                    "{} · {:.0}%",
-                    glow_core::Book::status_label(status),
-                    progress * 100.0
-                )
+                format!("{:.0}%", progress * 100.0)
             } else {
-                glow_core::Book::status_label(status).to_owned()
+                i18n::book_status(self.locale(), status).to_owned()
             };
             let format_badge = b.format.to_uppercase();
             let cover = if let Some(name) = &b.cover {
                 img(self.store.root.join("books").join(&b.id).join(name))
                     .w_full()
-                    .h(px(184.))
+                    .h(px(214.))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             } else {
                 v_flex()
                     .w_full()
-                    .h(px(184.))
+                    .h(px(214.))
                     .p_4()
                     .pl_5()
                     .justify_between()
                     .bg(rgb(colors[i % 4]))
                     .text_color(rgb(0xfffaed))
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_size(px(9.))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(0xf5e2b8))
-                                    .child("微光藏书 · EDITION"),
-                            )
-                            .child(div().w(px(48.))),
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(0xf5e2b8))
+                            .child(format_badge.clone()),
                     )
                     .child(
                         v_flex()
@@ -93,17 +76,18 @@ impl ReadingApp {
                             .py_2p5()
                             .border_t_1()
                             .border_b_1()
-                            .border_color(rgb(0xffffff).opacity(0.16))
+                            .border_color(rgb(0xffffff).opacity(0.18))
                             .child(
                                 div()
-                                    .text_size(px(19.5))
-                                    .font_family(self.display_font())
-                                    .line_height(relative(1.32))
+                                    .text_size(px(17.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(self.ui_font())
+                                    .line_height(relative(1.34))
                                     .child(b.title.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(12.))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(0xe8dec8))
                                     .text_ellipsis()
@@ -111,17 +95,11 @@ impl ReadingApp {
                             ),
                     )
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().w(px(36.)))
-                            .child(
-                                div()
-                                    .text_size(px(8.5))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(0xf5e2b8).opacity(0.72))
-                                    .child(format!("NO. {:02}", i + 1)),
-                            ),
+                        div()
+                            .text_size(px(11.))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(0xf5e2b8).opacity(0.88))
+                            .child(format!("NO. {:02}", i + 1)),
                     )
                     .into_any_element()
             };
@@ -134,76 +112,81 @@ impl ReadingApp {
                 .as_deref()
                 .filter(|chapter| !chapter.trim().is_empty())
                 .unwrap_or(if b.location.is_some() {
-                    "继续上次停下的页面"
+                    self.tr("继续阅读", "Continue")
                 } else {
-                    "等待翻开第一页"
+                    self.tr("未开始", "Unread")
                 });
-            let snap = self.motion_snapshot();
             let open_book_id = b.id.clone();
+            let menu_book_id = b.id.clone();
+            let right_click_book_id = b.id.clone();
             let card = v_flex()
                 .relative()
                 .overflow_hidden()
-                .gap_3()
-                .w(px(236.))
-                .p_3p5()
+                .gap_2p5()
+                .w(px(214.))
+                .p_3()
                 .rounded_2xl()
-                .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.90 } else { 0.94 }))
+                .bg(self.card_surface())
                 .border_1()
                 .border_color(self.border_subtle())
-                .shadow_sm()
+                .shadow_xs()
                 .hover(|style| {
                     style
-                        .bg(rgb(hex(&t.paper)))
-                        .border_color(rgb(hex(&t.accent)).opacity(0.56))
+                        .border_color(rgb(hex(&t.accent)).opacity(0.58))
                         .shadow_md()
                 })
-                .child(div().absolute().top_0().left_0().right_0().child(
-                    prism::prism_beam_horizontal(snap.clone(), 1.5, i as f32 * 0.85, false),
-                ))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, window, cx| {
+                        this.act(
+                            Action::OpenBookMenu(right_click_book_id.clone()),
+                            window,
+                            cx,
+                        );
+                    }),
+                )
                 .child(
                     v_flex()
                         .id(SharedString::from(format!("book-open-{i}")))
                         .debug_selector(move || format!("book-open-{i}"))
                         .cursor_pointer()
-                        .gap_3()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.act(Action::Open(open_book_id.clone()), window, cx);
-                            }),
-                        )
+                        .gap_2p5()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.act(Action::Open(open_book_id.clone()), window, cx);
+                        }))
                         .child(
                             div()
                                 .relative()
                                 .rounded_xl()
                                 .overflow_hidden()
                                 .border_1()
-                                .border_color(rgb(0xffffff).opacity(0.22))
-                                .hover(|style| {
-                                    style.border_color(rgb(hex(&t.accent)).opacity(0.65))
-                                })
+                                .border_color(rgb(0x000000).opacity(if is_dark {
+                                    0.35
+                                } else {
+                                    0.08
+                                }))
                                 .shadow_sm()
                                 .child(cover)
-                                // 3D Hardcover Spine Crease Overlay
+                                // Hardcover spine crease
                                 .child(
                                     div()
                                         .absolute()
                                         .left(px(0.))
                                         .top(px(0.))
-                                        .w(px(9.))
+                                        .w(px(8.))
                                         .h_full()
-                                        .bg(rgb(0x000000).opacity(0.24)),
+                                        .bg(rgb(0x000000).opacity(0.22)),
                                 )
                                 .child(
                                     div()
                                         .absolute()
-                                        .left(px(9.))
+                                        .left(px(8.))
                                         .top(px(0.))
                                         .w(px(1.5))
                                         .h_full()
-                                        .bg(rgb(0xffffff).opacity(0.26)),
+                                        .bg(rgb(0xffffff).opacity(0.24)),
                                 )
-                                // Top-right reading status pill on cover
+                                // Crisp top-right status/progress pill (>=11px)
                                 .child(
                                     div()
                                         .absolute()
@@ -212,165 +195,117 @@ impl ReadingApp {
                                         .px_2()
                                         .py_0p5()
                                         .rounded_full()
-                                        .bg(rgb(hud_hex).opacity(0.78))
+                                        .bg(rgb(hud_hex).opacity(0.86))
                                         .border_1()
-                                        .border_color(rgb(0xffffff).opacity(0.18))
-                                        .text_size(px(10.))
+                                        .border_color(rgb(0xffffff).opacity(0.22))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .font_family(self.ui_font())
-                                        .text_color(rgb(0xfff7df))
+                                        .text_color(rgb(0xfffdf7))
                                         .child(reading_label.clone()),
-                                )
-                                // Bottom-left format badge on cover
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(16.))
-                                        .bottom(px(8.))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded(px(5.))
-                                        .bg(rgb(hud_hex).opacity(0.72))
-                                        .text_size(px(9.))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(0xe8efe9))
-                                        .child(format_badge),
                                 ),
                         )
                         .child(
                             v_flex()
-                                .gap_1()
+                                .gap_0p5()
+                                .px_0p5()
                                 .child(
                                     div()
-                                        .text_size(px(15.5))
-                                        .font_family(self.display_font())
-                                        .line_height(relative(1.3))
+                                        .text_size(px(14.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(self.ui_font())
+                                        .line_height(relative(1.35))
                                         .text_color(rgb(hex(&t.text)))
                                         .text_ellipsis()
                                         .child(b.title.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(12.))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.muted)))
                                         .text_ellipsis()
                                         .child(b.author.clone()),
                                 ),
+                        ),
+                )
+                // Clean progress bar + `···` overflow menu trigger (replaces 5 permanently visible buttons)
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .px_0p5()
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(3.5))
+                                .rounded_full()
+                                .bg(rgb(hex(&t.text)).opacity(0.10))
+                                .child(
+                                    div()
+                                        .w(px((184.0 * progress_val)
+                                            .max(if b.location.is_some() { 8.0 } else { 0.0 })))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(rgb(hex(&t.accent))),
+                                ),
                         )
                         .child(
-                            v_flex()
-                                .gap_1p5()
-                                .px_2p5()
-                                .py_2()
-                                .rounded_xl()
-                                .bg(rgb(hex(&t.background)).opacity(if is_dark {
-                                    0.58
-                                } else {
-                                    0.68
-                                }))
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
                                 .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(px(10.))
-                                                .font_family(self.ui_font())
-                                                .text_color(if b.location.is_some() {
-                                                    rgb(hex(&t.accent))
-                                                } else {
-                                                    rgb(hex(&t.muted))
-                                                })
-                                                .text_ellipsis()
-                                                .child(chapter_label.to_owned()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .font_family(self.ui_font())
-                                                .text_color(rgb(hex(&t.muted)))
-                                                .child(format!("{:.0}%", progress_val * 100.0)),
-                                        ),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(11.5))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .text_ellipsis()
+                                        .child(chapter_label.to_owned()),
                                 )
                                 .child(
                                     div()
-                                        .w_full()
-                                        .h(px(3.5))
-                                        .rounded_full()
-                                        .bg(rgb(hex(&t.text)).opacity(0.10))
-                                        .child(
-                                            div()
-                                                .w(px((188.0 * progress_val).max(
-                                                    if b.location.is_some() { 6.0 } else { 0.0 },
-                                                )))
-                                                .h_full()
-                                                .rounded_full()
-                                                .bg(rgb(hex(&t.accent))),
-                                        ),
+                                        .id(SharedString::from(format!("book-more-{i}")))
+                                        .debug_selector(move || format!("book-more-{i}"))
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_lg()
+                                        .bg(self.subtle_surface())
+                                        .border_1()
+                                        .border_color(self.border_subtle())
+                                        .hover(|s| {
+                                            s.bg(self.hover_surface())
+                                                .border_color(rgb(hex(&t.accent)).opacity(0.55))
+                                        })
+                                        .active(|s| s.bg(self.active_surface()))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.text)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.act(
+                                                Action::OpenBookMenu(menu_book_id.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("···"),
                                 ),
                         ),
                 )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .justify_between()
-                        .child(
-                            self.button_with_icon(
-                                if b.location.is_some() {
-                                    self.tr("继续阅读", "Continue")
-                                } else {
-                                    self.tr("打开这本书", "Open Book")
-                                },
-                                IconName::BookOpen,
-                                Action::Open(b.id.clone()),
-                                cx,
-                            )
-                            .primary(),
-                        )
-                        .child(self.button_with_icon(
-                            self.tr("移出", "Remove"),
-                            IconName::X,
-                            Action::Remove(b.id.clone()),
-                            cx,
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .justify_between()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(self.border_subtle())
-                        .child(self.button(
-                            i18n::book_status(self.locale(), status),
-                            Action::CycleBookStatus(b.id.clone()),
-                            cx,
-                        ))
-                        .child(self.button(
-                            self.tr("编辑", "Edit"),
-                            Action::EditBookMeta(b.id.clone()),
-                            cx,
-                        ))
-                        .child(self.button(
-                            self.tr("完读", "Finish"),
-                            Action::OpenCompletionModal(b.id.clone()),
-                            cx,
-                        )),
-                )
                 .when(!b.tags.is_empty(), |card_el| {
-                    let mut tag_row = h_flex().gap_1().flex_wrap();
-                    for tag in b.tags.iter().take(3) {
+                    let mut tag_row = h_flex().gap_1().flex_wrap().px_0p5();
+                    for tag in b.tags.iter().take(2) {
                         tag_row = tag_row.child(
                             div()
                                 .px_2()
                                 .py_0p5()
                                 .rounded_full()
-                                .bg(rgb(hex(&t.accent)).opacity(0.11))
-                                .text_size(px(9.5))
+                                .bg(rgb(hex(&t.accent)).opacity(0.12))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.accent)))
                                 .child(format!("#{tag}")),
@@ -380,81 +315,76 @@ impl ReadingApp {
                 });
             books = books.child(card);
         }
-        books = books.child(
-            v_flex()
-                .id("shelf-add-book-card")
-                .cursor_pointer()
-                .w(px(236.))
-                .h(px(344.))
-                .p_5()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .rounded_2xl()
-                .border_1()
-                .border_color(self.border_strong())
-                .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.56 } else { 0.68 }))
-                .hover(|style| {
-                    style
-                        .bg(rgb(hex(&t.paper)).opacity(0.88))
-                        .border_color(rgb(hex(&t.accent)).opacity(0.45))
-                        .shadow_sm()
-                })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
+        // Only show the large dashed import empty-state card when the library has no books
+        if self.store.state.books.is_empty() {
+            books = books.child(
+                v_flex()
+                    .id("shelf-add-book-card")
+                    .cursor_pointer()
+                    .w(px(260.))
+                    .h(px(296.))
+                    .p_5()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .rounded_2xl()
+                    .border_1()
+                    .border_color(self.border_strong())
+                    .bg(self.card_surface())
+                    .hover(|style| {
+                        style
+                            .border_color(rgb(hex(&t.accent)).opacity(0.58))
+                            .shadow_md()
+                    })
+                    .active(|style| style.bg(self.active_surface()))
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.act(Action::Import, window, cx);
-                    }),
-                )
-                .child(
-                    div()
-                        .size(px(68.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(hex(&t.accent)).opacity(0.10))
-                        .border_1()
-                        .border_color(rgb(hex(&t.accent)).opacity(0.26))
-                        .child(
-                            div()
-                                .size(px(48.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(rgb(hex(&t.accent)).opacity(0.16))
-                                .child(
-                                    Icon::new(IconName::Feather)
-                                        .size(px(22.))
-                                        .text_color(rgb(hex(&t.accent))),
-                                ),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_size(px(17.))
-                                .font_family(self.display_font())
-                                .child("把下一本书带回家"),
+                    }))
+                    .child(
+                        div()
+                            .size(px(56.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(rgb(hex(&t.accent)).opacity(0.14))
+                            .child(
+                                Icon::new(IconName::Feather)
+                                    .size(px(22.))
+                                    .text_color(rgb(hex(&t.accent))),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(self.tr("把第一本书带回家", "Add Your First Book")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child("拖入 EPUB / PDF / MD / DOCX / TXT"),
+                            ),
+                    )
+                    .child(
+                        self.button_with_icon(
+                            self.tr("导入一本书", "Import a Book"),
+                            IconName::Plus,
+                            Action::Import,
+                            cx,
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_family(self.ui_font())
-                                .text_color(rgb(hex(&t.muted)))
-                                .child("拖入 EPUB / PDF / MD / DOCX / HTML / TXT"),
-                        ),
-                )
-                .child(self.waveform_bars(false, &[6., 11., 16., 9., 14., 8., 12., 7.]))
-                .child(
-                    self.button_with_icon("添加一本书", IconName::Plus, Action::Import, cx)
                         .primary(),
-                ),
-        );
+                    ),
+            );
+        }
         let (circ_kicker, circ_title, circ_sub, is_late_night) = circadian_greeting();
         let resume = self
             .store
@@ -463,90 +393,209 @@ impl ReadingApp {
             .as_ref()
             .and_then(|id| self.store.state.books.iter().find(|book| &book.id == id))
             .filter(|book| book.location.is_some());
-        let (hero_kicker, hero_title, hero_sub) = if let Some(book) = resume {
+        let rediscovery = self.daily_rediscovery();
+        let snap = self.motion_snapshot();
+        let hud_bg = rgb(hud_hex).opacity(0.84);
+
+        let hero_left = if let Some(book) = resume {
             let chapter = book
                 .chapter
                 .as_deref()
                 .filter(|chapter| !chapter.trim().is_empty())
-                .unwrap_or("上次停下的那一页");
-            let progress = book
-                .progress
-                .map(|progress| format!(" · 已读 {:.0}%", progress * 100.0))
-                .unwrap_or_default();
-            (
-                circ_kicker,
-                "回到故事里，\n那盏灯还亮着。".to_owned(),
-                format!("《{}》 · {chapter}{progress}", book.title),
-            )
-        } else {
-            (circ_kicker, circ_title.to_owned(), circ_sub.to_owned())
-        };
-        let rediscovery = self.daily_rediscovery();
-        let snap = self.motion_snapshot();
-        let mut hero_actions = h_flex()
-            .gap_2p5()
-            .items_center()
-            .flex_wrap()
-            .child(
-                self.button_with_icon(
-                    if resume.is_some() {
-                        "继续上次阅读"
-                    } else {
-                        "导入一本书"
-                    },
-                    if resume.is_some() {
-                        IconName::BookOpen
-                    } else {
-                        IconName::Plus
-                    },
-                    if let Some(book) = resume {
-                        Action::Open(book.id.clone())
-                    } else {
-                        Action::Import
-                    },
-                    cx,
+                .unwrap_or(self.tr("上次停下的那一页", "Last page read"));
+            let progress_val = book.progress.unwrap_or(0.05).clamp(0.0, 1.0);
+            let mini_cover = if let Some(name) = &book.cover {
+                img(self.store.root.join("books").join(&book.id).join(name))
+                    .w(px(64.))
+                    .h(px(90.))
+                    .rounded_lg()
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .w(px(64.))
+                    .h(px(90.))
+                    .p_2()
+                    .justify_between()
+                    .rounded_lg()
+                    .bg(rgb(cover_colors[0]))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(0xfffaed))
+                            .line_height(relative(1.25))
+                            .child(book.title.chars().take(12).collect::<String>()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(0xf5e2b8))
+                            .child(book.format.to_uppercase()),
+                    )
+                    .into_any_element()
+            };
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p_5()
+                .gap_4()
+                .items_center()
+                .bg(self.card_surface())
+                .border_r_1()
+                .border_color(self.border_subtle())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .shadow_sm()
+                        .border_1()
+                        .border_color(self.border_subtle())
+                        .child(mini_cover),
                 )
-                .primary(),
-            )
-            .child(self.button_with_icon(
-                "此刻的心情",
-                IconName::MessageCircleHeart,
-                Action::Page(Page::Mood),
-                cx,
-            ));
-        if is_late_night && !is_dark {
-            hero_actions = hero_actions
-                .child(self.button_with_icon(
-                    "雨夜灯笼巷",
-                    IconName::Flame,
-                    Action::PickTheme(8),
-                    cx,
-                ))
-                .child(self.button_with_icon("静夜台灯", IconName::Moon, Action::PickTheme(2), cx))
-                .child(self.button_with_icon(
-                    "星空棱镜",
-                    IconName::Sparkles,
-                    Action::PickTheme(3),
-                    cx,
-                ));
-        }
-        let hud_bg = rgb(hud_hex).opacity(0.72);
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.accent)))
+                                .child(self.tr("继续上次阅读", "CONTINUE READING")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(19.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.text)))
+                                .text_ellipsis()
+                                .child(book.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .text_ellipsis()
+                                .child(format!("{} · {:.0}%", chapter, progress_val * 100.0)),
+                        )
+                        .child(
+                            h_flex()
+                                .pt_1()
+                                .gap_2()
+                                .items_center()
+                                .flex_wrap()
+                                .child(
+                                    self.button_with_icon(
+                                        self.tr("继续上次阅读", "Continue Reading"),
+                                        IconName::BookOpen,
+                                        Action::Open(book.id.clone()),
+                                        cx,
+                                    )
+                                    .primary(),
+                                )
+                                .when(is_late_night && !is_dark, |row| {
+                                    row.child(self.button_with_icon(
+                                        self.tr("切至静夜", "Night Space"),
+                                        IconName::Moon,
+                                        Action::PickTheme(8),
+                                        cx,
+                                    ))
+                                }),
+                        ),
+                )
+        } else {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p_5()
+                .justify_between()
+                .bg(self.card_surface())
+                .border_r_1()
+                .border_color(self.border_subtle())
+                .child(
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.accent)))
+                                .child(circ_kicker),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(21.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(self.editorial_font())
+                                .line_height(relative(1.3))
+                                .text_color(rgb(hex(&t.text)))
+                                .child(circ_title.replace('\n', " ")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(circ_sub),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            self.button_with_icon(
+                                self.tr("导入一本书", "Import a Book"),
+                                IconName::Plus,
+                                Action::Import,
+                                cx,
+                            )
+                            .primary(),
+                        )
+                        .child(self.button_with_icon(
+                            self.tr("浏览公版馆", "Browse Catalog"),
+                            IconName::BookOpen,
+                            Action::ShelfTab(ShelfTab::Catalog),
+                            cx,
+                        ))
+                        .when(is_late_night && !is_dark, |row| {
+                            row.child(self.button_with_icon(
+                                self.tr("切至静夜", "Night Space"),
+                                IconName::Moon,
+                                Action::PickTheme(8),
+                                cx,
+                            ))
+                        }),
+                )
+        };
+
         let rediscovery_card =
             if let Some((quote_text, source_label, target, pool_len)) = rediscovery {
-                let short_quote: String = if quote_text.chars().count() > 42 {
+                let short_quote: String = if quote_text.chars().count() > 36 {
                     format!(
                         "{}…",
-                        quote_text.chars().take(42).collect::<String>().trim_end()
+                        quote_text.chars().take(36).collect::<String>().trim_end()
                     )
                 } else {
                     quote_text
                 };
                 let mut card = v_flex()
-                    .max_w(px(330.))
-                    .px_4()
+                    .w_full()
+                    .px_3p5()
                     .py_2p5()
                     .gap_1()
-                    .items_end()
                     .rounded_xl()
                     .bg(hud_bg)
                     .border_1()
@@ -556,12 +605,16 @@ impl ReadingApp {
                             .w_full()
                             .justify_between()
                             .items_center()
-                            .gap_3()
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(self.ui_font())
                                     .text_color(hud_gold)
+                                    .text_ellipsis()
                                     .child(format!("今日重逢 · {source_label}")),
                             )
                             .when(pool_len > 1, |this| {
@@ -569,27 +622,25 @@ impl ReadingApp {
                                     div()
                                         .id("next-rediscovery")
                                         .cursor_pointer()
-                                        .px_1p5()
+                                        .px_2()
                                         .py_0p5()
                                         .rounded_full()
-                                        .bg(rgb(0xffffff).opacity(0.14))
-                                        .text_size(px(9.))
+                                        .bg(rgb(0xffffff).opacity(0.16))
+                                        .hover(|s| s.bg(rgb(0xffffff).opacity(0.26)))
+                                        .text_size(px(11.))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(0xffffff))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.act(Action::NextRediscovery, window, cx);
-                                            }),
-                                        )
-                                        .child("换一句"),
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.act(Action::NextRediscovery, window, cx);
+                                        }))
+                                        .child(self.tr("换一句", "Next")),
                                 )
                             }),
                     )
                     .child(
                         div()
-                            .text_size(px(14.5))
-                            .font_family(self.display_font())
+                            .text_size(px(13.))
+                            .font_family(self.ui_font())
                             .line_height(relative(1.45))
                             .text_color(rgb(0xfffdf7))
                             .child(format!("“{short_quote}”")),
@@ -599,163 +650,110 @@ impl ReadingApp {
                         div()
                             .id("open-rediscovery")
                             .cursor_pointer()
-                            .text_size(px(10.))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(self.ui_font())
                             .text_color(hud_gold)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.act(
-                                        Action::OpenAt(Box::new((book_id.clone(), cfi.clone()))),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child("点击回到书中这一段 →"),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act(
+                                    Action::OpenAt(Box::new((book_id.clone(), cfi.clone()))),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(self.tr("回到书中这一段 →", "Jump to passage →")),
                     );
                 }
                 card
             } else {
                 v_flex()
-                    .px_4()
+                    .px_3p5()
                     .py_2p5()
                     .gap_0p5()
-                    .items_end()
                     .rounded_xl()
                     .bg(hud_bg)
                     .border_1()
                     .border_color(rgb(0xffffff).opacity(0.20))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .font_family(self.ui_font())
                             .text_color(hud_gold)
                             .child(self.theme_shelf_cue()),
                     )
                     .child(
                         div()
-                            .text_size(px(17.))
-                            .font_family(self.display_font())
+                            .text_size(px(13.5))
+                            .font_family(self.ui_font())
                             .text_color(rgb(0xfffdf7))
-                            .child("也足够让风停一会儿"),
+                            .child(self.tr("也足够让风停一会儿", "Just enough time to unwind")),
                     )
             };
+
         let hero = h_flex()
             .relative()
             .w_full()
-            .h(px(264.))
+            .h(px(168.))
             .flex_shrink_0()
             .rounded_2xl()
             .overflow_hidden()
             .border_1()
-            .border_color(self.border_strong())
-            .bg(rgb(hex(&t.background)))
-            .shadow_md()
+            .border_color(self.border_subtle())
+            .bg(self.card_surface())
+            .shadow_sm()
+            .child(hero_left)
+            // Right scenic window with quiet rediscovery quote
             .child(
-                img(self.scene_asset())
-                    .absolute()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            )
-            .child(
-                v_flex()
+                div()
                     .relative()
-                    .w(px(436.))
-                    .max_w_full()
+                    .w(px(360.))
                     .h_full()
-                    .p_6()
-                    .justify_between()
-                    .bg(rgb(hex(&t.paper)).opacity(0.88))
-                    .border_r_1()
-                    .border_color(self.border_subtle())
-                    .child(self.heading(hero_kicker, &hero_title, &hero_sub))
-                    .child(hero_actions),
-            )
-            // Right-side Glow Study Floating Telemetry & Daily Rediscovery HUD
-            .child(
-                v_flex()
-                    .absolute()
-                    .right_5()
-                    .top_4()
-                    .bottom_4()
-                    .justify_between()
-                    .items_end()
+                    .flex_shrink_0()
+                    .overflow_hidden()
                     .child(
-                        h_flex()
-                            .gap_2p5()
-                            .items_center()
-                            .px_3p5()
-                            .py_2()
-                            .rounded_xl()
-                            .bg(hud_bg)
-                            .border_1()
-                            .border_color(rgb(0xffffff).opacity(0.20))
-                            .child(self.waveform_bars_tinted(
-                                true,
-                                &[5., 11., 15., 8., 13., 7.],
-                                hud_wave_tint,
-                            ))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(9.))
-                                            .font_family(self.ui_font())
-                                            .text_color(hud_gold)
-                                            .child(format!(
-                                                "{}  ·  {}",
-                                                Self::frequency_for_theme(&t.id),
-                                                self.active_soundscape_preset().label()
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(0xf4f7f2))
-                                            .child(format!(
-                                                "藏书 {} 本  ·  划线 {} 处  ·  回响 {} 篇",
-                                                self.store.state.books.len(),
-                                                total_highlights,
-                                                total_journal
-                                            )),
-                                    ),
-                            ),
+                        img(self.scene_asset())
+                            .absolute()
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
                     )
-                    .child(rediscovery_card),
+                    .child(
+                        v_flex()
+                            .relative()
+                            .size_full()
+                            .p_3p5()
+                            .justify_end()
+                            .child(rediscovery_card),
+                    ),
             )
-            // Signature Obsidian Prism mouse-tracking top & bottom edge beams
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .child(prism::prism_beam_horizontal(snap.clone(), 2.0, 0.0, false)),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .child(prism::prism_beam_horizontal(snap, 2.0, 1.5, false)),
-            );
-        let hero_stage = div()
-            .relative()
-            .w_full()
-            .flex_shrink_0()
-            .pt(px(22.))
-            .child(hero)
-            .child(
-                div()
-                    .absolute()
-                    .top(px(-2.))
-                    .right(px(24.))
-                    .child(self.pet_dock("shelf-pet", cx)),
-            );
+            .when(self.is_prism(), |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .child(prism::prism_beam_horizontal(snap, 2.0, 0.0, false)),
+                )
+            });
+
+        let hero_stage = if self.store.state.show_companions {
+            div()
+                .relative()
+                .w_full()
+                .flex_shrink_0()
+                .pt(px(22.))
+                .child(hero)
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(-2.))
+                        .right(px(24.))
+                        .child(self.pet_dock("shelf-pet", cx)),
+                )
+        } else {
+            div().relative().w_full().flex_shrink_0().child(hero)
+        };
         let mut filter_pills = h_flex().gap_1p5().items_center().flex_wrap();
         for (label, filter) in [
             (self.tr("全部", "All"), ShelfFilter::All),
@@ -827,11 +825,11 @@ impl ReadingApp {
         {
             mood_picks = mood_picks.child(
                 v_flex()
-                    .w(px(274.))
+                    .w(px(276.))
                     .p_3p5()
-                    .gap_1p5()
+                    .gap_2()
                     .rounded_xl()
-                    .bg(rgb(hex(&t.background)).opacity(if is_dark { 0.62 } else { 0.72 }))
+                    .bg(self.subtle_surface())
                     .border_1()
                     .border_color(self.border_subtle())
                     .child(
@@ -842,12 +840,14 @@ impl ReadingApp {
                             .child(
                                 div()
                                     .text_size(px(14.))
-                                    .font_family(self.display_font())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(self.ui_font())
                                     .child(format!("《{}》", entry.title)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(format!("约 {} 分钟", entry.minutes)),
@@ -855,7 +855,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(12.))
                             .font_family(self.ui_font())
                             .line_height(relative(1.5))
                             .text_color(rgb(hex(&t.muted)))
@@ -877,7 +877,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(entry.author),
@@ -889,7 +889,7 @@ impl ReadingApp {
             .p_4()
             .gap_3()
             .rounded_2xl()
-            .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.86 } else { 0.92 }))
+            .bg(self.card_surface())
             .border_1()
             .border_color(self.border_subtle())
             .child(
@@ -951,7 +951,7 @@ impl ReadingApp {
                                                 .bg(rgb(hex(&t.paper)).opacity(0.84))
                                                 .border_1()
                                                 .border_color(self.border_subtle())
-                                                .text_size(px(10.5))
+                                                .text_size(px(11.5))
                                                 .font_family(self.ui_font())
                                                 .text_color(rgb(hex(&t.muted)))
                                                 .child(if self.locale().is_english() {
@@ -1010,8 +1010,17 @@ impl ReadingApp {
                                 .child(filter_pills)
                                 .child(
                                     div()
-                                        .w(px(220.))
+                                        .w(px(210.))
                                         .child(Input::new(&self.shelf_search).w_full()),
+                                )
+                                .child(
+                                    self.button_with_icon(
+                                        self.tr("导入书籍", "Import"),
+                                        IconName::Plus,
+                                        Action::Import,
+                                        cx,
+                                    )
+                                    .primary(),
                                 ),
                         )
                     }),
@@ -1096,10 +1105,15 @@ impl ReadingApp {
 
         match self.shelf_tab {
             ShelfTab::Library => {
-                root = root.child(mood_picker_card).child(books);
+                root = root.child(books);
+                if self.store.state.books.is_empty() {
+                    root = root.child(mood_picker_card);
+                }
             }
             ShelfTab::Catalog => {
-                root = root.child(self.shelf_catalog_view(cx));
+                root = root
+                    .child(mood_picker_card)
+                    .child(self.shelf_catalog_view(cx));
             }
             ShelfTab::SlowRead => {
                 root = root.child(self.shelf_slow_read_view(cx));
@@ -1268,7 +1282,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(11.5))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(match &item.published_at {
@@ -1506,7 +1520,7 @@ impl ReadingApp {
                         .py_0p5()
                         .rounded_full()
                         .bg(rgb(accent_col).opacity(0.14))
-                        .text_size(px(9.5))
+                        .text_size(px(11.))
                         .font_family(self.ui_font())
                         .text_color(rgb(accent_col))
                         .child(*m),
@@ -1538,7 +1552,7 @@ impl ReadingApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(accent_col))
                                             .child(format!("{} · {}", entry.category, entry.era)),
@@ -1549,13 +1563,13 @@ impl ReadingApp {
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(rgb(hex(&t.accent)).opacity(0.14))
-                                            .text_size(px(9.5))
+                                            .text_size(px(11.))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.accent)))
                                             .child(self.tr("已在书架 ✓", "On Shelf ✓"))
                                     } else {
                                         div()
-                                            .text_size(px(10.))
+                                            .text_size(px(11.5))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.muted)))
                                             .child(if self.locale().is_english() {

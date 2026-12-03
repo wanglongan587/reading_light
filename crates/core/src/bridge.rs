@@ -52,6 +52,12 @@ pub struct BridgeTheme {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub focus_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub book_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -118,6 +124,10 @@ pub enum BridgeCommand {
     Restore {},
     Search {
         query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        search_id: Option<u64>,
     },
     Highlight {
         highlight: BridgeHighlight,
@@ -142,6 +152,17 @@ pub struct BridgeCommandEnvelope {
     pub request_id: u64,
     #[serde(flatten)]
     pub command: BridgeCommand,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ZenAction {
+    ExitFocus,
+    Toc,
+    Typography,
+    Prev,
+    Next,
+    Search,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -209,10 +230,19 @@ pub enum BridgeEvent {
         text: Option<String>,
         #[serde(default)]
         results: Vec<SearchHit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        search_id: Option<u64>,
+        #[serde(default)]
+        cancelled: bool,
     },
     Error {
         #[serde(default)]
         text: String,
+    },
+    ZenAction {
+        action: ZenAction,
     },
     Escape {},
 }
@@ -234,6 +264,7 @@ pub fn render_typescript_bindings() -> String {
     let declarations = [
         ReaderMode::decl(&cfg),
         EdgePosition::decl(&cfg),
+        ZenAction::decl(&cfg),
         BridgeTheme::decl(&cfg),
         BridgeHighlight::decl(&cfg),
         TocEntry::decl(&cfg),
@@ -294,9 +325,10 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
         "selection" | "echo" | "footnote" | "copy" => &["kind", "text", "cfi"],
         "highlight" => &["kind", "text", "cfi", "color", "open_note"],
         "edge" | "error" => &["kind", "text"],
+        "zen_action" => &["kind", "action"],
         "location" => &["kind", "cfi", "chapter", "progress"],
         "toc" => &["kind", "entries"],
-        "search" => &["kind", "text", "results"],
+        "search" => &["kind", "text", "results", "search_id", "cancelled"],
         _ => anyhow::bail!("未知消息类型"),
     };
     for key in map.keys() {
@@ -357,7 +389,12 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
                 );
             }
         }
-        BridgeEvent::Search { text, results } => {
+        BridgeEvent::Search {
+            text,
+            results,
+            search_id: _,
+            cancelled: _,
+        } => {
             ensure!(
                 text.as_deref().is_none_or(|value| value.len() <= 16_384),
                 "内容过长"
@@ -375,6 +412,7 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
         BridgeEvent::Error { text } => {
             ensure!(text.len() <= 16_384, "内容过长");
         }
+        BridgeEvent::ZenAction { .. } => {}
     }
 
     Ok(BridgeEventEnvelope {
@@ -403,6 +441,8 @@ mod tests {
             reduced_motion: true,
             warm_filter: Some(false),
             locale: Some("zh-CN".into()),
+            focus_mode: Some(false),
+            book_title: Some("在林间，慢慢来".into()),
         }
     }
 
@@ -624,6 +664,7 @@ mod tests {
             BridgeCommand::Restore {},
             BridgeCommand::Search {
                 query: "微光".into(),
+                search_id: Some(7),
             },
             BridgeCommand::Highlight {
                 highlight: sample_highlight(),
@@ -708,13 +749,18 @@ mod tests {
                     excerpt: "今天有些疲惫。".into(),
                     chapter: "第一章".into(),
                 }],
+                search_id: Some(7),
+                cancelled: false,
             },
             BridgeEvent::Error {
                 text: "读取失败".into(),
             },
+            BridgeEvent::ZenAction {
+                action: ZenAction::ExitFocus,
+            },
             BridgeEvent::Escape {},
         ];
-        assert_eq!(events.len(), 14);
+        assert_eq!(events.len(), 15);
 
         for (idx, event) in events.into_iter().enumerate() {
             let envelope = BridgeEventEnvelope {
@@ -727,6 +773,60 @@ mod tests {
             let parsed = parse_event(&json_str, "sess-1").unwrap();
             assert_eq!(parsed, envelope);
         }
+    }
+
+    #[test]
+    fn zen_action_accepts_all_six_variants_and_rejects_invalid() {
+        let valid = [
+            ("exit_focus", ZenAction::ExitFocus),
+            ("toc", ZenAction::Toc),
+            ("typography", ZenAction::Typography),
+            ("prev", ZenAction::Prev),
+            ("next", ZenAction::Next),
+            ("search", ZenAction::Search),
+        ];
+        for (idx, (wire, expected)) in valid.iter().enumerate() {
+            let payload = format!(
+                r#"{{"version":1,"session":"s","request_id":{},"kind":"zen_action","action":"{wire}"}}"#,
+                idx + 1
+            );
+            let parsed = parse_event(&payload, "s").unwrap();
+            assert_eq!(parsed.event, BridgeEvent::ZenAction { action: *expected });
+        }
+        for bad in ["unknown", "", "EXIT_FOCUS", "delete_all"] {
+            let payload = format!(
+                r#"{{"version":1,"session":"s","request_id":99,"kind":"zen_action","action":"{bad}"}}"#
+            );
+            assert!(
+                parse_event(&payload, "s").is_err(),
+                "invalid zen_action {bad:?} must be rejected"
+            );
+        }
+        assert!(
+            parse_event(
+                r#"{"version":1,"session":"s","request_id":100,"kind":"zen_action"}"#,
+                "s"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn search_event_preserves_search_id_and_cancelled_flag() {
+        let parsed = parse_event(
+            r#"{"version":1,"session":"s","request_id":5,"kind":"search","results":[],"search_id":42,"cancelled":true}"#,
+            "s",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.event,
+            BridgeEvent::Search {
+                text: None,
+                results: vec![],
+                search_id: Some(42),
+                cancelled: true,
+            }
+        );
     }
 
     #[test]
