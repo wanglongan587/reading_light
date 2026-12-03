@@ -659,7 +659,12 @@ test('hidden reflow mid-chapter verifies real WebView mode, manager, CFI range, 
  });
  const locBeforeHidden2=await eventCount(page,'location');
  await command(page,{version:1,session:'test',request_id:6,kind:'configure',theme:{...theme,font_size:20},mode:'paginated'});
- await expect.poll(()=>page.evaluate(()=>(window as any).__glowDebug().pendingModeRemount)).toBe(true);
+ await expect.poll(()=>page.evaluate(()=>(window as any).__glowDebug())).toMatchObject({
+  hidden:true,
+  pendingReflow:true,
+  pendingModeRemount:true,
+ });
+ expect(await eventCount(page,'location')).toBe(locBeforeHidden2);
  await page.evaluate(()=>{
   Object.defineProperty(document,'hidden',{configurable:true,get:()=>false});
   document.dispatchEvent(new Event('visibilitychange'));
