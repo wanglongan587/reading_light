@@ -5,13 +5,13 @@ use crate::{
 };
 use glow_core::{CustomRadioStation, valid_radio_stream_url};
 
-const GENRE_SEARCH_TAGS: &[(&str, &str)] = &[
-    ("lofi", "Lofi 书房"),
-    ("jazz", "午夜轻爵士"),
-    ("piano", "轻柔钢琴"),
-    ("classical", "古典夜曲"),
-    ("ambient", "深空助眠"),
-    ("chillout", "晚风轻音乐"),
+const GENRE_SEARCH_TAGS: &[(&str, &str, &str)] = &[
+    ("lofi", "Lofi 书房", "Lo-fi Study"),
+    ("jazz", "午夜轻爵士", "Midnight Jazz"),
+    ("piano", "轻柔钢琴", "Soft Piano"),
+    ("classical", "古典夜曲", "Classical Nocturne"),
+    ("ambient", "深空助眠", "Ambient Sleep"),
+    ("chillout", "晚风轻音乐", "Chill Breeze"),
 ];
 
 const SLEEP_PRESETS_MINS: &[u32] = &[0, 15, 30, 45, 60];
@@ -42,9 +42,11 @@ impl ReadingApp {
         self.radio_status.host_speaking = false;
         self.radio_audio_level = 0.0;
         self.radio_sleep_started = None;
+        self.last_radio_sleep_sec = None;
     }
 
     fn collect_book_echo_segments(&self) -> Vec<NightSegment> {
+        let en = self.locale().is_english();
         let mut segments = Vec::new();
         for book in &self.store.state.books {
             for hl in book.highlights.iter().rev().take(6) {
@@ -52,39 +54,66 @@ impl ReadingApp {
                 if text.is_empty() {
                     continue;
                 }
-                let mut script = format!(
-                    "书页回声私人台为你读起《{}》里曾触动过你的这一句：{}",
-                    book.title, text
-                );
+                let mut script = if en {
+                    format!(
+                        "Reading back a highlight you saved in \"{}\": {}",
+                        book.title, text
+                    )
+                } else {
+                    format!(
+                        "书页回声私人台为你读起《{}》里曾触动过你的这一句：{}",
+                        book.title, text
+                    )
+                };
                 if let Some(note) = hl.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-                    script.push_str(&format!("。当时你写下的批注是：{}", note));
+                    if en {
+                        script.push_str(&format!(". Your note: {note}"));
+                    } else {
+                        script.push_str(&format!("。当时你写下的批注是：{}", note));
+                    }
                 }
                 segments.push(NightSegment {
-                    title: format!("《{}》划线回声", book.title),
+                    title: if en {
+                        format!("{} · Highlight Echo", book.title)
+                    } else {
+                        format!("《{}》划线回声", book.title)
+                    },
                     script,
-                    source_hint: format!("来自你的书架 · 《{}》", book.title),
+                    source_hint: if en {
+                        format!("From Library · {}", book.title)
+                    } else {
+                        format!("来自你的书架 · 《{}》", book.title)
+                    },
                 });
             }
         }
-        for entry in self
-            .store
-            .state
-            .journal
-            .iter()
-            .filter(|e| e.favorite)
-            .take(6)
-        {
-            let reply = entry.echo.reply.trim();
-            if !reply.is_empty() {
-                segments.push(NightSegment {
-                    title: "微光手账珍藏回响".into(),
-                    script: format!("翻开你珍藏的一页微光手账：{}", reply),
-                    source_hint: "来自你的私人日记收藏".into(),
-                });
+        if !self.store.state.journal_locked {
+            for entry in self
+                .store
+                .state
+                .journal
+                .iter()
+                .filter(|e| e.favorite)
+                .take(6)
+            {
+                let reply = entry.echo.reply.trim();
+                if !reply.is_empty() {
+                    segments.push(NightSegment {
+                        title: self.tr("微光手账珍藏回响", "Starred Journal Echo").into(),
+                        script: if en {
+                            format!("Reopening a starred reflection from your journal: {reply}")
+                        } else {
+                            format!("翻开你珍藏的一页微光手账：{}", reply)
+                        },
+                        source_hint: self
+                            .tr("来自你的私人日记收藏", "From your private journal")
+                            .into(),
+                    });
+                }
             }
         }
         if segments.is_empty() {
-            radio::default_book_echo_segments()
+            radio::default_book_echo_segments_for(en)
         } else {
             segments
         }
@@ -107,7 +136,7 @@ impl ReadingApp {
     }
 
     fn set_radio_toast(&mut self, msg: impl Into<String>) {
-        self.notice = Some(msg.into());
+        self.set_notice(msg);
         self.radio_toast_at = Some(Instant::now());
     }
 
@@ -196,8 +225,7 @@ impl ReadingApp {
                 || self.radio_vinyl_vel.abs() > 0.002
                 || (target_arm - self.radio_tonearm_pos).abs() > 0.004
                 || (target_mhz - self.radio_dial_display_mhz).abs() > 0.02
-                || self.radio_dial_dragging
-                || self.radio_toast_at.is_some())
+                || self.radio_dial_dragging)
     }
 
     fn mhz_from_dial_x(&self, x: Pixels) -> Option<f32> {
@@ -435,7 +463,13 @@ impl ReadingApp {
                     let count = hits.len();
                     self.radio_search_results = hits;
                     self.set_radio_toast(if count == 0 {
-                        "暂未搜到匹配的 MP3 电台，换个关键词或点选治愈标签试试。".into()
+                        self.tr(
+                            "暂未搜到匹配的 MP3 电台，换个关键词或点选治愈标签试试。",
+                            "No matching stations found. Try another keyword or mood tag.",
+                        )
+                        .to_owned()
+                    } else if self.locale().is_english() {
+                        format!("Found {count} stations. Click Preview or Pin to dial.")
                     } else {
                         format!("已为你找到 {count} 个深夜电台，点击即可试听或收藏到刻度尺。")
                     });
@@ -487,15 +521,23 @@ impl ReadingApp {
             let total = (self.radio_sleep_total_secs as f32).max(1.0);
             if elapsed >= total {
                 self.radio_sleep_started = None;
+                self.last_radio_sleep_sec = None;
                 self.stop_radio_if_playing();
-                self.set_radio_toast("深夜电台伴眠定时已结束，呼吸灯已熄灭，晚安。");
+                self.set_radio_toast(self.tr(
+                    "深夜电台伴眠定时已结束，呼吸灯已熄灭，晚安。",
+                    "Radio sleep timer finished. Lamp dimmed out, good night.",
+                ));
                 cx.notify();
             } else {
                 let (_, dim) = self.radio_sleep_remaining_and_dim();
                 if let Some(player) = &self.radio_player {
                     player.set_fade_multiplier(dim);
                 }
-                cx.notify();
+                let rem_secs = (total - elapsed).max(0.0).ceil() as u32;
+                if self.last_radio_sleep_sec != Some(rem_secs) {
+                    self.last_radio_sleep_sec = Some(rem_secs);
+                    cx.notify();
+                }
             }
         }
     }
@@ -529,23 +571,34 @@ impl ReadingApp {
                 }
             }
             Action::RadioTuneStation(station_id) => {
+                let en = self.locale().is_english();
                 let stations = self.all_radio_stations();
                 let st = radio::station_by_id(&stations, &station_id);
-                let title = st.name.clone();
+                let title = st.display_name(en);
                 let mhz = st.frequency_mhz;
                 self.tune_to_station(st, true, window, cx);
-                self.set_radio_toast(format!("已调频至 FM {mhz:.1} · {title}"));
+                self.set_radio_toast(if en {
+                    format!("Tuned to FM {mhz:.1} · {title}")
+                } else {
+                    format!("已调频至 FM {mhz:.1} · {title}")
+                });
             }
             Action::RadioTuneMhz(mhz) => {
+                let en = self.locale().is_english();
                 let stations = self.all_radio_stations();
                 if let Some(st) = radio::nearest_station_for_mhz(&stations, mhz) {
-                    let title = st.name.clone();
+                    let title = st.display_name(en);
                     let actual = st.frequency_mhz;
                     self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(format!("已吸附至 FM {actual:.1} · {title}"));
+                    self.set_radio_toast(if en {
+                        format!("Locked onto FM {actual:.1} · {title}")
+                    } else {
+                        format!("已吸附至 FM {actual:.1} · {title}")
+                    });
                 }
             }
             Action::RadioPrevStation => {
+                let en = self.locale().is_english();
                 let stations = self.all_radio_stations();
                 if !stations.is_empty() {
                     let cur_idx = stations
@@ -558,12 +611,17 @@ impl ReadingApp {
                         cur_idx - 1
                     };
                     let st = stations[prev_idx].clone();
-                    let label = format!("FM {:.1} · {}", st.frequency_mhz, st.name);
+                    let label = format!("FM {:.1} · {}", st.frequency_mhz, st.display_name(en));
                     self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(format!("已调频至 {label}"));
+                    self.set_radio_toast(if en {
+                        format!("Tuned to {label}")
+                    } else {
+                        format!("已调频至 {label}")
+                    });
                 }
             }
             Action::RadioNextStation => {
+                let en = self.locale().is_english();
                 let stations = self.all_radio_stations();
                 if !stations.is_empty() {
                     let cur_idx = stations
@@ -572,9 +630,13 @@ impl ReadingApp {
                         .unwrap_or(0);
                     let next_idx = (cur_idx + 1) % stations.len();
                     let st = stations[next_idx].clone();
-                    let label = format!("FM {:.1} · {}", st.frequency_mhz, st.name);
+                    let label = format!("FM {:.1} · {}", st.frequency_mhz, st.display_name(en));
                     self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(format!("已调频至 {label}"));
+                    self.set_radio_toast(if en {
+                        format!("Tuned to {label}")
+                    } else {
+                        format!("已调频至 {label}")
+                    });
                 }
             }
             Action::RadioNextSegment => {
@@ -595,21 +657,32 @@ impl ReadingApp {
                     .position(|f| f == &id)
                 {
                     self.store.state.radio.favorites.remove(pos);
-                    self.set_radio_toast("已从红心频段移出。");
+                    self.set_radio_toast(
+                        self.tr("已从红心频段移出。", "Removed from favorite stations."),
+                    );
                 } else {
                     self.store.state.radio.favorites.push(id);
-                    self.set_radio_toast("已点亮红心收藏，刻度尺上会为你保留这颗星点。");
+                    self.set_radio_toast(self.tr(
+                        "已点亮红心收藏，刻度尺上会为你保留这颗星点。",
+                        "Starred station pinned as a warm marker on your dial.",
+                    ));
                 }
                 self.save();
             }
             Action::RadioLampColor(color) => {
+                let en = self.locale().is_english();
                 let resolved = RadioLampColor::from_id(&color);
                 self.store.state.radio.lamp_color = resolved.id().into();
                 self.save();
                 self.schedule_motion_frame(window, cx);
-                self.set_radio_toast(format!("氛围灯色温已切至「{}」。", resolved.label()));
+                self.set_radio_toast(if en {
+                    format!("Lamp tone switched to {}.", resolved.label_for(true))
+                } else {
+                    format!("氛围灯色温已切至「{}」。", resolved.label())
+                });
             }
             Action::RadioLampMode(mode) => {
+                let en = self.locale().is_english();
                 let resolved = RadioLampMode::from_id(&mode);
                 self.store.state.radio.lamp_mode = resolved.id().into();
                 if resolved == RadioLampMode::Breathe478 {
@@ -617,11 +690,19 @@ impl ReadingApp {
                 }
                 self.save();
                 self.schedule_motion_frame(window, cx);
-                self.set_radio_toast(format!(
-                    "呼吸灯律动已切换为「{}」（{}）。",
-                    resolved.label(),
-                    resolved.hint()
-                ));
+                self.set_radio_toast(if en {
+                    format!(
+                        "Lamp cadence set to {} ({}).",
+                        resolved.label_for(true),
+                        resolved.hint_for(true)
+                    )
+                } else {
+                    format!(
+                        "呼吸灯律动已切换为「{}」（{}）。",
+                        resolved.label(),
+                        resolved.hint()
+                    )
+                });
             }
             Action::RadioVolume(delta) => {
                 let steps = (self.store.state.radio.volume * 20.0).round() as i32 + delta as i32;
@@ -642,8 +723,8 @@ impl ReadingApp {
             }
             Action::RadioTogglePureGlow => {
                 self.radio_pure_glow = !self.radio_pure_glow;
-                if self.radio_pure_glow {
-                    self.radio_drawer_open = false;
+                if self.radio_pure_glow && self.is_radio_drawer_open() {
+                    self.close_modal(window, cx);
                 }
                 self.schedule_motion_frame(window, cx);
             }
@@ -658,9 +739,15 @@ impl ReadingApp {
                 self.radio_visual_mode = if self.radio_visual_mode == 0 { 1 } else { 0 };
                 self.schedule_motion_frame(window, cx);
                 self.set_radio_toast(if self.radio_visual_mode == 0 {
-                    "已切至「旋转黑胶唱片」沉浸主视觉。"
+                    self.tr(
+                        "已切至「旋转黑胶唱片」沉浸主视觉。",
+                        "Switched to spinning vinyl stage.",
+                    )
                 } else {
-                    "已切至「治愈呼吸光球」床头氛围主视觉。"
+                    self.tr(
+                        "已切至「治愈呼吸光球」床头氛围主视觉。",
+                        "Switched to breathing bedside lamp orb.",
+                    )
                 });
             }
             Action::RadioCycleSleepTimer => {
@@ -677,36 +764,41 @@ impl ReadingApp {
                 let next_mins = SLEEP_PRESETS_MINS[next_idx];
                 if next_mins == 0 {
                     self.radio_sleep_started = None;
+                    self.last_radio_sleep_sec = None;
                     if let Some(p) = &self.radio_player {
                         p.set_fade_multiplier(1.0);
                     }
-                    self.set_radio_toast("已关闭电台伴眠定时。");
+                    self.set_radio_toast(
+                        self.tr("已关闭电台伴眠定时。", "Radio sleep timer turned off."),
+                    );
                 } else {
                     self.radio_sleep_total_secs = next_mins * 60;
                     self.radio_sleep_started = Some(Instant::now());
+                    self.last_radio_sleep_sec = Some(next_mins * 60);
                     if let Some(p) = &self.radio_player {
                         p.set_fade_multiplier(1.0);
                     }
-                    self.schedule_motion_frame(window, cx);
-                    self.set_radio_toast(format!(
-                        "已开启 {next_mins} 分钟伴眠定时：最后 1 分钟音量与氛围灯将同步渐暗。"
-                    ));
+                    self.set_radio_toast(if self.locale().is_english() {
+                        format!(
+                            "Sleep timer set for {next_mins} min: audio and lamp fade gently in the final minute."
+                        )
+                    } else {
+                        format!(
+                            "已开启 {next_mins} 分钟伴眠定时：最后 1 分钟音量与氛围灯将同步渐暗。"
+                        )
+                    });
                 }
             }
             Action::RadioToggleDrawer => {
-                self.radio_drawer_open = !self.radio_drawer_open;
-                if self.radio_drawer_open {
-                    self.radio_pure_glow = false;
-                    self.palette_open = false;
-                    self.mixer_open = false;
-                    self.focus_timer_picker_open = false;
+                if self.is_radio_drawer_open() {
+                    self.close_modal(window, cx);
                 } else {
-                    window.focus(&self.focus, cx);
+                    self.radio_pure_glow = false;
+                    self.open_modal(ActiveModal::RadioDrawer, window, cx);
                 }
             }
             Action::RadioCloseDrawer => {
-                self.radio_drawer_open = false;
-                window.focus(&self.focus, cx);
+                self.close_modal(window, cx);
             }
             Action::RadioDrawerTab(tab) => {
                 self.radio_drawer_tab = tab.min(2);
@@ -721,12 +813,20 @@ impl ReadingApp {
                 let query = self.radio_search_input.read(cx).value().trim().to_owned();
                 anyhow::ensure!(
                     !query.is_empty(),
-                    "请输入频段名称或风格关键词（如 lofi、piano、夜话）"
+                    "{}",
+                    self.tr(
+                        "请输入频段名称或风格关键词（如 lofi、piano、夜话）",
+                        "Enter a station name or style keyword (e.g., lofi, piano, rain)"
+                    )
                 );
                 let custom = self.store.state.radio.custom_stations.clone();
                 let (tx, rx) = mpsc::channel();
                 self.radio_search_rx = Some(rx);
-                self.set_radio_toast(format!("正在筛选匹配「{query}」的频段…"));
+                self.set_radio_toast(if self.locale().is_english() {
+                    format!("Filtering stations matching \"{query}\"...")
+                } else {
+                    format!("正在筛选匹配「{query}」的频段…")
+                });
                 std::thread::spawn(move || {
                     let _ = tx.send(radio::search_curated_stations(&query, None, &custom));
                 });
@@ -739,7 +839,11 @@ impl ReadingApp {
                 let custom = self.store.state.radio.custom_stations.clone();
                 let (tx, rx) = mpsc::channel();
                 self.radio_search_rx = Some(rx);
-                self.set_radio_toast(format!("正在筛选「{tag}」治愈频段…"));
+                self.set_radio_toast(if self.locale().is_english() {
+                    format!("Filtering \"{tag}\" stations...")
+                } else {
+                    format!("正在筛选「{tag}」治愈频段…")
+                });
                 std::thread::spawn(move || {
                     let _ = tx.send(radio::search_curated_stations(
                         "",
@@ -749,6 +853,7 @@ impl ReadingApp {
                 });
             }
             Action::RadioPreviewHit(idx) => {
+                let en = self.locale().is_english();
                 if let Some(hit) = self.radio_search_results.get(idx).cloned() {
                     let all = self.all_radio_stations();
                     let target =
@@ -758,11 +863,22 @@ impl ReadingApp {
                                 id: hit.id.clone(),
                                 frequency_mhz: hit.suggested_mhz,
                                 name: hit.name.clone(),
-                                subtitle: format!("自定义流试听 · {} kbps", hit.bitrate),
-                                mood_line: format!(
-                                    "正在试听「{}」，如果喜欢可点击收藏固定到刻度尺。",
-                                    hit.name
-                                ),
+                                subtitle: if en {
+                                    format!("Custom stream preview · {} kbps", hit.bitrate)
+                                } else {
+                                    format!("自定义流试听 · {} kbps", hit.bitrate)
+                                },
+                                mood_line: if en {
+                                    format!(
+                                        "Previewing \"{}\". Click Pin to Dial to keep it.",
+                                        hit.name
+                                    )
+                                } else {
+                                    format!(
+                                        "正在试听「{}」，如果喜欢可点击收藏固定到刻度尺。",
+                                        hit.name
+                                    )
+                                },
                                 kind: RadioStationKind::OnlineStream,
                                 stream_urls: vec![hit.stream_url],
                                 suggested_lamp: "amber",
@@ -813,14 +929,20 @@ impl ReadingApp {
                     self.save();
                     let stations = self.all_radio_stations();
                     let st = radio::station_by_id(&stations, &hit.id);
+                    let st_name = st.display_name(self.locale().is_english());
                     self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(format!(
-                        "已将「{}」收藏至 FM {:.1} 刻度尺。",
-                        hit.name, hit.suggested_mhz
-                    ));
+                    self.set_radio_toast(if self.locale().is_english() {
+                        format!("Pinned \"{st_name}\" to FM {:.1}.", hit.suggested_mhz)
+                    } else {
+                        format!(
+                            "已将「{}」收藏至 FM {:.1} 刻度尺。",
+                            hit.name, hit.suggested_mhz
+                        )
+                    });
                 }
             }
             Action::RadioAddCustomStream => {
+                let en = self.locale().is_english();
                 let name = self
                     .radio_custom_name_input
                     .read(cx)
@@ -833,10 +955,21 @@ impl ReadingApp {
                     .value()
                     .trim()
                     .to_owned();
-                anyhow::ensure!(!name.is_empty(), "请为自定义电台起一个名字");
+                anyhow::ensure!(
+                    !name.is_empty(),
+                    "{}",
+                    self.tr(
+                        "请为自定义电台起一个名字",
+                        "Please enter a name for the custom station"
+                    )
+                );
                 anyhow::ensure!(
                     valid_radio_stream_url(&url),
-                    "请输入合法的 http:// 或 https:// 音频流地址（推荐 MP3 / Ogg）"
+                    "{}",
+                    self.tr(
+                        "请输入合法的 http:// 或 https:// 音频流地址（推荐 MP3 / Ogg）",
+                        "Please enter a valid http:// or https:// audio stream URL (MP3 / Ogg)"
+                    )
                 );
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -851,11 +984,13 @@ impl ReadingApp {
                     .push(CustomRadioStation {
                         id: id.clone(),
                         name: name.clone(),
-                        subtitle: "我的自定义电台流".into(),
+                        subtitle: self
+                            .tr("我的自定义电台流", "Custom internet radio stream")
+                            .into(),
                         frequency_mhz: mhz,
                         kind: "online".into(),
                         stream_url: url,
-                        tags: vec!["自定义".into()],
+                        tags: vec![self.tr("自定义", "custom").into()],
                     });
                 self.store.state.radio.favorites.push(id.clone());
                 self.save();
@@ -866,26 +1001,28 @@ impl ReadingApp {
                 let stations = self.all_radio_stations();
                 let st = radio::station_by_id(&stations, &id);
                 self.tune_to_station(st, true, window, cx);
-                self.set_radio_toast(format!("已收藏并调频至自定义电台「{name}」(FM {mhz:.1})。"));
+                self.set_radio_toast(if en {
+                    format!("Saved and tuned to custom station \"{name}\" (FM {mhz:.1}).")
+                } else {
+                    format!("已收藏并调频至自定义电台「{name}」(FM {mhz:.1})。")
+                });
             }
             Action::RadioRemoveCustomStation(id) => {
-                self.store
-                    .state
-                    .radio
-                    .custom_stations
-                    .retain(|s| s.id != id);
-                self.store.state.radio.favorites.retain(|f| f != &id);
-                if self.store.state.radio.current_station_id == id {
-                    self.store.state.radio.current_station_id = "glow-night-talk".into();
-                }
-                self.save();
-                self.set_radio_toast("已移出该自定义电台频段。");
+                self.open_modal(
+                    ActiveModal::Confirm(ConfirmAction::RemoveCustomRadioStation(id)),
+                    window,
+                    cx,
+                );
             }
             Action::RadioPickLocalFolder => {
+                let en = self.locale().is_english();
                 self.hide(cx);
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_parent(window)
-                    .set_title("选择私藏本地音乐或播客文件夹（支持 MP3 / WAV / OGG）")
+                    .set_title(self.tr(
+                        "选择私藏本地音乐或播客文件夹（支持 MP3 / WAV / OGG）",
+                        "Select Local Audio Folder (MP3 / WAV / OGG)",
+                    ))
                     .pick_folder()
                 {
                     let tracks = radio::scan_local_audio_files(&dir);
@@ -897,16 +1034,25 @@ impl ReadingApp {
                     let st = radio::station_by_id(&stations, "local-tape-fm");
                     self.tune_to_station(st, true, window, cx);
                     self.set_radio_toast(if count > 0 {
-                        format!("已载入本地私藏磁带目录，共发现 {count} 首音频，正在温柔连播。")
+                        if en {
+                            format!("Loaded local tape folder with {count} audio tracks.")
+                        } else {
+                            format!("已载入本地私藏磁带目录，共发现 {count} 首音频，正在温柔连播。")
+                        }
                     } else {
-                        "已保存该目录，但未找到 MP3 / WAV / OGG 文件，暂以雨夜炉火陪伴。".into()
+                        self.tr(
+                            "已保存该目录，但未找到 MP3 / WAV / OGG 文件，暂以雨夜炉火陪伴。",
+                            "Saved folder, though no MP3 / WAV / OGG files were found yet.",
+                        )
+                        .into()
                     });
                 }
             }
             Action::RadioSetHostVoice(voice_id) => {
+                let en = self.locale().is_english();
                 self.store.state.radio.host_voice = voice_id.clone();
                 self.save();
-                let label = tts::voice_by_id(&voice_id).label;
+                let label = tts::voice_by_id(&voice_id).localized_label(en);
                 let cur = self.current_radio_station();
                 if self.radio_status.playing
                     && matches!(
@@ -916,26 +1062,42 @@ impl ReadingApp {
                 {
                     self.tune_to_station(cur, false, window, cx);
                 }
-                self.set_radio_toast(format!("深夜电台主播音色已切为「{label}」。"));
+                self.set_radio_toast(if en {
+                    format!("Night host voice switched to {label}.")
+                } else {
+                    format!("深夜电台主播音色已切为「{label}」。")
+                });
             }
             Action::RadioSaveLineToJournal => {
+                let en = self.locale().is_english();
                 let cur = self.current_radio_station();
                 let line = if !self.radio_status.current_line.trim().is_empty()
                     && self.radio_status.station_id == cur.id
                 {
                     self.radio_status.current_line.trim().to_owned()
                 } else {
-                    cur.mood_line.clone()
+                    cur.display_mood_line(en)
                 };
-                anyhow::ensure!(!line.is_empty(), "当前没有可收藏的夜话句子");
+                anyhow::ensure!(
+                    !line.is_empty(),
+                    "{}",
+                    self.tr(
+                        "当前没有可收藏的夜话句子",
+                        "No broadcast quote available to save yet"
+                    )
+                );
                 let title = if self.radio_status.now_playing_title.is_empty() {
-                    cur.name
+                    cur.display_name(en)
                 } else {
                     self.radio_status.now_playing_title.clone()
                 };
                 self.store.record(
                     "mood",
-                    format!("深夜电台 · {title}"),
+                    if en {
+                        format!("Late-Night Radio · {title}")
+                    } else {
+                        format!("深夜电台 · {title}")
+                    },
                     Some("安静".into()),
                     EchoResult {
                         quotes: vec![],
@@ -944,7 +1106,10 @@ impl ReadingApp {
                     },
                     None,
                 )?;
-                self.set_radio_toast("已把这句深夜电台夜话温柔收入私人手账。");
+                self.set_radio_toast(self.tr(
+                    "已把这句深夜电台夜话温柔收入私人手账。",
+                    "Saved this radio reflection to your Journal.",
+                ));
             }
             _ => {}
         }
@@ -958,18 +1123,20 @@ impl ReadingApp {
         t: &ReadingTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let en = self.locale().is_english();
         let playing_now = self.radio_status.playing && !self.radio_status.paused;
         let lamp_color = RadioLampColor::from_id(&self.store.state.radio.lamp_color);
         let (primary_hex, _, _, _) = lamp_color.palette();
+        let cur_station = self.current_radio_station();
         let st_mhz = if self.radio_status.frequency_mhz > 0.0 {
             self.radio_status.frequency_mhz
         } else {
-            self.current_radio_station().frequency_mhz
+            cur_station.frequency_mhz
         };
-        let st_name = if self.radio_status.station_name.is_empty() {
-            self.current_radio_station().name
-        } else {
+        let st_name = if !en && !self.radio_status.station_name.is_empty() {
             self.radio_status.station_name.clone()
+        } else {
+            cur_station.display_name(en)
         };
 
         v_flex()
@@ -995,12 +1162,10 @@ impl ReadingApp {
                             .min_w_0()
                             .gap_1p5()
                             .items_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::Page(Page::Radio), window, cx);
-                                }),
-                            )
+                            .min_h(px(32.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::Page(Page::Radio), window, cx);
+                            }))
                             .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(rgb(
                                 if playing_now {
                                     primary_hex
@@ -1012,7 +1177,7 @@ impl ReadingApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(primary_hex))
                                     .text_ellipsis()
@@ -1024,20 +1189,24 @@ impl ReadingApp {
                             .id("sidebar-radio-toggle")
                             .cursor_pointer()
                             .flex_shrink_0()
+                            .min_h(px(32.))
+                            .flex()
+                            .items_center()
                             .px_1p5()
                             .py_0p5()
                             .rounded_lg()
                             .bg(rgb(primary_hex).opacity(0.24))
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(primary_hex))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::RadioTogglePlay, window, cx);
-                                }),
-                            )
-                            .child(if playing_now { "暂停" } else { "继续" }),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::RadioTogglePlay, window, cx);
+                            }))
+                            .child(if playing_now {
+                                self.tr("暂停", "Pause")
+                            } else {
+                                self.tr("继续", "Resume")
+                            }),
                     ),
             )
             .child(
@@ -1046,24 +1215,37 @@ impl ReadingApp {
                     .cursor_pointer()
                     .items_center()
                     .justify_between()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.act(Action::Page(Page::Radio), window, cx);
-                        }),
-                    )
+                    .min_h(px(32.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.act(Action::Page(Page::Radio), window, cx);
+                    }))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(if playing_now {
-                                "后台伴听中 · 点此回到电台"
+                                self.tr(
+                                    "后台伴听中 · 点此回到电台",
+                                    "Playing in background · Return",
+                                )
                             } else {
-                                "电台已暂停 · 点此回到电台"
+                                self.tr("电台已暂停 · 点此回到电台", "Radio paused · Open")
                             }),
                     )
-                    .child(self.waveform_bars(playing_now, &[4., 9., 6., 11., 5.])),
+                    .child(
+                        Icon::new(if playing_now {
+                            IconName::AudioLines
+                        } else {
+                            IconName::Pause
+                        })
+                        .size(px(14.))
+                        .text_color(if playing_now {
+                            rgb(primary_hex)
+                        } else {
+                            rgb(hex(&t.muted))
+                        }),
+                    ),
             )
             .into_any_element()
     }
@@ -1071,6 +1253,7 @@ impl ReadingApp {
     // ================= UI: Glow FM Immersive Sanctuary Page =================
     #[inline(never)]
     pub(super) fn radio_page(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let en = self.locale().is_english();
         let snap = self.motion_snapshot();
         let lamp_color = RadioLampColor::from_id(&self.store.state.radio.lamp_color);
         let lamp_mode = RadioLampMode::from_id(&self.store.state.radio.lamp_mode);
@@ -1117,28 +1300,31 @@ impl ReadingApp {
             station_mhz
         };
         let display_name =
-            if self.radio_status.playing && !self.radio_status.station_name.is_empty() {
+            if !en && self.radio_status.playing && !self.radio_status.station_name.is_empty() {
                 self.radio_status.station_name.clone()
             } else {
-                current.name.clone()
+                current.display_name(en)
             };
         let (fallback_title, fallback_line, fallback_hint) =
-            radio::initial_copy_for_station(&current, &[]);
-        let display_title = if !self.radio_status.now_playing_title.is_empty()
+            radio::initial_copy_for_station_for(&current, &[], en);
+        let display_title = if (!en || current.is_custom)
+            && !self.radio_status.now_playing_title.is_empty()
             && self.radio_status.station_id == current.id
         {
             self.radio_status.now_playing_title.clone()
         } else {
             fallback_title
         };
-        let display_line = if !self.radio_status.current_line.is_empty()
+        let display_line = if !en
+            && !self.radio_status.current_line.is_empty()
             && self.radio_status.station_id == current.id
         {
             self.radio_status.current_line.clone()
         } else {
             fallback_line
         };
-        let display_hint = if !self.radio_status.source_hint.is_empty()
+        let display_hint = if !en
+            && !self.radio_status.source_hint.is_empty()
             && self.radio_status.station_id == current.id
         {
             self.radio_status.source_hint.clone()
@@ -1154,7 +1340,7 @@ impl ReadingApp {
         // ---- Pure-Glow Zen Mode (Minimalist Full-Room Bedside Breathing Lamp Only) ----
         if self.radio_pure_glow {
             let bp_cue = if lamp_mode == RadioLampMode::Breathe478 {
-                let bp = prism::breathing_phase(breathe_elapsed);
+                let bp = prism::breathing_phase_for(breathe_elapsed, en);
                 Some(format!(
                     "{} · {}s  ·  {}",
                     bp.label, bp.seconds_left, bp.cue
@@ -1205,11 +1391,15 @@ impl ReadingApp {
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(text_muted.opacity(0.55 * dim_factor))
                                 .child(if let Some(rem) = sleep_rem {
-                                    format!("伴眠渐暗 {:02}:{:02}", rem / 60, rem % 60)
+                                    if en {
+                                        format!("Sleep Fade {:02}:{:02}", rem / 60, rem % 60)
+                                    } else {
+                                        format!("伴眠渐暗 {:02}:{:02}", rem / 60, rem % 60)
+                                    }
                                 } else {
                                     local_clock_hm()
                                 }),
@@ -1226,16 +1416,16 @@ impl ReadingApp {
                                 .border_1()
                                 .border_color(rgb(0xffffff).opacity(0.14))
                                 .hover(|s| s.bg(rgb(0xffffff).opacity(0.14)))
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(text_warm.opacity(0.78))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.act(Action::RadioTogglePureGlow, window, cx);
-                                    }),
-                                )
-                                .child("唤醒界面 · Esc"),
+                                .min_h(px(32.))
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.act(Action::RadioTogglePureGlow, window, cx);
+                                }))
+                                .child(self.tr("唤醒界面 · Esc", "Wake Controls · Esc")),
                         ),
                 )
                 .child(
@@ -1247,14 +1437,11 @@ impl ReadingApp {
                             div()
                                 .id("radio-pure-orb-hit")
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                        if event.click_count >= 2 {
-                                            this.act(Action::RadioTogglePureGlow, window, cx);
-                                        }
-                                    }),
-                                )
+                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    if event.click_count() >= 2 {
+                                        this.act(Action::RadioTogglePureGlow, window, cx);
+                                    }
+                                }))
                                 .child(prism::radio_breathing_lamp_canvas(
                                     snap,
                                     lamp_color,
@@ -1273,7 +1460,7 @@ impl ReadingApp {
                                 .max_w(px(560.))
                                 .child(
                                     div()
-                                        .text_size(px(20.))
+                                        .text_size(px(TEXT_HEADING))
                                         .font_family(self.display_font())
                                         .text_color(core.opacity(0.78 * dim_factor))
                                         .child(format!("FM {display_mhz:.1}  ·  {display_name}")),
@@ -1281,7 +1468,7 @@ impl ReadingApp {
                                 .child(
                                     div()
                                         .h(px(22.))
-                                        .text_size(px(12.))
+                                        .text_size(px(TEXT_SM))
                                         .font_family(self.ui_font())
                                         .text_color(primary.opacity(0.82 * dim_factor))
                                         .child(bp_cue.unwrap_or_default()),
@@ -1291,7 +1478,7 @@ impl ReadingApp {
                                         .h(px(74.))
                                         .overflow_hidden()
                                         .text_center()
-                                        .text_size(px(14.))
+                                        .text_size(px(TEXT_BODY))
                                         .font_family(self.display_font())
                                         .line_height(relative(1.75))
                                         .text_color(text_warm.opacity(0.60 * dim_factor))
@@ -1315,53 +1502,56 @@ impl ReadingApp {
                                 .id("pure-prev-st")
                                 .cursor_pointer()
                                 .px_2()
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(text_muted.opacity(0.78))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.act(Action::RadioPrevStation, window, cx);
-                                    }),
-                                )
-                                .child("上一频段"),
+                                .min_h(px(32.))
+                                .flex()
+                                .items_center()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.act(Action::RadioPrevStation, window, cx);
+                                }))
+                                .child(self.tr("上一频段", "Prev Station")),
                         )
                         .child(
                             div()
                                 .id("pure-play-toggle")
                                 .cursor_pointer()
                                 .w(px(64.))
+                                .min_h(px(32.))
                                 .flex()
+                                .items_center()
                                 .justify_center()
                                 .py_1()
                                 .rounded_full()
                                 .bg(primary.opacity(0.24 * dim_factor))
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(core.opacity(0.92 * dim_factor))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.act(Action::RadioTogglePlay, window, cx);
-                                    }),
-                                )
-                                .child(if playing_active { "暂停" } else { "开播" }),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.act(Action::RadioTogglePlay, window, cx);
+                                }))
+                                .child(if playing_active {
+                                    self.tr("暂停", "Pause")
+                                } else {
+                                    self.tr("开播", "Play")
+                                }),
                         )
                         .child(
                             div()
                                 .id("pure-next-st")
                                 .cursor_pointer()
+                                .min_h(px(32.))
+                                .flex()
+                                .items_center()
                                 .px_2()
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(text_muted.opacity(0.78))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.act(Action::RadioNextStation, window, cx);
-                                    }),
-                                )
-                                .child("下一频段"),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.act(Action::RadioNextStation, window, cx);
+                                }))
+                                .child(self.tr("下一频段", "Next Station")),
                         ),
                 )
                 .into_any_element();
@@ -1381,29 +1571,33 @@ impl ReadingApp {
         let cover_d = (stage_size * 0.375 * 0.47 * 2.0).round();
 
         let status_badge = if self.radio_dial_dragging {
-            "手动调频中"
+            self.tr("手动调频中", "Tuning...")
         } else if self.radio_status.connecting {
-            "信号接入中…"
+            self.tr("信号接入中…", "Connecting...")
         } else if self.radio_status.tuning {
-            "电波锁频中…"
+            self.tr("电波锁频中…", "Locking Signal...")
         } else if self.radio_status.fallback_offline {
-            "离线微光代播"
+            self.tr("离线微光代播", "Offline Synth")
         } else if playing_active {
             if self.radio_status.host_speaking {
-                "ON AIR · 夜话中"
+                self.tr("播映中 · 夜话", "On Air · Talk")
             } else {
-                "ON AIR · 播映中"
+                self.tr("播映中", "On Air")
             }
         } else if self.radio_status.playing && self.radio_status.paused {
-            "PAUSED · 已暂停"
+            self.tr("已暂停", "Paused")
         } else {
-            "STANDBY · 待开播"
+            self.tr("待开播", "Ready")
         };
 
         let sleep_label = if let Some(rem) = sleep_rem {
-            format!("伴眠 {:02}:{:02}", rem / 60, rem % 60)
+            if en {
+                format!("Sleep {:02}:{:02}", rem / 60, rem % 60)
+            } else {
+                format!("伴眠 {:02}:{:02}", rem / 60, rem % 60)
+            }
         } else {
-            "伴眠定时".into()
+            self.tr("伴眠定时", "Sleep Timer").into()
         };
 
         // 1. Fixed-height floating glass header bar (54px)
@@ -1431,12 +1625,10 @@ impl ReadingApp {
                         rgb(0xffffff).opacity(0.11)
                     })
                     .hover(|s| s.border_color(primary.opacity(0.6)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.act(Action::RadioCycleSleepTimer, window, cx);
-                        }),
-                    )
+                    .min_h(px(32.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.act(Action::RadioCycleSleepTimer, window, cx);
+                    }))
                     .child(Icon::new(IconName::Timer).size(px(12.5)).text_color(
                         if sleep_rem.is_some() {
                             core
@@ -1446,7 +1638,7 @@ impl ReadingApp {
                     ))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(if sleep_rem.is_some() { core } else { text_warm })
                             .child(sleep_label),
@@ -1469,19 +1661,17 @@ impl ReadingApp {
                         s.bg(primary.opacity(0.18))
                             .border_color(primary.opacity(0.5))
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.act(Action::RadioTogglePureGlow, window, cx);
-                        }),
-                    )
+                    .min_h(px(32.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.act(Action::RadioTogglePureGlow, window, cx);
+                    }))
                     .child(Icon::new(IconName::Moon).size(px(12.5)).text_color(core))
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(text_warm)
-                            .child("纯享微光"),
+                            .child(self.tr("纯享微光", "Pure Glow")),
                     ),
             );
         if self.active_book.is_some() {
@@ -1498,12 +1688,10 @@ impl ReadingApp {
                     .border_1()
                     .border_color(primary.opacity(0.38))
                     .hover(|s| s.bg(primary.opacity(0.24)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.act(Action::Page(Page::Reader), window, cx);
-                        }),
-                    )
+                    .min_h(px(32.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.act(Action::Page(Page::Reader), window, cx);
+                    }))
                     .child(
                         Icon::new(IconName::BookOpen)
                             .size(px(12.5))
@@ -1511,10 +1699,10 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(core)
-                            .child("回到阅读"),
+                            .child(self.tr("回到阅读", "Resume Book")),
                     ),
             );
         }
@@ -1547,12 +1735,10 @@ impl ReadingApp {
                             .border_1()
                             .border_color(rgb(0xffffff).opacity(0.11))
                             .hover(|s| s.bg(rgb(0xffffff).opacity(0.12)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::Page(Page::Shelf), window, cx);
-                                }),
-                            )
+                            .min_h(px(32.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::Page(Page::Shelf), window, cx);
+                            }))
                             .child(
                                 Icon::new(IconName::ArrowLeft)
                                     .size(px(12.5))
@@ -1560,10 +1746,10 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(text_warm)
-                                    .child("返回书架"),
+                                    .child(self.tr("返回书架", "Library")),
                             ),
                     )
                     .child(
@@ -1588,12 +1774,10 @@ impl ReadingApp {
                                 rgb(0xffffff).opacity(0.10)
                             })
                             .hover(|s| s.border_color(primary.opacity(0.48)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::RadioToggleImmersive, window, cx);
-                                }),
-                            )
+                            .min_h(px(32.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::RadioToggleImmersive, window, cx);
+                            }))
                             .child(
                                 Icon::new(if self.radio_hide_sidebar {
                                     IconName::PanelLeftOpen
@@ -1605,13 +1789,13 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(text_muted)
                                     .child(if self.radio_hide_sidebar {
-                                        "侧栏"
+                                        self.tr("侧栏", "Sidebar")
                                     } else {
-                                        "收起侧栏"
+                                        self.tr("收起侧栏", "Hide Bar")
                                     }),
                             ),
                     )
@@ -1636,7 +1820,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(core)
                                     .child(status_badge),
@@ -1644,10 +1828,14 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(text_muted.opacity(0.85))
-                            .child(format!("GLOW FM · {}", local_clock_hm())),
+                            .child(if en {
+                                format!("Late-Night Radio · {}", local_clock_hm())
+                            } else {
+                                format!("深夜电台 · {}", local_clock_hm())
+                            }),
                     ),
             )
             .child(top_right);
@@ -1726,26 +1914,29 @@ impl ReadingApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                            if event.click_count >= 2 {
-                                this.act(Action::RadioTogglePureGlow, window, cx);
-                            }
-                        }),
-                    )
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 {
+                            this.act(Action::RadioTogglePureGlow, window, cx);
+                        }
+                    }))
                     .child(turntable_visual),
             )
             .child(
                 div()
                     .h(px(18.))
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
                     .text_color(text_muted.opacity(0.62))
                     .child(if self.radio_visual_mode == 0 {
-                        "旋转黑胶唱片 · 双击进入纯享微光"
+                        self.tr(
+                            "旋转黑胶唱片 · 双击进入纯享微光",
+                            "Spinning Vinyl · Double-click for Pure Glow",
+                        )
                     } else {
-                        "床头呼吸氛围灯 · 双击进入纯享微光"
+                        self.tr(
+                            "床头呼吸氛围灯 · 双击进入纯享微光",
+                            "Breathing Bedside Lamp · Double-click for Pure Glow",
+                        )
                     }),
             );
 
@@ -1757,11 +1948,18 @@ impl ReadingApp {
                 | RadioStationKind::LocalFolder
         );
         let subtitle_line = if lamp_mode == RadioLampMode::Breathe478 {
-            let bp = prism::breathing_phase(breathe_elapsed);
-            format!(
-                "4-7-8 助眠呼吸 · {} {}s · {}",
-                bp.label, bp.seconds_left, bp.cue
-            )
+            let bp = prism::breathing_phase_for(breathe_elapsed, en);
+            if en {
+                format!(
+                    "4-7-8 Breathing · {} {}s · {}",
+                    bp.label, bp.seconds_left, bp.cue
+                )
+            } else {
+                format!(
+                    "4-7-8 助眠呼吸 · {} {}s · {}",
+                    bp.label, bp.seconds_left, bp.cue
+                )
+            }
         } else {
             display_hint
         };
@@ -1794,17 +1992,17 @@ impl ReadingApp {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(primary.opacity(0.88))
                                     .text_ellipsis()
-                                    .child(format!("✦  {display_title}")),
+                                    .child(display_title),
                             )
                             .child(self.waveform_bars(playing_active, &[4., 10., 6., 12., 5.])),
                     )
                     .child(
                         div()
-                            .text_size(px(if compact { 14.5 } else { 15.5 }))
+                            .text_size(px(TEXT_BODY))
                             .font_family(self.display_font())
                             .line_height(relative(1.85))
                             .text_color(text_warm.opacity(0.92))
@@ -1825,16 +2023,24 @@ impl ReadingApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(text_muted.opacity(0.75))
                             .text_ellipsis()
                             .child(if self.radio_status.fallback_offline {
-                                "离线微光琴韵温柔代播中".to_owned()
+                                self.tr(
+                                    "离线微光琴韵温柔代播中",
+                                    "Playing offline ambient synth smoothly",
+                                )
+                                .to_owned()
                             } else if let Some(meta) = &self.radio_status.stream_meta {
                                 meta.clone()
                             } else {
-                                "沉浸伴听 · 切回书架仍可在后台轻声播放".to_owned()
+                                self.tr(
+                                    "沉浸伴听 · 切回书架仍可在后台轻声播放",
+                                    "Background audio continues softly when returning to Library",
+                                )
+                                .to_owned()
                             }),
                     )
                     .child(
@@ -1854,19 +2060,19 @@ impl ReadingApp {
                                         .border_1()
                                         .border_color(rgb(0xffffff).opacity(0.11))
                                         .hover(|s| s.border_color(primary.opacity(0.55)))
-                                        .text_size(px(11.5))
+                                        .min_h(px(32.))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(TEXT_SM))
                                         .font_family(self.ui_font())
                                         .text_color(text_warm.opacity(0.86))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.act(Action::RadioNextSegment, window, cx);
-                                            }),
-                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.act(Action::RadioNextSegment, window, cx);
+                                        }))
                                         .child(if current.kind == RadioStationKind::LocalFolder {
-                                            "下一首"
+                                            self.tr("下一首", "Next Track")
                                         } else {
-                                            "换一句"
+                                            self.tr("换一句", "Next Line")
                                         }),
                                 )
                             })
@@ -1874,6 +2080,9 @@ impl ReadingApp {
                                 div()
                                     .id("radio-save-journal")
                                     .cursor_pointer()
+                                    .min_h(px(32.))
+                                    .flex()
+                                    .items_center()
                                     .px_2p5()
                                     .py_1()
                                     .rounded_full()
@@ -1881,16 +2090,13 @@ impl ReadingApp {
                                     .border_1()
                                     .border_color(primary.opacity(0.32))
                                     .hover(|s| s.bg(primary.opacity(0.24)))
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(core)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.act(Action::RadioSaveLineToJournal, window, cx);
-                                        }),
-                                    )
-                                    .child("收入手账"),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.act(Action::RadioSaveLineToJournal, window, cx);
+                                    }))
+                                    .child(self.tr("收入手账", "Save to Journal")),
                             ),
                     ),
             );
@@ -1935,12 +2141,9 @@ impl ReadingApp {
                             rgb(0xffffff).opacity(0.09)
                         })
                         .hover(|s| s.border_color(primary.opacity(0.55)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                this.act(Action::RadioTuneStation(sid.clone()), window, cx);
-                            }),
-                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.act(Action::RadioTuneStation(sid.clone()), window, cx);
+                        }))
                         .child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(
                             if active || previewed {
                                 core
@@ -1953,7 +2156,7 @@ impl ReadingApp {
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(if active || previewed {
                                     core
@@ -1966,7 +2169,7 @@ impl ReadingApp {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(if active || previewed {
                                     text_warm
@@ -1974,7 +2177,7 @@ impl ReadingApp {
                                     text_muted
                                 })
                                 .text_ellipsis()
-                                .child(st.name.clone()),
+                                .child(st.display_name(en)),
                         ),
                 );
             }
@@ -2006,7 +2209,7 @@ impl ReadingApp {
                         div()
                             .flex_shrink_0()
                             .w(px(116.))
-                            .text_size(px(28.))
+                            .text_size(px(TEXT_DISPLAY))
                             .font_family(self.display_font())
                             .text_color(if self.radio_dial_dragging {
                                 primary
@@ -2026,14 +2229,14 @@ impl ReadingApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(21.))
+                            .text_size(px(TEXT_HEADING))
                             .font_family(self.display_font())
                             .text_color(text_warm)
                             .text_ellipsis()
                             .child(
                                 drag_nearest
                                     .as_ref()
-                                    .map(|s| s.name.clone())
+                                    .map(|s| s.display_name(en))
                                     .unwrap_or(display_name),
                             ),
                     )
@@ -2061,16 +2264,9 @@ impl ReadingApp {
                                 rgb(0xffffff).opacity(0.12)
                             })
                             .hover(|s| s.border_color(primary.opacity(0.6)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.act(
-                                        Action::RadioToggleFavorite(fav_id.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act(Action::RadioToggleFavorite(fav_id.clone()), window, cx);
+                            }))
                             .child(
                                 Icon::new(IconName::Heart)
                                     .size(px(14.))
@@ -2095,16 +2291,16 @@ impl ReadingApp {
                             .bg(primary.opacity(0.16))
                             .border_1()
                             .border_color(primary.opacity(0.32))
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(core)
-                            .child(current.kind.badge_label()),
+                            .child(current.kind.badge_label_for(en)),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(if lamp_mode == RadioLampMode::Breathe478 {
                                 core.opacity(0.88)
@@ -2149,9 +2345,23 @@ impl ReadingApp {
             })
             .collect();
         let tuner_status_text = if let Some(ref target) = drag_nearest {
+            let tname = target.display_name(en);
+            if en {
+                format!(
+                    "Tuning FM {:.1} · Snap to FM {:.1} · {tname}",
+                    dial_mhz, target.frequency_mhz
+                )
+            } else {
+                format!(
+                    "拖动调频 FM {:.1}  →  松手吸附 FM {:.1} · {tname}",
+                    dial_mhz, target.frequency_mhz
+                )
+            }
+        } else if en {
             format!(
-                "拖动调频 FM {:.1}  →  松手吸附 FM {:.1} · {}",
-                dial_mhz, target.frequency_mhz, target.name
+                "Locked on FM {:.1} · {}",
+                station_mhz,
+                current.display_name(true)
             )
         } else {
             format!("当前锁频 FM {:.1} · {}", station_mhz, current.name)
@@ -2188,14 +2398,17 @@ impl ReadingApp {
                             .px_1()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(text_muted.opacity(0.76))
-                                    .child("88.0 — 108.0 MHz  ·  按住指针左右拖动调频 / 滚轮切台"),
+                                    .child(self.tr(
+                                        "88.0 - 108.0 MHz · 按住指针左右拖动调频 / 滚轮切台",
+                                        "88.0 - 108.0 MHz · Drag dial needle or scroll to tune",
+                                    )),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(if self.radio_dial_dragging {
                                         core
@@ -2219,7 +2432,7 @@ impl ReadingApp {
                                 .into_iter()
                                 .map(|lbl| {
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(px(TEXT_SM))
                                         .font_family(self.ui_font())
                                         .text_color(text_muted.opacity(0.68))
                                         .child(lbl)
@@ -2272,7 +2485,10 @@ impl ReadingApp {
                     .id(SharedString::from(format!("lamp-color-{}", c.id())))
                     .debug_selector(move || format!("lamp-color-{}", c.id()))
                     .cursor_pointer()
-                    .p(px(2.5))
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded_full()
                     .border_1()
                     .border_color(if active {
@@ -2280,13 +2496,10 @@ impl ReadingApp {
                     } else {
                         rgb(0xffffff).opacity(0.14)
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::RadioLampColor(cid.clone()), window, cx);
-                        }),
-                    )
-                    .child(div().size(px(13.)).rounded_full().bg(rgb(c_hex))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::RadioLampColor(cid.clone()), window, cx);
+                    }))
+                    .child(div().size(px(14.)).rounded_full().bg(rgb(c_hex))),
             );
         }
 
@@ -2295,15 +2508,18 @@ impl ReadingApp {
             let active = m == lamp_mode;
             let mid = m.id().to_owned();
             let short_label = match m {
-                RadioLampMode::Audio => "声波",
+                RadioLampMode::Audio => self.tr("声波", "Pulse"),
                 RadioLampMode::Breathe478 => "4-7-8",
-                RadioLampMode::Steady => "暖灯",
+                RadioLampMode::Steady => self.tr("暖灯", "Steady"),
             };
             mode_pills = mode_pills.child(
                 div()
                     .id(SharedString::from(format!("lamp-mode-{}", m.id())))
                     .debug_selector(move || format!("lamp-mode-{}", m.id()))
                     .cursor_pointer()
+                    .min_h(px(32.))
+                    .flex()
+                    .items_center()
                     .px_2()
                     .py_1()
                     .rounded_lg()
@@ -2318,29 +2534,27 @@ impl ReadingApp {
                     } else {
                         rgb(0xffffff).opacity(0.10)
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
                     .text_color(if active { core } else { text_muted })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::RadioLampMode(mid.clone()), window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::RadioLampMode(mid.clone()), window, cx);
+                    }))
                     .child(short_label),
             );
         }
 
         let vol_pct = (self.store.state.radio.volume.clamp(0.05, 1.0) * 100.0).round() as u32;
+        let drawer_open = self.is_radio_drawer_open();
         let bottom_dock = h_flex()
             .relative()
             .w_full()
-            .h(px(70.))
+            .h(px(68.))
             .flex_shrink_0()
-            .px_6()
+            .px_4()
             .justify_between()
             .items_center()
-            .gap_4()
+            .gap_2()
             .bg(rgb(0x090a0f).opacity(0.76))
             .border_t_1()
             .border_color(primary.opacity(0.18))
@@ -2349,47 +2563,48 @@ impl ReadingApp {
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_2p5()
+                    .gap_2()
                     .items_center()
                     .child(lamp_swatches)
-                    .child(div().w(px(1.)).h(px(18.)).bg(rgb(0xffffff).opacity(0.12)))
+                    .child(div().w(px(1.)).h(px(16.)).bg(rgb(0xffffff).opacity(0.12)))
                     .child(mode_pills)
-                    .child(div().w(px(1.)).h(px(18.)).bg(rgb(0xffffff).opacity(0.12)))
+                    .child(div().w(px(1.)).h(px(16.)).bg(rgb(0xffffff).opacity(0.12)))
                     .child(
                         div()
                             .id("radio-visual-toggle")
                             .debug_selector(|| "radio-visual-toggle".into())
                             .cursor_pointer()
-                            .px_2p5()
+                            .flex_shrink_0()
+                            .px_2()
                             .py_1()
                             .rounded_lg()
                             .bg(rgb(0xffffff).opacity(0.06))
                             .border_1()
                             .border_color(rgb(0xffffff).opacity(0.12))
                             .hover(|s| s.border_color(primary.opacity(0.55)))
-                            .text_size(px(11.5))
+                            .min_h(px(32.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(text_warm.opacity(0.88))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::RadioToggleVisualMode, window, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::RadioToggleVisualMode, window, cx);
+                            }))
                             .child(if self.radio_visual_mode == 0 {
-                                "切光球"
+                                self.tr("切光球", "Lamp Orb")
                             } else {
-                                "切黑胶"
+                                self.tr("切黑胶", "Vinyl")
                             }),
                     ),
             )
             // Center: Rock-solid fixed-width circular Transport Cluster (NEVER shifts!)
             .child(
                 h_flex()
-                    .w(px(176.))
+                    .w(px(148.))
                     .flex_shrink_0()
                     .justify_center()
-                    .gap_4()
+                    .gap_2p5()
                     .items_center()
                     .child(
                         div()
@@ -2405,12 +2620,9 @@ impl ReadingApp {
                             .border_1()
                             .border_color(rgb(0xffffff).opacity(0.12))
                             .hover(|s| s.border_color(primary.opacity(0.6)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::RadioPrevStation, window, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::RadioPrevStation, window, cx);
+                            }))
                             .child(
                                 Icon::new(IconName::ChevronLeft)
                                     .size(px(16.))
@@ -2430,12 +2642,9 @@ impl ReadingApp {
                             .bg(primary)
                             .hover(|s| s.opacity(0.92))
                             .shadow_md()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::RadioTogglePlay, window, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::RadioTogglePlay, window, cx);
+                            }))
                             .child(
                                 Icon::new(if playing_active {
                                     IconName::Pause
@@ -2460,12 +2669,9 @@ impl ReadingApp {
                             .border_1()
                             .border_color(rgb(0xffffff).opacity(0.12))
                             .hover(|s| s.border_color(primary.opacity(0.6)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::RadioNextStation, window, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::RadioNextStation, window, cx);
+                            }))
                             .child(
                                 Icon::new(IconName::ChevronRight)
                                     .size(px(16.))
@@ -2495,15 +2701,15 @@ impl ReadingApp {
                                 div()
                                     .id("radio-vol-down")
                                     .cursor_pointer()
-                                    .px_1()
-                                    .text_size(px(12.))
+                                    .size(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(TEXT_SM))
                                     .text_color(text_warm)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.act(Action::RadioVolume(-1), window, cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.act(Action::RadioVolume(-1), window, cx);
+                                    }))
                                     .child("−"),
                             )
                             .child(
@@ -2533,22 +2739,22 @@ impl ReadingApp {
                                 div()
                                     .id("radio-vol-up")
                                     .cursor_pointer()
-                                    .px_1()
-                                    .text_size(px(12.))
+                                    .size(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(TEXT_SM))
                                     .text_color(text_warm)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.act(Action::RadioVolume(1), window, cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.act(Action::RadioVolume(1), window, cx);
+                                    }))
                                     .child("+"),
                             )
                             .child(
                                 div()
                                     .w(px(30.))
                                     .text_right()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(text_muted)
                                     .child(format!("{vol_pct}%")),
@@ -2562,10 +2768,10 @@ impl ReadingApp {
                             .flex_shrink_0()
                             .gap_1p5()
                             .items_center()
-                            .px_3p5()
-                            .py_2()
+                            .px_3()
+                            .py_1p5()
                             .rounded_full()
-                            .bg(if self.radio_drawer_open {
+                            .bg(if drawer_open {
                                 primary.opacity(0.28)
                             } else {
                                 primary.opacity(0.14)
@@ -2573,70 +2779,20 @@ impl ReadingApp {
                             .border_1()
                             .border_color(primary.opacity(0.45))
                             .hover(|s| s.bg(primary.opacity(0.24)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.act(Action::RadioToggleDrawer, window, cx);
-                                }),
-                            )
+                            .min_h(px(32.))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::RadioToggleDrawer, window, cx);
+                            }))
                             .child(Icon::new(IconName::Search).size(px(12.5)).text_color(core))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(core)
-                                    .child("探索频段"),
+                                    .child(self.tr("探索频段", "Explore")),
                             ),
                     ),
             );
-
-        // 6. Floating non-layout-shifting toast pill (absolute overlay -> 0px layout impact!)
-        let floating_toast = self.error.as_ref().or(self.notice.as_ref()).map(|msg| {
-            let is_err = self.error.is_some();
-            div()
-                .absolute()
-                .top(px(62.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .px_4()
-                        .py_1p5()
-                        .rounded_full()
-                        .bg(rgb(0x131118).opacity(0.90))
-                        .border_1()
-                        .border_color(if is_err {
-                            rgb(0xf48c7a).opacity(0.55)
-                        } else {
-                            primary.opacity(0.42)
-                        })
-                        .shadow_md()
-                        .child(
-                            Icon::new(if is_err {
-                                IconName::CircleAlert
-                            } else {
-                                IconName::Sparkles
-                            })
-                            .size(px(12.5))
-                            .text_color(if is_err {
-                                rgb(0xf48c7a)
-                            } else {
-                                core
-                            }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_family(self.ui_font())
-                                .text_color(if is_err { rgb(0xf48c7a) } else { text_warm })
-                                .child(msg.clone()),
-                        ),
-                )
-        });
 
         v_flex()
             .id("radio-page")
@@ -2675,13 +2831,13 @@ impl ReadingApp {
             .child(hero_stage)
             .child(tuner_deck)
             .child(bottom_dock)
-            .when_some(floating_toast, |el, toast| el.child(toast))
             .into_any_element()
     }
 
     // ================= UI: Explore / Search / Custom / Local Stations Modal =================
     #[inline(never)]
     pub(super) fn radio_drawer_modal(&self, cx: &Context<Self>) -> AnyElement {
+        let en = self.locale().is_english();
         let lamp_color = RadioLampColor::from_id(&self.store.state.radio.lamp_color);
         let (primary_hex, core_hex, _, stage_bg_hex) = lamp_color.palette();
         let primary = rgb(primary_hex);
@@ -2690,9 +2846,9 @@ impl ReadingApp {
         let text_muted = rgb(0xa89f96);
 
         let tabs = [
-            (0u8, "频段与主播"),
-            (1u8, "在线搜台 · 自定义流"),
-            (2u8, "本地私藏磁带"),
+            (0u8, self.tr("频段与主播", "Stations & Hosts")),
+            (1u8, self.tr("在线搜台 · 自定义流", "Search & Custom URL")),
+            (2u8, self.tr("本地私藏磁带", "Local Audio")),
         ];
         let mut tab_bar = h_flex()
             .gap_1p5()
@@ -2715,15 +2871,13 @@ impl ReadingApp {
                     } else {
                         rgb(0x000000).opacity(0.0)
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
+                    .min_h(px(32.))
                     .text_color(if active { core } else { text_muted })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::RadioDrawerTab(idx), window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::RadioDrawerTab(idx), window, cx);
+                    }))
                     .child(label),
             );
         }
@@ -2771,16 +2925,10 @@ impl ReadingApp {
                                     .min_w_0()
                                     .gap_3()
                                     .items_center()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.act(
-                                                Action::RadioTuneStation(sid.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                    )
+                                    .min_h(px(32.))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.act(Action::RadioTuneStation(sid.clone()), window, cx);
+                                    }))
                                     .child(
                                         h_flex()
                                             .w(px(62.))
@@ -2795,7 +2943,7 @@ impl ReadingApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
+                                                    .text_size(px(TEXT_SM))
                                                     .font_family(self.display_font())
                                                     .text_color(core)
                                                     .child(format!("{:.1}", st.frequency_mhz)),
@@ -2812,10 +2960,10 @@ impl ReadingApp {
                                                     .items_center()
                                                     .child(
                                                         div()
-                                                            .text_size(px(12.5))
+                                                            .text_size(px(TEXT_SM))
                                                             .font_family(self.ui_font())
                                                             .text_color(text_warm)
-                                                            .child(st.name.clone()),
+                                                            .child(st.display_name(en)),
                                                     )
                                                     .child(
                                                         div()
@@ -2823,15 +2971,15 @@ impl ReadingApp {
                                                             .py_0p5()
                                                             .rounded_full()
                                                             .bg(primary.opacity(0.14))
-                                                            .text_size(px(11.))
+                                                            .text_size(px(TEXT_SM))
                                                             .font_family(self.ui_font())
                                                             .text_color(core)
-                                                            .child(st.kind.badge_label()),
+                                                            .child(st.kind.badge_label_for(en)),
                                                     )
                                                     .when(!st.tags.is_empty(), |el| {
                                                         el.child(
                                                             div()
-                                                                .text_size(px(11.))
+                                                                .text_size(px(TEXT_SM))
                                                                 .font_family(self.ui_font())
                                                                 .text_color(
                                                                     text_muted.opacity(0.76),
@@ -2849,11 +2997,11 @@ impl ReadingApp {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(TEXT_SM))
                                                     .font_family(self.ui_font())
                                                     .text_color(text_muted)
                                                     .text_ellipsis()
-                                                    .child(st.subtitle.clone()),
+                                                    .child(st.display_subtitle(en)),
                                             ),
                                     ),
                             )
@@ -2872,16 +3020,17 @@ impl ReadingApp {
                                             } else {
                                                 rgb(0xffffff).opacity(0.05)
                                             })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.act(
-                                                        Action::RadioToggleFavorite(fav_id.clone()),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
+                                            .size(px(32.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.act(
+                                                    Action::RadioToggleFavorite(fav_id.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
                                             .child(
                                                 Icon::new(IconName::Heart)
                                                     .size(px(12.5))
@@ -2900,12 +3049,14 @@ impl ReadingApp {
                                                     st.id
                                                 )))
                                                 .cursor_pointer()
-                                                .p_1p5()
+                                                .size(px(32.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .rounded_lg()
                                                 .bg(rgb(0xffffff).opacity(0.05))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
                                                         this.act(
                                                             Action::RadioRemoveCustomStation(
                                                                 rm_id.clone(),
@@ -2913,8 +3064,8 @@ impl ReadingApp {
                                                             window,
                                                             cx,
                                                         );
-                                                    }),
-                                                )
+                                                    },
+                                                ))
                                                 .child(
                                                     Icon::new(IconName::X)
                                                         .size(px(12.))
@@ -2949,16 +3100,20 @@ impl ReadingApp {
                             } else {
                                 rgb(0xffffff).opacity(0.10)
                             })
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
+                            .min_h(px(32.))
+                            .flex()
+                            .items_center()
                             .text_color(if selected { core } else { text_muted })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.act(Action::RadioSetHostVoice(vid.clone()), window, cx);
-                                }),
-                            )
-                            .child(format!("{} · {}", v.label, v.style)),
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act(Action::RadioSetHostVoice(vid.clone()), window, cx);
+                            }))
+                            .child(format!(
+                                "{} · {}",
+                                v.localized_label(en),
+                                v.localized_style(en)
+                            )),
                     );
                 }
 
@@ -2970,10 +3125,13 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(text_muted)
-                                    .child("点击频段即刻调频收听（带老收音机柔和过渡音）"),
+                                    .child(self.tr(
+                                        "点击频段即刻调频收听（带老收音机柔和过渡音）",
+                                        "Click any station to tune with warm static transition",
+                                    )),
                             )
                             .child(
                                 div()
@@ -2987,23 +3145,23 @@ impl ReadingApp {
                                     } else {
                                         rgb(0xffffff).opacity(0.06)
                                     })
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
+                                    .min_h(px(32.))
+                                    .flex()
+                                    .items_center()
                                     .text_color(if self.radio_only_favorites {
                                         core
                                     } else {
                                         text_muted
                                     })
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.act(Action::RadioToggleFavFilter, window, cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.act(Action::RadioToggleFavFilter, window, cx);
+                                    }))
                                     .child(if self.radio_only_favorites {
-                                        "仅看红心收藏"
+                                        self.tr("仅看红心收藏", "Starred Only")
                                     } else {
-                                        "全部频段"
+                                        self.tr("全部频段", "All Stations")
                                     }),
                             ),
                     )
@@ -3016,10 +3174,13 @@ impl ReadingApp {
                             .border_color(rgb(0xffffff).opacity(0.08))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(text_muted)
-                                    .child("深夜夜话 / 书摘回声主播音色"),
+                                    .child(self.tr(
+                                        "深夜夜话 / 书摘回声主播音色",
+                                        "Night Talk & Book Echo Voice",
+                                    )),
                             )
                             .child(voice_row),
                     )
@@ -3028,7 +3189,8 @@ impl ReadingApp {
             1 => {
                 let searching = self.radio_search_rx.is_some();
                 let mut tag_row = h_flex().gap_1p5().flex_wrap();
-                for &(tag_id, label) in GENRE_SEARCH_TAGS {
+                for &(tag_id, label_zh, label_en) in GENRE_SEARCH_TAGS {
+                    let label = if en { label_en } else { label_zh };
                     tag_row = tag_row.child(
                         div()
                             .id(SharedString::from(format!("radio-tag-{tag_id}")))
@@ -3040,15 +3202,15 @@ impl ReadingApp {
                             .border_1()
                             .border_color(primary.opacity(0.32))
                             .hover(|s| s.bg(primary.opacity(0.24)))
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
+                            .min_h(px(32.))
+                            .flex()
+                            .items_center()
                             .text_color(core)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.act(Action::RadioSearchTag(tag_id), window, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act(Action::RadioSearchTag(tag_id), window, cx);
+                            }))
                             .child(label),
                     );
                 }
@@ -3072,7 +3234,7 @@ impl ReadingApp {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(text_warm)
                                             .text_ellipsis()
@@ -3080,14 +3242,14 @@ impl ReadingApp {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(text_muted)
                                             .text_ellipsis()
                                             .child(format!(
                                                 "{} · {} kbps · FM {:.1}",
                                                 if hit.country.is_empty() {
-                                                    "全球电台"
+                                                    self.tr("全球电台", "Global Stream")
                                                 } else {
                                                     hit.country.as_str()
                                                 },
@@ -3107,39 +3269,35 @@ impl ReadingApp {
                                             .py_1()
                                             .rounded_lg()
                                             .bg(rgb(0xffffff).opacity(0.08))
-                                            .text_size(px(11.5))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
+                                            .min_h(px(32.))
+                                            .flex()
+                                            .items_center()
                                             .text_color(text_warm)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.act(
-                                                        Action::RadioPreviewHit(idx),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child("试听"),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.act(Action::RadioPreviewHit(idx), window, cx);
+                                            }))
+                                            .child(self.tr("试听", "Preview")),
                                     )
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("rb-add-{idx}")))
                                             .cursor_pointer()
+                                            .min_h(px(32.))
+                                            .flex()
+                                            .items_center()
                                             .px_2p5()
                                             .py_1()
                                             .rounded_lg()
                                             .bg(primary.opacity(0.24))
-                                            .text_size(px(11.5))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(core)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.act(Action::RadioAddHit(idx), window, cx);
-                                                }),
-                                            )
-                                            .child("加入刻度尺"),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.act(Action::RadioAddHit(idx), window, cx);
+                                            }))
+                                            .child(self.tr("加入刻度尺", "Pin to Dial")),
                                     ),
                             ),
                     );
@@ -3152,10 +3310,13 @@ impl ReadingApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(text_warm)
-                                    .child("筛选内置原创治愈频段与已收藏电台"),
+                                    .child(self.tr(
+                                        "筛选内置原创治愈频段与已收藏电台",
+                                        "Filter built-in soundscapes and saved custom streams",
+                                    )),
                             )
                             .child(
                                 h_flex()
@@ -3172,19 +3333,19 @@ impl ReadingApp {
                                             .py_2()
                                             .rounded_lg()
                                             .bg(primary)
-                                            .text_size(px(11.5))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
+                                            .min_h(px(32.))
+                                            .flex()
+                                            .items_center()
                                             .text_color(rgb(0x141010))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.act(Action::RadioSearchSubmit, window, cx);
-                                                }),
-                                            )
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.act(Action::RadioSearchSubmit, window, cx);
+                                            }))
                                             .child(if searching {
-                                                "搜索中…"
+                                                self.tr("搜索中…", "Searching...")
                                             } else {
-                                                "搜索"
+                                                self.tr("搜索", "Search")
                                             }),
                                     ),
                             )
@@ -3201,35 +3362,46 @@ impl ReadingApp {
                             .border_color(rgb(0xffffff).opacity(0.08))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(text_warm)
-                                    .child("手动添加自定义电台流（MP3 / Ogg URL）"),
+                                    .child(self.tr(
+                                        "手动添加自定义电台流（MP3 / Ogg URL）",
+                                        "Add Custom Radio Stream (MP3 / Ogg URL)",
+                                    )),
                             )
-                            .child(Input::new(&self.radio_custom_name_input))
-                            .child(Input::new(&self.radio_custom_url_input))
+                            .child(self.render_labeled_field(
+                                "radio-custom-name-label",
+                                self.tr("电台名称", "Station Name"),
+                                Input::new(&self.radio_custom_name_input).into_any_element(),
+                            ))
+                            .child(self.render_labeled_field(
+                                "radio-custom-url-label",
+                                self.tr("音频流地址 (MP3 / OGG URL)", "Stream URL"),
+                                Input::new(&self.radio_custom_url_input).into_any_element(),
+                            ))
                             .child(
                                 h_flex().justify_end().child(
                                     div()
                                         .id("radio-add-custom-btn")
                                         .debug_selector(|| "radio-add-custom-btn".into())
                                         .cursor_pointer()
+                                        .min_h(px(32.))
+                                        .flex()
+                                        .items_center()
                                         .px_4()
                                         .py_1p5()
                                         .rounded_lg()
                                         .bg(primary.opacity(0.26))
                                         .border_1()
                                         .border_color(primary.opacity(0.55))
-                                        .text_size(px(11.5))
+                                        .text_size(px(TEXT_SM))
                                         .font_family(self.ui_font())
                                         .text_color(core)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.act(Action::RadioAddCustomStream, window, cx);
-                                            }),
-                                        )
-                                        .child("添加并收藏到刻度尺"),
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.act(Action::RadioAddCustomStream, window, cx);
+                                        }))
+                                        .child(self.tr("添加并收藏到刻度尺", "Add & Pin to Dial")),
                                 ),
                             ),
                     )
@@ -3250,30 +3422,41 @@ impl ReadingApp {
                     .border_color(rgb(0xffffff).opacity(0.09))
                     .child(
                         div()
-                            .text_size(px(15.))
+                            .text_size(px(TEXT_HEADING))
                             .font_family(self.display_font())
                             .text_color(core)
-                            .child("FM 107.6 · 本地私藏磁带"),
+                            .child(self.tr("FM 107.6 · 本地私藏磁带", "FM 107.6 · Local Audio Folder")),
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .line_height(relative(1.65))
                             .text_color(text_muted)
-                            .child("选择一个存放 MP3、WAV 或 OGG 音乐与播客的本地文件夹，微光会自动将其变成你的专属离线深夜电台（仅保存本机路径，不复制原文件，也不会上传同步）。"),
+                            .child(self.tr(
+                                "选择一个存放 MP3、WAV 或 OGG 音乐与播客的本地文件夹，微光会自动将其变成你的专属离线深夜电台（仅保存本机路径，不复制原文件，也不会上传同步）。",
+                                "Pick a local folder containing MP3, WAV, or OGG tracks. Glow turns it into an offline late-night tape deck using local paths only, without copying or uploading files.",
+                            )),
                     )
                     .child(
                         div()
                             .p_3()
                             .rounded_xl()
                             .bg(rgb(0x000000).opacity(0.28))
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(text_warm)
                             .child(match folder {
-                                Some(path) => format!("当前目录：{path}\n已发现 {track_count} 首音频"),
-                                None => "尚未选择本地音频文件夹".into(),
+                                Some(path) => {
+                                    if en {
+                                        format!("Folder: {path}\n{track_count} audio tracks found")
+                                    } else {
+                                        format!("当前目录：{path}\n已发现 {track_count} 首音频")
+                                    }
+                                }
+                                None => self
+                                    .tr("尚未选择本地音频文件夹", "No local audio folder selected yet")
+                                    .into(),
                             }),
                     )
                     .child(
@@ -3285,16 +3468,16 @@ impl ReadingApp {
                                 .py_2()
                                 .rounded_lg()
                                 .bg(primary)
-                                .text_size(px(12.))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
+                                .min_h(px(32.))
+                                .flex()
+                                .items_center()
                                 .text_color(rgb(0x141010))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.act(Action::RadioPickLocalFolder, window, cx);
-                                    }),
-                                )
-                                .child("选择本地音频文件夹"),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.act(Action::RadioPickLocalFolder, window, cx);
+                                }))
+                                .child(self.tr("选择本地音频文件夹", "Choose Audio Folder")),
                         ),
                     )
                     .into_any_element()
@@ -3303,24 +3486,26 @@ impl ReadingApp {
 
         div()
             .id("radio-drawer-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
+            .p_4()
             .bg(rgb(0x05060a).opacity(0.72))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.act(Action::RadioCloseDrawer, window, cx);
-                }),
-            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.act(Action::RadioCloseDrawer, window, cx);
+            }))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 v_flex()
                     .id("radio-drawer-card")
                     .w(px(660.))
                     .max_w_full()
-                    .max_h(px(620.))
+                    .max_h_full()
                     .p_5()
                     .gap_4()
                     .rounded_2xl()
@@ -3328,7 +3513,9 @@ impl ReadingApp {
                     .border_1()
                     .border_color(primary.opacity(0.35))
                     .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when_some(self.modal_inline_error(), |el, err| el.child(err))
                     .child(
                         h_flex()
                             .justify_between()
@@ -3338,32 +3525,35 @@ impl ReadingApp {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(px(16.5))
+                                            .text_size(px(TEXT_HEADING))
                                             .font_family(self.display_font())
                                             .text_color(core)
-                                            .child("探索深夜频段 · Glow FM"),
+                                            .child(self.tr("探索深夜频段", "Explore stations")),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(text_muted)
-                                            .child("精选治愈流 · 在线免费电台搜索 · 本地私藏磁带"),
+                                            .child(self.tr(
+                                                "精选治愈流 · 在线免费电台搜索 · 本地私藏磁带",
+                                                "Curated Synth · Station Filter · Local Audio Folder",
+                                            )),
                                     ),
                             )
                             .child(
                                 div()
                                     .id("radio-drawer-close")
                                     .cursor_pointer()
-                                    .p_1p5()
+                                    .size(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .rounded_lg()
                                     .bg(rgb(0xffffff).opacity(0.06))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.act(Action::RadioCloseDrawer, window, cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.act(Action::RadioCloseDrawer, window, cx);
+                                    }))
                                     .child(
                                         Icon::new(IconName::X).size(px(14.)).text_color(text_muted),
                                     ),

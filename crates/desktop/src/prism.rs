@@ -1,12 +1,9 @@
 use gpui_kit::*;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-
-const MAX_TRAIL: usize = 16;
-const MAX_RIPPLES: usize = 8;
 
 const PET_WHISPERS: &[&str] = &[
     "棱镜喵：这页的光刚刚好，慢慢读呀",
@@ -17,23 +14,23 @@ const PET_WHISPERS: &[&str] = &[
     "棱镜喵：每一束棱镜光，都在陪你翻下一页",
 ];
 
-#[derive(Clone, Copy)]
-pub struct TrailSpark {
-    pub pos: Point<Pixels>,
-    pub age: f32,
-    pub duration: f32,
-    pub hue: f32,
-    pub size: f32,
-}
+#[allow(dead_code)]
+const PET_WHISPERS_EN: &[&str] = &[
+    "Cat: The light on this page feels just right.",
+    "Cat: Take your time; there is no rush between lines.",
+    "Cat: Highlight any line that lingers with you.",
+    "Cat: Even when the book closes, starlight keeps your notes safe.",
+    "Cat: Rest in the Journal whenever your eyes need a break.",
+    "Cat: Quiet light stays with you into the next page.",
+];
 
-#[derive(Clone, Copy)]
-pub struct PrismRipple {
-    pub origin: Point<Pixels>,
-    pub age: f32,
-    pub duration: f32,
-    pub hue_offset: f32,
-    #[allow(dead_code)]
-    pub is_prism: bool,
+#[allow(dead_code)]
+pub fn pet_whisper_for(idx: usize, en: bool) -> &'static str {
+    if en {
+        PET_WHISPERS_EN[idx % PET_WHISPERS_EN.len()]
+    } else {
+        PET_WHISPERS[idx % PET_WHISPERS.len()]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,10 +72,6 @@ impl ThemeAtmosphere {
 #[derive(Clone)]
 pub struct MotionSnapshot {
     pub pointer_smooth: Point<Pixels>,
-    pub pointer_halo: Point<Pixels>,
-    pub pointer_active: bool,
-    pub pointer_speed: f32,
-    pub idle_fade: f32,
     pub phase: f32,
     pub atmosphere: ThemeAtmosphere,
     #[allow(dead_code)]
@@ -88,8 +81,6 @@ pub struct MotionSnapshot {
     pub is_dark: bool,
     pub accent: u32,
     pub reduced_motion: bool,
-    pub trail: Vec<TrailSpark>,
-    pub ripples: Vec<PrismRipple>,
     pub pet_jump: f32,
     pub pet_sparks: Vec<BurstSpark>,
     pub pet_happy: bool,
@@ -100,15 +91,9 @@ pub struct MotionEngine {
     pub pointer_target: Point<Pixels>,
     pub pointer_smooth: Point<Pixels>,
     pointer_vel: (f32, f32),
-    pub pointer_halo: Point<Pixels>,
-    pointer_halo_vel: (f32, f32),
-    pub pointer_active: bool,
     last_pointer_move: Instant,
-    last_spark_pos: Option<Point<Pixels>>,
     pub phase: f32,
     last_frame: Instant,
-    trail: VecDeque<TrailSpark>,
-    ripples: Vec<PrismRipple>,
     pet_jump: f32,
     pet_vel: f32,
     pet_sparks: Vec<BurstSpark>,
@@ -123,15 +108,9 @@ impl MotionEngine {
             pointer_target: initial,
             pointer_smooth: initial,
             pointer_vel: (0.0, 0.0),
-            pointer_halo: initial,
-            pointer_halo_vel: (0.0, 0.0),
-            pointer_active: false,
             last_pointer_move: Instant::now() - Duration::from_secs(5),
-            last_spark_pos: None,
             phase: 0.4,
             last_frame: Instant::now(),
-            trail: VecDeque::with_capacity(MAX_TRAIL),
-            ripples: Vec::with_capacity(MAX_RIPPLES),
             pet_jump: 0.0,
             pet_vel: 0.0,
             pet_sparks: Vec::new(),
@@ -140,59 +119,20 @@ impl MotionEngine {
         }
     }
 
-    pub fn on_mouse_move(&mut self, pos: Point<Pixels>, reduced_motion: bool, emit_prism_fx: bool) {
+    pub fn on_mouse_move(
+        &mut self,
+        pos: Point<Pixels>,
+        _reduced_motion: bool,
+        _emit_prism_fx: bool,
+    ) {
         self.pointer_target = pos;
-        if !self.pointer_active {
-            self.pointer_smooth = pos;
-            self.pointer_halo = pos;
-            self.pointer_active = true;
-        }
+        self.pointer_smooth = pos;
         self.last_pointer_move = Instant::now();
-        if reduced_motion || !emit_prism_fx {
-            self.pointer_smooth = pos;
-            self.pointer_halo = pos;
-            return;
-        }
-        let emit = match self.last_spark_pos {
-            Some(prev) => {
-                let dx = f32::from(pos.x) - f32::from(prev.x);
-                let dy = f32::from(pos.y) - f32::from(prev.y);
-                (dx * dx + dy * dy).sqrt() >= 28.0
-            }
-            None => true,
-        };
-        if emit {
-            self.last_spark_pos = Some(pos);
-            if self.trail.len() >= MAX_TRAIL {
-                self.trail.pop_front();
-            }
-            let hue = ((f32::from(pos.x) * 0.0014) + self.phase * 0.16).rem_euclid(1.0);
-            self.trail.push_back(TrailSpark {
-                pos,
-                age: 0.0,
-                duration: 0.44,
-                hue,
-                size: 3.4,
-            });
-        }
     }
 
-    pub fn on_click(&mut self, pos: Point<Pixels>, reduced_motion: bool, is_prism: bool) {
+    pub fn on_click(&mut self, pos: Point<Pixels>, _reduced_motion: bool, _is_prism: bool) {
         self.pointer_target = pos;
         self.last_pointer_move = Instant::now();
-        if reduced_motion || !is_prism {
-            return;
-        }
-        if self.ripples.len() >= MAX_RIPPLES {
-            self.ripples.remove(0);
-        }
-        self.ripples.push(PrismRipple {
-            origin: pos,
-            age: 0.0,
-            duration: 0.56,
-            hue_offset: (self.phase * 0.22).rem_euclid(1.0),
-            is_prism,
-        });
     }
 
     pub fn trigger_pet(&mut self, origin: Point<Pixels>, reduced_motion: bool) -> &'static str {
@@ -242,11 +182,7 @@ impl MotionEngine {
 
         if reduced_motion {
             self.pointer_smooth = self.pointer_target;
-            self.pointer_halo = self.pointer_target;
             self.pointer_vel = (0.0, 0.0);
-            self.pointer_halo_vel = (0.0, 0.0);
-            self.trail.clear();
-            self.ripples.clear();
             self.pet_sparks.clear();
             self.pet_jump = 0.0;
             self.pet_vel = 0.0;
@@ -260,7 +196,7 @@ impl MotionEngine {
 
         let mut spring_moving = false;
         if track_pointer {
-            // Tier-1 fast damped spring for primary cursor spotlight (Prism theme only)
+            // Smooth damped spring for optional companion eye tracking
             let tx = f32::from(self.pointer_target.x);
             let ty = f32::from(self.pointer_target.y);
             let mut sx = f32::from(self.pointer_smooth.x);
@@ -277,47 +213,14 @@ impl MotionEngine {
             self.pointer_smooth = point(px(sx), px(sy));
             self.pointer_vel = (vx, vy);
 
-            // Tier-2 slower damped spring for chromatic dispersion lag halo
-            let mut hx = f32::from(self.pointer_halo.x);
-            let mut hy = f32::from(self.pointer_halo.y);
-            let (mut hvx, mut hvy) = self.pointer_halo_vel;
-            let stiffness_2 = 46.0_f32;
-            let damping_2 = 12.5_f32;
-            let hax = (tx - hx) * stiffness_2 - hvx * damping_2;
-            let hay = (ty - hy) * stiffness_2 - hvy * damping_2;
-            hvx += hax * dt;
-            hvy += hay * dt;
-            hx += hvx * dt;
-            hy += hvy * dt;
-            self.pointer_halo = point(px(hx), px(hy));
-            self.pointer_halo_vel = (hvx, hvy);
-
             spring_moving = (tx - sx).abs() > 0.45
                 || (ty - sy).abs() > 0.45
-                || (tx - hx).abs() > 0.6
-                || (ty - hy).abs() > 0.6
                 || vx.abs() > 2.5
                 || vy.abs() > 2.5;
         } else {
             self.pointer_smooth = self.pointer_target;
-            self.pointer_halo = self.pointer_target;
             self.pointer_vel = (0.0, 0.0);
-            self.pointer_halo_vel = (0.0, 0.0);
-            self.trail.clear();
-            self.ripples.clear();
         }
-
-        // Advance cursor trail sparks
-        for spark in &mut self.trail {
-            spark.age += dt;
-        }
-        self.trail.retain(|s| s.age < s.duration);
-
-        // Advance click ripples
-        for ripple in &mut self.ripples {
-            ripple.age += dt;
-        }
-        self.ripples.retain(|r| r.age < r.duration);
 
         // Advance pet jump physics
         if self.pet_jump < 0.0 || self.pet_vel.abs() > 0.4 {
@@ -344,11 +247,8 @@ impl MotionEngine {
         }
         self.pet_sparks.retain(|s| s.age < s.duration);
 
-        let fx_active = !self.trail.is_empty()
-            || !self.ripples.is_empty()
-            || !self.pet_sparks.is_empty()
-            || self.pet_jump < -0.1
-            || self.pet_vel.abs() > 0.4;
+        let fx_active =
+            !self.pet_sparks.is_empty() || self.pet_jump < -0.1 || self.pet_vel.abs() > 0.4;
         let recently_moved =
             track_pointer && self.last_pointer_move.elapsed() < Duration::from_millis(1200);
 
@@ -365,27 +265,11 @@ impl MotionEngine {
     ) -> MotionSnapshot {
         let is_prism = atmosphere == ThemeAtmosphere::Prism;
         let is_sky = atmosphere == ThemeAtmosphere::Sky;
-        let speed = (self.pointer_vel.0 * self.pointer_vel.0
-            + self.pointer_vel.1 * self.pointer_vel.1)
-            .sqrt()
-            .clamp(0.0, 900.0);
-        let idle_secs = self.last_pointer_move.elapsed().as_secs_f32();
-        let idle_fade = if !self.pointer_active {
-            if is_prism { 0.65 } else { 0.0 }
-        } else if idle_secs < 1.8 {
-            1.0
-        } else {
-            (1.0 - (idle_secs - 1.8) / 2.4).clamp(if is_prism { 0.48 } else { 0.14 }, 1.0)
-        };
         let pet_happy = self
             .pet_happy_until
             .is_some_and(|until| Instant::now() < until);
         MotionSnapshot {
             pointer_smooth: self.pointer_smooth,
-            pointer_halo: self.pointer_halo,
-            pointer_active: self.pointer_active,
-            pointer_speed: speed,
-            idle_fade,
             phase: self.phase,
             atmosphere,
             is_prism,
@@ -393,8 +277,6 @@ impl MotionEngine {
             is_dark,
             accent,
             reduced_motion,
-            trail: self.trail.iter().copied().collect(),
-            ripples: self.ripples.clone(),
             pet_jump: self.pet_jump,
             pet_sparks: self.pet_sparks.clone(),
             pet_happy,
@@ -403,16 +285,15 @@ impl MotionEngine {
     }
 }
 
-/// Smoothly samples the signature Obsidian Prism spectrum:
-/// Champagne Gold -> Coral Rose -> Amethyst Violet -> Electric Cyan -> Aurora Mint -> Gold
+/// Samples calm, low-saturation ambient ink tones (no high-saturation neon).
 pub fn spectral_color(t: f32, alpha: f32) -> Hsla {
     const STOPS: &[(f32, [f32; 3])] = &[
-        (0.00, [0.984, 0.749, 0.141]), // #FBBF24 Gold
-        (0.22, [0.984, 0.443, 0.522]), // #FB7185 Rose
-        (0.46, [0.659, 0.333, 0.969]), // #A855F7 Violet
-        (0.70, [0.220, 0.741, 0.973]), // #38BDF8 Cyan
-        (0.88, [0.204, 0.827, 0.600]), // #34D399 Mint
-        (1.00, [0.984, 0.749, 0.141]), // #FBBF24 Gold
+        (0.00, [0.875, 0.675, 0.376]), // #DFAC60 Warm Honey
+        (0.25, [0.875, 0.541, 0.592]), // #DF8A97 Blush Clay
+        (0.50, [0.573, 0.659, 0.839]), // #92A8D6 Periwinkle Mist
+        (0.75, [0.498, 0.663, 0.808]), // #7FA9CE Moonlit Steel
+        (0.90, [0.471, 0.761, 0.608]), // #78C29B Celadon Leaf
+        (1.00, [0.875, 0.675, 0.376]), // #DFAC60 Warm Honey
     ];
     let p = t.rem_euclid(1.0);
     for w in STOPS.windows(2) {
@@ -432,9 +313,9 @@ pub fn spectral_color(t: f32, alpha: f32) -> Hsla {
         }
     }
     Hsla::from(Rgba {
-        r: 0.659,
-        g: 0.333,
-        b: 0.969,
+        r: 0.498,
+        g: 0.663,
+        b: 0.808,
         a: alpha.clamp(0.0, 1.0),
     })
 }
@@ -475,175 +356,20 @@ fn paint_glow_orb(
     );
 }
 
-/// Full-window ambient background canvas:
-/// - In Obsidian Prism: floating parallax aurora orbs, corner optical dot-matrix, drifting stardust,
-///   and 3-layer dispersed chromatic cursor spotlight (cyan leading, violet lagging, gold glint).
-/// - In Forest / Paper / Night: subtle theme-tinted reading lamplight aura following the cursor.
-pub fn ambient_stage_canvas(snap: MotionSnapshot, is_reader: bool) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let w = f32::from(bounds.size.width).max(1.0);
-            let h = f32::from(bounds.size.height).max(1.0);
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let px_norm = ((f32::from(snap.pointer_smooth.x) - ox) / w - 0.5).clamp(-0.6, 0.6);
-            let py_norm = ((f32::from(snap.pointer_smooth.y) - oy) / h - 0.5).clamp(-0.6, 0.6);
-
-            // 1. Obsidian Prism atmospheric parallax nebulae & dot-matrix (Prism theme only)
-            if snap.is_prism && !is_reader {
-                let p = snap.phase;
-                // Subtle optical dot-matrix on bottom-left
-                let spacing = 24.0_f32;
-                let cols = 8_usize;
-                let rows = 6_usize;
-                for row in 0..rows {
-                    for col in 0..cols {
-                        let gx = ox + 252.0 + col as f32 * spacing;
-                        let gy = oy + h - 24.0 - row as f32 * spacing;
-                        let edge_fade =
-                            (1.0 - col as f32 / cols as f32) * (1.0 - row as f32 / rows as f32);
-                        let dx = gx - f32::from(snap.pointer_smooth.x);
-                        let dy = gy - f32::from(snap.pointer_smooth.y);
-                        let near = (1.0 - (dx * dx + dy * dy).sqrt() / 200.0).clamp(0.0, 1.0);
-                        let pulse =
-                            0.74 + 0.26 * (p * 0.9 + col as f32 * 0.45 + row as f32 * 0.35).sin();
-                        let alpha =
-                            (0.04 + 0.11 * edge_fade * pulse + 0.22 * near).clamp(0.0, 0.36);
-                        let dot_color = if near > 0.18 {
-                            spectral_color(0.45 + near * 0.28 + p * 0.04, alpha)
-                        } else {
-                            Hsla::from(rgb(0x8fa8ff).opacity(alpha))
-                        };
-                        let r = 1.1 + near * 0.7;
-                        window.paint_quad(PaintQuad {
-                            bounds: Bounds::new(
-                                point(px(gx - r), px(gy - r)),
-                                size(px(r * 2.0), px(r * 2.0)),
-                            ),
-                            corner_radii: Corners::all(px(r)),
-                            background: dot_color.into(),
-                            border_widths: Edges::default(),
-                            border_color: transparent_black(),
-                            border_style: BorderStyle::default(),
-                        });
-                    }
-                }
-
-                // Flowing parallax aurora clouds
-                let orb1 = point(
-                    px(ox + w * (0.34 + 0.06 * (p * 0.28).sin()) - px_norm * 28.0),
-                    px(oy + h * (0.20 + 0.04 * (p * 0.24).cos()) - py_norm * 18.0),
-                );
-                let orb2 = point(
-                    px(ox + w * (0.76 + 0.05 * (p * 0.22 + 1.8).cos()) - px_norm * 34.0),
-                    px(oy + h * (0.30 + 0.05 * (p * 0.26 + 0.9).sin()) - py_norm * 22.0),
-                );
-                paint_glow_orb(
-                    window,
-                    orb1,
-                    78.0,
-                    175.0,
-                    Hsla::from(rgb(0x7c3aed).opacity(0.14)),
-                );
-                paint_glow_orb(
-                    window,
-                    orb2,
-                    72.0,
-                    165.0,
-                    Hsla::from(rgb(0x0ea5e9).opacity(0.12)),
-                );
-            }
-
-            // 2. Mouse-following optical spotlight (Prism theme only, gentle and non-distracting)
-            if snap.is_prism && !is_reader && !snap.reduced_motion && snap.idle_fade > 0.02 {
-                let speed_boost = (snap.pointer_speed / 650.0).clamp(0.0, 0.30);
-                let intensity = snap.idle_fade * 0.65;
-                let hue_shift =
-                    (snap.phase * 0.05 + f32::from(snap.pointer_smooth.x) * 0.0005).rem_euclid(1.0);
-                paint_glow_orb(
-                    window,
-                    snap.pointer_halo,
-                    40.0,
-                    125.0,
-                    spectral_color(hue_shift + 0.44, (0.16 + speed_boost * 0.08) * intensity),
-                );
-                paint_glow_orb(
-                    window,
-                    snap.pointer_smooth,
-                    28.0,
-                    92.0,
-                    spectral_color(hue_shift + 0.70, (0.14 + speed_boost * 0.08) * intensity),
-                );
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+/// Moonlit Slate (`prism`) uses a calm, distraction-free surface with zero cursor spotlight or aurora orbs.
+#[allow(dead_code)]
+pub fn ambient_stage_canvas(_snap: MotionSnapshot, _is_reader: bool) -> impl IntoElement {
+    div()
 }
 
-/// Foreground non-blocking optical canvas for click ripples, fast-sweep stardust trail, and pet burst sparks.
+/// Foreground non-blocking overlay for optional companion pet burst sparks (cursor trails and ripples removed).
 pub fn cursor_fx_overlay_canvas(snap: MotionSnapshot) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |_bounds, _, window, _| {
-            if snap.reduced_motion {
+            if snap.reduced_motion || snap.pet_sparks.is_empty() {
                 return;
             }
-
-            // 1. Cursor stardust wake sparks (Prism theme only)
-            if snap.is_prism {
-                for spark in &snap.trail {
-                    let progress = (spark.age / spark.duration).clamp(0.0, 1.0);
-                    let fade = (1.0 - progress).powi(2);
-                    let r = spark.size * (0.45 + 0.55 * (1.0 - progress));
-                    let drift_y = -progress * 8.0;
-                    let center = point(spark.pos.x, px(f32::from(spark.pos.y) + drift_y));
-                    let color = spectral_color(spark.hue, fade * 0.42);
-                    window.paint_quad(PaintQuad {
-                        bounds: Bounds::new(
-                            point(
-                                px(f32::from(center.x) - r * 0.5),
-                                px(f32::from(center.y) - r * 0.5),
-                            ),
-                            size(px(r), px(r)),
-                        ),
-                        corner_radii: Corners::all(px(r * 0.5)),
-                        background: color.into(),
-                        border_widths: Edges::default(),
-                        border_color: transparent_black(),
-                        border_style: BorderStyle::default(),
-                    });
-                }
-
-                // 2. Gentle click optical ripples (Prism theme only)
-                for ripple in &snap.ripples {
-                    let t = (ripple.age / ripple.duration).clamp(0.0, 1.0);
-                    let eased = 1.0 - (1.0 - t).powi(3);
-                    let fade = (1.0 - t).powi(2);
-                    let outer_r = 8.0 + eased * 44.0;
-                    let ring_color = spectral_color(ripple.hue_offset + t * 0.35, fade * 0.36);
-                    let outer_bounds = Bounds::new(
-                        point(
-                            px(f32::from(ripple.origin.x) - outer_r),
-                            px(f32::from(ripple.origin.y) - outer_r),
-                        ),
-                        size(px(outer_r * 2.0), px(outer_r * 2.0)),
-                    );
-                    window.paint_quad(PaintQuad {
-                        bounds: outer_bounds,
-                        corner_radii: Corners::all(px(outer_r)),
-                        background: transparent_black().into(),
-                        border_widths: Edges::all(px(1.2)),
-                        border_color: ring_color,
-                        border_style: BorderStyle::Solid,
-                    });
-                }
-            }
-
-            // 3. Pet interaction pixel burst sparks
             for spark in &snap.pet_sparks {
                 let t = (spark.age / spark.duration).clamp(0.0, 1.0);
                 let fade = (1.0 - t).powi(2);
@@ -672,201 +398,20 @@ pub fn cursor_fx_overlay_canvas(snap: MotionSnapshot) -> impl IntoElement {
     .size_full()
 }
 
-/// Signature Obsidian Prism flowing iridescent border beam (horizontal):
-/// Tracks the user's cursor X coordinate across the panel AND flows gently over time,
-/// recreating the razor-sharp spectrum edge glow from the Obsidian Prism reference.
+/// Rainbow border beams are permanently retired by DESIGN.md; kept as an inert zero-cost placeholder.
 pub fn prism_beam_horizontal(
-    snap: MotionSnapshot,
-    thickness: f32,
-    phase_offset: f32,
-    always_rainbow: bool,
+    _snap: MotionSnapshot,
+    _thickness: f32,
+    _phase_offset: f32,
+    _always_rainbow: bool,
 ) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let rainbow = snap.is_prism || always_rainbow;
-            if !rainbow {
-                return;
-            }
-            let w = f32::from(bounds.size.width);
-            if !w.is_finite() || w < 4.0 {
-                return;
-            }
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let h = f32::from(bounds.size.height).max(thickness);
-
-            // Compute mouse focus projected onto this bar + gentle ambient drift
-            let drift = if snap.reduced_motion {
-                0.5
-            } else {
-                0.5 + 0.22 * (snap.phase * 0.58 + phase_offset).sin()
-            };
-            let mx_local = (f32::from(snap.pointer_smooth.x) - ox) / w;
-            let dy = (f32::from(snap.pointer_smooth.y) - oy).abs();
-            let proximity = if snap.pointer_active {
-                (1.0 - dy / 360.0).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let focal = if snap.pointer_active && (-0.2..=1.2).contains(&mx_local) {
-                let clamped = mx_local.clamp(0.08, 0.92);
-                drift * (1.0 - proximity * 0.72) + clamped * (proximity * 0.72)
-            } else {
-                drift
-            };
-
-            let segments: usize = 8;
-            let seg_w = w / segments as f32;
-            let boost = 0.72 + proximity * 0.28;
-
-            for i in 0..segments {
-                let t0 = i as f32 / segments as f32;
-                let t1 = (i + 1) as f32 / segments as f32;
-                let env = |t: f32| -> f32 {
-                    let edge_fade = (t * 6.0).min((1.0 - t) * 6.0).clamp(0.0, 1.0);
-                    let dist = ((t - focal) / 0.42).abs();
-                    let bell = (-dist * dist * 1.45).exp();
-                    edge_fade * (0.24 + 0.76 * bell) * boost
-                };
-                let a0 = env(t0);
-                let a1 = env(t1);
-                let (c0, c1) = if rainbow {
-                    let shift = if snap.reduced_motion {
-                        phase_offset * 0.18
-                    } else {
-                        snap.phase * 0.08 + phase_offset * 0.18
-                    };
-                    (
-                        spectral_color(t0 * 0.92 + shift, a0 * 0.96),
-                        spectral_color(t1 * 0.92 + shift, a1 * 0.96),
-                    )
-                } else {
-                    let base = rgb(snap.accent);
-                    let warm = rgb(0xf3d38b);
-                    let mix = |t: f32, a: f32| {
-                        let glow = ((t - focal).abs() < 0.18) as u8;
-                        if glow == 1 {
-                            Hsla::from(warm.opacity(a * 0.58))
-                        } else {
-                            Hsla::from(base.opacity(a * 0.46))
-                        }
-                    };
-                    (mix(t0, a0), mix(t1, a1))
-                };
-
-                let seg_bounds = Bounds::new(
-                    point(px(ox + i as f32 * seg_w), px(oy)),
-                    size(px(seg_w + 0.6), px(h)),
-                );
-                let grad =
-                    linear_gradient(90.0, linear_color_stop(c0, 0.0), linear_color_stop(c1, 1.0));
-                window.paint_quad(fill(seg_bounds, grad));
-            }
-
-            // Soft optical bloom directly around the mouse-tracked focal segment
-            let max_glow = (w - 8.0).max(8.0);
-            let glow_w = (w * 0.34).min(280.0).min(max_glow).max(8.0);
-            let min_x = ox + 4.0;
-            let max_x = (ox + w - glow_w - 4.0).max(min_x);
-            let glow_x = (ox + focal * w - glow_w * 0.5).clamp(min_x, max_x);
-            let glow_color = if rainbow {
-                spectral_color(
-                    focal * 0.9 + snap.phase * 0.08 + phase_offset * 0.18,
-                    0.40 * boost,
-                )
-            } else {
-                Hsla::from(rgb(snap.accent).opacity(0.24 * boost))
-            };
-            window.paint_drop_shadows(
-                Bounds::new(point(px(glow_x), px(oy)), size(px(glow_w), px(h))),
-                Corners::all(px(h)),
-                &[BoxShadow {
-                    color: glow_color,
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(if rainbow { 14. } else { 10. }),
-                    spread_radius: px(1.5),
-                    inset: false,
-                }],
-            );
-        },
-    )
-    .w_full()
-    .h(px(thickness))
+    div()
 }
 
-/// Vertical mouse-reactive prismatic shimmer along the sidebar border edge.
-pub fn prism_rail_vertical(snap: MotionSnapshot) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            if !snap.is_prism {
-                return;
-            }
-            let h = f32::from(bounds.size.height).max(1.0);
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            let w = f32::from(bounds.size.width).max(1.5);
-
-            let drift = if snap.reduced_motion {
-                0.35
-            } else {
-                0.45 + 0.28 * (snap.phase * 0.45).sin()
-            };
-            let my_local = (f32::from(snap.pointer_smooth.y) - oy) / h;
-            let dx = (f32::from(snap.pointer_smooth.x) - ox).abs();
-            let proximity = if snap.pointer_active {
-                (1.0 - dx / 280.0).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let focal = if snap.pointer_active {
-                drift * (1.0 - proximity * 0.78) + my_local.clamp(0.06, 0.94) * (proximity * 0.78)
-            } else {
-                drift
-            };
-
-            let segments: usize = 8;
-            let seg_h = h / segments as f32;
-            for i in 0..segments {
-                let t0 = i as f32 / segments as f32;
-                let t1 = (i + 1) as f32 / segments as f32;
-                let env = |t: f32| -> f32 {
-                    let dist = ((t - focal) / 0.28).abs();
-                    (-dist * dist * 1.8).exp() * (0.35 + proximity * 0.65)
-                };
-                let (c0, c1) = if snap.is_prism {
-                    let shift = snap.phase * 0.07;
-                    (
-                        spectral_color(t0 * 0.85 + shift, env(t0) * 0.85),
-                        spectral_color(t1 * 0.85 + shift, env(t1) * 0.85),
-                    )
-                } else {
-                    (
-                        Hsla::from(rgb(snap.accent).opacity(env(t0) * 0.36)),
-                        Hsla::from(rgb(snap.accent).opacity(env(t1) * 0.36)),
-                    )
-                };
-                let seg_bounds = Bounds::new(
-                    point(px(ox), px(oy + i as f32 * seg_h)),
-                    size(px(w), px(seg_h + 0.6)),
-                );
-                window.paint_quad(fill(
-                    seg_bounds,
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(c0, 0.0),
-                        linear_color_stop(c1, 1.0),
-                    ),
-                ));
-            }
-        },
-    )
-    .absolute()
-    .right_0()
-    .top_0()
-    .w(px(2.))
-    .h_full()
+/// Vertical prismatic rail is permanently retired by DESIGN.md; kept as an inert zero-cost placeholder.
+#[allow(dead_code)]
+pub fn prism_rail_vertical(_snap: MotionSnapshot) -> impl IntoElement {
+    div()
 }
 
 /// Interactive Pixel Prism Cat & Warm Lamp Spirit perched above cards
@@ -1242,13 +787,21 @@ pub struct BreathingPhase {
 
 /// Computes the 4-7-8 breathing ritual phase from elapsed seconds.
 pub fn breathing_phase(elapsed_secs: f32) -> BreathingPhase {
+    breathing_phase_for(elapsed_secs, false)
+}
+
+pub fn breathing_phase_for(elapsed_secs: f32, en: bool) -> BreathingPhase {
     let cycle = elapsed_secs.max(0.0) % 19.0;
     if cycle < 4.0 {
         let p = (cycle / 4.0).clamp(0.0, 1.0);
         let eased = 0.5 - 0.5 * (p * std::f32::consts::PI).cos();
         BreathingPhase {
-            label: "慢慢吸气",
-            cue: "INHALE · 4 秒 · 感受微光充满胸腔",
+            label: if en { "Breathe In" } else { "慢慢吸气" },
+            cue: if en {
+                "Inhale · 4s · Let soft light fill the quiet"
+            } else {
+                "吸气 · 4 秒 · 感受微光充满胸腔"
+            },
             seconds_left: (4.0 - cycle).ceil().clamp(1.0, 4.0) as u32,
             radius_factor: 0.42 + 0.58 * eased,
             color_t: 0.68,
@@ -1257,8 +810,12 @@ pub fn breathing_phase(elapsed_secs: f32) -> BreathingPhase {
         let p = ((cycle - 4.0) / 7.0).clamp(0.0, 1.0);
         let pulse = 0.03 * (p * std::f32::consts::TAU * 2.0).sin();
         BreathingPhase {
-            label: "轻轻屏息",
-            cue: "HOLD · 7 秒 · 让思绪停在云端",
+            label: if en { "Hold Gently" } else { "轻轻屏息" },
+            cue: if en {
+                "Hold · 7s · Let thoughts rest lightly"
+            } else {
+                "屏息 · 7 秒 · 让思绪停在云端"
+            },
             seconds_left: (11.0 - cycle).ceil().clamp(1.0, 7.0) as u32,
             radius_factor: (1.0 + pulse).clamp(0.94, 1.02),
             color_t: 0.46,
@@ -1267,8 +824,12 @@ pub fn breathing_phase(elapsed_secs: f32) -> BreathingPhase {
         let p = ((cycle - 11.0) / 8.0).clamp(0.0, 1.0);
         let eased = 0.5 - 0.5 * (p * std::f32::consts::PI).cos();
         BreathingPhase {
-            label: "缓缓呼出",
-            cue: "EXHALE · 8 秒 · 把疲惫交给风",
+            label: if en { "Breathe Out" } else { "缓缓呼出" },
+            cue: if en {
+                "Exhale · 8s · Release the day's weight"
+            } else {
+                "呼气 · 8 秒 · 把疲惫交给风"
+            },
             seconds_left: (19.0 - cycle).ceil().clamp(1.0, 8.0) as u32,
             radius_factor: 1.0 - 0.58 * eased,
             color_t: 0.85,
@@ -1396,11 +957,19 @@ impl RadioLampColor {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Amber => "琥珀台灯",
-            Self::Ember => "壁炉余烬",
-            Self::Starry => "星夜深海",
-            Self::Rose => "樱粉微光",
+        self.label_for(false)
+    }
+
+    pub fn label_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Amber, false) => "琥珀台灯",
+            (Self::Ember, false) => "壁炉余烬",
+            (Self::Starry, false) => "星夜深海",
+            (Self::Rose, false) => "樱粉微光",
+            (Self::Amber, true) => "Amber Lamp",
+            (Self::Ember, true) => "Hearth Ember",
+            (Self::Starry, true) => "Starlit Night",
+            (Self::Rose, true) => "Soft Rose",
         }
     }
 
@@ -1442,18 +1011,32 @@ impl RadioLampMode {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Audio => "声波轻漾",
-            Self::Breathe478 => "4-7-8 助眠呼吸",
-            Self::Steady => "恒定暖灯",
+        self.label_for(false)
+    }
+
+    pub fn label_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Audio, false) => "声波轻漾",
+            (Self::Breathe478, false) => "4-7-8 助眠呼吸",
+            (Self::Steady, false) => "恒定暖灯",
+            (Self::Audio, true) => "Sound Pulse",
+            (Self::Breathe478, true) => "4-7-8 Breathing",
+            (Self::Steady, true) => "Steady Glow",
         }
     }
 
     pub fn hint(self) -> &'static str {
-        match self {
-            Self::Audio => "随电台人声与旋律温柔起伏",
-            Self::Breathe478 => "吸气 4s · 屏息 7s · 呼气 8s",
-            Self::Steady => "安静常亮的床头微光",
+        self.hint_for(false)
+    }
+
+    pub fn hint_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Audio, false) => "随电台人声与旋律温柔起伏",
+            (Self::Breathe478, false) => "吸气 4s · 屏息 7s · 呼气 8s",
+            (Self::Steady, false) => "安静常亮的床头微光",
+            (Self::Audio, true) => "Gently sways with station voices and melody",
+            (Self::Breathe478, true) => "Inhale 4s · Hold 7s · Exhale 8s",
+            (Self::Steady, true) => "Quiet bedside light that stays steady",
         }
     }
 }
@@ -2770,15 +2353,15 @@ pub fn radio_volume_bar_canvas(
                 border_style: BorderStyle::default(),
             });
 
-            // Glowing thumb knob
+            // Glowing thumb knob (>= 14px visible diameter)
             let kx = ox + pad + track_w * frac;
-            let kr = if dragging { 6.2 } else { 4.8 };
+            let kr = if dragging { 8.0 } else { 7.0 };
             if dragging {
                 paint_glow_orb(
                     window,
                     point(px(kx), px(cy)),
-                    5.5,
-                    14.0,
+                    7.0,
+                    16.0,
                     primary.opacity(0.65),
                 );
             }
@@ -2795,8 +2378,8 @@ pub fn radio_volume_bar_canvas(
             });
         },
     )
-    .w(px(92.))
-    .h(px(24.))
+    .w(px(96.))
+    .h(px(32.))
 }
 
 const VINYL_COVER_PX: usize = 192;

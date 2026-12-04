@@ -1,6 +1,6 @@
 use crate::model::{
     Book, CustomRadioStation, Highlight, JournalEntry, ReadingSession, SoundscapeMix, State, Theme,
-    now, valid_radio_stream_url,
+    bookmark_tombstone_key, now, valid_radio_stream_url,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -26,6 +26,8 @@ pub struct SyncSnapshot {
     pub deleted_book_ids: Vec<String>,
     pub deleted_journal_ids: Vec<String>,
     pub deleted_highlight_ids: Vec<String>,
+    #[serde(default)]
+    pub deleted_bookmark_keys: Vec<String>,
 }
 
 impl Default for SyncSnapshot {
@@ -46,6 +48,7 @@ impl Default for SyncSnapshot {
             deleted_book_ids: vec![],
             deleted_journal_ids: vec![],
             deleted_highlight_ids: vec![],
+            deleted_bookmark_keys: vec![],
         }
     }
 }
@@ -118,6 +121,7 @@ impl SyncSnapshot {
             deleted_book_ids: state.deleted_book_ids.clone(),
             deleted_journal_ids: state.deleted_journal_ids.clone(),
             deleted_highlight_ids: state.deleted_highlight_ids.clone(),
+            deleted_bookmark_keys: state.deleted_bookmark_keys.clone(),
         }
     }
 }
@@ -199,6 +203,7 @@ fn merge_single_book(
     local: &Book,
     remote: &Book,
     deleted_highlights: &HashSet<String>,
+    deleted_bookmarks: &HashSet<String>,
 ) -> (Book, usize, bool) {
     let mut merged = local.clone();
     let mut changed_local = false;
@@ -255,8 +260,18 @@ fn merge_single_book(
         changed_local = true;
     }
 
-    // Bookmarks union by CFI
+    // Bookmarks union by CFI, respecting deletion tombstones
+    let prev_bm_len = merged.bookmarks.len();
+    merged.bookmarks.retain(|bm| {
+        !deleted_bookmarks.contains(&bookmark_tombstone_key(&merged.id, &bm.location.cfi))
+    });
+    if merged.bookmarks.len() != prev_bm_len {
+        changed_local = true;
+    }
     for bm in &remote.bookmarks {
+        if deleted_bookmarks.contains(&bookmark_tombstone_key(&merged.id, &bm.location.cfi)) {
+            continue;
+        }
         if !merged
             .bookmarks
             .iter()
@@ -306,10 +321,13 @@ pub fn merge_state_with_snapshot(local: &State, remote: &SyncSnapshot) -> (State
         union_tombstones(&local.deleted_journal_ids, &remote.deleted_journal_ids);
     let deleted_highlights =
         union_tombstones(&local.deleted_highlight_ids, &remote.deleted_highlight_ids);
+    let deleted_bookmarks =
+        union_tombstones(&local.deleted_bookmark_keys, &remote.deleted_bookmark_keys);
 
     let del_books_set: HashSet<String> = deleted_books.iter().cloned().collect();
     let del_journals_set: HashSet<String> = deleted_journals.iter().cloned().collect();
     let del_highlights_set: HashSet<String> = deleted_highlights.iter().cloned().collect();
+    let del_bookmarks_set: HashSet<String> = deleted_bookmarks.iter().cloned().collect();
 
     // 1. Merge books
     let local_books_map: HashMap<String, Book> = local
@@ -333,7 +351,8 @@ pub fn merge_state_with_snapshot(local: &State, remote: &SyncSnapshot) -> (State
             continue;
         }
         if let Some(rb) = remote_books_map.get(&lb.id) {
-            let (book, hl_added, local_changed) = merge_single_book(lb, rb, &del_highlights_set);
+            let (book, hl_added, local_changed) =
+                merge_single_book(lb, rb, &del_highlights_set, &del_bookmarks_set);
             if local_changed {
                 report.books_updated += 1;
                 report.changed_local = true;
@@ -353,6 +372,9 @@ pub fn merge_state_with_snapshot(local: &State, remote: &SyncSnapshot) -> (State
             let mut book = lb.clone();
             book.highlights
                 .retain(|h| !del_highlights_set.contains(&h.id));
+            book.bookmarks.retain(|bm| {
+                !del_bookmarks_set.contains(&bookmark_tombstone_key(&book.id, &bm.location.cfi))
+            });
             report.changed_remote = true;
             next_books.push(book);
         }
@@ -365,6 +387,9 @@ pub fn merge_state_with_snapshot(local: &State, remote: &SyncSnapshot) -> (State
         let mut book = rb.clone();
         book.highlights
             .retain(|h| !del_highlights_set.contains(&h.id));
+        book.bookmarks.retain(|bm| {
+            !del_bookmarks_set.contains(&bookmark_tombstone_key(&book.id, &bm.location.cfi))
+        });
         report.books_added += 1;
         report.highlights_merged += book.highlights.len();
         report.changed_local = true;
@@ -543,6 +568,7 @@ pub fn merge_state_with_snapshot(local: &State, remote: &SyncSnapshot) -> (State
     merged.deleted_book_ids = deleted_books;
     merged.deleted_journal_ids = deleted_journals;
     merged.deleted_highlight_ids = deleted_highlights;
+    merged.deleted_bookmark_keys = deleted_bookmarks;
 
     (merged, report)
 }
@@ -677,6 +703,34 @@ mod tests {
         let snapshot = SyncSnapshot::from_state(&remote_state, "PC2".into());
         let (merged, _) = merge_state_with_snapshot(&local, &snapshot);
         assert!(merged.books[0].highlights.is_empty());
+    }
+
+    #[test]
+    fn tombstones_prevent_deleted_bookmarks_from_resurrecting() {
+        let book_id = "c".repeat(64);
+        let dead_cfi = "epubcfi(/6/4!/4/8/1:0)";
+        let mut local = State::default();
+        local
+            .books
+            .push(sample_book(&book_id, 0.3, "2026-11-26T09:00:00Z"));
+        local
+            .deleted_bookmark_keys
+            .push(bookmark_tombstone_key(&book_id, dead_cfi));
+
+        let mut remote_state = State::default();
+        let mut rb = sample_book(&book_id, 0.3, "2026-11-26T08:00:00Z");
+        rb.bookmarks.push(Bookmark {
+            label: "书签 1".into(),
+            location: Location {
+                book_id: book_id.clone(),
+                cfi: dead_cfi.into(),
+            },
+        });
+        remote_state.books.push(rb);
+
+        let snapshot = SyncSnapshot::from_state(&remote_state, "PC2".into());
+        let (merged, _) = merge_state_with_snapshot(&local, &snapshot);
+        assert!(merged.books[0].bookmarks.is_empty());
     }
 
     #[test]

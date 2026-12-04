@@ -648,10 +648,12 @@ impl ReadingApp {
                 self.smoke_advance(3, cx);
             }
             3 => {
-                self.act(Action::Page(Page::Mood), window, cx);
+                self.act(Action::OpenBreathingRoom, window, cx);
                 self.smoke_advance(30, cx);
             }
-            30 if self.smoke_render_count > self.smoke_target_render && self.page == Page::Mood => {
+            30 if self.smoke_render_count > self.smoke_target_render
+                && self.page == Page::Journal =>
+            {
                 self.mood_input.update(cx, |state, cx| {
                     state.set_value("今天读了一会儿书。\n想把这段心情留下。", window, cx);
                 });
@@ -662,11 +664,10 @@ impl ReadingApp {
                 self.smoke_advance(33, cx);
             }
             33 if self.smoke_render_count > self.smoke_target_render
-                && self.page == Page::Mood
+                && self.page == Page::Journal
                 && self.mood_reply.is_some() =>
             {
                 self.smoke_capture(window, "mood");
-                self.act(Action::Page(Page::Journal), window, cx);
                 self.smoke_advance(31, cx);
             }
             31 if self.smoke_render_count > self.smoke_target_render
@@ -695,7 +696,7 @@ impl ReadingApp {
                 && self.theme().id == "prism" =>
             {
                 self.smoke_capture(window, "prism-shelf");
-                self.act(Action::Page(Page::Mood), window, cx);
+                self.act(Action::OpenBreathingRoom, window, cx);
                 self.motion
                     .on_mouse_move(point(px(470.), px(260.)), false, true);
                 self.motion.on_click(point(px(470.), px(260.)), false, true);
@@ -703,7 +704,7 @@ impl ReadingApp {
                 self.smoke_advance(42, cx);
             }
             42 if self.smoke_render_count > self.smoke_target_render
-                && self.page == Page::Mood
+                && self.page == Page::Journal
                 && self.theme().id == "prism" =>
             {
                 self.smoke_capture(window, "prism-mood");
@@ -754,7 +755,7 @@ impl ReadingApp {
                 self.smoke_advance(48, cx);
             }
             48 if self.smoke_render_count > self.smoke_target_render
-                && self.focus_timer_picker_open
+                && self.is_timer_picker_open()
                 && self.theme().id == "spirited" =>
             {
                 self.smoke_capture(window, "focus-timer-modal");
@@ -791,7 +792,7 @@ impl ReadingApp {
                 self.smoke_advance(51, cx);
             }
             51 if self.smoke_render_count > self.smoke_target_render
-                && self.radio_drawer_open
+                && self.is_radio_drawer_open()
                 && !self.radio_pure_glow =>
             {
                 self.smoke_capture(window, "radio-drawer");
@@ -801,7 +802,7 @@ impl ReadingApp {
                 self.smoke_advance(52, cx);
             }
             52 if self.smoke_render_count > self.smoke_target_render
-                && !self.radio_drawer_open
+                && !self.is_radio_drawer_open()
                 && self.page == Page::Shelf
                 && self.theme().id == "prism" =>
             {

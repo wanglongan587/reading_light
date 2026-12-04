@@ -39,20 +39,26 @@ impl ReadingApp {
             }
         }
         if let Some(started) = self.breathing_started {
-            if started.elapsed() >= Duration::from_secs(60) {
+            let finished = started.elapsed() >= Duration::from_secs(60);
+            if finished {
                 self.breathing_started = None;
-                let origin = self.pet_celebration_origin(window);
-                self.motion
-                    .trigger_pet_celebration(origin, self.theme().reduced_motion);
+                if self.has_visible_companion() {
+                    let origin = self.pet_celebration_origin(window);
+                    self.motion
+                        .trigger_pet_celebration(origin, self.theme().reduced_motion);
+                }
                 self.notice = Some("已完成 1 分钟 4-7-8 呼吸放松，愿此刻慢下来。".into());
             }
-            cx.notify();
+            if finished || (self.page == Page::Journal && self.breathing_visible()) {
+                cx.notify();
+            }
         }
         if let Some(started) = self.focus_timer_started {
             let elapsed_secs = started.elapsed().as_secs();
             let total_secs = self.focus_timer_total_secs as u64;
             if elapsed_secs >= total_secs {
                 self.focus_timer_started = None;
+                self.last_focus_timer_sec = None;
                 let mins = (self.focus_timer_total_secs / 60).max(1);
                 let today = today_ymd();
                 let total_today = self
@@ -60,11 +66,13 @@ impl ReadingApp {
                     .add_reading_minutes(mins, &today)
                     .unwrap_or(self.store.state.reading_minutes_today);
                 self.play_chime();
-                let origin = self.pet_celebration_origin(window);
-                self.motion
-                    .trigger_pet_celebration(origin, self.theme().reduced_motion);
+                if self.has_visible_companion() {
+                    let origin = self.pet_celebration_origin(window);
+                    self.motion
+                        .trigger_pet_celebration(origin, self.theme().reduced_motion);
+                }
                 self.notice = Some(format!(
-                    "棱镜喵：静读光瓶已蓄满 {mins} 分钟，今天共静心阅读 {total_today} 分钟。"
+                    "静读计时已满 {mins} 分钟，今天共静心阅读 {total_today} 分钟。"
                 ));
                 if self.store.state.tts.sleep_with_timer {
                     if self.tts_status.active
@@ -77,24 +85,40 @@ impl ReadingApp {
                         self.stop_audio_smoothly();
                     }
                     self.notice = Some(format!(
-                        "棱镜喵：静读光瓶已蓄满 {mins} 分钟，声音已轻声渐弱淡出，晚安。"
+                        "静读计时已满 {mins} 分钟，声音已轻声渐弱淡出，晚安。"
                     ));
                 }
-            } else if self.store.state.tts.sleep_with_timer {
-                let remaining = total_secs.saturating_sub(elapsed_secs);
-                if remaining <= 60 {
-                    let fade = (remaining as f32 / 60.0).clamp(0.08, 1.0);
-                    if let Some(player) = &self.tts_player
-                        && self.tts_status.active
-                    {
-                        player.set_volume(fade);
-                    }
-                    if let Some((_, sink, _)) = &self.audio {
-                        let base = self.theme().volume.clamp(0.05, 1.0);
-                        sink.set_volume((base * fade).clamp(0.02, 1.0));
+                cx.notify();
+            } else {
+                if self.store.state.tts.sleep_with_timer {
+                    let remaining = total_secs.saturating_sub(elapsed_secs);
+                    if remaining <= 60 {
+                        let fade = (remaining as f32 / 60.0).clamp(0.08, 1.0);
+                        if let Some(player) = &self.tts_player
+                            && self.tts_status.active
+                        {
+                            player.set_volume(fade);
+                        }
+                        if let Some((_, sink, _)) = &self.audio {
+                            let base = self.theme().volume.clamp(0.05, 1.0);
+                            sink.set_volume((base * fade).clamp(0.02, 1.0));
+                        }
                     }
                 }
+                let remaining_secs = total_secs.saturating_sub(elapsed_secs) as u32;
+                if self.last_focus_timer_sec != Some(remaining_secs) {
+                    self.last_focus_timer_sec = Some(remaining_secs);
+                    cx.notify();
+                }
             }
+        }
+        if self.notice.is_some()
+            && self
+                .notice_set_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(3500))
+        {
+            self.notice = None;
+            self.notice_set_at = None;
             cx.notify();
         }
         self.tick_features(window, cx);
@@ -143,7 +167,10 @@ impl ReadingApp {
                         );
                         let celebrated_highlight = matches!(event, BridgeEvent::Highlight { .. });
                         self.event(event, cx);
-                        if celebrated_highlight && self.error.is_none() {
+                        if celebrated_highlight
+                            && self.error.is_none()
+                            && self.has_visible_companion()
+                        {
                             let origin = self.pet_celebration_origin(window);
                             self.motion
                                 .trigger_pet_celebration(origin, self.theme().reduced_motion);
@@ -189,7 +216,7 @@ impl ReadingApp {
         if self.page != Page::Reader
             || self.opened
             || self.busy
-            || self.confirm.is_some()
+            || self.active_modal.is_some()
             || !stalled
         {
             return;
@@ -307,12 +334,16 @@ impl ReadingApp {
             BridgeEvent::Echo { text, cfi } => {
                 let result = echo::respond(&text, None);
                 let normalized_input = text.trim().to_owned();
+                let journal_locked = self.store.state.journal_locked;
                 self.echo_memories = self
                     .store
                     .recall_related_memories(&normalized_input, 6)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|hit| hit.excerpt.trim() != normalized_input)
+                    .filter(|hit| {
+                        hit.excerpt.trim() != normalized_input
+                            && (!journal_locked || hit.kind != "journal")
+                    })
                     .take(3)
                     .collect();
                 self.echo_input = text;
@@ -364,11 +395,26 @@ impl ReadingApp {
                         if open_note {
                             self.drawer = "highlights".into();
                             self.highlight_note_target = Some(highlight.id);
-                            self.notice = Some("棱镜喵：已为你定位划线，写下此刻想法吧。".into());
+                            self.notice = Some(
+                                self.tr(
+                                    "棱镜喵：已为你定位划线，写下此刻想法吧。",
+                                    "Highlight located. Write your margin note.",
+                                )
+                                .into(),
+                            );
                         } else if inserted {
-                            self.notice = Some("棱镜喵：这句微光已经悄悄划下来啦。".into());
+                            self.notice = Some(
+                                self.tr(
+                                    "棱镜喵：这句微光已经悄悄划下来啦。",
+                                    "Passage highlighted quietly.",
+                                )
+                                .into(),
+                            );
                         } else {
-                            self.notice = Some("已更新这条划线的颜色。".into());
+                            self.notice = Some(
+                                self.tr("已更新这条划线的颜色。", "Highlight color updated.")
+                                    .into(),
+                            );
                         }
                     }
                     Err(e) => {
@@ -388,6 +434,7 @@ impl ReadingApp {
                 }
             }
             BridgeEvent::Copy { text, cfi: _ } => {
+                let en = self.locale().is_english();
                 let title = self
                     .store
                     .state
@@ -395,10 +442,20 @@ impl ReadingApp {
                     .iter()
                     .find(|b| Some(&b.id) == self.active_book.as_ref())
                     .map(|b| b.title.as_str())
-                    .unwrap_or("微光藏书");
-                let excerpt = format!("“{}”\n——《{}》", text.trim(), title);
+                    .unwrap_or_else(|| self.tr("微光藏书", "Glow Book"));
+                let excerpt = if en {
+                    format!("\"{}\"\n· {}", text.trim(), title)
+                } else {
+                    format!("“{}”\n· 《{}》", text.trim(), title)
+                };
                 cx.write_to_clipboard(ClipboardItem::new_string(excerpt));
-                self.notice = Some("已复制带书名出处的摘录到剪贴板。".into());
+                self.notice = Some(
+                    self.tr(
+                        "已复制带书名出处的摘录到剪贴板。",
+                        "Copied excerpt with book attribution.",
+                    )
+                    .into(),
+                );
             }
             BridgeEvent::Edge { text } => {
                 if self.focus_mode && self.page == Page::Reader {
@@ -440,10 +497,25 @@ impl ReadingApp {
                 }
             }
             BridgeEvent::Escape {} => {
-                if self.palette_open {
-                    self.palette_open = false;
-                } else if self.quote_card.is_some() {
-                    self.quote_card = None;
+                if self.is_theme_editor_open() {
+                    if !self.theme_editor_confirm_discard && self.theme_draft_is_dirty(cx) {
+                        self.theme_editor_confirm_discard = true;
+                    } else {
+                        self.draft = None;
+                        self.preview = None;
+                        self.theme_draft_baseline = None;
+                        self.theme_editor_confirm_discard = false;
+                        self.active_modal = None;
+                        self.modal_error = None;
+                        self.install_native_theme(cx);
+                        self.configure(cx);
+                    }
+                } else if self.active_modal.is_some() {
+                    if matches!(self.active_modal, Some(ActiveModal::Completion { .. })) {
+                        self.completion_letter_rx = None;
+                    }
+                    self.active_modal = None;
+                    self.modal_error = None;
                 } else if self.highlight_note_target.is_some() {
                     self.highlight_note_target = None;
                 } else if !self.drawer.is_empty() {
@@ -470,14 +542,105 @@ impl ReadingApp {
             | BridgeEvent::ZenAction { .. } => {}
         }
     }
+    fn theme_draft_is_dirty(&self, cx: &App) -> bool {
+        let Some(baseline) = &self.theme_draft_baseline else {
+            return false;
+        };
+        let Ok(current) = self.read_fields(cx) else {
+            return true;
+        };
+        baseline.name != current.name
+            || baseline.background != current.background
+            || baseline.paper != current.paper
+            || baseline.text != current.text
+            || baseline.muted != current.muted
+            || baseline.accent != current.accent
+            || baseline.font != current.font
+            || baseline.font_size != current.font_size
+            || (baseline.line_height - current.line_height).abs() > 0.001
+            || baseline.width != current.width
+            || (baseline.overlay - current.overlay).abs() > 0.001
+            || (baseline.volume - current.volume).abs() > 0.001
+            || baseline.reduced_motion != current.reduced_motion
+    }
+    fn clears_prior_error(action: &Action) -> bool {
+        !matches!(
+            action,
+            Action::Page(_)
+                | Action::SettingsTab(_)
+                | Action::OpenSettingsTab(_)
+                | Action::OpenBreathingRoom
+                | Action::ShelfFilter(_)
+                | Action::ShelfTab(_)
+                | Action::ShelfMoodPick(_)
+                | Action::CatalogCategory(_)
+                | Action::JournalFilter(_)
+                | Action::NextRediscovery
+                | Action::TogglePalette
+                | Action::ClosePalette
+                | Action::ToggleShortcuts
+                | Action::CloseShortcuts
+                | Action::ToggleThemePopover
+                | Action::CloseThemePopover
+                | Action::OpenBookMenu(_)
+                | Action::CloseBookMenu
+                | Action::ToggleMixer
+                | Action::CloseMixer
+                | Action::ToggleTimerPicker
+                | Action::CloseTimerPicker
+                | Action::RadioToggleDrawer
+                | Action::RadioCloseDrawer
+                | Action::RadioDrawerTab(_)
+                | Action::RadioToggleFavFilter
+                | Action::CompanionTab(_)
+                | Action::SelectCharacter(_)
+                | Action::ToggleReaderTools
+                | Action::Toc
+                | Action::Bookmarks
+                | Action::Highlights
+                | Action::Typography
+                | Action::Focus
+                | Action::ExitFocus
+                | Action::DismissReunion
+                | Action::CloseEcho
+                | Action::CloseFootnote
+                | Action::CloseQuoteCard
+                | Action::CloseCompletionModal
+                | Action::Cancel
+                | Action::CancelBookMeta
+                | Action::CancelHighlightNote
+                | Action::RequestCloseThemeEditor
+                | Action::KeepEditingTheme
+                | Action::CancelTheme
+                | Action::CancelImportThemePackage
+                | Action::DismissNotice
+        )
+    }
+
     pub(super) fn act(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        self.error = None;
-        self.notice = None;
-        if let Err(e) = self.perform(action, window, cx) {
-            self.error = Some(e.to_string());
+        let prev_notice = self.notice.clone();
+        if Self::clears_prior_error(&action) {
+            self.error = None;
+            self.modal_error = None;
+        }
+        if !matches!(action, Action::DismissError) {
+            self.notice = None;
+            self.notice_set_at = None;
+        }
+        match self.perform(action, window, cx) {
+            Ok(()) => {
+                if self.notice.is_some()
+                    && (self.notice != prev_notice || self.notice_set_at.is_none())
+                {
+                    self.notice_set_at = Some(Instant::now());
+                }
+            }
+            Err(e) => {
+                self.set_error(e.to_string());
+            }
         }
         cx.notify();
     }
@@ -512,8 +675,18 @@ impl ReadingApp {
                 self.page = page.clone();
                 self.preview = None;
                 self.draft = None;
-                self.theme_popover_open = false;
-                self.book_menu_id = None;
+                self.theme_draft_baseline = None;
+                self.theme_editor_confirm_discard = false;
+                if matches!(
+                    self.active_modal,
+                    Some(
+                        ActiveModal::ThemeSwitcher
+                            | ActiveModal::BookMenu(_)
+                            | ActiveModal::ThemeEditor
+                    )
+                ) {
+                    self.close_modal(window, cx);
+                }
                 if changed_page {
                     self.page_transition_at = Instant::now();
                 }
@@ -535,7 +708,11 @@ impl ReadingApp {
                             self.current_radio_station().frequency_mhz
                         };
                     self.radio_last_motion_at = Instant::now();
-                    self.schedule_motion_frame(window, cx);
+                    if (self.radio_status.playing && !self.radio_status.paused)
+                        || self.store.state.radio.lamp_mode != "steady"
+                    {
+                        self.schedule_motion_frame(window, cx);
+                    }
                 }
                 self.save();
             }
@@ -578,20 +755,111 @@ impl ReadingApp {
                 }
                 self.open(&id, window, cx)?;
             }
-            Action::Remove(id) => self.confirm = Some(format!("book:{id}")),
-            Action::ConfirmRemove => {
-                if let Some(value) = self.confirm.take()
-                    && let Some(id) = value.strip_prefix("book:")
-                {
-                    self.store.remove_book(id)?;
-                    if self.active_book.as_deref() == Some(id) {
-                        self.hide(cx);
-                        self.webview = None;
-                        self.active_book = None;
+            Action::Remove(id) => {
+                self.open_modal(
+                    ActiveModal::Confirm(ConfirmAction::RemoveBook(id)),
+                    window,
+                    cx,
+                );
+            }
+            Action::ConfirmDestructive => {
+                let pending = match &self.active_modal {
+                    Some(ActiveModal::Confirm(action)) => Some(action.clone()),
+                    _ => None,
+                };
+                if let Some(confirm) = pending {
+                    match confirm {
+                        ConfirmAction::RemoveBook(id) => {
+                            self.store.remove_book(&id)?;
+                            if self.active_book.as_deref() == Some(id.as_str()) {
+                                self.hide(cx);
+                                self.webview = None;
+                                self.active_book = None;
+                            }
+                            self.set_notice(
+                                self.tr("已将该书移出书架。", "Book removed from library."),
+                            );
+                        }
+                        ConfirmAction::ClearJournal => {
+                            self.store.edit_journal(Vec::clear)?;
+                            self.set_notice(
+                                self.tr("已清空全部私人手账。", "Cleared all journal entries."),
+                            );
+                        }
+                        ConfirmAction::DeleteJournalEntry(id) => {
+                            self.store
+                                .edit_journal(|entries| entries.retain(|entry| entry.id != id))?;
+                            self.set_notice(self.tr("已删除该篇手账。", "Journal entry deleted."));
+                        }
+                        ConfirmAction::DeleteCustomTheme(id) => {
+                            let deleted = self.store.delete_custom_theme(&id)?;
+                            if deleted {
+                                if self.draft.as_ref().is_some_and(|d| d.id == id) {
+                                    self.draft = None;
+                                }
+                                if self.preview.as_ref().is_some_and(|p| p.id == id) {
+                                    self.preview = None;
+                                }
+                                self.stop_audio_smoothly();
+                                self.install_native_theme(cx);
+                                self.configure(cx);
+                                self.set_notice(self.tr(
+                                    "已删除该自定义主题，并清理本地素材。",
+                                    "Custom theme deleted and local assets cleaned up.",
+                                ));
+                            }
+                        }
+                        ConfirmAction::RemoveCustomRadioStation(id) => {
+                            self.store
+                                .state
+                                .radio
+                                .custom_stations
+                                .retain(|s| s.id != id);
+                            self.store.state.radio.favorites.retain(|f| f != &id);
+                            if self.store.state.radio.current_station_id == id {
+                                self.store.state.radio.current_station_id =
+                                    "glow-night-talk".into();
+                            }
+                            self.save();
+                            self.set_notice(
+                                self.tr("已移除该自定义电台。", "Custom station removed."),
+                            );
+                        }
                     }
+                    self.close_modal(window, cx);
                 }
             }
-            Action::Cancel => self.confirm = None,
+            Action::Cancel => self.close_modal(window, cx),
+            Action::DismissNotice => {
+                self.notice = None;
+                self.notice_set_at = None;
+            }
+            Action::DismissError => {
+                self.error = None;
+                self.modal_error = None;
+            }
+            Action::ResetShelfFilter => {
+                self.shelf_filter = ShelfFilter::All;
+                self.shelf_search
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            }
+            Action::CopySyncPassphrase => {
+                let value = self
+                    .sync_passphrase_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
+                anyhow::ensure!(
+                    !value.is_empty(),
+                    self.tr("尚未设置同步密钥", "No sync passphrase set yet")
+                );
+                cx.write_to_clipboard(ClipboardItem::new_string(value));
+                self.set_notice(self.tr(
+                    "已复制恢复密钥到剪贴板，请妥善保存。",
+                    "Recovery passphrase copied to clipboard.",
+                ));
+            }
             Action::Mode => {
                 self.store.state.mode = if self.store.state.mode == "scrolled" {
                     "paginated"
@@ -602,8 +870,16 @@ impl ReadingApp {
                 self.configure(cx);
                 self.save();
             }
-            Action::Prev => self.send(BridgeCommand::Prev {}, cx),
-            Action::Next => self.send(BridgeCommand::Next {}, cx),
+            Action::Prev => {
+                if self.page == Page::Reader && self.active_modal.is_none() {
+                    self.send(BridgeCommand::Prev {}, cx);
+                }
+            }
+            Action::Next => {
+                if self.page == Page::Reader && self.active_modal.is_none() {
+                    self.send(BridgeCommand::Next {}, cx);
+                }
+            }
             Action::Focus => {
                 self.focus_mode = !self.focus_mode;
                 self.zen_reveal_top = false;
@@ -631,31 +907,73 @@ impl ReadingApp {
                 }
             }
             Action::Search => {
-                if self.drawer == "search" {
-                    self.drawer.clear();
-                    if self.searching {
-                        self.searching = false;
-                        self.active_search_id = self.active_search_id.wrapping_add(1);
-                        self.send(
-                            BridgeCommand::Search {
-                                query: String::new(),
-                                search_id: None,
-                            },
-                            cx,
-                        );
+                if self.active_modal.is_some() {
+                    return Ok(());
+                }
+                match self.page {
+                    Page::Shelf => {
+                        self.shelf_tab = ShelfTab::Library;
+                        let focus = self.shelf_search.read(cx).focus_handle(cx).clone();
+                        window.focus(&focus, cx);
                     }
-                } else {
-                    self.drawer = "search".into();
-                    self.drawer_opened_at = Instant::now();
-                    let focus = self.search_input.read(cx).focus_handle(cx).clone();
-                    window.focus(&focus, cx);
+                    Page::Journal => {
+                        if self.store.state.journal_locked {
+                            self.set_notice(self.tr(
+                                "手账私密遮罩已开启，请先解锁手账再检索。",
+                                "Journal privacy lock is active. Unlock journal before searching.",
+                            ));
+                        } else {
+                            let focus = self.journal_search.read(cx).focus_handle(cx).clone();
+                            window.focus(&focus, cx);
+                        }
+                    }
+                    Page::Reader => {
+                        if self.drawer == "search" {
+                            self.drawer.clear();
+                            if self.searching {
+                                self.searching = false;
+                                self.active_search_id = self.active_search_id.wrapping_add(1);
+                                self.send(
+                                    BridgeCommand::Search {
+                                        query: String::new(),
+                                        search_id: None,
+                                    },
+                                    cx,
+                                );
+                            }
+                        } else {
+                            self.drawer = "search".into();
+                            self.drawer_opened_at = Instant::now();
+                            let focus = self.search_input.read(cx).focus_handle(cx).clone();
+                            window.focus(&focus, cx);
+                        }
+                    }
+                    _ => {}
                 }
             }
             Action::SubmitSearch => {
-                anyhow::ensure!(self.opened, "书页还在整理，请稍后再搜索");
+                anyhow::ensure!(
+                    self.opened,
+                    "{}",
+                    self.tr(
+                        "书页还在整理，请稍后再搜索",
+                        "Pages are still loading, please try again shortly"
+                    )
+                );
                 let query = self.search_input.read(cx).value().trim().to_owned();
-                anyhow::ensure!(!query.is_empty(), "请输入要搜索的文字");
-                anyhow::ensure!(query.chars().count() <= 100, "搜索文字请控制在 100 字以内");
+                anyhow::ensure!(
+                    !query.is_empty(),
+                    "{}",
+                    self.tr("请输入要搜索的文字", "Enter text to search")
+                );
+                anyhow::ensure!(
+                    query.chars().count() <= 100,
+                    "{}",
+                    self.tr(
+                        "搜索文字请控制在 100 字以内",
+                        "Search query must be 100 characters or less"
+                    )
+                );
                 self.search_results.clear();
                 self.searching = true;
                 self.active_search_id = self.active_search_id.wrapping_add(1);
@@ -718,9 +1036,11 @@ impl ReadingApp {
                 self.configure(cx);
                 self.save();
                 self.notice = Some(if self.store.state.warm_filter {
-                    "已开启夜间暖光护眼滤镜。".into()
+                    self.tr("已开启夜间暖光护眼滤镜。", "Warm eye-care tint enabled.")
+                        .into()
                 } else {
-                    "已关闭暖光护眼滤镜。".into()
+                    self.tr("已关闭暖光护眼滤镜。", "Warm eye-care tint disabled.")
+                        .into()
                 });
             }
             Action::ResetTypography => {
@@ -730,14 +1050,24 @@ impl ReadingApp {
                 self.store.state.warm_filter = false;
                 self.configure(cx);
                 self.save();
-                self.notice = Some("已恢复当前主题的默认排版。".into());
+                self.notice = Some(
+                    self.tr(
+                        "已恢复当前主题的默认排版。",
+                        "Typography reset to theme defaults.",
+                    )
+                    .into(),
+                );
             }
             Action::Highlight => {
                 let book_id = self
                     .active_book
                     .clone()
-                    .context("请先打开一本可以划线的书")?;
-                anyhow::ensure!(!self.echo_cfi.is_empty(), "请先选择一段文字");
+                    .context(self.tr("请先打开一本可以划线的书", "Please open a book first"))?;
+                anyhow::ensure!(
+                    !self.echo_cfi.is_empty(),
+                    "{}",
+                    self.tr("请先选择一段文字", "Please select a passage first")
+                );
                 let (highlight, inserted) = self.store.add_highlight_styled(
                     &book_id,
                     self.echo_input.clone(),
@@ -924,24 +1254,27 @@ impl ReadingApp {
                 .into()
             }
             Action::Bookmark => {
-                if let Some(b) = self
-                    .store
-                    .state
-                    .books
-                    .iter_mut()
-                    .find(|b| Some(&b.id) == self.active_book.as_ref())
-                    && let Some(location) = &b.location
-                    && !b.bookmarks.iter().any(|m| m.location == *location)
+                if let Some(book_id) = self.active_book.clone()
+                    && let Some(location) = self
+                        .store
+                        .state
+                        .books
+                        .iter()
+                        .find(|b| b.id == book_id)
+                        .and_then(|b| b.location.clone())
+                    && self.store.add_bookmark(&book_id, location)?
                 {
-                    b.bookmarks.push(Bookmark {
-                        label: format!("书签 {}", b.bookmarks.len() + 1),
-                        location: location.clone(),
-                    });
-                    self.save();
                     let origin = self.pet_celebration_origin(window);
                     self.motion
                         .trigger_pet_celebration(origin, self.theme().reduced_motion);
                     self.notice = Some("棱镜喵：已替你折好这一页的书签。".into());
+                }
+            }
+            Action::DeleteBookmark(cfi) => {
+                if let Some(book_id) = self.active_book.clone()
+                    && self.store.remove_bookmark(&book_id, &cfi)?.is_some()
+                {
+                    self.notice = Some(self.tr("已移除这条书签。", "Bookmark removed.").into());
                 }
             }
             Action::Locate(target) => {
@@ -1017,37 +1350,43 @@ impl ReadingApp {
                     let _ = sender.send(result);
                 });
             }
+            Action::OpenBreathingRoom => {
+                self.journal_breathing_open = true;
+                return self.perform(Action::Page(Page::Journal), window, cx);
+            }
             Action::ToggleBreathing => {
                 if self.breathing_started.is_some() {
                     self.breathing_started = None;
-                    self.notice = Some("已结束呼吸引导，随时可以再坐一会儿。".into());
+                    self.journal_breathing_open = false;
+                    self.notice = Some(
+                        self.tr(
+                            "已结束呼吸引导，随时可以再坐一会儿。",
+                            "Breathing guide ended. Return whenever you need a pause.",
+                        )
+                        .into(),
+                    );
                 } else {
+                    self.journal_breathing_open = true;
                     self.breathing_started = Some(Instant::now());
                     self.schedule_motion_frame(window, cx);
-                    self.notice =
-                        Some("已开启 4-7-8 呼吸光环：吸气 4 秒 · 屏息 7 秒 · 呼气 8 秒。".into());
+                    self.notice = Some(
+                        self.tr(
+                            "已开启 4-7-8 呼吸光环：吸气 4 秒 · 屏息 7 秒 · 呼气 8 秒。",
+                            "4-7-8 breathing started: Inhale 4s · Hold 7s · Exhale 8s.",
+                        )
+                        .into(),
+                    );
                 }
             }
             Action::ToggleTimerPicker => {
-                self.focus_timer_picker_open = !self.focus_timer_picker_open;
-                if self.focus_timer_picker_open {
-                    self.palette_open = false;
-                    self.quote_card = None;
-                    let cur = self.focus_timer_input.read(cx).value().trim().to_owned();
-                    if cur.parse::<u32>().is_err() {
-                        let fallback = (self.focus_timer_total_secs / 60).clamp(1, 180);
-                        self.focus_timer_input
-                            .update(cx, |s, cx| s.set_value(fallback.to_string(), window, cx));
-                    }
-                    let focus = self.focus_timer_input.read(cx).focus_handle(cx).clone();
-                    window.focus(&focus, cx);
+                if self.is_timer_picker_open() {
+                    self.close_modal(window, cx);
                 } else {
-                    window.focus(&self.focus, cx);
+                    self.open_modal(ActiveModal::FocusTimer, window, cx);
                 }
             }
             Action::CloseTimerPicker => {
-                self.focus_timer_picker_open = false;
-                window.focus(&self.focus, cx);
+                self.close_modal(window, cx);
             }
             Action::StepCustomTimer(delta) => {
                 let current = self
@@ -1070,49 +1409,83 @@ impl ReadingApp {
                     .parse::<u32>()
                     .ok()
                     .filter(|m| (1..=180).contains(m))
-                    .ok_or_else(|| anyhow::anyhow!("请输入 1—180 之间的整数分钟数"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "{}",
+                            self.tr(
+                                "请输入 1 至 180 之间的整数分钟数",
+                                "Enter a whole number between 1 and 180"
+                            )
+                        )
+                    })?;
                 self.perform(Action::StartFocusTimer(mins), window, cx)?;
             }
             Action::StartFocusTimer(minutes) => {
+                let en = self.locale().is_english();
                 let mins = minutes.clamp(1, 180);
                 self.focus_timer_total_secs = mins * 60;
                 self.focus_timer_started = Some(Instant::now());
-                self.focus_timer_picker_open = false;
+                self.last_focus_timer_sec = Some(self.focus_timer_total_secs);
                 self.focus_timer_input
                     .update(cx, |s, cx| s.set_value(mins.to_string(), window, cx));
-                window.focus(&self.focus, cx);
+                if self.is_timer_picker_open() {
+                    self.close_modal(window, cx);
+                } else {
+                    window.focus(&self.focus, cx);
+                }
                 let audio_note = if self.focus_timer_with_audio && self.audio.is_none() {
                     match self.start_audio(false) {
-                        Ok(label) => format!("，并已同步开启「{label}」声景"),
+                        Ok(label) => {
+                            if en {
+                                format!(", with \"{label}\" playing")
+                            } else {
+                                format!("，并已同步开启「{label}」声景")
+                            }
+                        }
                         Err(_) => String::new(),
                     }
                 } else {
                     String::new()
                 };
-                self.schedule_motion_frame(window, cx);
-                self.notice = Some(format!(
-                    "棱镜喵：已开启 {mins} 分钟静读光瓶{audio_note}，不急不躁，慢慢读吧。"
-                ));
+                if self.is_timer_picker_open() {
+                    self.schedule_motion_frame(window, cx);
+                }
+                self.set_notice(if en {
+                    format!("Started {mins}-minute quiet reading timer{audio_note}.")
+                } else {
+                    format!("已开启 {mins} 分钟静读计时{audio_note}，不急不躁，慢慢读吧。")
+                });
             }
             Action::StopFocusTimer => {
+                let en = self.locale().is_english();
                 let elapsed_mins = self
                     .focus_timer_started
                     .take()
                     .map(|started| (started.elapsed().as_secs() / 60) as u32)
                     .unwrap_or(0);
-                self.focus_timer_picker_open = false;
-                window.focus(&self.focus, cx);
+                self.last_focus_timer_sec = None;
+                if self.is_timer_picker_open() {
+                    self.close_modal(window, cx);
+                } else {
+                    window.focus(&self.focus, cx);
+                }
                 if elapsed_mins > 0 {
                     let today = today_ymd();
                     let total_today = self
                         .store
                         .add_reading_minutes(elapsed_mins, &today)
                         .unwrap_or(self.store.state.reading_minutes_today);
-                    self.notice = Some(format!(
-                        "已温柔收起光瓶，为你记下刚才静读的 {elapsed_mins} 分钟（今日共 {total_today} 分钟）。"
-                    ));
+                    self.set_notice(if en {
+                        format!(
+                            "Focus session ended. Logged {elapsed_mins} min ({total_today} min total today)."
+                        )
+                    } else {
+                        format!(
+                            "已结束静读计时，为你记下刚才的 {elapsed_mins} 分钟（今日共 {total_today} 分钟）。"
+                        )
+                    });
                 } else {
-                    self.notice = Some("已结束本次静读光瓶。".into());
+                    self.set_notice(self.tr("已结束本次静读计时。", "Focus timer stopped."));
                 }
             }
             Action::Favorite(id) => {
@@ -1123,13 +1496,18 @@ impl ReadingApp {
                 })?;
             }
             Action::DeleteEntry(id) => {
-                self.store
-                    .edit_journal(|entries| entries.retain(|entry| entry.id != id))?;
+                self.open_modal(
+                    ActiveModal::Confirm(ConfirmAction::DeleteJournalEntry(id)),
+                    window,
+                    cx,
+                );
             }
-            Action::ClearJournal => self.confirm = Some("journal".into()),
-            Action::ConfirmClear => {
-                self.store.edit_journal(Vec::clear)?;
-                self.confirm = None;
+            Action::ClearJournal => {
+                self.open_modal(
+                    ActiveModal::Confirm(ConfirmAction::ClearJournal),
+                    window,
+                    cx,
+                );
             }
             Action::ShelfFilter(filter) => self.shelf_filter = filter,
             Action::NextRediscovery => {
@@ -1137,6 +1515,10 @@ impl ReadingApp {
             }
             Action::JournalFilter(filter) => self.journal_filter = filter,
             Action::ExportJournalMarkdown => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "手账私密遮罩已开启，请先解锁手账后再导出"
+                );
                 anyhow::ensure!(
                     !self.store.state.journal.is_empty(),
                     "日记还是空的，先留下几条回响吧"
@@ -1151,20 +1533,22 @@ impl ReadingApp {
                     .save_file()
                 {
                     glow_core::store::atomic_write(&path, markdown.as_bytes())?;
-                    self.notice = Some("已导出为 Markdown 手账文件。".into());
+                    self.set_notice("已导出为 Markdown 手账文件。");
                 }
             }
             Action::OpenQuoteCard(draft) => {
-                self.palette_open = false;
-                self.quote_card = Some(*draft);
+                self.open_modal(ActiveModal::QuoteCard(*draft), window, cx);
             }
             Action::QuoteCardStyle(style) => {
-                if let Some(card) = &mut self.quote_card {
+                if let Some(card) = self.active_quote_card_mut() {
                     card.style = style;
                 }
             }
             Action::SaveQuoteCardPng => {
-                let draft = self.quote_card.clone().context("请先选择要生成的书摘")?;
+                let draft = self
+                    .active_quote_card()
+                    .cloned()
+                    .context("请先选择要生成的书摘")?;
                 self.hide(cx);
                 if let Some(path) = rfd::FileDialog::new()
                     .set_parent(window)
@@ -1174,11 +1558,11 @@ impl ReadingApp {
                     .save_file()
                 {
                     quotecard::save_png(&draft, &path)?;
-                    self.notice = Some("微光书摘卡已保存为高清 PNG 图片。".into());
+                    self.set_notice("微光书摘卡已保存为高清 PNG 图片。");
                 }
             }
             Action::CopyQuoteCardText => {
-                if let Some(card) = &self.quote_card {
+                if let Some(card) = self.active_quote_card().cloned() {
                     let mut text =
                         format!("“{}”\n—— {}", card.text.trim(), card.attribution.trim());
                     if let Some(note) = card
@@ -1190,28 +1574,21 @@ impl ReadingApp {
                         text.push_str(&format!("\n批注：{note}"));
                     }
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.notice = Some("已复制书摘文字到剪贴板。".into());
+                    self.set_notice("已复制书摘文字到剪贴板。");
                 }
             }
             Action::CloseQuoteCard => {
-                self.quote_card = None;
-                window.focus(&self.focus, cx);
+                self.close_modal(window, cx);
             }
             Action::TogglePalette => {
-                self.palette_open = !self.palette_open;
-                self.palette_selected = 0;
-                if self.palette_open {
-                    self.palette_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    let focus = self.palette_input.read(cx).focus_handle(cx).clone();
-                    window.focus(&focus, cx);
+                if self.is_palette_open() {
+                    self.close_modal(window, cx);
                 } else {
-                    window.focus(&self.focus, cx);
+                    self.open_modal(ActiveModal::CommandPalette, window, cx);
                 }
             }
             Action::ClosePalette => {
-                self.palette_open = false;
-                window.focus(&self.focus, cx);
+                self.close_modal(window, cx);
             }
             Action::PickTheme(index) => {
                 let all = self.all_themes();
@@ -1241,7 +1618,76 @@ impl ReadingApp {
             Action::EditTheme => {
                 let t = self.store.duplicate_theme(&self.store.state.theme)?;
                 self.fill_fields(&t, window, cx);
+                self.theme_draft_baseline = Some(t.clone());
+                self.theme_editor_confirm_discard = false;
                 self.draft = Some(t);
+                self.open_modal(ActiveModal::ThemeEditor, window, cx);
+            }
+            Action::EditCustomTheme(id) => {
+                if let Some(t) = self
+                    .store
+                    .state
+                    .custom_themes
+                    .iter()
+                    .find(|theme| theme.id == id)
+                    .cloned()
+                {
+                    self.fill_fields(&t, window, cx);
+                    self.theme_draft_baseline = Some(t.clone());
+                    self.theme_editor_confirm_discard = false;
+                    self.draft = Some(t);
+                    self.open_modal(ActiveModal::ThemeEditor, window, cx);
+                }
+            }
+            Action::RequestCloseThemeEditor => {
+                if !self.theme_editor_confirm_discard && self.theme_draft_is_dirty(cx) {
+                    self.theme_editor_confirm_discard = true;
+                } else {
+                    return self.perform(Action::CancelTheme, window, cx);
+                }
+            }
+            Action::KeepEditingTheme => {
+                self.theme_editor_confirm_discard = false;
+            }
+            Action::SelectDraftFont(font) => {
+                self.fields[6].update(cx, |s, cx| s.set_value(font.clone(), window, cx));
+                if let Some(d) = &mut self.draft {
+                    d.font = font.clone();
+                }
+                if let Some(p) = &mut self.preview {
+                    p.font = font;
+                    self.install_native_theme(cx);
+                    self.configure(cx);
+                }
+            }
+            Action::SetDraftSwatch(field_idx, hex_color) => {
+                if (1..=5).contains(&field_idx) {
+                    self.fields[field_idx]
+                        .update(cx, |s, cx| s.set_value(hex_color.clone(), window, cx));
+                    let apply_hex = |theme: &mut ReadingTheme| match field_idx {
+                        1 => theme.background = hex_color.clone(),
+                        2 => theme.paper = hex_color.clone(),
+                        3 => theme.text = hex_color.clone(),
+                        4 => theme.muted = hex_color.clone(),
+                        5 => theme.accent = hex_color.clone(),
+                        _ => {}
+                    };
+                    if let Some(d) = &mut self.draft {
+                        apply_hex(d);
+                    }
+                    if let Some(p) = &mut self.preview {
+                        apply_hex(p);
+                        self.install_native_theme(cx);
+                        self.configure(cx);
+                    }
+                }
+            }
+            Action::SettingsTab(tab) => {
+                self.settings_tab = tab;
+            }
+            Action::OpenSettingsTab(tab) => {
+                self.settings_tab = tab;
+                return self.perform(Action::Page(Page::Themes), window, cx);
             }
             Action::PreviewTheme => {
                 let t = self.read_fields(cx)?;
@@ -1256,6 +1702,11 @@ impl ReadingApp {
                 self.stop_audio_smoothly();
                 self.draft = None;
                 self.preview = None;
+                self.theme_draft_baseline = None;
+                self.theme_editor_confirm_discard = false;
+                if self.is_theme_editor_open() {
+                    self.close_modal(window, cx);
+                }
                 self.install_native_theme(cx);
                 self.configure(cx);
                 self.notice = Some("主题已经保存。".into());
@@ -1263,6 +1714,11 @@ impl ReadingApp {
             Action::CancelTheme => {
                 self.draft = None;
                 self.preview = None;
+                self.theme_draft_baseline = None;
+                self.theme_editor_confirm_discard = false;
+                if self.is_theme_editor_open() {
+                    self.close_modal(window, cx);
+                }
                 self.install_native_theme(cx);
                 self.configure(cx);
             }
@@ -1297,6 +1753,20 @@ impl ReadingApp {
                     self.notice = Some("已导出主题包，不包含书籍和日记。".into());
                 }
             }
+            Action::ExportCustomTheme(id) => {
+                if let Some(t) = self.all_themes().into_iter().find(|theme| theme.id == id) {
+                    self.hide(cx);
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_parent(window)
+                        .set_title("导出一个微光主题")
+                        .set_file_name(format!("{}.glowtheme", t.name))
+                        .save_file()
+                    {
+                        self.store.export_theme(&t, &path)?;
+                        self.notice = Some("已导出主题包，不包含书籍和日记。".into());
+                    }
+                }
+            }
             Action::Asset(kind) => {
                 self.hide(cx);
                 let extensions = match kind.as_str() {
@@ -1317,26 +1787,37 @@ impl ReadingApp {
                 }
             }
             Action::Audio => {
+                let en = self.locale().is_english();
                 if self.audio.is_some() {
                     self.stop_audio_smoothly();
-                    self.notice = Some("已轻声关闭环境声景。".into());
+                    self.notice = Some(
+                        self.tr("已轻声关闭环境声景。", "Ambient soundscape muted.")
+                            .into(),
+                    );
                 } else {
                     self.stop_radio_if_playing();
                     let label = self.start_audio(false)?;
                     let vol_pct = (self.theme().volume.clamp(0.05, 1.0) * 100.0).round() as u32;
-                    self.schedule_motion_frame(window, cx);
-                    self.notice = Some(format!("已开启环境声景：{label}（音量 {vol_pct}%）。"));
+                    self.notice = Some(if en {
+                        format!("Playing soundscape: {label} ({vol_pct}% volume).")
+                    } else {
+                        format!("已开启环境声景：{label}（音量 {vol_pct}%）。")
+                    });
                 }
             }
             Action::Soundscape(preset) => {
+                let en = self.locale().is_english();
                 self.stop_radio_if_playing();
                 self.store.state.soundscape_preset = Some(preset.id().into());
                 self.store.state.soundscape_mix = SoundscapeMix::from_single(preset.id());
                 self.save();
                 let label = self.start_audio(true)?;
                 let vol_pct = (self.theme().volume.clamp(0.05, 1.0) * 100.0).round() as u32;
-                self.schedule_motion_frame(window, cx);
-                self.notice = Some(format!("声景频道已调频至：{label}（音量 {vol_pct}%）。"));
+                self.notice = Some(if en {
+                    format!("Soundscape tuned to: {label} ({vol_pct}% volume).")
+                } else {
+                    format!("声景频道已调频至：{label}（音量 {vol_pct}%）。")
+                });
             }
             Action::AudioVolume(delta) => {
                 let steps = (self.store.state.theme.volume * 20.0).round() as i32 + delta as i32;
@@ -1363,9 +1844,14 @@ impl ReadingApp {
                 self.configure(cx);
                 self.save();
                 self.notice = Some(if self.store.state.theme.reduced_motion {
-                    "已切换为静谧模式（关闭鼠标流光与动效）。".into()
+                    self.tr(
+                        "已切换为静谧模式（关闭动态效果）。",
+                        "Reduced motion enabled.",
+                    )
+                    .into()
                 } else {
-                    "已开启棱镜流光与动态交互。".into()
+                    self.tr("已开启动态交互效果。", "Reduced motion disabled.")
+                        .into()
                 });
             }
             Action::PetInteract(origin) => {
@@ -1432,22 +1918,24 @@ impl ReadingApp {
             | Action::RadioSetHostVoice(_)
             | Action::RadioSaveLineToJournal) => self.perform_radio(action, window, cx)?,
             Action::ToggleThemePopover => {
-                self.theme_popover_open = !self.theme_popover_open;
-                self.book_menu_id = None;
+                if self.is_theme_popover_open() {
+                    self.close_modal(window, cx);
+                } else {
+                    self.open_modal(ActiveModal::ThemeSwitcher, window, cx);
+                }
             }
             Action::CloseThemePopover => {
-                self.theme_popover_open = false;
+                self.close_modal(window, cx);
             }
             Action::OpenBookMenu(id) => {
-                if self.book_menu_id.as_deref() == Some(id.as_str()) {
-                    self.book_menu_id = None;
+                if self.active_book_menu_id() == Some(id.as_str()) {
+                    self.close_modal(window, cx);
                 } else {
-                    self.book_menu_id = Some(id);
-                    self.theme_popover_open = false;
+                    self.open_modal(ActiveModal::BookMenu(id), window, cx);
                 }
             }
             Action::CloseBookMenu => {
-                self.book_menu_id = None;
+                self.close_modal(window, cx);
             }
             Action::ToggleReaderTools => {
                 self.drawer = if self.drawer == "tools" { "" } else { "tools" }.into();

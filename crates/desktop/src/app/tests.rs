@@ -32,7 +32,7 @@ fn mood_reply_is_separate_from_reader_echo_and_survives_navigation(cx: &mut Test
     app.update_in(cx, |app, window, cx| {
         app.echo = Some(echo::respond("阅读选文", Some("希望")));
         app.echo_input = "阅读选文".into();
-        app.act(Action::Page(Page::Mood), window, cx);
+        app.act(Action::Page(Page::Journal), window, cx);
         assert!(app.mood_reply.is_none());
         app.mood_input
             .update(cx, |state, cx| state.set_value("  今天累了  ", window, cx));
@@ -41,8 +41,8 @@ fn mood_reply_is_separate_from_reader_echo_and_survives_navigation(cx: &mut Test
         assert_eq!(app.mood_reply.as_ref().unwrap().0, "今天累了");
         assert_eq!(app.echo_input, "阅读选文");
         assert_eq!(app.store.state.journal[0].input, "今天累了");
+        app.act(Action::Page(Page::Shelf), window, cx);
         app.act(Action::Page(Page::Journal), window, cx);
-        app.act(Action::Page(Page::Mood), window, cx);
         assert_eq!(app.mood_reply.as_ref().unwrap().0, "今天累了");
     });
     assert_eq!(
@@ -122,25 +122,22 @@ fn navigation_mood_and_journal_use_real_controls(cx: &mut TestAppContext) {
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let bounds = cx
-        .debug_bounds("此刻心情")
-        .expect("navigation button laid out");
+        .debug_bounds("私人日记")
+        .expect("journal navigation button laid out");
     cx.simulate_click(bounds.center(), Modifiers::default());
-    app.read_with(cx, |app, _| assert_eq!(app.page, Page::Mood));
+    app.read_with(cx, |app, _| assert_eq!(app.page, Page::Journal));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let bounds = cx
-        .debug_bounds("让文字陪我一会儿")
+        .debug_bounds("记入手账并收下微光")
         .expect("mood button laid out");
     cx.simulate_click(bounds.center(), Modifiers::default());
     app.update_in(cx, finish_test_request);
     app.read_with(cx, |app, _| assert_eq!(app.store.state.journal.len(), 1));
-    let bounds = cx.debug_bounds("私人日记").unwrap();
-    cx.simulate_click(bounds.center(), Modifiers::default());
-    app.read_with(cx, |app, _| assert_eq!(app.page, Page::Journal));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let bounds = cx.debug_bounds("清空日记").unwrap();
     cx.simulate_click(bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
-        assert_eq!(app.confirm.as_deref(), Some("journal"))
+        assert_eq!(app.active_confirm(), Some(&ConfirmAction::ClearJournal))
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let bounds = cx.debug_bounds("保留").unwrap();
@@ -221,6 +218,18 @@ fn bookmark_and_journal_controls_update_persistent_state(cx: &mut TestAppContext
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let bounds = cx.debug_bounds("删除").unwrap();
     cx.simulate_click(bounds.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(matches!(
+            app.active_confirm(),
+            Some(ConfirmAction::DeleteJournalEntry(_))
+        ));
+        assert_eq!(app.store.state.journal.len(), 1);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let confirm_bounds = cx
+        .debug_bounds("confirm-destructive-btn")
+        .expect("journal entry delete confirm button laid out");
+    cx.simulate_click(confirm_bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| assert!(app.store.state.journal.is_empty()));
     let persisted = Store::open(dir.path().join("data")).unwrap();
     assert_eq!(persisted.state.books[0].bookmarks.len(), 1);
@@ -303,7 +312,9 @@ fn shelf_removal_confirm_clears_cached_files(cx: &mut TestAppContext) {
         .expect("remove menu item laid out");
     cx.simulate_click(bounds.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    let bounds = cx.debug_bounds("确认").expect("confirmation laid out");
+    let bounds = cx
+        .debug_bounds("confirm-destructive-btn")
+        .expect("confirmation laid out");
     cx.simulate_click(bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
         assert!(app.store.state.books.is_empty());
@@ -404,7 +415,7 @@ fn search_results_and_progress_update_native_reader_state(cx: &mut TestAppContex
         cx.notify();
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(cx.debug_bounds("继续上次阅读").is_some());
+    assert!(cx.debug_bounds("continue-reading-strip").is_none());
 }
 
 #[gpui::test]
@@ -452,7 +463,7 @@ fn prism_theme_mouse_move_click_and_pet_interactions_do_not_panic(cx: &mut TestA
     app.update_in(cx, |app, window, cx| {
         app.act(Action::PetInteract(point(px(900.), px(40.))), window, cx);
         assert!(app.notice.as_deref().is_some_and(|n| n.contains("棱镜喵")));
-        app.act(Action::Page(Page::Mood), window, cx);
+        app.act(Action::Page(Page::Journal), window, cx);
         app.act(Action::ToggleFlow, window, cx);
         assert!(app.theme().reduced_motion);
         app.act(Action::ToggleFlow, window, cx);
@@ -621,8 +632,8 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
         app.act(Action::ToggleWarmFilter, window, cx);
         assert!(app.store.state.warm_filter);
         assert_eq!(app.bridge_theme().warm_filter, Some(true));
-        // 4-7-8 Breathing Ritual on Mood page
-        app.act(Action::Page(Page::Mood), window, cx);
+        // 4-7-8 Breathing Ritual integrated in Journal axis
+        app.act(Action::Page(Page::Journal), window, cx);
         app.act(Action::ToggleBreathing, window, cx);
         assert!(app.breathing_started.is_some());
     });
@@ -634,21 +645,21 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
         assert!(app.breathing_started.is_none());
         // Reading Light Vial Focus Timer modal supports custom duration + steppers + Escape
         app.act(Action::ToggleTimerPicker, window, cx);
-        assert!(app.focus_timer_picker_open);
+        assert!(app.is_timer_picker_open());
         app.act(Action::StepCustomTimer(5), window, cx);
         assert_eq!(app.focus_timer_input.read(cx).value().as_str(), "35");
         app.focus_timer_input
             .update(cx, |s, cx| s.set_value("0", window, cx));
         app.act(Action::StartCustomFocusTimer, window, cx);
         assert!(app.error.is_some());
-        assert!(app.focus_timer_picker_open);
+        assert!(app.is_timer_picker_open());
         app.focus_timer_input
             .update(cx, |s, cx| s.set_value("38", window, cx));
         app.act(Action::StartCustomFocusTimer, window, cx);
         assert!(app.error.is_none());
         assert!(app.focus_timer_started.is_some());
         assert_eq!(app.focus_timer_total_secs, 38 * 60);
-        assert!(!app.focus_timer_picker_open);
+        assert!(!app.is_timer_picker_open());
         assert!(app.overall_reading_progress() < 0.05);
         app.act(Action::StartFocusTimer(25), window, cx);
         assert_eq!(app.focus_timer_total_secs, 25 * 60);
@@ -686,9 +697,9 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
         app.act(Action::ToggleReaderTools, window, cx);
         assert_eq!(app.drawer, "tools");
         app.act(Action::ToggleThemePopover, window, cx);
-        assert!(app.theme_popover_open);
+        assert!(app.is_theme_popover_open());
         app.act(Action::CloseThemePopover, window, cx);
-        assert!(!app.theme_popover_open);
+        assert!(!app.is_theme_popover_open());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -710,7 +721,7 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
             window,
             cx,
         );
-        assert!(app.quote_card.is_some());
+        assert!(app.active_quote_card().is_some());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("保存高清 PNG").is_some());
@@ -719,23 +730,23 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
     app.update_in(cx, |app, window, cx| {
         app.act(Action::CloseQuoteCard, window, cx);
         app.act(Action::TogglePalette, window, cx);
-        assert!(app.palette_open);
+        assert!(app.is_palette_open());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.simulate_keystrokes("escape");
-    app.read_with(cx, |app, _| assert!(!app.palette_open));
+    app.read_with(cx, |app, _| assert!(!app.is_palette_open()));
 
     // Command Palette keyboard filtering + Enter execution works end-to-end
     app.update_in(cx, |app, window, cx| {
         app.act(Action::TogglePalette, window, cx);
         app.palette_input
-            .update(cx, |s, cx| s.set_value("星空棱镜", window, cx));
+            .update(cx, |s, cx| s.set_value("月夜星砂", window, cx));
         cx.notify();
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.simulate_keystrokes("enter");
     app.read_with(cx, |app, _| {
-        assert!(!app.palette_open);
+        assert!(!app.is_palette_open());
         assert_eq!(app.theme().id, "prism");
     });
 
@@ -749,9 +760,9 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
         app.store.remove_book(&book_id).unwrap();
         let red = app.daily_rediscovery().unwrap();
         assert!(red.2.is_none());
-        // Palette breathing command transitions cleanly to Mood page and starts breathing
+        // Palette breathing command transitions cleanly to Journal page and starts breathing
         app.run_palette_command(Action::ToggleBreathing, window, cx);
-        assert_eq!(app.page, Page::Mood);
+        assert_eq!(app.page, Page::Journal);
         assert!(app.breathing_started.is_some());
     });
 }
@@ -916,7 +927,7 @@ fn glow_space_themes_switch_render_pair_soundscapes_and_filter_in_palette(cx: &m
         cx.simulate_mouse_move(point(px(460.), px(240.)), None, Modifiers::default());
         cx.simulate_click(point(px(460.), px(240.)), Modifiers::default());
         app.update_in(cx, |app, window, cx| {
-            app.act(Action::Page(Page::Mood), window, cx);
+            app.act(Action::Page(Page::Journal), window, cx);
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         app.update_in(cx, |app, window, cx| {
@@ -942,7 +953,7 @@ fn glow_space_themes_switch_render_pair_soundscapes_and_filter_in_palette(cx: &m
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.simulate_keystrokes("enter");
         app.read_with(cx, |app, _| {
-            assert!(!app.palette_open);
+            assert!(!app.is_palette_open());
             assert_eq!(app.theme().id, expected_id);
         });
     }
@@ -970,13 +981,13 @@ fn focus_timer_modal_renders_and_closes_on_escape_and_book_cover_opens(cx: &mut 
         .debug_bounds("vial-trigger")
         .expect("sidebar quiet timer trigger laid out");
     cx.simulate_click(timer_bounds.center(), Modifiers::default());
-    app.read_with(cx, |app, _| assert!(app.focus_timer_picker_open));
+    app.read_with(cx, |app, _| assert!(app.is_timer_picker_open()));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("focus-timer-dialog").is_some());
 
     // Escape closes the timer modal even while the custom minutes input holds focus
     cx.simulate_keystrokes("escape");
-    app.read_with(cx, |app, _| assert!(!app.focus_timer_picker_open));
+    app.read_with(cx, |app, _| assert!(!app.is_timer_picker_open()));
 
     // Clicking directly on the book cover/body area triggers Action::Open
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1008,7 +1019,7 @@ fn mixer_companion_tts_and_github_sync_ui_render_and_keep_secrets_out_of_state(
         .debug_bounds("mixer-trigger")
         .expect("sidebar mixer trigger laid out");
     cx.simulate_click(mixer_btn.center(), Modifiers::default());
-    app.read_with(cx, |app, _| assert!(app.mixer_open));
+    app.read_with(cx, |app, _| assert!(app.is_mixer_open()));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("soundscape-mixer-dialog").is_some());
     app.update_in(cx, |app, window, cx| {
@@ -1018,7 +1029,7 @@ fn mixer_companion_tts_and_github_sync_ui_render_and_keep_secrets_out_of_state(
         app.stop_audio_smoothly();
     });
     cx.simulate_keystrokes("escape");
-    app.read_with(cx, |app, _| assert!(!app.mixer_open));
+    app.read_with(cx, |app, _| assert!(!app.is_mixer_open()));
 
     // 2. Spoiler-free AI companion drawer (Recap + Interactive Character Graph + Poster)
     app.update_in(cx, |app, window, cx| {
@@ -1034,7 +1045,7 @@ fn mixer_companion_tts_and_github_sync_ui_render_and_keep_secrets_out_of_state(
     cx.update(|window, cx| window.draw(cx).clear(cx));
     app.update_in(cx, |app, window, cx| {
         app.act(Action::OpenCompanionPoster, window, cx);
-        assert!(app.quote_card.is_some());
+        assert!(app.active_quote_card().is_some());
         app.act(Action::CloseQuoteCard, window, cx);
     });
 
@@ -1152,7 +1163,7 @@ fn late_night_fm_radio_renders_tunes_pure_glow_custom_stream_and_background_stri
     // 4. Open Explore drawer, add custom online stream URL, verify persistence, close on Esc
     app.update_in(cx, |app, window, cx| {
         app.act(Action::RadioToggleDrawer, window, cx);
-        assert!(app.radio_drawer_open);
+        assert!(app.is_radio_drawer_open());
         app.act(Action::RadioDrawerTab(1), window, cx);
         app.radio_custom_name_input
             .update(cx, |s, cx| s.set_value("海边深夜钢琴", window, cx));
@@ -1168,7 +1179,7 @@ fn late_night_fm_radio_renders_tunes_pure_glow_custom_stream_and_background_stri
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.simulate_keystrokes("escape");
-    app.read_with(cx, |app, _| assert!(!app.radio_drawer_open));
+    app.read_with(cx, |app, _| assert!(!app.is_radio_drawer_open()));
 
     // 5. Switch back to Shelf while radio keeps playing in background -> sidebar mini strip appears
     app.update_in(cx, |app, window, cx| {
@@ -1453,14 +1464,11 @@ fn phase1_onboarding_catalog_shelf_lifecycle_and_opds_work_end_to_end(cx: &mut T
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
-    // 5. Circadian daylight & quiet ambient presence toggles
+    // 5. Circadian daylight toggle
     app.update_in(cx, |app, window, cx| {
         assert!(!app.store.state.daylight_auto);
         app.act(Action::ToggleDaylightAuto, window, cx);
         assert!(app.store.state.daylight_auto);
-        assert!(app.store.state.show_ambient_presence);
-        app.act(Action::ToggleAmbientPresence, window, cx);
-        assert!(!app.store.state.show_ambient_presence);
     });
 }
 
@@ -1544,14 +1552,14 @@ fn phase1_footnote_cross_book_fts5_completion_ceremony_and_journal_lock_work(
     // 4. Completion Ceremony modal -> archive collectible ticket stub to Journal
     app.update_in(cx, |app, window, cx| {
         app.act(Action::OpenCompletionModal(book2.clone()), window, cx);
-        assert_eq!(app.completion_book_id.as_deref(), Some(book2.as_str()));
+        assert_eq!(app.active_completion_book_id(), Some(book2.as_str()));
         assert!(app.completion_draft_letter.contains("赤壁夜游集"));
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     app.update_in(cx, |app, window, cx| {
         app.act(Action::ConfirmCompleteBook, window, cx);
         app.act(Action::CloseCompletionModal, window, cx);
-        assert!(app.completion_book_id.is_none());
+        assert!(app.active_completion_book_id().is_none());
         assert_eq!(app.store.state.journal[0].kind, "ticket");
     });
 
@@ -1594,14 +1602,17 @@ fn phase1_polish_theme_preview_tts_controls_catalog_filter_and_journal_postcard_
     app.update_in(cx, |app, window, cx| {
         app.act(Action::Page(Page::Themes), window, cx);
         app.act(Action::InspectThemePackage(pkg_path.clone()), window, cx);
-        assert!(app.pending_theme_preview.is_some());
+        assert!(matches!(
+            app.active_modal,
+            Some(ActiveModal::ThemePreview { .. })
+        ));
         assert!(app.store.state.custom_themes.is_empty());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
     let imported_id = app.update_in(cx, |app, window, cx| {
         app.act(Action::ConfirmImportThemePackage, window, cx);
-        assert!(app.pending_theme_preview.is_none());
+        assert!(app.active_modal.is_none());
         assert_eq!(app.store.state.custom_themes.len(), 1);
         assert_eq!(app.store.state.theme.name, "松烟竹纸");
         // Also open DIY console to verify live miniature paper & contrast preview renders
@@ -1613,7 +1624,13 @@ fn phase1_polish_theme_preview_tts_controls_catalog_filter_and_journal_postcard_
 
     app.update_in(cx, |app, window, cx| {
         app.act(Action::CancelTheme, window, cx);
-        app.act(Action::DeleteCustomTheme(imported_id), window, cx);
+        app.act(Action::DeleteCustomTheme(imported_id.clone()), window, cx);
+        assert_eq!(
+            app.active_confirm(),
+            Some(&ConfirmAction::DeleteCustomTheme(imported_id))
+        );
+        assert_eq!(app.store.state.custom_themes.len(), 1);
+        app.act(Action::ConfirmDestructive, window, cx);
         assert!(app.store.state.custom_themes.is_empty());
         assert_eq!(app.store.state.theme.id, ReadingTheme::default().id);
     });
@@ -1884,7 +1901,7 @@ fn phase2_multiformat_slow_read_rss_digest_obsidian_export_and_bilingual_locale_
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
     app.update_in(cx, |app, window, cx| {
-        app.act(Action::Page(Page::Mood), window, cx);
+        app.act(Action::OpenBreathingRoom, window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -2015,9 +2032,9 @@ fn pre_release_shortcuts_modal_and_update_check_strip_work(cx: &mut TestAppConte
 
     // 1. Toggle Keyboard Shortcuts Cheat-Sheet via Action & verify dialog renders
     app.update_in(cx, |app, window, cx| {
-        assert!(!app.shortcuts_open);
+        assert!(!app.is_shortcuts_open());
         app.act(Action::ToggleShortcuts, window, cx);
-        assert!(app.shortcuts_open);
+        assert!(app.is_shortcuts_open());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("shortcuts-dialog").is_some());
@@ -2025,7 +2042,7 @@ fn pre_release_shortcuts_modal_and_update_check_strip_work(cx: &mut TestAppConte
     // 2. Escape cleanly closes shortcuts modal without mutating page
     app.update_in(cx, |app, window, cx| {
         app.handle_escape(window, cx);
-        assert!(!app.shortcuts_open);
+        assert!(!app.is_shortcuts_open());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("shortcuts-dialog").is_none());
@@ -2053,7 +2070,7 @@ fn pre_release_shortcuts_modal_and_update_check_strip_work(cx: &mut TestAppConte
     app.update_in(cx, |app, window, cx| {
         app.update_outcome = Some(outcome);
         app.update_note = Some("发现新版本 v2.0.0".into());
-        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::OpenSettingsTab(SettingsTab::General), window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("settings-update-strip").is_some());
@@ -2107,7 +2124,7 @@ fn command_palette_blocks_background_panel_scroll(cx: &mut TestAppContext) {
     // Open the command palette
     app.update_in(cx, |app, window, cx| {
         app.act(Action::TogglePalette, window, cx);
-        assert!(app.palette_open);
+        assert!(app.is_palette_open());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -2161,7 +2178,7 @@ fn command_palette_blocks_background_panel_scroll(cx: &mut TestAppContext) {
 
     // Clicking the backdrop still closes the command palette cleanly
     cx.simulate_click(backdrop_pt, Modifiers::default());
-    app.read_with(cx, |app, _| assert!(!app.palette_open));
+    app.read_with(cx, |app, _| assert!(!app.is_palette_open()));
 }
 
 #[gpui::test]
@@ -2193,7 +2210,7 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
     // 1. Open Theme Switcher modal and exercise right-click, wheel, dialog click, and backdrop click over `Keys ?`
     app.update_in(cx, |app, window, cx| {
         app.act(Action::ToggleThemePopover, window, cx);
-        assert!(app.theme_popover_open);
+        assert!(app.is_theme_popover_open());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -2221,8 +2238,8 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
         Modifiers::default(),
     );
     app.read_with(cx, |app, _| {
-        assert!(app.theme_popover_open);
-        assert!(!app.shortcuts_open);
+        assert!(app.is_theme_popover_open());
+        assert!(!app.is_shortcuts_open());
     });
 
     // Clicking inside the dialog picks a theme without leaking to underlying UI
@@ -2231,17 +2248,17 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
         .expect("second theme tile laid out");
     cx.simulate_click(theme_1.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
-        assert!(app.theme_popover_open);
+        assert!(app.is_theme_popover_open());
         assert_eq!(app.store.state.theme.id, "paper");
-        assert!(!app.shortcuts_open);
+        assert!(!app.is_shortcuts_open());
     });
 
     // Left-clicking the backdrop directly over `Keys ?` closes the modal WITHOUT opening Shortcuts
     cx.simulate_click(keys_bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
-        assert!(!app.theme_popover_open);
+        assert!(!app.is_theme_popover_open());
         assert!(
-            !app.shortcuts_open,
+            !app.is_shortcuts_open(),
             "closing theme switcher backdrop must not click through to Keys ?"
         );
     });
@@ -2249,7 +2266,7 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
     // 2. Same check for Book Action Menu modal backdrop over `Keys ?`
     app.update_in(cx, |app, window, cx| {
         app.act(Action::OpenBookMenu(book_id.clone()), window, cx);
-        assert!(app.book_menu_id.is_some());
+        assert!(app.active_book_menu_id().is_some());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -2266,9 +2283,9 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
 
     cx.simulate_click(keys_bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
-        assert!(app.book_menu_id.is_none());
+        assert!(app.active_book_menu_id().is_none());
         assert!(
-            !app.shortcuts_open,
+            !app.is_shortcuts_open(),
             "closing book menu backdrop must not click through to Keys ?"
         );
     });
@@ -2478,7 +2495,7 @@ fn composited_reader_chapter_pill_and_bilingual_theme_meta_pass_wcag_and_i18n(
         let paper = hex(&preset.paper);
         let bg = hex(&preset.background);
         let text = hex(&preset.text);
-        let is_dark = glow_core::theme::color(&preset.paper).unwrap_or(0) <= 0x606060;
+        let is_dark = glow_core::theme::is_dark_hex(&preset.paper);
         let alpha = if is_dark { 0.92 } else { 0.85 };
         let composited_bg = blend(bg, paper, alpha);
         let ratio = contrast(split(text), composited_bg);
@@ -2491,23 +2508,18 @@ fn composited_reader_chapter_pill_and_bilingual_theme_meta_pass_wcag_and_i18n(
 
         // Bilingual built-in name & description must have English copy without CJK leakage
         let en_name = ReadingApp::theme_display_name(&preset, i18n::Locale::EnUs);
-        let (en_sub, _, en_note) = ReadingApp::theme_card_meta(&preset.id, i18n::Locale::EnUs);
+        let en_note = ReadingApp::theme_card_meta(&preset.id, i18n::Locale::EnUs);
         assert!(
             en_name.is_ascii(),
             "theme {} EN name not ASCII: {en_name}",
             preset.id
         );
         assert!(
-            en_sub.is_ascii()
-                || !en_sub
-                    .chars()
-                    .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-        );
-        assert!(
             !en_note
                 .chars()
-                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)),
-            "theme {} EN note contains CJK: {en_note}",
+                .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+                && !en_note.contains("FM"),
+            "theme {} EN note contains CJK or fake FM: {en_note}",
             preset.id
         );
     }
@@ -2534,9 +2546,9 @@ fn companions_toggle_and_pointer_tracking_match_visible_pet_scope(cx: &mut TestA
     store.state.show_companions = false;
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
 
-    // With show_companions=false on Mood (non-Prism), mood-pet must NOT mount and pointer move must NOT schedule frames
+    // With show_companions=false on Journal (non-Prism), mood-pet must NOT mount and pointer move must NOT schedule frames
     app.update_in(cx, |app, window, cx| {
-        app.act(Action::Page(Page::Mood), window, cx);
+        app.act(Action::Page(Page::Journal), window, cx);
         app.motion_frame_requests = 0;
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2547,15 +2559,15 @@ fn companions_toggle_and_pointer_tracking_match_visible_pet_scope(cx: &mut TestA
         assert!(!app.should_track_pointer());
         assert_eq!(
             app.motion_frame_requests, 0,
-            "no motion frame should be scheduled on Mood when companions are off"
+            "no motion frame should be scheduled on Journal when companions are off"
         );
     });
 
-    // Enable companions: Journal & Themes have NO mounted pet, so mouse move still schedules 0 frames
+    // Enable companions: Themes page has NO mounted pet, so mouse move still schedules 0 frames
     app.update_in(cx, |app, window, cx| {
         app.act(Action::ToggleShowCompanions, window, cx);
         assert!(app.store.state.show_companions);
-        app.act(Action::Page(Page::Journal), window, cx);
+        app.act(Action::Page(Page::Themes), window, cx);
         app.motion_frame_requests = 0;
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2564,13 +2576,13 @@ fn companions_toggle_and_pointer_tracking_match_visible_pet_scope(cx: &mut TestA
         assert!(!app.has_visible_companion());
         assert_eq!(
             app.motion_frame_requests, 0,
-            "Journal has no visible pet so pointer movement must not schedule frames"
+            "Themes has no visible pet so pointer movement must not schedule frames"
         );
     });
 
-    // On Mood with show_companions=true, mood-pet IS mounted and tracks pointer
+    // On Journal with show_companions=true, mood-pet IS mounted and tracks pointer
     app.update_in(cx, |app, window, cx| {
-        app.act(Action::Page(Page::Mood), window, cx);
+        app.act(Action::Page(Page::Journal), window, cx);
         app.motion_frame_requests = 0;
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2668,4 +2680,993 @@ fn cancelled_search_re_enables_search_without_closing_drawer_and_ignores_stale_i
         assert!(!app.searching);
         assert_eq!(app.search_results.len(), 1);
     });
+}
+
+#[gpui::test]
+fn phase1_modal_mutual_exclusion_escape_priority_and_error_toast_persistence(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id);
+        app.page = Page::Reader;
+        app.drawer = "toc".into();
+        app.focus_mode = true;
+
+        // Opening a second modal replaces the first cleanly (single active modal invariant)
+        app.act(Action::TogglePalette, window, cx);
+        assert!(app.is_palette_open());
+        app.act(Action::ToggleShortcuts, window, cx);
+        assert!(app.is_shortcuts_open());
+        assert!(!app.is_palette_open());
+
+        // Escape priority: modal first -> drawer second -> focus_mode third
+        app.handle_escape(window, cx);
+        assert!(!app.is_shortcuts_open());
+        assert_eq!(app.drawer, "toc");
+        assert!(app.focus_mode);
+
+        app.handle_escape(window, cx);
+        assert!(app.drawer.is_empty());
+        assert!(app.focus_mode);
+
+        app.handle_escape(window, cx);
+        assert!(!app.focus_mode);
+
+        // Active error must survive unrelated navigation and clear only on DismissError
+        app.set_error("测试错误保留");
+        app.act(Action::Page(Page::Shelf), window, cx);
+        assert_eq!(app.error.as_deref(), Some("测试错误保留"));
+        app.act(Action::DismissError, window, cx);
+        assert!(app.error.is_none());
+    });
+}
+
+#[gpui::test]
+fn phase1_narrow_typography_keeps_webview_shelf_filter_empty_state_and_scoped_shortcuts(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Narrow viewport (1024x720): opening Typography keeps WebView visible & renders compact bottom sheet
+    cx.simulate_window_resize(cx.window_handle(), size(px(1024.), px(720.)));
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id);
+        app.page = Page::Reader;
+        app.act(Action::Typography, window, cx);
+        assert_eq!(app.drawer, "type");
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("compact-typography-sheet").is_some(),
+        "narrow reader typography must render compact bottom sheet without hiding WebView"
+    );
+
+    // 2. Scoped Prev/Next & Ctrl+F: Prev/Next ignored on Shelf, Search focuses shelf_search on Shelf
+    app.update_in(cx, |app, window, cx| {
+        app.sent_commands.clear();
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::Next, window, cx);
+        assert!(
+            !app.sent_commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::Next {} | BridgeCommand::Prev {})),
+            "Prev/Next must not turn reader pages while on Shelf"
+        );
+        app.act(Action::Search, window, cx);
+        app.shelf_search
+            .update(cx, |s, cx| s.set_value("根本不存在的书名XYZ", window, cx));
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("shelf-filter-empty-state").is_some(),
+        "empty shelf filter must show actionable empty state instead of blank grid"
+    );
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ResetShelfFilter, window, cx);
+        assert!(app.shelf_search.read(cx).value().is_empty());
+        assert_eq!(app.shelf_filter, ShelfFilter::All);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("shelf-filter-empty-state").is_none());
+}
+
+#[gpui::test]
+fn phase1_secrets_no_toast_leak_privacy_lock_sealed_and_radio_delete_confirmed(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    store
+        .edit_journal(|entries| {
+            entries.insert(
+                0,
+                JournalEntry {
+                    id: "secret-entry-1".into(),
+                    created_at: "2026-12-04T12:00:00Z".into(),
+                    kind: "mood".into(),
+                    mood: Some("安静".into()),
+                    input: "秘密日记内容：星河垂落松林".into(),
+                    echo: echo::respond("星河垂落松林", Some("安静")),
+                    location: None,
+                    favorite: true,
+                },
+            );
+        })
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        // 1. Generated E2EE recovery key must NEVER be echoed into Toast notice
+        app.act(Action::SelectSyncMode("folder".into()), window, cx);
+        app.act(Action::GenerateSyncPassphrase, window, cx);
+        let key = app.sync_passphrase_input.read(cx).value().to_string();
+        assert!(key.starts_with("GLOW-"));
+        assert!(
+            !app.notice.as_deref().unwrap_or("").contains(&key),
+            "recovery key must never be printed into Toast notice"
+        );
+
+        // 2. Journal Privacy Lock seals export, rediscovery, and cross-book recall
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(app.store.state.journal_locked);
+        assert!(app.daily_rediscovery().is_none());
+        app.act(Action::ExportJournalMarkdown, window, cx);
+        assert!(app.error.is_some());
+        app.act(Action::DismissError, window, cx);
+        app.act(Action::ExportObsidianVault, window, cx);
+        assert!(app.error.is_some());
+        app.act(Action::DismissError, window, cx);
+
+        // Cross-book recall must exclude journal hits while locked
+        app.event(
+            BridgeEvent::Echo {
+                text: "星河垂落松林".into(),
+                cfi: "epubcfi(/6/2!/4/2)".into(),
+            },
+            cx,
+        );
+        assert!(
+            app.echo_memories.iter().all(|hit| hit.kind != "journal"),
+            "locked journal entries must never leak into cross-book recall"
+        );
+
+        // 3. Removing a custom radio station requires destructive confirmation
+        app.store
+            .state
+            .radio
+            .custom_stations
+            .push(glow_core::CustomRadioStation {
+                id: "custom-test-fm".into(),
+                name: "测试电台".into(),
+                subtitle: "测试".into(),
+                frequency_mhz: 98.5,
+                kind: "online".into(),
+                stream_url: "https://example.com/test.mp3".into(),
+                tags: vec![],
+            });
+        app.act(
+            Action::RadioRemoveCustomStation("custom-test-fm".into()),
+            window,
+            cx,
+        );
+        assert_eq!(
+            app.active_confirm(),
+            Some(&ConfirmAction::RemoveCustomRadioStation(
+                "custom-test-fm".into()
+            ))
+        );
+        assert_eq!(app.store.state.radio.custom_stations.len(), 1);
+        app.act(Action::ConfirmDestructive, window, cx);
+        assert!(app.store.state.radio.custom_stations.is_empty());
+    });
+}
+
+#[gpui::test]
+fn phase2_editorial_fonts_and_legacy_simsun_migration(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    assert!(
+        !ReadingTheme::default()
+            .font
+            .to_ascii_lowercase()
+            .contains("simsun"),
+        "default theme font must not contain SimSun"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    store.state.theme.font = "SimSun, Songti SC, Noto Serif CJK SC, serif".into();
+    store.save().unwrap();
+    drop(store);
+
+    let reopened = Store::open(dir.path().into()).unwrap();
+    assert!(
+        !reopened
+            .state
+            .theme
+            .font
+            .to_ascii_lowercase()
+            .contains("simsun"),
+        "reopened store must migrate legacy SimSun font stack: {}",
+        reopened.state.theme.font
+    );
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(reopened, window, cx));
+    app.read_with(cx, |app, _| {
+        assert!(
+            !app.editorial_font().to_ascii_lowercase().contains("simsun"),
+            "editorial_font must never resolve to SimSun"
+        );
+        assert!(
+            !app.display_font().to_ascii_lowercase().contains("simsun"),
+            "display_font must never resolve to SimSun"
+        );
+    });
+}
+
+#[gpui::test]
+fn phase2_theme_cards_click_directly_and_shelf_continue_strip_threshold(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let first_id = store.install_catalog_book("taohuayuan").unwrap();
+    let loc = glow_core::Location {
+        book_id: first_id.clone(),
+        cfi: "epubcfi(/6/2!/4/2/2:0)".into(),
+    };
+    if let Some(book) = store.state.books.iter_mut().find(|b| b.id == first_id) {
+        book.location = Some(loc);
+        book.progress = Some(0.25);
+        book.chapter = Some("初入桃源".into());
+    }
+    store.state.last_book = Some(first_id.clone());
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. With books.len() == 1, compact continue-reading strip stays hidden
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("continue-reading-strip").is_none());
+    assert!(cx.debug_bounds("shelf-pet").is_none());
+
+    // 2. Adding a second book reveals the compact single-row continue-reading strip
+    app.update_in(cx, |app, _, _| {
+        app.store.install_catalog_book("chibi-sushi").unwrap();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("continue-reading-strip").is_some());
+    assert!(cx.debug_bounds("继续阅读").is_some());
+
+    // 3. Theme cards switch directly on whole-card click with zero ambient presence toggle
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("theme-card-2").is_some());
+    assert!(cx.debug_bounds("ambient-presence-toggle").is_none());
+    let card_center = cx.debug_bounds("theme-card-2").unwrap().center();
+    cx.simulate_click(card_center, Modifiers::none());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.store.state.theme.id, "night");
+    });
+}
+
+#[gpui::test]
+fn phase2_zero_idle_motion_frames_across_passive_reading_states(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    store.state.theme.reduced_motion = false;
+    store.state.radio.lamp_mode = "steady".into();
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Idle Shelf schedules 0 motion frames
+    app.update_in(cx, |app, _, _| app.motion_frame_requests = 0);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| assert_eq!(app.motion_frame_requests, 0));
+
+    // 2. Idle Reader (even with background soundscape playing) schedules 0 motion frames
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Open(book_id), window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| assert_eq!(app.motion_frame_requests, 0));
+
+    // 3. Running focus timer with closed modal schedules 0 continuous 60fps motion frames
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::StartFocusTimer(25), window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| assert_eq!(app.motion_frame_requests, 0));
+
+    // 4. Paused idle Radio page with steady lamp schedules 0 motion frames
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Radio), window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| assert_eq!(app.motion_frame_requests, 0));
+
+    // 5. Active visible 4-7-8 breathing inside Journal page DOES schedule animation frames
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.act(Action::ToggleBreathing, window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| assert!(app.motion_frame_requests > 0));
+}
+
+#[gpui::test]
+fn phase3_sidebar_three_axes_and_five_settings_tabs_work(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Only 3 primary axes exist in sidebar; removed Mood nav item must never mount
+    assert!(cx.debug_bounds("我的书架").is_some());
+    assert!(cx.debug_bounds("回到阅读").is_some());
+    assert!(cx.debug_bounds("私人日记").is_some());
+    assert!(cx.debug_bounds("此刻心情").is_none());
+    assert!(cx.debug_bounds("theme-switcher-trigger").is_some());
+    assert!(cx.debug_bounds("主题与设置").is_some());
+
+    // Breathing room opens cleanly inside Journal axis
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenBreathingRoom, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.page, Page::Journal);
+        assert!(app.journal_breathing_open);
+    });
+    assert!(cx.debug_bounds("journal-breathing-card").is_some());
+
+    // Open Preferences and switch across all 5 tabs
+    let settings_btn = cx.debug_bounds("主题与设置").unwrap().center();
+    cx.simulate_click(settings_btn, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.page, Page::Themes);
+        assert_eq!(app.settings_tab, SettingsTab::Spaces);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("theme-card-0").is_some());
+    assert!(cx.debug_bounds("theme-editor-modal").is_none());
+
+    for (tab_sel, expected_tab, marker_sel) in [
+        ("settings-tab-ai", SettingsTab::Ai, None),
+        (
+            "settings-tab-tts",
+            SettingsTab::Tts,
+            Some("settings-tts-card"),
+        ),
+        (
+            "settings-tab-sync",
+            SettingsTab::SyncBackup,
+            Some("settings-sync-card"),
+        ),
+        (
+            "settings-tab-general",
+            SettingsTab::General,
+            Some("toggle-daylight-auto"),
+        ),
+    ] {
+        let bounds = cx
+            .debug_bounds(tab_sel)
+            .unwrap_or_else(|| panic!("{tab_sel} tab missing"));
+        assert!(f32::from(bounds.size.height) >= 32.0);
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        app.read_with(cx, |app, _| assert_eq!(app.settings_tab, expected_tab));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        if let Some(marker) = marker_sel {
+            assert!(
+                cx.debug_bounds(marker).is_some(),
+                "{marker} should mount on tab {tab_sel}"
+            );
+        }
+    }
+    // Switching sync mode to github reveals the standard 40x22 switch rows
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenSettingsTab(SettingsTab::SyncBackup), window, cx);
+        app.act(Action::SelectSyncMode("github".into()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("sync-toggle-e2ee").is_some());
+}
+
+#[gpui::test]
+fn phase3_real_interactive_sliders_and_standalone_theme_editor_work(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Reader typography sliders support pointer click/drag and keyboard stepping (narrow + wide)
+    cx.simulate_window_resize(cx.window_handle(), size(px(1024.), px(720.)));
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.act(Action::Typography, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let size_slider = cx
+        .debug_bounds("compact-slider-size")
+        .expect("compact typography size slider laid out");
+    assert!(f32::from(size_slider.size.height) >= 32.0);
+    let size_right = point(
+        size_slider.origin.x + size_slider.size.width - px(10.),
+        size_slider.center().y,
+    );
+    cx.simulate_mouse_down(size_right, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(size_right, MouseButton::Left, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        let sz = app.store.state.reader_font_size.expect("size set");
+        assert!(
+            sz >= 30.0,
+            "expected click near right edge to raise font size, got {sz}"
+        );
+    });
+
+    // Keyboard Left/Right stepping on focused width slider without triggering Reader page-turn
+    let width_slider = cx
+        .debug_bounds("compact-slider-width")
+        .expect("compact typography width slider laid out");
+    cx.simulate_mouse_down(
+        width_slider.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        width_slider.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let before_w = app.read_with(cx, |app, _| {
+        app.current_slider_value(SliderTarget::ReaderWidth)
+    });
+    cx.simulate_keystrokes("right");
+    app.read_with(cx, |app, _| {
+        let after_w = app.current_slider_value(SliderTarget::ReaderWidth);
+        assert!(
+            after_w > before_w,
+            "expected right arrow to step width {before_w} -> {after_w}"
+        );
+    });
+
+    // Wide viewport mounts wide typography drawer sliders as well
+    cx.simulate_window_resize(cx.window_handle(), size(px(1280.), px(800.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reader-slider-leading").is_some());
+
+    // Soundscape Mixer sliders support smooth dragging
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleMixer, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let rain_slider = cx
+        .debug_bounds("mix-slider-rain")
+        .expect("mix-slider-rain laid out");
+    let drag_end = point(
+        rain_slider.origin.x + rain_slider.size.width * 0.25,
+        rain_slider.center().y,
+    );
+    cx.simulate_mouse_down(
+        rain_slider.center(),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(drag_end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!((app.store.state.soundscape_mix.rain - 0.25).abs() <= 0.15);
+    });
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::CloseMixer, window, cx);
+    });
+
+    // 2. Standalone DIY Theme Editor updates live preview and guards unsaved changes
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenSettingsTab(SettingsTab::Spaces), window, cx);
+        app.act(Action::EditTheme, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("theme-editor-modal").is_some());
+    assert!(cx.debug_bounds("theme-editor-live-preview").is_some());
+
+    let swatch_bounds = cx
+        .debug_bounds("draft-swatch-5-2E6F5E")
+        .expect("curated swatch dot laid out");
+    assert!(f32::from(swatch_bounds.size.height) >= 32.0);
+    cx.simulate_click(swatch_bounds.center(), Modifiers::default());
+
+    let font_bounds = cx
+        .debug_bounds("draft-font-sans")
+        .expect("font preset chip laid out");
+    cx.simulate_click(font_bounds.center(), Modifiers::default());
+
+    let width_slider = cx
+        .debug_bounds("draft-slider-width")
+        .expect("draft-slider-width laid out");
+    let wide_pt = point(
+        width_slider.origin.x + width_slider.size.width - px(10.),
+        width_slider.center().y,
+    );
+    cx.simulate_mouse_down(wide_pt, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(wide_pt, MouseButton::Left, Modifiers::default());
+
+    app.read_with(cx, |app, cx| {
+        let draft = app.draft.as_ref().expect("draft active");
+        assert_eq!(app.fields[5].read(cx).value().as_str(), "#2E6F5E");
+        assert!(draft.font.contains("Microsoft YaHei UI"));
+        assert!(draft.width >= 950);
+    });
+
+    // Request close triggers unsaved-change protection banner before discarding
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::RequestCloseThemeEditor, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("theme-editor-unsaved-banner").is_some());
+    let discard_btn = cx
+        .debug_bounds("confirm-discard-theme")
+        .expect("discard button laid out");
+    cx.simulate_click(discard_btn.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(!app.is_theme_editor_open());
+        assert!(app.draft.is_none());
+    });
+}
+
+#[gpui::test]
+fn phase3_palette_scroll_bookmark_delete_and_skeleton_work(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut store = Store::open(data_dir.clone()).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    store.state.books[0].location = Some(Location {
+        book_id: book_id.clone(),
+        cfi: "epubcfi(/6/4!/4/2,/1:0,/1:12)".into(),
+    });
+    store.state.books[0].chapter = Some("第一章".into());
+    store.save().unwrap();
+
+    // Source-level regression guard: hardcoded Chinese demo prose must never exist in reader.rs
+    let reader_src = include_str!("reader.rs");
+    assert!(!reader_src.contains("许多年后，当目光再次落向这一页纸"));
+    assert!(!reader_src.contains("窗外的风声很轻，灯下的纸页不催促任何人"));
+    assert!(!reader_src.contains("傍晚的风从树梢滑下来"));
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Reader skeleton mounts cleanly when not yet opened
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.opened = false;
+        app.act(Action::Page(Page::Reader), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reader-loading-skeleton").is_some());
+
+    // 2. Bookmark creation + UI deletion persists across reopen with sync tombstone
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Bookmark, window, cx);
+        app.act(Action::Bookmarks, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let del_bounds = cx
+        .debug_bounds("bookmark-delete-0")
+        .expect("bookmark delete button laid out");
+    assert!(f32::from(del_bounds.size.width) >= 32.0);
+    assert!(f32::from(del_bounds.size.height) >= 32.0);
+    cx.simulate_click(del_bounds.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        let book = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .unwrap();
+        assert!(book.bookmarks.is_empty());
+        assert_eq!(app.store.state.deleted_bookmark_keys.len(), 1);
+    });
+    let reopened = Store::open(data_dir).unwrap();
+    assert!(
+        reopened
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .unwrap()
+            .bookmarks
+            .is_empty()
+    );
+
+    // 3. Edit Book Metadata form exposes persistent input labels above fields
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::EditBookMeta(book_id.clone()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("book-meta-title-label").is_some());
+    assert!(cx.debug_bounds("book-meta-author-label").is_some());
+    assert!(cx.debug_bounds("book-meta-tags-label").is_some());
+
+    // 4. Command Palette keyboard Up/Down advances selection with ScrollHandle bound
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::TogglePalette, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    for _ in 0..8 {
+        cx.simulate_keystrokes("down");
+    }
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.palette_selected, 8);
+    });
+    cx.simulate_keystrokes("up");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.palette_selected, 7);
+    });
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+#[gpui::test]
+fn phase4_bilingual_en_us_palette_radio_modals_and_placeholders_work(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut store = Store::open(data_dir).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    store.save().unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Default zh-CN placeholders present, then switch to en-US and verify full placeholder sync
+    app.read_with(cx, |app, cx| {
+        assert!(!app.locale().is_english());
+        assert!(contains_cjk(
+            app.palette_input.read(cx).presentation().placeholder()
+        ));
+        assert!(contains_cjk(
+            app.mood_input.read(cx).presentation().placeholder()
+        ));
+        assert!(contains_cjk(
+            app.search_input.read(cx).presentation().placeholder()
+        ));
+    });
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::SetLocale("en-US".into()), window, cx);
+    });
+    app.read_with(cx, |app, cx| {
+        assert!(app.locale().is_english());
+        let placeholders = [
+            app.mood_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.highlight_note_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.search_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.shelf_search
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.journal_search
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.palette_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.focus_timer_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.tts_api_base_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.tts_model_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.ai_base_url_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.ai_model_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.ai_key_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.sync_owner_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.sync_repo_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.sync_branch_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.sync_api_base_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.sync_token_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.sync_passphrase_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.radio_search_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.radio_custom_name_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.radio_custom_url_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.book_meta_title_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.book_meta_author_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.book_meta_tags_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.opds_name_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.opds_url_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.clip_url_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.rss_name_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+            app.rss_url_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .to_string(),
+        ];
+        for ph in placeholders {
+            assert!(!ph.is_empty());
+            assert!(
+                !contains_cjk(&ph),
+                "unexpected CJK leaked in en-US placeholder: {ph}"
+            );
+        }
+    });
+
+    // 2. Command Palette in en-US returns English titles/descriptions and supports English keyword search
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::TogglePalette, window, cx);
+        app.palette_input
+            .update(cx, |s, cx| s.set_value("slate", window, cx));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, cx| {
+        let cmds = app.filtered_palette_commands(cx);
+        assert!(!cmds.is_empty());
+        assert!(
+            cmds.iter()
+                .any(|(title, _, _, _)| title.contains("Moonlit Slate"))
+        );
+        for (title, desc, _, _) in cmds {
+            assert!(!contains_cjk(title), "CJK title in en-US palette: {title}");
+            assert!(!contains_cjk(desc), "CJK desc in en-US palette: {desc}");
+        }
+    });
+    app.update_in(cx, |app, window, cx| {
+        app.palette_input
+            .update(cx, |s, cx| s.set_value("soundscape", window, cx));
+    });
+    app.read_with(cx, |app, cx| {
+        let cmds = app.filtered_palette_commands(cx);
+        assert!(cmds.iter().any(|(title, _, _, _)| title.contains("Mixer")));
+    });
+    app.update_in(cx, |app, window, cx| {
+        app.palette_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        app.act(Action::ClosePalette, window, cx);
+    });
+
+    // 3. Radio Page & Drawer in en-US + domain localization checks
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Radio), window, cx);
+        app.act(Action::RadioLampMode("breathe_478".into()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("radio-page").is_some());
+    app.read_with(cx, |app, _| {
+        assert!(!contains_cjk(app.notice.as_deref().unwrap_or("")));
+        let cur = app.current_radio_station();
+        assert!(!contains_cjk(&cur.display_name(true)));
+        assert!(!contains_cjk(&cur.display_subtitle(true)));
+        assert!(!contains_cjk(&cur.display_mood_line(true)));
+        assert!(!contains_cjk(cur.kind.badge_label_for(true)));
+        let (copy_t, copy_l, copy_h) = crate::radio::initial_copy_for_station_for(&cur, &[], true);
+        assert!(!contains_cjk(&copy_t));
+        assert!(!contains_cjk(&copy_l));
+        assert!(!contains_cjk(&copy_h));
+    });
+    for tab in 0..=2u8 {
+        app.update_in(cx, |app, window, cx| {
+            if !app.is_radio_drawer_open() {
+                app.act(Action::RadioToggleDrawer, window, cx);
+            }
+            app.act(Action::RadioDrawerTab(tab), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::RadioCloseDrawer, window, cx);
+    });
+
+    // 4. Focus Timer modal & Quote Card modal & Completion Ceremony modal in en-US
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleTimerPicker, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("focus-timer-dialog").is_some());
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::StartCustomFocusTimer, window, cx);
+    });
+    app.read_with(cx, |app, _| {
+        let notice = app.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("minute quiet reading timer"));
+        assert!(!contains_cjk(notice));
+    });
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(
+            Action::OpenQuoteCard(Box::new(QuoteCardDraft {
+                text: "Take the night at your own pace.".into(),
+                attribution: "Glow Study".into(),
+                note: Some("Quiet note".into()),
+                style: QuoteCardStyle::Prism,
+            })),
+            window,
+            cx,
+        );
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    for style in QuoteCardStyle::ALL {
+        assert!(!contains_cjk(style.label_for(true)));
+    }
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::CloseQuoteCard, window, cx);
+        app.act(Action::OpenCompletionModal(book_id), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::CloseCompletionModal, window, cx);
+        app.act(Action::SetLocale("zh-CN".into()), window, cx);
+    });
+    app.read_with(cx, |app, cx| {
+        assert!(!app.locale().is_english());
+        assert!(contains_cjk(
+            app.palette_input.read(cx).presentation().placeholder()
+        ));
+    });
+
+    // 5. Phase 4 anti-regression checks on web source & DESIGN.md compliance
+    let modals_src = include_str!("modals.rs");
+    assert!(!modals_src.contains("GLOW ·"));
+    let reader_css = include_str!("../../../../web/src/reader.css");
+    assert!(!reader_css.contains("color-mix(in srgb"));
+    assert!(reader_css.contains("color-mix(in oklab"));
+    assert!(reader_css.contains("@media (forced-colors:active)"));
 }

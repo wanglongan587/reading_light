@@ -83,36 +83,67 @@ impl SoundscapePreset {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Rain => "天空细雨",
-            Self::Fireplace => "壁炉微光",
-            Self::Breeze => "静夜微风",
-            Self::Cosmos => "黑曜星穹",
-            Self::Train => "浅海电车",
-            Self::Piano => "治愈琴韵",
+        self.label_for(false)
+    }
+
+    pub fn label_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Rain, false) => "天空细雨",
+            (Self::Fireplace, false) => "壁炉微光",
+            (Self::Breeze, false) => "静夜微风",
+            (Self::Cosmos, false) => "黑曜星穹",
+            (Self::Train, false) => "浅海电车",
+            (Self::Piano, false) => "治愈琴韵",
+            (Self::Rain, true) => "Soft Rain",
+            (Self::Fireplace, true) => "Hearth Fire",
+            (Self::Breeze, true) => "Night Breeze",
+            (Self::Cosmos, true) => "Night Sky",
+            (Self::Train, true) => "Sea Tram",
+            (Self::Piano, true) => "Gentle Piano",
         }
     }
 
     #[allow(dead_code)]
     pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Rain => "细雨",
-            Self::Fireplace => "壁炉",
-            Self::Breeze => "微风",
-            Self::Cosmos => "星穹",
-            Self::Train => "海轨",
-            Self::Piano => "琴韵",
+        self.short_label_for(false)
+    }
+
+    pub fn short_label_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Rain, false) => "细雨",
+            (Self::Fireplace, false) => "壁炉",
+            (Self::Breeze, false) => "微风",
+            (Self::Cosmos, false) => "星穹",
+            (Self::Train, false) => "海轨",
+            (Self::Piano, false) => "琴韵",
+            (Self::Rain, true) => "Rain",
+            (Self::Fireplace, true) => "Hearth",
+            (Self::Breeze, true) => "Breeze",
+            (Self::Cosmos, true) => "Sky",
+            (Self::Train, true) => "Tram",
+            (Self::Piano, true) => "Piano",
         }
     }
 
+    #[allow(dead_code)]
     pub fn subtitle(self) -> &'static str {
-        match self {
-            Self::Rain => "粉红雨幕 · 檐下水滴",
-            Self::Fireplace => "深沉暖流 · 木柴轻响",
-            Self::Breeze => "双频林风 · 远景夜虫",
-            Self::Cosmos => "大九和弦 · 水晶风铃",
-            Self::Train => "铁轨轻律 · 浅海潮汐",
-            Self::Piano => "温柔电钢 · 轻缓五声琶音",
+        self.subtitle_for(false)
+    }
+
+    pub fn subtitle_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Rain, false) => "粉红雨幕 · 檐下水滴",
+            (Self::Fireplace, false) => "深沉暖流 · 木柴轻响",
+            (Self::Breeze, false) => "双频林风 · 远景夜虫",
+            (Self::Cosmos, false) => "大九和弦 · 水晶风铃",
+            (Self::Train, false) => "铁轨轻律 · 浅海潮汐",
+            (Self::Piano, false) => "温柔电钢 · 轻缓五声琶音",
+            (Self::Rain, true) => "Gentle rainfall · eaves droplets",
+            (Self::Fireplace, true) => "Warm ember glow · soft crackle",
+            (Self::Breeze, true) => "Forest wind · distant night crickets",
+            (Self::Cosmos, true) => "Warm ninth chords · soft wind chimes",
+            (Self::Train, true) => "Rhythmic rails · coastal tide",
+            (Self::Piano, true) => "Electric piano · calm pentatonic notes",
         }
     }
 
@@ -148,6 +179,25 @@ pub const MIXER_RECIPES: &[(&str, &str, &str)] = &[
     ("midnight_study", "深夜自习", "星穹 + 壁炉 + 细雨"),
     ("music_box", "林间琴房", "治愈琴韵 + 微风 + 星穹"),
 ];
+
+pub fn mixer_recipe_text(
+    id: &str,
+    title_zh: &'static str,
+    hint_zh: &'static str,
+    en: bool,
+) -> (&'static str, &'static str) {
+    if !en {
+        return (title_zh, hint_zh);
+    }
+    match id {
+        "rain_hearth" => ("Rainy Hearth", "Rain + Hearth + Soft Piano"),
+        "sea_train" => ("Coastal Tram", "Sea Tram + Breeze + Piano"),
+        "camphor_rain" => ("Forest Shower", "Soft Rain + Breeze + Piano"),
+        "midnight_study" => ("Late Study", "Night Sky + Hearth + Rain"),
+        "music_box" => ("Music Room", "Gentle Piano + Breeze + Sky"),
+        _ => (title_zh, hint_zh),
+    }
+}
 
 /// Thread-safe handle allowing live per-track gain adjustments, TTS ducking,
 /// and smooth click-free cosine fade-out on a running multi-track soundscape.

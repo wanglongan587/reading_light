@@ -18,7 +18,7 @@ const HIGHLIGHT_COLORS: Record<string, string> = {
  amber: '#F59E0B',
  sage: '#34D399',
  rose: '#FB7185',
- prism: '#A855F7',
+ prism: '#4D5E91',
 };
 
 const session = new URLSearchParams(location.search).get('session') || 'test';
@@ -39,8 +39,12 @@ let lastEdge:'top'|'bottom'|'none'='none';
 let lastSentEdge:'top'|'bottom'|'none'='none';
 let locationSeq=0;
 
+class TimeoutError extends Error {}
+
 const reader=document.querySelector<HTMLElement>('#reader')!;
+const readingProgress=document.querySelector<HTMLProgressElement>('#reading-progress')!;
 const status=document.querySelector<HTMLElement>('#status')!;
+const liveFeedback=document.querySelector<HTMLElement>('#live-feedback');
 const pill=document.querySelector<HTMLElement>('#selection-pill')!;
 const hlPalette=document.querySelector<HTMLElement>('.hl-palette');
 const echo=document.querySelector<HTMLButtonElement>('#echo')!;
@@ -54,27 +58,107 @@ const zenTitle=document.querySelector<HTMLElement>('#zen-title');
 const zenChapter=document.querySelector<HTMLElement>('#zen-chapter');
 const zenPct=document.querySelector<HTMLElement>('#zen-pct');
 const zenBtns=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-zen-action]'));
+const supportsPopover='popover' in HTMLElement.prototype&&typeof (pill as {showPopover?:()=>void}).showPopover==='function';
+const supportsFocusgroup='focusGroup' in HTMLElement.prototype;
+let selectionTimer:ReturnType<typeof setTimeout>|undefined;
 
 function send(event:BridgeEvent){
  const envelope:BridgeEventEnvelope={version:1,session,request_id:++counter,...event};
  if(window.ipc) window.ipc.postMessage(JSON.stringify(envelope));
  else (window.__events??=[]).push(envelope);
 }
+function isEnglish(){
+ if(theme?.locale)return theme.locale.toLowerCase().startsWith('en');
+ return (document.documentElement.lang||'').toLowerCase().startsWith('en');
+}
+function t(zh:string,enText:string){
+ return isEnglish()?enText:zh;
+}
+function setStatus(message:string,isAlert=false){
+ status.setAttribute('role',isAlert?'alert':'status');
+ status.textContent=message;
+}
+function announceLive(message:string){
+ if(!liveFeedback||!message)return;
+ liveFeedback.textContent='';
+ void liveFeedback.offsetWidth;
+ liveFeedback.textContent=message;
+}
+function toolbarItems(toolbar:HTMLElement){
+ return Array.from(toolbar.querySelectorAll<HTMLButtonElement>('button')).filter(btn=>!btn.hidden&&!btn.disabled);
+}
+function syncToolbarTabstops(toolbar:HTMLElement){
+ if(supportsFocusgroup)return;
+ const items=toolbarItems(toolbar);
+ if(!items.length)return;
+ const active=document.activeElement instanceof HTMLButtonElement&&items.includes(document.activeElement)?document.activeElement:items.find(item=>item.tabIndex===0)||items[0];
+ for(const item of items)item.tabIndex=item===active?0:-1;
+}
+function openSelectionPill(){
+ if(supportsPopover){
+  try{
+   if(!pill.matches(':popover-open'))pill.showPopover();
+  }catch{
+   pill.dataset.popoverOpen='yes';
+  }
+ }else{
+  pill.dataset.popoverOpen='yes';
+ }
+ syncToolbarTabstops(pill);
+}
+function closeSelectionPill(){
+ if(supportsPopover){
+  try{
+   if(pill.matches(':popover-open'))pill.hidePopover();
+  }catch{}
+ }
+ delete pill.dataset.popoverOpen;
+}
 function hideEcho(){
- pill.hidden=true;
+ if(selectionTimer!==undefined){clearTimeout(selectionTimer);selectionTimer=undefined;}
+ closeSelectionPill();
  echo.hidden=true;
  selectedText='';
  selectedCfi='';
 }
+function isToolbarFocused(target:EventTarget|null){
+ const node=target instanceof Node?target:null;
+ return Boolean(node&&(zenBar.contains(node)||zenBottomBar.contains(node)||pill.contains(node)));
+}
+function hexChannels(hex?:string):[number,number,number]|null{
+ const clean=hex?.replace('#','').trim();
+ if(!clean||!/^[0-9a-f]{6}$/i.test(clean))return null;
+ return [parseInt(clean.slice(0,2),16),parseInt(clean.slice(2,4),16),parseInt(clean.slice(4,6),16)];
+}
+function relativeLuminance(rgb:[number,number,number]){
+ const lin=(v:number)=>{const s=v/255;return s<=0.03928?s/12.92:Math.pow((s+0.055)/1.055,2.4);};
+ return 0.2126*lin(rgb[0])+0.7152*lin(rgb[1])+0.0722*lin(rgb[2]);
+}
+function contrastRatio(a:[number,number,number],b:[number,number,number]){
+ const la=relativeLuminance(a),lb=relativeLuminance(b);
+ return (Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05);
+}
+function mixRgb(a:[number,number,number],b:[number,number,number],weightB:number):string{
+ const mix=(x:number,y:number)=>Math.round(x+(y-x)*weightB).toString(16).padStart(2,'0');
+ return `#${mix(a[0],b[0])}${mix(a[1],b[1])}${mix(a[2],b[2])}`;
+}
+function scrollbarThumbColor(paperHex?:string,accentHex?:string,textHex?:string){
+ const paper=hexChannels(paperHex);
+ const accent=hexChannels(accentHex);
+ const text=hexChannels(textHex);
+ if(!paper||!accent||!text)return '#497aa8';
+ for(const weight of [0,0.25,0.5,0.75,1]){
+  const candidateHex=mixRgb(accent,text,weight);
+  const candidateRgb=hexChannels(candidateHex);
+  if(candidateRgb&&contrastRatio(candidateRgb,paper)>=3.2)return candidateHex;
+ }
+ return textHex||'#497aa8';
+}
 function isDarkTheme(){
  if(!theme)return false;
  if(theme.id==='night'||theme.id==='prism'||theme.id==='lantern')return true;
- const hex=theme.paper?.replace('#','');
- if(hex&&hex.length===6){
-  const r=parseInt(hex.slice(0,2),16),g=parseInt(hex.slice(2,4),16),b=parseInt(hex.slice(4,6),16);
-  return (0.299*r+0.587*g+0.114*b)<120;
- }
- return false;
+ const channels=hexChannels(theme.paper);
+ return channels?relativeLuminance(channels)<0.179:false;
 }
 function clearOpenWatchdog(){if(openWatchdog!==undefined){clearTimeout(openWatchdog);openWatchdog=undefined;}}
 let failureContext='';
@@ -88,11 +172,12 @@ function failure(reason?:unknown){
  // command failed, on which page, with which underlying reason.
  failureContext=`${failureContext}|${detail}|cfi=${currentCfi}|href=${currentHref}|mode=${mode}|searchGen=${searchGeneration}`;
  if(reason instanceof Error)console.error(`[GLOW_READER] ${reason.message}`);
- status.textContent='这一页暂时没有打开。请返回书架后重试。';
- send({kind:'error',text:status.textContent??''});
+ const message=t('这一页暂时没有打开。请返回书架后重试。','Could not open this page right now. Return to Library and try again.');
+ setStatus(message,true);
+ send({kind:'error',text:message});
 }
 function recoverNavigation(){
- if(readerFailed){readerFailed=false;status.textContent='';send({kind:'opened'});}
+ if(readerFailed){readerFailed=false;setStatus('');send({kind:'opened'});}
 }
 function triggerPageTransition(){
  if(theme?.reduced_motion)return;
@@ -103,7 +188,7 @@ async function withTimeout<T>(task:Promise<T>,milliseconds:number,label:string):
  let timer:ReturnType<typeof setTimeout>|undefined;
  try{
   return await Promise.race([task,new Promise<T>((_,reject)=>{
-   timer=setTimeout(()=>reject(new Error(`${label}加载超时`)),milliseconds);
+   timer=setTimeout(()=>reject(new TimeoutError(t(`${label}加载超时`,`${label} timed out`))),milliseconds);
   })]);
  }finally{
   if(timer!==undefined)clearTimeout(timer);
@@ -112,27 +197,27 @@ async function withTimeout<T>(task:Promise<T>,milliseconds:number,label:string):
 async function displayChapter(target?:string,displayTimeoutMs=15000){
  const active=rendition;
  const section=book.spine.get(target);
- if(!section)throw new Error('未找到对应章节');
+ if(!section)throw new Error(t('未找到对应章节','Chapter not found'));
  failureContext+=`|display=${String(target).slice(0,120)}`;
  // Retry transient chapter-load stalls (JSZip/parse promise starving under
  // reflow/locations contention, issue #15). Only timeouts are retried; real
  // load errors (e.g. missing file) fall through immediately so the
  // broken-spine fallback stays fast.
  try{
-  await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,'章节内容');
+  await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,t('章节内容','Chapter content'));
  }catch(error){
-  if(!(error instanceof Error&&error.message.includes('加载超时')))throw error;
+  if(!(error instanceof TimeoutError))throw error;
   failureContext+='|load-retry';
   try{section.unload();}catch{}
-  await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,'章节内容');
+  await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,t('章节内容','Chapter content'));
  }
  failureContext+='|loaded';
  let rejectDisplay:(reason:unknown)=>void=()=>{};
  const displayError=new Promise<never>((_,reject)=>{rejectDisplay=reject;});
- const onError=(reason:unknown)=>rejectDisplay(reason instanceof Error?reason:new Error('章节显示失败'));
+ const onError=(reason:unknown)=>rejectDisplay(reason instanceof Error?reason:new Error(t('章节显示失败','Failed to display chapter')));
  active.on('displayError',onError);
  try{
-  await withTimeout(Promise.race([active.display(target),displayError]),displayTimeoutMs,'章节');
+  await withTimeout(Promise.race([active.display(target),displayError]),displayTimeoutMs,t('章节','Chapter'));
   failureContext+='|displayed';
  }finally{
   active.off('displayError',onError);
@@ -202,8 +287,11 @@ function progressFor(cfi:string){
 }
 function updateProgressBar(progress?:number){
  if(progress===undefined)return;
- const pct=`${Math.round(progress*100)}%`;
- document.documentElement.style.setProperty('--progress',`${(progress*100).toFixed(2)}%`);
+ const pctNumber=Math.max(0,Math.min(100,progress*100));
+ const pct=`${Math.round(pctNumber)}%`;
+ document.documentElement.style.setProperty('--progress',`${pctNumber.toFixed(2)}%`);
+ readingProgress.value=Number(pctNumber.toFixed(2));
+ readingProgress.setAttribute('aria-valuetext',pct);
  if(zenPct)zenPct.textContent=pct;
 }
 function sendLocation(){
@@ -213,21 +301,25 @@ function sendLocation(){
  const chapter=chapterForHref(currentHref);
  updateProgressBar(progress);
  if(zenChapter)zenChapter.textContent=chapter;
+ if(rendition){
+  for(const content of rendition.getContents())syncFrameTitle(content);
+ }
  send({kind:'location',cfi:currentCfi,chapter,...(progress===undefined?{}:{progress})});
 }
 function styles(){
+ const dark=isDarkTheme();
+ const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
  const value:Record<string,Record<string,string>>={
- 'html':{'background':`${theme.paper} !important`,'scrollbar-color':`${theme.accent}99 ${theme.paper}`,'scrollbar-width':'thin'},
+ 'html':{'background':`${theme.paper} !important`,'color-scheme':dark?'dark':'light','scrollbar-color':`${thumb} ${theme.paper}`,'scrollbar-width':'thin'},
  'body':{'color':`${theme.text} !important`,'background':`${theme.paper} !important`,'font-family':`${theme.font} !important`,'font-size':`${theme.font_size}px !important`,'line-height':`${theme.line_height}px !important`,'padding':'28px 36px !important','max-width':`${theme.width}px`,'margin':'0 auto !important','overflow-wrap':'anywhere'},
- 'body *':{'color':`${theme.text} !important`,'background-color':'transparent !important','font-family':'inherit !important'},
+ 'body *:not(pre):not(code):not(blockquote)':{'color':`${theme.text} !important`,'background-color':'transparent !important','font-family':'inherit !important'},
  'p':{'line-height':`${theme.line_height} !important`,'margin-bottom':'0.95em !important'},
  'h1':{'font-size':'1.35em !important','font-weight':'500','margin':'1.6em 0 !important'},
  'h2':{'font-size':'1.2em !important'},
  'img':{'max-width':'100% !important','height':'auto !important'},
  'a':{'color':`${theme.accent} !important`},
- 'code, pre, kbd, samp':{'font-family':'Consolas, "Courier New", monospace !important'},
- '::-webkit-scrollbar':{'width':'10px','height':'10px','background':`${theme.paper} !important`},
- '::-webkit-scrollbar-thumb':{'background':`${theme.accent}80 !important`,'border-radius':'999px','border':`2px solid ${theme.paper}`},
+ 'code, pre, kbd, samp':{'font-family':'Consolas, "Courier New", monospace !important','color':`${theme.text} !important`},
+ 'blockquote':{'color':`${theme.text} !important`},
  '::selection':{'background':`${theme.accent}40`}
  };
  value['body']['line-height']=`${theme.line_height} !important`;
@@ -235,9 +327,15 @@ function styles(){
  return value;
 }
 function styleText(){
- return Object.entries(styles()).map(([selector,declarations])=>`${selector}{${Object.entries(declarations).map(([name,value])=>`${name}:${value}`).join(';')}}`).join('\n');
+ const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
+ const base=Object.entries(styles()).map(([selector,declarations])=>`${selector}{${Object.entries(declarations).map(([name,value])=>`${name}:${value}`).join(';')}}`).join('\n');
+ const extra=[
+  `@supports not (scrollbar-color:auto){html{scrollbar-width:auto}::-webkit-scrollbar{width:10px;height:10px;background:${theme.paper} !important}::-webkit-scrollbar-thumb{background:${thumb} !important;border-radius:999px;border:2px solid ${theme.paper}}}`,
+  `@media (prefers-contrast:more){html{scrollbar-width:auto;scrollbar-color:auto}}`,
+  `@media (forced-colors:active){html,body{background:Canvas !important;color:CanvasText !important;scrollbar-width:auto;scrollbar-color:auto}body *:not(pre):not(code):not(blockquote){color:CanvasText !important;background-color:transparent !important}a{color:LinkText !important}}`,
+ ].join('\n');
+ return `${base}\n${extra}`;
 }
-let glowRaf=0, pendingX=0, pendingY=0;
 function resetZenEdge(){
  lastEdge='none';
  document.documentElement.dataset.zenTop='no';
@@ -258,37 +356,53 @@ function reportEdge(y:number){
   send({kind:'edge',text:edge});
  }
 }
-function updateCursorGlow(x:number,y:number){
- reportEdge(y);
- if(theme?.reduced_motion||theme?.id!=='prism')return;
- pendingX=x;pendingY=y;
- if(glowRaf)return;
- glowRaf=requestAnimationFrame(()=>{
-  glowRaf=0;
-  document.documentElement.style.setProperty('--mx',`${pendingX}px`);
-  document.documentElement.style.setProperty('--my',`${pendingY}px`);
-  document.documentElement.style.setProperty('--glow-op','1');
- });
-}
-function spawnRipple(x:number,y:number){
- if(theme?.reduced_motion||theme?.id!=='prism')return;
- const el=document.createElement('span');
- el.className='prism-ripple';
- el.style.left=`${x}px`;el.style.top=`${y}px`;
- document.body.append(el);
- setTimeout(()=>el.remove(),540);
-}
-document.addEventListener('mousemove',e=>updateCursorGlow(e.clientX,e.clientY),{passive:true});
+document.addEventListener('mousemove',e=>reportEdge(e.clientY),{passive:true});
 document.addEventListener('mouseleave',()=>{
- document.documentElement.style.setProperty('--glow-op','0');
  resetZenEdge();
 });
-function isEnglish(){
- return (theme?.locale||'').toLowerCase().startsWith('en');
+function syncFrameTitle(content:any){
+ const frameEl=content?.window?.frameElement as HTMLElement|null;
+ if(!frameEl)return;
+ const en=isEnglish();
+ const sectionHref=String(content?.section?.href||'');
+ const chapter=chapterForHref(sectionHref)||chapterForHref(currentHref);
+ const bookTitle=theme?.book_title?.trim();
+ let title:string;
+ if(bookTitle&&chapter)title=`${bookTitle} · ${chapter}`;
+ else if(bookTitle)title=en?`${bookTitle} · Reader`:`《${bookTitle}》阅读正文`;
+ else if(chapter)title=chapter;
+ else title=en?'Book content':'电子书正文';
+ frameEl.setAttribute('title',title);
+}
+function syncSelectionFromDoc(doc:Document,content:any){
+ const selection=doc.getSelection();
+ if(!selection?.rangeCount||selection.isCollapsed){hideEcho();return;}
+ const range=selection.getRangeAt(0);
+ const text=selection.toString().trim();
+ if(!text||text.length>4000){hideEcho();return;}
+ const bounds=range.getBoundingClientRect();
+ const frameEl=content?.window?.frameElement as HTMLElement|null;
+ if(!frameEl||(bounds.width===0&&bounds.height===0)){hideEcho();return;}
+ const frame=frameEl.getBoundingClientRect();
+ selectedText=text;
+ selectedCfi=content.cfiFromRange(range);
+ echo.hidden=false;
+ openSelectionPill();
+ const pillW=pill.offsetWidth||310;
+ const pillH=pill.offsetHeight||44;
+ const centerX=frame.left+bounds.left+bounds.width/2-pillW/2;
+ const belowY=frame.top+bounds.bottom+10;
+ const aboveY=frame.top+bounds.top-pillH-10;
+ const top=belowY+pillH>innerHeight-10&&aboveY>10?aboveY:belowY;
+ pill.style.left=`${Math.max(10,Math.min(innerWidth-pillW-10,centerX))}px`;
+ pill.style.top=`${Math.max(10,Math.min(innerHeight-pillH-10,top))}px`;
+ send({kind:'selection',text:selectedText,cfi:selectedCfi});
 }
 function applyLocale(){
  const en=isEnglish();
  document.documentElement.lang=en?'en-US':'zh-CN';
+ document.title=en?'Glow · Reader':'微光 · 阅读';
+ readingProgress.setAttribute('aria-label',en?'Reading progress':'阅读进度');
  reader.setAttribute('aria-label',en?'Book content':'电子书正文');
  zenBar.setAttribute('aria-label',en?'Focus mode toolbar':'专注模式工具栏');
  zenBottomBar.setAttribute('aria-label',en?'Focus navigation bar':'专注翻页栏');
@@ -298,7 +412,7 @@ function applyLocale(){
   amber:['琥珀暖黄划线','Amber highlight'],
   sage:['苔藓微绿划线','Sage highlight'],
   rose:['樱雾淡粉划线','Rose highlight'],
-  prism:['棱镜暮紫划线','Prism highlight'],
+  prism:['暮蓝星砂划线','Slate highlight'],
  };
  for(const dot of hlDots){
   const pair=dotLabels[dot.dataset.color||''];
@@ -332,10 +446,18 @@ function applyLocale(){
    btn.textContent=en?pair[1]:pair[0];
   }
  }
+ if(readerFailed){
+  setStatus(t('这一页暂时没有打开。请返回书架后重试。','Could not open this page right now. Return to Library and try again.'),true);
+ }
+ if(rendition){
+  for(const content of rendition.getContents())syncFrameTitle(content);
+ }
 }
 async function applyTheme(){
  if(!theme)return;
  applyLocale();
+ const dark=isDarkTheme();
+ document.documentElement.style.colorScheme=dark?'dark':'light';
  document.documentElement.dataset.theme=theme.id||'forest';
  document.documentElement.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
  document.documentElement.dataset.warmFilter=theme.warm_filter?'yes':'no';
@@ -345,7 +467,10 @@ async function applyTheme(){
  zenBar.inert=!focus;
  zenBottomBar.hidden=!focus;
  zenBottomBar.inert=!focus;
- if(!focus){
+ if(focus){
+  syncToolbarTabstops(zenBar);
+  syncToolbarTabstops(zenBottomBar);
+ }else{
   resetZenEdge();
   lastSentEdge='none';
   if(document.activeElement instanceof HTMLElement&&(zenBar.contains(document.activeElement)||zenBottomBar.contains(document.activeElement))){
@@ -356,7 +481,7 @@ async function applyTheme(){
  document.documentElement.style.setProperty('--paper',theme.paper);
  document.documentElement.style.setProperty('--ink',theme.text);
  document.documentElement.style.setProperty('--accent',theme.accent);
- if(theme.reduced_motion||theme.id!=='prism')document.documentElement.style.setProperty('--glow-op','0');
+ document.documentElement.style.setProperty('--sb-thumb',scrollbarThumbColor(theme.paper,theme.accent,theme.text));
  if(rendition&&!isReaderHidden()&&!pendingReflow&&!pendingModeRemount){
    for(const content of rendition.getContents()) await prepareContent(content);
    applyHighlights(bookHighlights);
@@ -364,6 +489,8 @@ async function applyTheme(){
 }
 async function prepareContent(content:any){
  const doc:Document=content.document;
+ doc.documentElement.style.colorScheme=isDarkTheme()?'dark':'light';
+ syncFrameTitle(content);
  // This frame contains sanitized book markup, never application scripts.
  content.addStylesheetCss(styleText(),'glow-theme');
  if(theme?.font_url){
@@ -372,13 +499,13 @@ async function prepareContent(content:any){
   const rule=`@font-face{font-family:"${theme.font}";src:url("${theme.font_url}")}`;
   if(style.textContent!==rule)style.textContent=rule;
   if(doc.fonts){
-   try{await withTimeout(doc.fonts.load(`${theme.font_size}px "${theme.font}"`),2500,'字体');}catch{}
+   try{await withTimeout(doc.fonts.load(`${theme.font_size}px "${theme.font}"`),2500,t('字体','Font'));}catch{}
   }
  }else{
   doc.querySelector('#glow-font')?.remove();
  }
  if(doc.fonts){
-  try{await withTimeout(doc.fonts.ready,2500,'字体');}catch{}
+  try{await withTimeout(doc.fonts.ready,2500,t('字体','Font'));}catch{}
  }
  if(doc.documentElement.dataset.glowBound)return;
  doc.documentElement.dataset.glowBound='yes';
@@ -389,32 +516,27 @@ async function prepareContent(content:any){
  },true);
  doc.addEventListener('mousemove',(event)=>{
   const frame=(content.window.frameElement as HTMLElement|null)?.getBoundingClientRect();
-  if(frame)updateCursorGlow(frame.left+event.clientX,frame.top+event.clientY);
+  if(frame)reportEdge(frame.top+event.clientY);
  },{passive:true});
- doc.addEventListener('mousedown',(event)=>{
+ const scheduleSelection=(delay:number)=>{
+  if(selectionTimer!==undefined)clearTimeout(selectionTimer);
+  selectionTimer=setTimeout(()=>{
+   selectionTimer=undefined;
+   syncSelectionFromDoc(doc,content);
+  },delay);
+ };
+ doc.addEventListener('mousedown',()=>{
+  if(selectionTimer!==undefined){clearTimeout(selectionTimer);selectionTimer=undefined;}
   hideEcho();
-  const frame=(content.window.frameElement as HTMLElement|null)?.getBoundingClientRect();
-  if(frame&&event.button===0)spawnRipple(frame.left+event.clientX,frame.top+event.clientY);
  });
  doc.addEventListener('scroll',hideEcho,{passive:true});
- doc.addEventListener('mouseup',()=>setTimeout(()=>{
-  const selection=doc.getSelection();if(!selection?.rangeCount||selection.isCollapsed){hideEcho();return;}
-  const range=selection.getRangeAt(0);const text=selection.toString().trim();
-  if(!text||text.length>4000){hideEcho();return;}
-  const bounds=range.getBoundingClientRect();const frame=(content.window.frameElement as HTMLElement).getBoundingClientRect();
-  selectedText=text;selectedCfi=content.cfiFromRange(range);
-  pill.hidden=false;
-  echo.hidden=false;
-  const pillW=pill.offsetWidth||310;
-  const pillH=pill.offsetHeight||40;
-  const centerX=frame.left+bounds.left+bounds.width/2-pillW/2;
-  const belowY=frame.top+bounds.bottom+10;
-  const aboveY=frame.top+bounds.top-pillH-10;
-  const top=belowY+pillH>innerHeight-10&&aboveY>10?aboveY:belowY;
-  pill.style.left=`${Math.max(10,Math.min(innerWidth-pillW-10,centerX))}px`;
-  pill.style.top=`${Math.max(10,Math.min(innerHeight-pillH-10,top))}px`;
-  send({kind:'selection',text:selectedText,cfi:selectedCfi});
- },20));
+ doc.addEventListener('mouseup',()=>scheduleSelection(20));
+ doc.addEventListener('keyup',(event)=>{
+  if(event.shiftKey||event.key==='Shift'||['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key)||!doc.getSelection()?.isCollapsed){
+   scheduleSelection(80);
+  }
+ });
+ doc.addEventListener('selectionchange',()=>scheduleSelection(140));
 }
 function onKey(e:KeyboardEvent){
  if(e.key==='Escape'){hideEcho();send({kind:'escape'});return;}
@@ -425,7 +547,8 @@ function onKey(e:KeyboardEvent){
   return;
  }
  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&selectedText){e.preventDefault();requestEcho();return;}
- if(mode==='paginated'&&['ArrowLeft','ArrowRight','PageUp','PageDown'].includes(e.key)){
+ if(isToolbarFocused(e.target)||isToolbarFocused(document.activeElement))return;
+ if(mode==='paginated'&&!e.shiftKey&&!e.altKey&&!e.ctrlKey&&!e.metaKey&&['ArrowLeft','ArrowRight','PageUp','PageDown'].includes(e.key)){
   e.preventDefault();
   cancelPendingSearch();
   queue=queue.then(async()=>{
@@ -452,6 +575,7 @@ function requestHighlight(color:string|null,openNote:boolean){
  else bookHighlights.push(item);
  addHighlight(item);
  send({kind:'highlight',text:selectedText,cfi:selectedCfi,color:resolvedColor,open_note:openNote});
+ if(!openNote)announceLive(t('已留下划线','Highlight saved'));
  clearIframeSelections();
  hideEcho();
 }
@@ -463,9 +587,46 @@ function requestCopy(){
   try{void navigator.clipboard?.writeText(text).catch(()=>{});}catch{}
  }
  send({kind:'copy',text,cfi});
+ announceLive(t('已复制摘录','Excerpt copied'));
  clearIframeSelections();
  hideEcho();
 }
+
+function initToolbarRoving(toolbar:HTMLElement){
+ if(supportsFocusgroup)return;
+ syncToolbarTabstops(toolbar);
+ toolbar.addEventListener('focusin',(event)=>{
+  const btn=(event.target as Element|null)?.closest('button');
+  if(!btn||!toolbar.contains(btn))return;
+  const items=toolbarItems(toolbar);
+  for(const item of items)item.tabIndex=item===btn?0:-1;
+ });
+ toolbar.addEventListener('keydown',(event)=>{
+  const items=toolbarItems(toolbar);
+  if(!items.length)return;
+  const active=document.activeElement instanceof HTMLButtonElement?items.indexOf(document.activeElement):-1;
+  let nextIdx=-1;
+  if(event.key==='ArrowRight'||event.key==='ArrowDown'){
+   nextIdx=active<0?0:(active+1)%items.length;
+  }else if(event.key==='ArrowLeft'||event.key==='ArrowUp'){
+   nextIdx=active<0?items.length-1:(active-1+items.length)%items.length;
+  }else if(event.key==='Home'){
+   nextIdx=0;
+  }else if(event.key==='End'){
+   nextIdx=items.length-1;
+  }else{
+   return;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  const target=items[nextIdx];
+  for(const item of items)item.tabIndex=item===target?0:-1;
+  target.focus();
+ });
+}
+initToolbarRoving(pill);
+initToolbarRoving(zenBar);
+initToolbarRoving(zenBottomBar);
 
 pill.addEventListener('mousedown',e=>e.preventDefault());
 echo.addEventListener('click',requestEcho);
@@ -507,18 +668,19 @@ function mountRendition(){
 async function open(cmd:Extract<Command,{kind:'open'}>){
  readerFailed=false;pendingReflow=false;pendingModeRemount=false;pendingLocationSync=false;
  const own=++generation;clearOpenWatchdog();
- openWatchdog=setTimeout(()=>failure(new Error('打开书籍超时')),75000);
- status.textContent='正在铺开这一页…';hideEcho();
- document.documentElement.style.setProperty('--progress','0%');
- rendition?.destroy();book?.destroy();reader.replaceChildren();currentCfi='';currentEndCfi='';currentHref='';displayedPage=0;displayedTotal=0;selectedText='';selectedCfi='';locationsReady=false;appliedHighlights.clear();
  theme=cmd.theme!;mode=cmd.mode||'scrolled';
- const response=await withTimeout(fetch(cmd.url!),15000,'书籍文件');if(!response.ok)throw new Error('book load');
- const data=await withTimeout(response.arrayBuffer(),30000,'书籍内容');if(disposed||own!==generation)return;
+ applyLocale();
+ openWatchdog=setTimeout(()=>failure(new Error(t('打开书籍超时','Book open timed out'))),75000);
+ setStatus(t('正在铺开这一页…','Opening page...'));hideEcho();
+ updateProgressBar(0);
+ rendition?.destroy();book?.destroy();reader.replaceChildren();currentCfi='';currentEndCfi='';currentHref='';displayedPage=0;displayedTotal=0;selectedText='';selectedCfi='';locationsReady=false;appliedHighlights.clear();
+ const response=await withTimeout(fetch(cmd.url!),15000,t('书籍文件','Book file'));if(!response.ok)throw new Error('book load');
+ const data=await withTimeout(response.arrayBuffer(),30000,t('书籍内容','Book content'));if(disposed||own!==generation)return;
  book=ePub(data as any,{replacements:'blobUrl'});
- await withTimeout(Promise.resolve(book.ready),20000,'书籍结构');if(disposed||own!==generation)return;
+ await withTimeout(Promise.resolve(book.ready),20000,t('书籍结构','Book structure'));if(disposed||own!==generation)return;
  let entries:{label:string;href:string}[]=[];
  try{
-  const navigation=await withTimeout(Promise.resolve(book.loaded.navigation),8000,'目录');
+  const navigation=await withTimeout(Promise.resolve(book.loaded.navigation),8000,t('目录','Table of contents'));
   entries=readNavigation(navigation.toc).slice(0,2000);
  }catch(error){
   if(error instanceof Error)console.error(`[GLOW_READER] ${error.message}`);
@@ -527,7 +689,7 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  tocEntries=entries;bookHighlights=cmd.highlights??[];
  send({kind:'toc',entries});
  mountRendition();await applyTheme();
- status.textContent=entries.length?'目录已整理，正在找到你上次停留的页面…':'正在找到可阅读的正文…';
+ setStatus(entries.length?t('目录已整理，正在找到你上次停留的页面…','Locating your last reading position...'):t('正在找到可阅读的正文…','Finding readable content...'));
  const firstHref=firstReadableHref(entries,book);
  const requested=cmd.cfi||firstHref;
  let displayed=false;
@@ -540,15 +702,15 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
   rendition?.destroy();rendition=undefined;
   if(disposed||own!==generation)return;
   mountRendition();await applyTheme();
-  status.textContent='正在换一条路线进入正文…';
+  setStatus(t('正在换一条路线进入正文…','Trying another chapter...'));
   const fallback=entries.find(entry=>entry.href!==requested)?.href||firstHref;
-  if(!fallback)throw new Error('没有可显示的章节');
+  if(!fallback)throw new Error(t('没有可显示的章节','No readable chapter found'));
   await displayChapter(fallback);
  }
  await applyTheme();
- try{await withTimeout(captureLocation(),5000,'阅读位置');}catch{}
+ try{await withTimeout(captureLocation(),5000,t('阅读位置','Reading position'));}catch{}
  if(disposed||own!==generation)return;
- status.textContent='';clearOpenWatchdog();send({kind:'opened'});
+ setStatus('');clearOpenWatchdog();send({kind:'opened'});
  void generateLocations(own);
 }
 async function captureLocation(){
@@ -564,7 +726,7 @@ async function captureLocation(){
 }
 async function generateLocations(own:number){
  try{
-  await withTimeout(Promise.resolve(book.locations.generate(1600)),60000,'阅读进度');
+  await withTimeout(Promise.resolve(book.locations.generate(1600)),60000,t('阅读进度','Reading locations'));
   if(disposed||own!==generation)return;
   locationsReady=true;
   if(relocating||pendingReflow||pendingModeRemount||isReaderHidden()){
@@ -622,7 +784,7 @@ async function searchBook(query:string,own:number,searchId?:number){
  const currentIndex=currentCfi?book.spine.get(currentCfi)?.index:-1;
  for(const section of book.spine.spineItems||[]){
   if(disposed||own!==searchGeneration)return;
-  try{await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,'章节内容');}catch{continue;}
+  try{await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,t('章节内容','Chapter content'));}catch{continue;}
   if(disposed||own!==searchGeneration)return;
   try{
    const {nodes,text}=textNodes(section.document);
@@ -743,7 +905,7 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
      await displayChapter(saved,5000);
     }catch(error){
      if(isReaderHidden()){pendingReflow=true;pendingModeRemount=true;return;}
-     if(!(error instanceof Error&&error.message.includes('加载超时')))throw error;
+     if(!(error instanceof TimeoutError))throw error;
      failureContext+='|remount-retry';
      rendition?.destroy();
      rendition=undefined;
@@ -775,7 +937,7 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
      await reanchorScrolled(saved);
     }catch(error){
      if(isReaderHidden()){pendingReflow=true;return;}
-     if(!(error instanceof Error&&error.message.includes('加载超时')))throw error;
+     if(!(error instanceof TimeoutError))throw error;
      failureContext+='|remount-retry';
      rendition.destroy();
      rendition=undefined;
@@ -870,7 +1032,7 @@ async function highlightTtsSentence(sentence:string){
   const section=items[i];
   if(!section)continue;
   try{
-   await withTimeout(Promise.resolve(section.load(book.load.bind(book))),8000,'朗读同步');
+   await withTimeout(Promise.resolve(section.load(book.load.bind(book))),8000,t('朗读同步','Read-aloud sync'));
    const range=findSentenceInDocument(section.document,sentence);
    if(range){
     const cfi=section.cfiFromRange(range);

@@ -401,34 +401,14 @@ impl ReadingApp {
         match action {
             // ================= Multi-Track Soundscape Mixer =================
             Action::ToggleMixer => {
-                self.mixer_open = !self.mixer_open;
-                if self.mixer_open {
-                    self.palette_open = false;
-                    self.focus_timer_picker_open = false;
-                    self.quote_card = None;
+                if self.is_mixer_open() {
+                    self.close_modal(window, cx);
                 } else {
-                    window.focus(&self.focus, cx);
+                    self.open_modal(ActiveModal::SoundscapeMixer, window, cx);
                 }
             }
             Action::CloseMixer => {
-                self.mixer_open = false;
-                window.focus(&self.focus, cx);
-            }
-            Action::StepMixTrack(track, delta) => {
-                let cur = track.mix_value(&self.store.state.soundscape_mix);
-                let next =
-                    (((cur * 10.0).round() as i32 + delta as i32) as f32 / 10.0).clamp(0.0, 1.0);
-                track.set_mix_value(&mut self.store.state.soundscape_mix, next);
-                self.store.state.soundscape_preset = Some(track.id().into());
-                self.save();
-                if self.store.state.soundscape_mix.is_silent() {
-                    self.stop_audio_smoothly();
-                } else {
-                    self.stop_radio_if_playing();
-                    let label = self.start_audio(true)?;
-                    self.schedule_motion_frame(window, cx);
-                    self.notice = Some(format!("混音台已更新：{label}"));
-                }
+                self.close_modal(window, cx);
             }
             Action::SetMixTrack(track, value) => {
                 track.set_mix_value(&mut self.store.state.soundscape_mix, value);
@@ -439,22 +419,29 @@ impl ReadingApp {
                 } else {
                     self.stop_radio_if_playing();
                     let label = self.start_audio(true)?;
-                    self.schedule_motion_frame(window, cx);
-                    self.notice = Some(format!("混音台已更新：{label}"));
+                    self.notice = Some(if self.locale().is_english() {
+                        format!("Mixer updated: {label}")
+                    } else {
+                        format!("混音台已更新：{label}")
+                    });
                 }
             }
             Action::ApplyMixRecipe(recipe_id) => {
+                let en = self.locale().is_english();
                 self.store.state.soundscape_mix = SoundscapeMix::from_recipe(recipe_id);
                 self.save();
                 self.stop_radio_if_playing();
                 let label = self.start_audio(true)?;
-                self.schedule_motion_frame(window, cx);
                 let name = MIXER_RECIPES
                     .iter()
                     .find(|(id, _, _)| *id == recipe_id)
-                    .map(|(_, n, _)| *n)
-                    .unwrap_or("混音配方");
-                self.notice = Some(format!("已切换声景配方「{name}」：{label}"));
+                    .map(|(id, zh, _)| crate::soundscape::mixer_recipe_text(id, zh, "", en).0)
+                    .unwrap_or_else(|| self.tr("混音配方", "Sound Recipe"));
+                self.notice = Some(if en {
+                    format!("Switched mix recipe \"{name}\": {label}")
+                } else {
+                    format!("已切换声景配方「{name}」：{label}")
+                });
             }
 
             // ================= Spoiler-Free AI Companion =================
@@ -525,18 +512,19 @@ impl ReadingApp {
                 if body.chars().count() > 260 {
                     body = format!("{}…", body.chars().take(258).collect::<String>());
                 }
-                self.palette_open = false;
-                self.mixer_open = false;
-                self.focus_timer_picker_open = false;
-                self.quote_card = Some(QuoteCardDraft {
-                    text: body,
-                    attribution: format!(
-                        "《{}》 · 读至 {}% 防剧透共读手账",
-                        book.title, cache.progress_percent
-                    ),
-                    note,
-                    style: QuoteCardStyle::from_theme_id(&self.theme().id),
-                });
+                self.open_modal(
+                    ActiveModal::QuoteCard(QuoteCardDraft {
+                        text: body,
+                        attribution: format!(
+                            "《{}》 · 读至 {}% 防剧透共读手账",
+                            book.title, cache.progress_percent
+                        ),
+                        note,
+                        style: QuoteCardStyle::from_theme_id(&self.theme().id),
+                    }),
+                    window,
+                    cx,
+                );
             }
 
             // ================= Compliant Dual-Track TTS Audiobook Studio =================
@@ -583,7 +571,6 @@ impl ReadingApp {
                 self.stop_radio_if_playing();
                 self.ensure_tts()
                     .start(segments, start_idx, voice, rate, 0.92, tts_cfg);
-                self.schedule_motion_frame(window, cx);
                 self.notice = Some(format!("正在召唤「{voice_label}」为您朗读当前章节…"));
             }
             Action::TtsPauseResume => {
@@ -789,19 +776,16 @@ impl ReadingApp {
             Action::GenerateSyncPassphrase => {
                 let key = e2ee::generate_recovery_passphrase();
                 self.sync_passphrase_input
-                    .update(cx, |s, cx| s.set_value(key.clone(), window, cx));
+                    .update(cx, |s, cx| s.set_value(key, window, cx));
                 self.store.state.sync.e2ee_enabled = true;
                 self.sync_remote_inputs_to_store(cx)?;
                 self.health_report = self.store.health_report().ok();
-                self.notice = Some(if self.locale().is_english() {
-                    format!(
-                        "Generated strong E2EE recovery key and saved locally in secrets.json: {key} — store a copy safely for other devices."
-                    )
-                } else {
-                    format!(
-                        "已生成高强度零知识恢复密钥并保存至本机 secrets.json：{key}（请妥善抄录以便在其他设备解密）。"
-                    )
-                });
+                self.set_notice(
+                    self.tr(
+                        "已生成高强度零知识恢复密钥并保存至本机 secrets.json。可点击输入框眼睛按钮查看或点击「复制密钥」妥善备份。",
+                        "Generated strong E2EE recovery key and saved locally in secrets.json. Use the eye toggle to reveal or Copy Key to back it up safely.",
+                    ),
+                );
             }
             Action::SaveSyncSettings => {
                 self.sync_remote_inputs_to_store(cx)?;
@@ -1074,21 +1058,17 @@ impl ReadingApp {
                         book.total_reading_minutes,
                     )
                 });
-                self.palette_open = false;
-                self.mixer_open = false;
-                self.focus_timer_picker_open = false;
-                self.quote_card = None;
                 self.completion_letter_rx = None;
                 self.completion_draft_letter = draft_letter;
-                self.completion_book_id = Some(book_id);
+                self.open_modal(ActiveModal::Completion { book_id }, window, cx);
             }
             Action::GenerateAiCompletionLetter => {
                 if self.completion_letter_rx.is_some() {
                     return Ok(());
                 }
                 let book_id = self
-                    .completion_book_id
-                    .clone()
+                    .active_completion_book_id()
+                    .map(str::to_owned)
                     .context("请先打开完读仪式")?;
                 let book = self
                     .store
@@ -1104,7 +1084,7 @@ impl ReadingApp {
                 let secrets = self.store.load_secrets();
                 let (tx, rx) = mpsc::channel();
                 self.completion_letter_rx = Some(rx);
-                self.notice = Some("正在为你写一封专属完读纪念信…".into());
+                self.set_notice("正在为你写一封专属完读纪念信…");
                 std::thread::spawn(move || {
                     let _ = tx.send(mood::generate_completion_letter(
                         &ai_settings,
@@ -1118,8 +1098,8 @@ impl ReadingApp {
             }
             Action::ConfirmCompleteBook => {
                 let book_id = self
-                    .completion_book_id
-                    .clone()
+                    .active_completion_book_id()
+                    .map(str::to_owned)
                     .context("请先打开完读仪式")?;
                 let favorite_quote = self
                     .store
@@ -1135,14 +1115,14 @@ impl ReadingApp {
                 self.motion
                     .trigger_pet_celebration(origin, self.theme().reduced_motion);
                 self.play_chime();
-                self.notice = Some(format!(
+                self.set_notice(format!(
                     "完读仪式完成！已珍藏纪念票根 NO.{ticket_no:04} 至你的微光手账。"
                 ));
             }
             Action::SaveCompletionTicketPng => {
                 let book_id = self
-                    .completion_book_id
-                    .clone()
+                    .active_completion_book_id()
+                    .map(str::to_owned)
                     .context("请先打开完读仪式")?;
                 let book = self
                     .store
@@ -1172,10 +1152,18 @@ impl ReadingApp {
                     .save_file()
                 {
                     quotecard::save_ticket_png(&draft, &path)?;
-                    self.notice = Some("完读纪念票根已保存为高清 PNG。".into());
+                    self.set_notice("完读纪念票根已保存为高清 PNG。");
                 }
             }
             Action::SaveJournalTicketPng(entry_id) => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    self.tr(
+                        "手账私密遮罩已开启，请先解锁手账后再保存完读票根。",
+                        "Privacy Lock is active. Unlock your journal before saving a completion ticket."
+                    )
+                    .to_owned()
+                );
                 let entry = self
                     .store
                     .state
@@ -1212,13 +1200,12 @@ impl ReadingApp {
                     .save_file()
                 {
                     quotecard::save_ticket_png(&draft, &path)?;
-                    self.notice = Some("完读纪念票根已保存为高清 PNG。".into());
+                    self.set_notice("完读纪念票根已保存为高清 PNG。");
                 }
             }
             Action::CloseCompletionModal => {
-                self.completion_book_id = None;
                 self.completion_letter_rx = None;
-                window.focus(&self.focus, cx);
+                self.close_modal(window, cx);
             }
             Action::ToggleJournalLock => {
                 self.store.state.journal_locked = !self.store.state.journal_locked;
@@ -1230,72 +1217,72 @@ impl ReadingApp {
                 });
             }
             Action::ToggleDaylightAuto => {
+                let en = self.locale().is_english();
                 self.store.state.daylight_auto = !self.store.state.daylight_auto;
                 self.configure(cx);
                 self.save();
-                let (stage, is_warm) = circadian_daylight_stage();
+                let (stage, is_warm) = circadian_daylight_stage_for(en);
                 self.notice = Some(if self.store.state.daylight_auto {
-                    format!(
-                        "已开启昼夜自然光影（当前时段：{stage}{}）。",
-                        if is_warm {
-                            " · 自动柔暖护眼"
-                        } else {
-                            " · 清澈日光"
-                        }
+                    if en {
+                        format!(
+                            "Circadian daylight enabled ({stage}{}).",
+                            if is_warm {
+                                " · Auto warm tint"
+                            } else {
+                                " · Clear daylight"
+                            }
+                        )
+                    } else {
+                        format!(
+                            "已开启昼夜自然光影（当前时段：{stage}{}）。",
+                            if is_warm {
+                                " · 自动柔暖护眼"
+                            } else {
+                                " · 清澈日光"
+                            }
+                        )
+                    }
+                } else {
+                    self.tr(
+                        "已关闭昼夜自动光影，保持手动设定。",
+                        "Circadian daylight disabled. Using manual settings.",
                     )
-                } else {
-                    "已关闭昼夜自动光影，保持手动设定。".into()
-                });
-            }
-            Action::ToggleAmbientPresence => {
-                self.store.state.show_ambient_presence = !self.store.state.show_ambient_presence;
-                self.save();
-                self.notice = Some(if self.store.state.show_ambient_presence {
-                    "已点亮匿名同频微光，感受安静的远方陪伴。".into()
-                } else {
-                    "已切换为纯粹独处模式，关闭同频微光显示。".into()
+                    .into()
                 });
             }
             Action::InspectThemePackage(path) => {
                 let preview = glow_core::theme::inspect_theme_package(&path)?;
-                self.palette_open = false;
-                self.mixer_open = false;
-                self.focus_timer_picker_open = false;
-                self.quote_card = None;
-                self.completion_book_id = None;
-                self.pending_theme_preview = Some((path, preview));
+                self.open_modal(
+                    ActiveModal::ThemePreview {
+                        path,
+                        preview: Box::new(preview),
+                    },
+                    window,
+                    cx,
+                );
             }
             Action::ConfirmImportThemePackage => {
-                let (path, _) = self
-                    .pending_theme_preview
-                    .take()
-                    .context("没有待导入的主题包")?;
+                let path = match &self.active_modal {
+                    Some(ActiveModal::ThemePreview { path, .. }) => path.clone(),
+                    _ => anyhow::bail!("没有待导入的主题包"),
+                };
                 let imported = self.store.import_theme(&path)?;
                 self.stop_audio_smoothly();
                 self.preview = None;
                 self.install_native_theme(cx);
                 self.configure(cx);
-                window.focus(&self.focus, cx);
-                self.notice = Some(format!("已导入并启用主题「{}」。", imported.name));
+                self.close_modal(window, cx);
+                self.set_notice(format!("已导入并启用主题「{}」。", imported.name));
             }
             Action::CancelImportThemePackage => {
-                self.pending_theme_preview = None;
-                window.focus(&self.focus, cx);
+                self.close_modal(window, cx);
             }
             Action::DeleteCustomTheme(id) => {
-                let deleted = self.store.delete_custom_theme(&id)?;
-                if deleted {
-                    if self.draft.as_ref().is_some_and(|d| d.id == id) {
-                        self.draft = None;
-                    }
-                    if self.preview.as_ref().is_some_and(|p| p.id == id) {
-                        self.preview = None;
-                    }
-                    self.stop_audio_smoothly();
-                    self.install_native_theme(cx);
-                    self.configure(cx);
-                    self.notice = Some("已删除该自定义主题，并妥善清理本地素材。".into());
-                }
+                self.open_modal(
+                    ActiveModal::Confirm(ConfirmAction::DeleteCustomTheme(id)),
+                    window,
+                    cx,
+                );
             }
             Action::TtsProvider(provider) => {
                 let normalized = match provider.trim().to_ascii_lowercase().as_str() {
@@ -1476,6 +1463,14 @@ impl ReadingApp {
                 }
             }
             Action::ExportObsidianVault => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    self.tr(
+                        "手账私密遮罩已开启，请先解锁手账后再导出 Obsidian 笔记库。",
+                        "Privacy Lock is active. Unlock your journal before exporting the Obsidian vault."
+                    )
+                    .to_owned()
+                );
                 self.hide(cx);
                 if let Some(dir) = rfd::FileDialog::new()
                     .set_parent(window)
@@ -1483,7 +1478,7 @@ impl ReadingApp {
                     .pick_folder()
                 {
                     let report = exporter::export_obsidian_vault(&self.store.state, &dir)?;
-                    self.notice = Some(format!(
+                    self.set_notice(format!(
                         "已导出至 Obsidian 笔记库：{} 本书、{} 篇月度手账、{} 条划线（共写入 {} 个 Markdown 文件）。",
                         report.books_exported,
                         report.journal_months_exported,
@@ -1503,8 +1498,7 @@ impl ReadingApp {
                     .save_file()
                 {
                     glow_core::store::atomic_write(&path, csv.as_bytes())?;
-                    self.notice =
-                        Some("已导出 Notion 兼容书单 CSV（UTF-8 BOM，可直接导入数据库）。".into());
+                    self.set_notice("已导出 Notion 兼容书单 CSV（UTF-8 BOM，可直接导入数据库）。");
                 }
             }
             Action::ExportBookMarkdown(book_id) => {
@@ -1515,7 +1509,12 @@ impl ReadingApp {
                     .iter()
                     .find(|b| b.id == book_id)
                     .context("未找到这本书")?;
-                let md = exporter::render_book_markdown(book, &self.store.state.journal);
+                let journal_slice: &[JournalEntry] = if self.store.state.journal_locked {
+                    &[]
+                } else {
+                    &self.store.state.journal
+                };
+                let md = exporter::render_book_markdown(book, journal_slice);
                 let filename = format!("{}-微光笔记.md", book.title);
                 self.hide(cx);
                 if let Some(path) = rfd::FileDialog::new()
@@ -1546,6 +1545,7 @@ impl ReadingApp {
             }
             Action::SetLocale(code) => {
                 let locale = self.store.set_locale(&code)?;
+                self.sync_input_placeholders(window, cx);
                 self.configure(cx);
                 self.notice = Some(match locale {
                     i18n::Locale::ZhCn => "界面语言已切换为简体中文。".into(),
@@ -1725,17 +1725,14 @@ impl ReadingApp {
                 }
             }
             Action::ToggleShortcuts => {
-                self.shortcuts_open = !self.shortcuts_open;
-                if self.shortcuts_open {
-                    self.palette_open = false;
-                    self.hide(cx);
+                if self.is_shortcuts_open() {
+                    self.close_modal(window, cx);
                 } else {
-                    window.focus(&self.focus, cx);
+                    self.open_modal(ActiveModal::Shortcuts, window, cx);
                 }
             }
             Action::CloseShortcuts => {
-                self.shortcuts_open = false;
-                window.focus(&self.focus, cx);
+                self.close_modal(window, cx);
             }
             Action::CheckForUpdates => {
                 if self.update_rx.is_some() {
@@ -1952,7 +1949,7 @@ impl ReadingApp {
                 .child(
                     div()
                         .flex_1()
-                        .text_size(px(11.5))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.accent)))
                         .child(shield_text),
@@ -1975,25 +1972,24 @@ impl ReadingApp {
                         .py_1p5()
                         .rounded_lg()
                         .flex()
+                        .min_h(px(32.))
+                        .items_center()
                         .justify_center()
                         .bg(if self.companion_tab == 0 {
                             rgb(hex(&t.accent)).opacity(0.20)
                         } else {
                             rgb(0x000000).opacity(0.0)
                         })
-                        .text_size(px(11.5))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(if self.companion_tab == 0 {
                             rgb(hex(&t.accent))
                         } else {
                             rgb(hex(&t.muted))
                         })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.act(Action::CompanionTab(0), window, cx);
-                            }),
-                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.act(Action::CompanionTab(0), window, cx);
+                        }))
                         .child(self.tr("前情提要", "Story Recap")),
                 )
                 .child(
@@ -2005,25 +2001,24 @@ impl ReadingApp {
                         .py_1p5()
                         .rounded_lg()
                         .flex()
+                        .min_h(px(32.))
+                        .items_center()
                         .justify_center()
                         .bg(if self.companion_tab == 1 {
                             rgb(hex(&t.accent)).opacity(0.20)
                         } else {
                             rgb(0x000000).opacity(0.0)
                         })
-                        .text_size(px(11.5))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(if self.companion_tab == 1 {
                             rgb(hex(&t.accent))
                         } else {
                             rgb(hex(&t.muted))
                         })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.act(Action::CompanionTab(1), window, cx);
-                            }),
-                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.act(Action::CompanionTab(1), window, cx);
+                        }))
                         .child({
                             let count = cache.map(|c| c.characters.len()).unwrap_or(0);
                             if self.locale().is_english() {
@@ -2082,93 +2077,103 @@ impl ReadingApp {
                         .text_size(px(12.5))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
-                        .child("点击上方按钮，AI 将只读取你已经读过的章节，为你梳理前情提要与动态人物关系。"),
+                        .child(self.tr(
+                            "点击上方按钮，AI 将只读取你已经读过的章节，为你梳理前情提要与动态人物关系。",
+                            "Click Analyze above to build a spoiler-free story recap and character map using only the chapters you have read.",
+                        )),
                 )
                 .into_any_element();
         };
 
         if self.companion_tab == 0 {
             // ===== Tab 0: Spoiler-Free Story Recap =====
-            panel = panel
-                .child(
-                    v_flex()
-                        .p_4()
-                        .gap_2p5()
-                        .rounded_2xl()
-                        .bg(rgb(hex(&t.background)).opacity(if dark { 0.64 } else { 0.70 }))
-                        .border_1()
-                        .border_color(self.border_subtle())
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.accent)))
-                                        .child(if cache.is_ai {
-                                            "PREVIOUSLY ON · AI 文学回顾"
-                                        } else {
-                                            "LOCAL PREVIEW · 本地快速预览"
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.muted)))
-                                        .child(format!("{}%", cache.progress_percent)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(16.5))
-                                .font_family(self.display_font())
-                                .text_color(rgb(hex(&t.text)))
-                                .child(cache.headline.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_family(self.ui_font())
-                                .line_height(relative(1.75))
-                                .text_color(rgb(hex(&t.text)).opacity(0.92))
-                                .child(cache.story_summary.clone()),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .p_3p5()
-                        .gap_1p5()
-                        .rounded_xl()
-                        .bg(rgb(hex(&t.accent)).opacity(0.08))
-                        .border_1()
-                        .border_color(rgb(hex(&t.accent)).opacity(0.24))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_family(self.ui_font())
-                                .text_color(rgb(hex(&t.accent)))
-                                .child("上次停在这里的瞬间"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_family(self.display_font())
-                                .line_height(relative(1.65))
-                                .text_color(rgb(hex(&t.text)))
-                                .child(format!("“{}”", cache.resume_moment)),
-                        ),
-                );
+            panel =
+                panel
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .gap_2p5()
+                            .rounded_2xl()
+                            .bg(rgb(hex(&t.background)).opacity(if dark { 0.64 } else { 0.70 }))
+                            .border_1()
+                            .border_color(self.border_subtle())
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.accent)))
+                                            .child(if cache.is_ai {
+                                                self.tr("前情回顾", "Story recap")
+                                            } else {
+                                                self.tr("本地预览", "Local preview")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(format!("{}%", cache.progress_percent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
+                                    .font_family(self.display_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(cache.headline.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .line_height(relative(1.75))
+                                    .text_color(rgb(hex(&t.text)).opacity(0.92))
+                                    .child(cache.story_summary.clone()),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_3p5()
+                            .gap_1p5()
+                            .rounded_xl()
+                            .bg(rgb(hex(&t.accent)).opacity(0.08))
+                            .border_1()
+                            .border_color(rgb(hex(&t.accent)).opacity(0.24))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.accent)))
+                                    .child(self.tr(
+                                        "上次停在这里的瞬间",
+                                        "Last Moment Before Stepping Away",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.display_font())
+                                    .line_height(relative(1.65))
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(format!("“{}”", cache.resume_moment)),
+                            ),
+                    );
 
             if !cache.open_threads.is_empty() {
                 let mut threads_box = v_flex().gap_2().child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
-                        .child("未解伏笔与悬念（绝不剧透答案）"),
+                        .child(self.tr(
+                            "未解伏笔与悬念（绝不剧透答案）",
+                            "Open Story Threads (No Spoilers)",
+                        )),
                 );
                 for (idx, item) in cache.open_threads.iter().enumerate() {
                     threads_box = threads_box.child(
@@ -2186,14 +2191,14 @@ impl ReadingApp {
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.16))
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(format!("{}", idx + 1)),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(12.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .line_height(relative(1.55))
                                     .child(item.clone()),
@@ -2210,10 +2215,13 @@ impl ReadingApp {
                         .p_4()
                         .rounded_xl()
                         .bg(rgb(hex(&t.background)).opacity(0.55))
-                        .text_size(px(12.5))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
-                        .child("当前已读内容暂未提取到足够人物，点击上方「AI 深度解析」可从已读正文构建完整关系图谱。"),
+                        .child(self.tr(
+                            "当前已读内容暂未提取到足够人物，点击上方「AI 深度解析」可从已读正文构建完整关系图谱。",
+                            "No character nodes extracted yet from read chapters. Click Analyze above to map relationships safely.",
+                        )),
                 );
             } else {
                 let selected_idx = self.companion_selected_char.min(cache.characters.len() - 1);
@@ -2350,19 +2358,16 @@ impl ReadingApp {
                                 rgb(hex(&t.accent)).opacity(0.42)
                             })
                             .shadow_sm()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.act(Action::SelectCharacter(idx), window, cx);
-                                }),
-                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act(Action::SelectCharacter(idx), window, cx);
+                            }))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_ellipsis()
                                     .text_color(if selected {
-                                        rgb(0xffffff)
+                                        rgb(hex(&t.paper))
                                     } else {
                                         rgb(hex(&t.text))
                                     })
@@ -2374,10 +2379,10 @@ impl ReadingApp {
                 // Legend strip
                 let legend = h_flex().gap_3().flex_wrap().px_1().children(
                     [
-                        ("羁绊", hex(&t.accent)),
-                        ("亲缘", 0x34d399u32),
-                        ("对立", 0xfb7185u32),
-                        ("悬念", 0xf59e0bu32),
+                        (self.tr("羁绊", "Bond"), hex(&t.accent)),
+                        (self.tr("亲缘", "Kin"), 0x34d399u32),
+                        (self.tr("对立", "Rivalry"), 0xfb7185u32),
+                        (self.tr("悬念", "Mystery"), 0xf59e0bu32),
                     ]
                     .into_iter()
                     .map(|(label, col)| {
@@ -2387,7 +2392,7 @@ impl ReadingApp {
                             .child(div().size(px(7.)).rounded_full().bg(rgb(col)))
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(label),
@@ -2410,7 +2415,7 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(16.5))
+                                    .text_size(px(TEXT_HEADING))
                                     .font_family(self.display_font())
                                     .text_color(rgb(hex(&t.text)))
                                     .child(ch.name.clone()),
@@ -2421,7 +2426,7 @@ impl ReadingApp {
                                     .py_0p5()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.14))
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(ch.role.clone()),
@@ -2430,10 +2435,14 @@ impl ReadingApp {
                 if !ch.aliases.is_empty() {
                     dossier = dossier.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
-                            .child(format!("别称：{}", ch.aliases.join(" / "))),
+                            .child(if self.locale().is_english() {
+                                format!("Aliases: {}", ch.aliases.join(" / "))
+                            } else {
+                                format!("别称：{}", ch.aliases.join(" / "))
+                            }),
                     );
                 }
                 if !ch.traits.is_empty() {
@@ -2445,7 +2454,7 @@ impl ReadingApp {
                                 .py_0p5()
                                 .rounded_full()
                                 .bg(rgb(hex(&t.paper)).opacity(0.82))
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.text)))
                                 .child(tr.clone()),
@@ -2456,10 +2465,14 @@ impl ReadingApp {
                 if !ch.status.is_empty() {
                     dossier = dossier.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .line_height(relative(1.6))
-                            .child(format!("当前状态：{}", ch.status)),
+                            .child(if self.locale().is_english() {
+                                format!("Status: {}", ch.status)
+                            } else {
+                                format!("当前状态：{}", ch.status)
+                            }),
                     );
                 }
                 let linked: Vec<&glow_core::CharacterRelation> = cache
@@ -2487,10 +2500,14 @@ impl ReadingApp {
                                 .child(div().size(px(6.)).rounded_full().bg(rgb(col)))
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .text_size(px(TEXT_SM))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.text)))
-                                        .child(format!("与 {other}：{}", rel.label)),
+                                        .child(if self.locale().is_english() {
+                                            format!("With {other}: {}", rel.label)
+                                        } else {
+                                            format!("与 {other}：{}", rel.label)
+                                        }),
                                 ),
                         );
                     }
@@ -2514,12 +2531,19 @@ impl ReadingApp {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
-                            .child("支持 DeepSeek / 通义千问 / OpenAI 或本机 Ollama 离线模型"),
+                            .child(self.tr(
+                                "支持 DeepSeek / 通义千问 / OpenAI 或本机 Ollama 离线模型",
+                                "Supports DeepSeek, Qwen, OpenAI, or local offline Ollama",
+                            )),
                     )
-                    .child(self.button("去配置 AI", Action::Page(Page::Themes), cx)),
+                    .child(self.button(
+                        self.tr("去配置 AI", "Configure AI"),
+                        Action::OpenSettingsTab(SettingsTab::Ai),
+                        cx,
+                    )),
             );
         }
 
@@ -2531,6 +2555,7 @@ impl ReadingApp {
     pub(super) fn drawer_tts(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let dark = self.is_dark();
+        let en = self.locale().is_english();
         let st = &self.tts_status;
         let cur_voice = tts::voice_by_id(&self.store.state.tts.voice);
 
@@ -2542,15 +2567,15 @@ impl ReadingApp {
             } else {
                 st.engine_label.as_str()
             };
-            if self.locale().is_english() {
+            if en {
                 format!("Reading · {engine}")
             } else {
                 format!("正在朗读 · {engine}")
             }
         } else if st.active && st.paused {
             self.tr("已暂停听书", "Paused").to_owned()
-        } else if self.locale().is_english() {
-            format!("Ready · Voice “{}”", cur_voice.label)
+        } else if en {
+            format!("Ready · Voice “{}”", cur_voice.localized_label(true))
         } else {
             format!("就绪 · 音色「{}」", cur_voice.label)
         };
@@ -2576,7 +2601,7 @@ impl ReadingApp {
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.accent)))
                                 .child(status_label),
@@ -2588,7 +2613,7 @@ impl ReadingApp {
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(TEXT_BODY))
                         .font_family(self.display_font())
                         .line_height(relative(1.7))
                         .text_color(rgb(hex(&t.text)))
@@ -2609,7 +2634,7 @@ impl ReadingApp {
                             .items_center()
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .text_ellipsis()
@@ -2617,7 +2642,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(if self.locale().is_english() {
@@ -2707,34 +2732,32 @@ impl ReadingApp {
                         rgb(hex(&t.background)).opacity(0.56)
                     })
                     .border_1()
+                    .min_h(px(32.))
                     .border_color(if selected {
                         Hsla::from(rgb(hex(&t.accent)).opacity(0.68))
                     } else {
                         self.border_subtle()
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::TtsVoice(vid.clone()), window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::TtsVoice(vid.clone()), window, cx);
+                    }))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(if selected {
                                 rgb(hex(&t.accent))
                             } else {
                                 rgb(hex(&t.text))
                             })
-                            .child(v.label),
+                            .child(v.localized_label(en)),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
-                            .child(v.style),
+                            .child(v.localized_style(en)),
                     ),
             );
         }
@@ -2743,7 +2766,7 @@ impl ReadingApp {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
                         .child(self.tr(
@@ -2776,19 +2799,20 @@ impl ReadingApp {
                     } else {
                         self.border_subtle()
                     })
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
+                    .min_h(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .text_color(if selected {
                         rgb(hex(&t.accent))
                     } else {
                         rgb(hex(&t.text))
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::TtsRate(rate), window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::TtsRate(rate), window, cx);
+                    }))
                     .child(format!("{rate:.2}x")),
             );
         }
@@ -2797,7 +2821,7 @@ impl ReadingApp {
                 .gap_2()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
                         .child(self.tr("朗读语速", "Playback Speed")),
@@ -2814,52 +2838,28 @@ impl ReadingApp {
                 .bg(rgb(hex(&t.background)).opacity(0.52))
                 .border_1()
                 .border_color(self.border_subtle())
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_size(px(11.5)).font_family(self.ui_font()).child(
-                            self.tr(
-                                "朗读时智能压低环境声景",
-                                "Duck ambient soundscape while reading",
-                            ),
-                        ))
-                        .child(
-                            self.button(
-                                if self.store.state.tts.duck_soundscape {
-                                    self.tr("已开启", "On")
-                                } else {
-                                    self.tr("已关闭", "Off")
-                                },
-                                Action::TtsToggleDuck,
-                                cx,
-                            )
-                            .toggled(self.store.state.tts.duck_soundscape),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_size(px(11.5)).font_family(self.ui_font()).child(
-                            self.tr(
-                                "静读计时结束自动停播（睡前定时）",
-                                "Fade out & stop when focus timer ends",
-                            ),
-                        ))
-                        .child(
-                            self.button(
-                                if self.store.state.tts.sleep_with_timer {
-                                    self.tr("已开启", "On")
-                                } else {
-                                    self.tr("已关闭", "Off")
-                                },
-                                Action::TtsToggleSleepTimer,
-                                cx,
-                            )
-                            .toggled(self.store.state.tts.sleep_with_timer),
-                        ),
-                ),
+                .child(self.render_switch_setting_row(
+                    "tts-toggle-duck",
+                    self.tr("朗读时智能压低环境声景", "Duck Ambient Soundscape"),
+                    self.tr(
+                        "开始语音朗读时自动把环境声景降到 30% 以下。",
+                        "Softly lowers background soundscape while voice reads.",
+                    ),
+                    self.store.state.tts.duck_soundscape,
+                    Action::TtsToggleDuck,
+                    cx,
+                ))
+                .child(self.render_switch_setting_row(
+                    "tts-toggle-sleep",
+                    self.tr("静读计时结束自动停播", "Stop With Focus Timer"),
+                    self.tr(
+                        "专注倒计时归零后平滑淡出并停止朗读。",
+                        "Fades out playback automatically when the focus timer ends.",
+                    ),
+                    self.store.state.tts.sleep_with_timer,
+                    Action::TtsToggleSleepTimer,
+                    cx,
+                )),
         );
 
         // Dual-track engine selector & local cache status
@@ -2882,7 +2882,7 @@ impl ReadingApp {
                 cx,
             ));
         }
-        let (local_badge, local_detail) = tts::detect_local_engine_hint();
+        let (local_badge, local_detail) = tts::detect_local_engine_hint_for(en);
         let (cache_files, cache_bytes) = tts::cache_stats(&self.store.root);
         let cache_kb = cache_bytes.div_ceil(1024);
         panel = panel.child(
@@ -2899,7 +2899,7 @@ impl ReadingApp {
                         .items_center()
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.muted)))
                                 .child(self.tr("双轨合规听书引擎", "Compliant Dual-Track Engine")),
@@ -2910,7 +2910,7 @@ impl ReadingApp {
                                 .py_0p5()
                                 .rounded_full()
                                 .bg(rgb(hex(&t.accent)).opacity(0.14))
-                                .text_size(px(11.))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.accent)))
                                 .child(local_badge),
@@ -2919,7 +2919,7 @@ impl ReadingApp {
                 .child(track_row)
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .line_height(relative(1.45))
                         .text_color(rgb(hex(&t.muted)))
@@ -2936,7 +2936,7 @@ impl ReadingApp {
                         .border_color(self.border_subtle())
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.muted)))
                                 .child(if cache_files == 0 {
@@ -2958,7 +2958,7 @@ impl ReadingApp {
                                 ))
                                 .child(self.button(
                                     self.tr("配置服务", "Configure"),
-                                    Action::Page(Page::Themes),
+                                    Action::OpenSettingsTab(SettingsTab::Tts),
                                     cx,
                                 )),
                         ),
@@ -2973,20 +2973,24 @@ impl ReadingApp {
     pub(super) fn soundscape_mixer_modal(
         &self,
         snap: MotionSnapshot,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
         let dark = self.is_dark();
+        let en = self.locale().is_english();
         let mix = self.store.state.soundscape_mix.clamped();
         let vol_pct = (t.volume.clamp(0.05, 1.0) * 100.0).round() as u32;
 
         let mut recipe_row = h_flex().gap_2().flex_wrap();
-        for &(rid, name, desc) in MIXER_RECIPES {
+        for &(rid, name_zh, desc_zh) in MIXER_RECIPES {
+            let (name, desc) = crate::soundscape::mixer_recipe_text(rid, name_zh, desc_zh, en);
             let selected = mix.recipe.as_deref() == Some(rid);
             recipe_row = recipe_row.child(
                 v_flex()
                     .id(SharedString::from(format!("mix-recipe-{rid}")))
                     .cursor_pointer()
+                    .min_h(px(36.))
                     .px_3()
                     .py_2()
                     .gap_0p5()
@@ -3002,15 +3006,12 @@ impl ReadingApp {
                     } else {
                         self.border_subtle()
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::ApplyMixRecipe(rid), window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::ApplyMixRecipe(rid), window, cx);
+                    }))
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(if selected {
                                 rgb(hex(&t.accent))
@@ -3021,7 +3022,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(desc),
@@ -3035,6 +3036,14 @@ impl ReadingApp {
             let pct = (val * 100.0).round() as u32;
             let active = val >= 0.01;
             let toggle_target = if active { 0.0 } else { 0.65 };
+            let slider_id = match preset {
+                SoundscapePreset::Rain => "mix-slider-rain",
+                SoundscapePreset::Fireplace => "mix-slider-fire",
+                SoundscapePreset::Breeze => "mix-slider-breeze",
+                SoundscapePreset::Cosmos => "mix-slider-cosmos",
+                SoundscapePreset::Train => "mix-slider-train",
+                SoundscapePreset::Piano => "mix-slider-piano",
+            };
             tracks_col = tracks_col.child(
                 h_flex()
                     .gap_3()
@@ -3054,20 +3063,14 @@ impl ReadingApp {
                             .id(SharedString::from(format!("mix-toggle-{}", preset.id())))
                             .cursor_pointer()
                             .w(px(156.))
+                            .min_h(px(36.))
                             .gap_2()
                             .items_center()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.act(
-                                        Action::SetMixTrack(preset, toggle_target),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act(Action::SetMixTrack(preset, toggle_target), window, cx);
+                            }))
                             .child(div().size(px(8.)).rounded_full().bg(if active {
-                                rgb(0x36c98e)
+                                rgb(self.success_hex())
                             } else {
                                 rgb(hex(&t.muted)).opacity(0.35)
                             }))
@@ -3076,42 +3079,41 @@ impl ReadingApp {
                                     .gap_0p5()
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(if active {
                                                 rgb(hex(&t.text))
                                             } else {
                                                 rgb(hex(&t.muted))
                                             })
-                                            .child(preset.label()),
+                                            .child(preset.label_for(en)),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.muted)))
-                                            .child(preset.subtitle()),
+                                            .child(preset.subtitle_for(en)),
                                     ),
                             ),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .h(px(8.))
-                            .rounded_full()
-                            .bg(rgb(hex(&t.text)).opacity(0.10))
-                            .child(
-                                div()
-                                    .w(relative(val))
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(rgb(hex(&t.accent))),
-                            ),
+                            .min_w(px(120.))
+                            .child(self.render_interactive_slider(
+                                slider_id,
+                                SliderTarget::MixTrack(preset),
+                                val,
+                                preset.label_for(en),
+                                window,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
-                            .w(px(36.))
-                            .text_size(px(11.))
+                            .w(px(40.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(if active {
                                 rgb(hex(&t.accent))
@@ -3119,18 +3121,13 @@ impl ReadingApp {
                                 rgb(hex(&t.muted))
                             })
                             .child(format!("{pct}%")),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(self.button("−", Action::StepMixTrack(preset, -1), cx))
-                            .child(self.button("+", Action::StepMixTrack(preset, 1), cx)),
                     ),
             );
         }
 
         div()
             .id("soundscape-mixer-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
@@ -3138,12 +3135,34 @@ impl ReadingApp {
             .justify_center()
             .p_6()
             .bg(rgb(0x060910).opacity(0.56))
-            .on_mouse_down(
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.act(Action::CloseMixer, window, cx);
+            }))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if this.active_slider_drag.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.update_slider_drag(event.position, window, cx);
+                    } else {
+                        this.finish_slider_drag(window, cx);
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.act(Action::CloseMixer, window, cx);
+                    this.finish_slider_drag(window, cx);
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.finish_slider_drag(window, cx);
+                }),
+            )
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 v_flex()
                     .id("soundscape-mixer-dialog")
@@ -3161,6 +3180,7 @@ impl ReadingApp {
                     .border_1()
                     .border_color(self.border_strong())
                     .shadow_lg()
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -3172,6 +3192,7 @@ impl ReadingApp {
                             .right_0()
                             .child(prism::prism_beam_horizontal(snap, 2.0, 0.9, false)),
                     )
+                    .when_some(self.modal_inline_error(), |el, err| el.child(err))
                     .child(
                         h_flex()
                             .justify_between()
@@ -3179,14 +3200,17 @@ impl ReadingApp {
                             .child(
                                 v_flex()
                                     .gap_1()
-                                    .child(self.studio_badge(
-                                        "SOUNDSCAPE MIXER",
-                                        "6-TRACK AMBIENT STUDIO",
-                                        true,
-                                    ))
                                     .child(
                                         div()
-                                            .text_size(px(21.))
+                                            .text_size(px(TEXT_SM))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.accent)))
+                                            .child(self.tr("自然声景", "Soundscape mixer")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_HEADING))
                                             .font_family(self.display_font())
                                             .child(self.tr(
                                                 "多轨治愈声景混音台",
@@ -3206,7 +3230,7 @@ impl ReadingApp {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
@@ -3225,17 +3249,17 @@ impl ReadingApp {
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.muted)))
                                             .child(self.tr(
-                                                "独立 6 轨自由叠加（点击名称开关 · ± 微调比例）",
-                                                "6 Independent Tracks (click title to toggle · ± to adjust)",
+                                                "独立 6 轨自由叠加（点击名称开关 · 拖拽滑块调节比例）",
+                                                "6 Independent Tracks (click title to toggle · drag sliders to blend)",
                                             )),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.accent)))
                                             .child(if self.locale().is_english() {
@@ -3251,16 +3275,20 @@ impl ReadingApp {
                         h_flex()
                             .justify_between()
                             .items_center()
+                            .flex_wrap()
+                            .gap_3()
                             .pt_2()
                             .border_t_1()
                             .border_color(self.border_subtle())
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .flex_1()
+                                    .min_w(px(240.))
+                                    .gap_2p5()
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.muted)))
                                             .child(if self.locale().is_english() {
@@ -3269,8 +3297,16 @@ impl ReadingApp {
                                                 format!("总输出音量 {vol_pct}%")
                                             }),
                                     )
-                                    .child(self.button("−", Action::AudioVolume(-1), cx))
-                                    .child(self.button("+", Action::AudioVolume(1), cx)),
+                                    .child(div().flex_1().min_w(px(120.)).child(
+                                        self.render_interactive_slider(
+                                            "mix-slider-master",
+                                            SliderTarget::MasterVolume,
+                                            t.volume.clamp(0.05, 1.0),
+                                            self.tr("总输出音量", "Master Volume"),
+                                            window,
+                                            cx,
+                                        ),
+                                    )),
                             )
                             .child(
                                 self.button_with_icon(
@@ -3320,6 +3356,9 @@ impl ReadingApp {
                 div()
                     .id(SharedString::from(format!("ai-preset-{pid}")))
                     .cursor_pointer()
+                    .min_h(px(32.))
+                    .flex()
+                    .items_center()
                     .px_3()
                     .py_1p5()
                     .rounded_full()
@@ -3334,19 +3373,16 @@ impl ReadingApp {
                     } else {
                         self.border_subtle()
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
                     .text_color(if selected {
                         rgb(hex(&t.accent))
                     } else {
                         rgb(hex(&t.text))
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::SelectAiPreset(pid_owned.clone()), window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::SelectAiPreset(pid_owned.clone()), window, cx);
+                    }))
                     .child(self.tr(label_zh, label_en)),
             );
         }
@@ -3368,10 +3404,17 @@ impl ReadingApp {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(self.studio_badge("AI ENGINE", "OFFLINE LLM & CUSTOM MODEL URL", true))
                             .child(
                                 div()
-                                    .text_size(px(19.5))
+                                    .text_size(px(TEXT_SM))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.accent)))
+                                    .child(self.tr("大模型引擎", "AI engine")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
                                     .font_family(self.display_font())
                                     .child(self.tr(
                                         "AI 共读引擎（本地离线大模型 / 任意大模型 URL）",
@@ -3385,7 +3428,7 @@ impl ReadingApp {
                             .py_1()
                             .rounded_full()
                             .bg(rgb(hex(&t.accent)).opacity(0.12))
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.accent)))
                             .child(mood::provider_display_name(cur_provider)),
@@ -3403,7 +3446,7 @@ impl ReadingApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
@@ -3420,7 +3463,7 @@ impl ReadingApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr("模型名称（Model ID）", "Model ID")),
@@ -3434,7 +3477,7 @@ impl ReadingApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(if is_local || cur_provider == "custom" {
@@ -3449,7 +3492,7 @@ impl ReadingApp {
                                         )
                                     }),
                             )
-                            .child(Input::new(&self.ai_key_input)),
+                            .child(Input::new(&self.ai_key_input).mask_toggle()),
                     ),
             )
             .when(!self.discovered_ai_models.is_empty(), |card| {
@@ -3475,19 +3518,19 @@ impl ReadingApp {
                             } else {
                                 self.border_subtle()
                             })
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(if selected {
                                 rgb(hex(&t.accent))
                             } else {
                                 rgb(hex(&t.text))
                             })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.act(Action::PickDiscoveredModel(mid.clone()), window, cx);
-                                }),
-                            )
+                            .min_h(px(32.))
+                            .flex()
+                            .items_center()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act(Action::PickDiscoveredModel(mid.clone()), window, cx);
+                            }))
                             .child(model_id.clone()),
                     );
                 }
@@ -3501,7 +3544,7 @@ impl ReadingApp {
                         .border_color(self.border_subtle())
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
                                 .text_color(rgb(hex(&t.accent)))
                                 .child(self.tr(
@@ -3514,7 +3557,7 @@ impl ReadingApp {
             })
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
                     .line_height(relative(1.6))
                     .text_color(rgb(hex(&t.muted)))
@@ -3571,8 +3614,9 @@ impl ReadingApp {
     pub(super) fn settings_tts_card(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let is_dark = self.is_dark();
+        let en = self.locale().is_english();
         let cur_provider = self.store.state.tts.provider.as_str();
-        let (local_badge, local_detail) = tts::detect_local_engine_hint();
+        let (local_badge, local_detail) = tts::detect_local_engine_hint_for(en);
         let (cache_files, cache_bytes) = tts::cache_stats(&self.store.root);
         let cache_kb = cache_bytes.div_ceil(1024);
         let runtime_cfg = tts::TtsRuntimeConfig::from_store(
@@ -3616,25 +3660,26 @@ impl ReadingApp {
                     } else {
                         self.border_subtle()
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
+                    .min_h(px(32.))
+                    .flex()
+                    .items_center()
                     .text_color(if selected {
                         rgb(hex(&t.accent))
                     } else {
                         rgb(hex(&t.text))
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::TtsProvider(pid_owned.clone()), window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::TtsProvider(pid_owned.clone()), window, cx);
+                    }))
                     .child(self.tr(label_zh, label_en)),
             );
         }
 
         v_flex()
             .id("settings-tts-card")
+            .debug_selector(|| "settings-tts-card".into())
             .p_5()
             .gap_4()
             .rounded_2xl()
@@ -3651,10 +3696,17 @@ impl ReadingApp {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(self.studio_badge("DUAL-TRACK TTS", "COMPLIANT AUDIOBOOK ENGINE", true))
                             .child(
                                 div()
-                                    .text_size(px(19.5))
+                                    .text_size(px(TEXT_SM))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.accent)))
+                                    .child(self.tr("双轨有声朗读", "Audiobook TTS")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
                                     .font_family(self.display_font())
                                     .child(self.tr(
                                         "双轨合规听书引擎（离线系统语音 + 神经语音 API）",
@@ -3673,7 +3725,7 @@ impl ReadingApp {
                                     .py_1()
                                     .rounded_full()
                                     .bg(rgb(hex(&t.accent)).opacity(0.12))
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
                                     .child(if self.locale().is_english() {
@@ -3690,7 +3742,7 @@ impl ReadingApp {
                                     .bg(rgb(hex(&t.background)).opacity(0.75))
                                     .border_1()
                                     .border_color(self.border_subtle())
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(if api_ready {
@@ -3713,7 +3765,7 @@ impl ReadingApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
@@ -3730,7 +3782,7 @@ impl ReadingApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(11.))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
@@ -3743,7 +3795,7 @@ impl ReadingApp {
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
                     .line_height(relative(1.6))
                     .text_color(rgb(hex(&t.muted)))
@@ -3789,7 +3841,7 @@ impl ReadingApp {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(if cache_files == 0 {
@@ -3850,24 +3902,26 @@ impl ReadingApp {
                     } else {
                         self.border_subtle()
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
+                    .min_h(px(32.))
+                    .flex()
+                    .items_center()
                     .text_color(if selected {
                         rgb(hex(&t.accent))
                     } else {
                         rgb(hex(&t.text))
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.act(Action::SelectSyncMode(mid_owned.clone()), window, cx);
-                        }),
-                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::SelectSyncMode(mid_owned.clone()), window, cx);
+                    }))
                     .child(self.tr(label_zh, label_en)),
             );
         }
 
         let mut card = v_flex()
+            .id("settings-sync-card")
+            .debug_selector(|| "settings-sync-card".into())
             .p_5()
             .gap_4()
             .rounded_2xl()
@@ -3884,14 +3938,17 @@ impl ReadingApp {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(self.studio_badge(
-                                "MULTI-DEVICE SYNC",
-                                "GITHUB PRIVATE REPO & CLOUD FOLDER",
-                                true,
-                            ))
                             .child(
                                 div()
-                                    .text_size(px(19.5))
+                                    .text_size(px(TEXT_SM))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.accent)))
+                                    .child(self.tr("多端同步", "Multi-device sync")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
                                     .font_family(self.display_font())
                                     .child(self.tr(
                                         "多端双向同步（零服务器 · 冲突无损合并）",
@@ -3906,10 +3963,10 @@ impl ReadingApp {
                                 .px_2p5()
                                 .py_1()
                                 .rounded_full()
-                                .bg(rgb(0x36c98e).opacity(0.14))
-                                .text_size(px(11.5))
+                                .bg(rgb(self.success_hex()).opacity(0.14))
+                                .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
-                                .text_color(rgb(0x28996b))
+                                .text_color(rgb(self.success_hex()))
                                 .child(if self.locale().is_english() {
                                     format!("Last sync: {formatted}")
                                 } else {
@@ -3932,87 +3989,87 @@ impl ReadingApp {
                                 .min_w(px(180.))
                                 .gap_1()
                                 .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.muted)))
-                                        .child(self.tr("GitHub 用户名（Owner）", "GitHub Owner")),
-                                )
-                                .child(Input::new(&self.sync_owner_input)),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(200.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.muted)))
-                                        .child(self.tr("私有仓库名（Repo）", "Private Repository")),
-                                )
-                                .child(Input::new(&self.sync_repo_input)),
-                        )
-                        .child(
-                            v_flex()
-                                .w(px(130.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.muted)))
-                                        .child(self.tr("分支（Branch）", "Branch")),
-                                )
-                                .child(Input::new(&self.sync_branch_input)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_4()
-                        .flex_wrap()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(260.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.muted)))
-                                        .child(self.tr(
-                                            "Personal Access Token（仅存本机，绝不提交到仓库）",
-                                            "Personal Access Token (Local only, never uploaded)",
-                                        )),
-                                )
-                                .child(Input::new(&self.sync_token_input)),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w(px(220.))
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.muted)))
-                                        .child(self.tr(
-                                            "GitHub API 地址（可填镜像代理）",
-                                            "GitHub API Base URL (optional proxy)",
-                                        )),
-                                )
-                                .child(Input::new(&self.sync_api_base_input)),
-                        ),
-                )
-                .child(
-                    div()
-                        .p_3()
-                        .rounded_xl()
-                        .bg(rgb(hex(&t.accent)).opacity(0.08))
-                        .text_size(px(11.))
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(self.tr("GitHub 用户名（Owner）", "GitHub Owner")),
+                                    )
+                                    .child(Input::new(&self.sync_owner_input)),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(self.tr("私有仓库名（Repo）", "Private Repository")),
+                                    )
+                                    .child(Input::new(&self.sync_repo_input)),
+                            )
+                            .child(
+                                v_flex()
+                                    .w(px(130.))
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(self.tr("分支（Branch）", "Branch")),
+                                    )
+                                    .child(Input::new(&self.sync_branch_input)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_4()
+                            .flex_wrap()
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(260.))
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(self.tr(
+                                                "Personal Access Token（仅存本机，绝不提交到仓库）",
+                                                "Personal Access Token (Local only, never uploaded)",
+                                            )),
+                                    )
+                                    .child(Input::new(&self.sync_token_input).mask_toggle()),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(220.))
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(self.tr(
+                                                "GitHub API 地址（可填镜像代理）",
+                                                "GitHub API Base URL (optional proxy)",
+                                            )),
+                                    )
+                                    .child(Input::new(&self.sync_api_base_input)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded_xl()
+                            .bg(rgb(hex(&t.accent)).opacity(0.08))
+                            .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .line_height(relative(1.6))
                         .text_color(rgb(hex(&t.muted)))
@@ -4035,7 +4092,7 @@ impl ReadingApp {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(12.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.text)))
                             .child(if sync.folder_path.is_empty() {
@@ -4064,65 +4121,49 @@ impl ReadingApp {
             let current_pass = self.sync_passphrase_input.read(cx).value();
             let strength = e2ee::passphrase_strength(&current_pass);
             let strength_color = match strength {
-                e2ee::PassphraseStrength::Strong => 0x28996b_u32,
+                e2ee::PassphraseStrength::Strong => self.success_hex(),
                 e2ee::PassphraseStrength::Good => hex(&t.accent),
-                e2ee::PassphraseStrength::Weak => 0xc47b27_u32,
+                e2ee::PassphraseStrength::Weak => self.warning_hex(),
                 e2ee::PassphraseStrength::Empty => hex(&t.muted),
             };
 
             card = card
                 .child(
-                    h_flex()
-                        .gap_3()
-                        .flex_wrap()
-                        .child(
-                            self.button(
-                                if sync.e2ee_enabled {
-                                    self.tr(
-                                        "零知识端到端加密（AES-256-GCM）：已开",
-                                        "Zero-Knowledge E2EE (AES-256-GCM): On",
-                                    )
-                                } else {
-                                    self.tr(
-                                        "零知识端到端加密（AES-256-GCM）：已关",
-                                        "Zero-Knowledge E2EE (AES-256-GCM): Off",
-                                    )
-                                },
-                                Action::ToggleSyncE2ee,
-                                cx,
-                            )
-                            .toggled(sync.e2ee_enabled),
-                        )
-                        .child(
-                            self.button(
-                                if sync.sync_books {
-                                    self.tr(
-                                        "同步 ≤15MB 电子书原文：已开",
-                                        "Sync ≤15MB Book Files: On",
-                                    )
-                                } else {
-                                    self.tr(
-                                        "同步 ≤15MB 电子书原文：仅同步进度与笔记",
-                                        "Sync ≤15MB Book Files: Metadata & Notes Only",
-                                    )
-                                },
-                                Action::ToggleSyncBooks,
-                                cx,
-                            )
-                            .toggled(sync.sync_books),
-                        )
-                        .child(
-                            self.button(
-                                if sync.auto_sync_on_exit {
-                                    self.tr("退出时自动同步：已开", "Auto-Sync on Exit: On")
-                                } else {
-                                    self.tr("退出时自动同步：已关", "Auto-Sync on Exit: Off")
-                                },
-                                Action::ToggleSyncOnExit,
-                                cx,
-                            )
-                            .toggled(sync.auto_sync_on_exit),
-                        ),
+                    v_flex()
+                        .gap_2p5()
+                        .child(self.render_switch_setting_row(
+                            "sync-toggle-e2ee",
+                            self.tr("零知识端到端加密 (AES-256-GCM)", "Zero-Knowledge E2EE (AES-256-GCM)"),
+                            self.tr(
+                                "使用同步口令在本地加密书单与日记后再上传，云端无法窥探明文。",
+                                "Encrypts snapshots locally with your passphrase before upload.",
+                            ),
+                            sync.e2ee_enabled,
+                            Action::ToggleSyncE2ee,
+                            cx,
+                        ))
+                        .child(self.render_switch_setting_row(
+                            "sync-toggle-books",
+                            self.tr("同步 ≤15MB 电子书原文", "Sync ≤15MB Book Files"),
+                            self.tr(
+                                "关闭时仅同步阅读进度、高亮与手账，节省流量与仓库体积。",
+                                "When off, syncs reading positions, highlights, and journal notes only.",
+                            ),
+                            sync.sync_books,
+                            Action::ToggleSyncBooks,
+                            cx,
+                        ))
+                        .child(self.render_switch_setting_row(
+                            "sync-toggle-exit",
+                            self.tr("退出时自动同步", "Auto-Sync on Exit"),
+                            self.tr(
+                                "关闭微光桌面端前静默执行一次双向无损合并。",
+                                "Runs a silent lossless two-way merge when closing Glow Reading.",
+                            ),
+                            sync.auto_sync_on_exit,
+                            Action::ToggleSyncOnExit,
+                            cx,
+                        )),
                 )
                 .when(sync.e2ee_enabled || !current_pass.trim().is_empty(), |el| {
                     el.child(
@@ -4133,7 +4174,7 @@ impl ReadingApp {
                             .bg(rgb(hex(&t.background)).opacity(if is_dark { 0.64 } else { 0.72 }))
                             .border_1()
                             .border_color(if sync.e2ee_enabled {
-                                Hsla::from(rgb(0x36c98e).opacity(0.45))
+                                Hsla::from(rgb(self.success_hex()).opacity(0.45))
                             } else {
                                 self.border_subtle()
                             })
@@ -4145,7 +4186,7 @@ impl ReadingApp {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .text_size(px(11.))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.text)))
                                             .child(self.tr(
@@ -4159,7 +4200,7 @@ impl ReadingApp {
                                             .py_0p5()
                                             .rounded_full()
                                             .bg(rgb(strength_color).opacity(0.14))
-                                            .text_size(px(11.5))
+                                            .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(strength_color))
                                             .child(if en {
@@ -4178,8 +4219,18 @@ impl ReadingApp {
                                         div()
                                             .flex_1()
                                             .min_w(px(260.))
-                                            .child(Input::new(&self.sync_passphrase_input).w_full()),
+                                            .child(
+                                                Input::new(&self.sync_passphrase_input)
+                                                    .mask_toggle()
+                                                    .w_full(),
+                                            ),
                                     )
+                                    .child(self.button_with_icon(
+                                        self.tr("复制密钥", "Copy Key"),
+                                        IconName::Copy,
+                                        Action::CopySyncPassphrase,
+                                        cx,
+                                    ))
                                     .child(self.button_with_icon(
                                         self.tr("生成高强度恢复密钥", "Generate Recovery Key"),
                                         IconName::ShieldCheck,
@@ -4189,7 +4240,7 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .line_height(relative(1.55))
                                     .text_color(rgb(hex(&t.muted)))
@@ -4203,7 +4254,7 @@ impl ReadingApp {
                 .when_some(sync.last_sync_summary.as_ref(), |el, sum| {
                     el.child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(if en {
@@ -4288,14 +4339,14 @@ impl ReadingApp {
                 .border_color(self.border_subtle())
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
                         .child(label),
                 )
                 .child(
                     div()
-                        .text_size(px(14.))
+                        .text_size(px(TEXT_BODY))
                         .font_family(self.display_font())
                         .text_color(if accent_tint {
                             rgb(hex(&t.accent))
@@ -4379,17 +4430,17 @@ impl ReadingApp {
                     .child(
                         v_flex()
                             .gap_1()
-                            .child(self.studio_badge(
-                                "HEALTH & BACKUP",
-                                self.tr(
-                                    "LOCAL DIAGNOSTICS & PORTABLE ARCHIVE",
-                                    "LOCAL DIAGNOSTICS & PORTABLE ARCHIVE",
-                                ),
-                                true,
-                            ))
                             .child(
                                 div()
-                                    .text_size(px(19.5))
+                                    .text_size(px(TEXT_SM))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.accent)))
+                                    .child(self.tr("本地备份与诊断", "Health & backup")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
                                     .font_family(self.display_font())
                                     .child(self.tr(
                                         "本地健康诊断与完整备份中心",
@@ -4403,16 +4454,16 @@ impl ReadingApp {
                             .py_1()
                             .rounded_full()
                             .bg(if healthy {
-                                rgb(0x36c98e).opacity(0.14)
+                                rgb(self.success_hex()).opacity(0.14)
                             } else {
-                                rgb(0xc47b27).opacity(0.16)
+                                rgb(self.warning_hex()).opacity(0.16)
                             })
-                            .text_size(px(11.5))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(if healthy {
-                                rgb(0x28996b)
+                                rgb(self.success_hex())
                             } else {
-                                rgb(0xc47b27)
+                                rgb(self.warning_hex())
                             })
                             .child(if healthy {
                                 self.tr("所有本地数据健康", "All Local Data Healthy")
@@ -4429,8 +4480,8 @@ impl ReadingApp {
                         div()
                             .p_3()
                             .rounded_xl()
-                            .bg(rgb(0xc47b27).opacity(0.10))
-                            .text_size(px(11.))
+                            .bg(rgb(self.warning_hex()).opacity(0.10))
+                            .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .line_height(relative(1.55))
                             .text_color(rgb(hex(&t.text)))
@@ -4455,7 +4506,7 @@ impl ReadingApp {
             .when_some(self.last_diagnostics_note.as_ref(), |el, note| {
                 el.child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.accent)))
                         .child(note.clone()),
@@ -4463,13 +4514,13 @@ impl ReadingApp {
             })
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
                     .line_height(relative(1.6))
                     .text_color(rgb(hex(&t.muted)))
                     .child(self.tr(
                         "完整备份包（.glowbackup）包含你的全部书目、划线、手账、阅读记录、自定义主题与书房 EPUB 文件，绝不包含 API Key 或 Token；若已填写同步密钥，导出时将自动以 AES-256-GCM 全包端到端加密。恢复时采用无损合并，不会覆盖设备上的新笔记。",
-                        "Full backups (.glowbackup) bundle all books, highlights, journal entries, sessions, custom themes, and EPUBs — never API keys or tokens. When a sync passphrase is set, the backup is automatically AES-256-GCM encrypted. Restore performs a lossless merge.",
+                        "Full backups (.glowbackup) bundle books, highlights, journal entries, sessions, custom themes, and EPUBs, with zero API keys or tokens. When a sync passphrase is set, backups are AES-256-GCM encrypted. Restore merges cleanly without overwriting local notes.",
                     )),
             )
             .child(
@@ -4497,7 +4548,7 @@ impl ReadingApp {
                     .child(
                         self.button_with_icon(
                             self.tr("重建索引并优化数据库", "Rebuild Index & Optimize DB"),
-                            IconName::Sparkles,
+                            IconName::RefreshCw,
                             Action::RepairDatabase,
                             cx,
                         )
@@ -4515,108 +4566,6 @@ impl ReadingApp {
                         Action::ExportDiagnosticsReport,
                         cx,
                     )),
-            )
-            .child(
-                v_flex()
-                    .id("settings-update-strip")
-                    .debug_selector(|| "settings-update-strip".into())
-                    .pt_3()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(self.border_subtle())
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_family(self.display_font())
-                                            .text_color(rgb(hex(&t.text)))
-                                            .child(if en {
-                                                format!(
-                                                    "Version & Quiet Update Check · v{}",
-                                                    env!("CARGO_PKG_VERSION")
-                                                )
-                                            } else {
-                                                format!(
-                                                    "版本与静默检查更新 · 当前 v{}",
-                                                    env!("CARGO_PKG_VERSION")
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.muted)))
-                                            .child(self.tr(
-                                                "完全按需手动检查，启动时绝不弹窗打扰，也不发送任何设备标识。",
-                                                "Manual on-demand check only — never nags on startup and sends zero device telemetry.",
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        self.button_with_icon(
-                                            if self.update_rx.is_some() {
-                                                self.tr("检查中…", "Checking…")
-                                            } else {
-                                                self.tr("检查更新", "Check for Updates")
-                                            },
-                                            IconName::RefreshCw,
-                                            Action::CheckForUpdates,
-                                            cx,
-                                        )
-                                        .outline()
-                                        .disabled(self.update_rx.is_some()),
-                                    )
-                                    .when_some(
-                                        self.update_outcome
-                                            .as_ref()
-                                            .filter(|o| o.has_update),
-                                        |el, outcome| {
-                                            let label = if en {
-                                                format!("Download v{}", outcome.latest_version)
-                                            } else {
-                                                format!("前往下载 v{}", outcome.latest_version)
-                                            };
-                                            el.child(
-                                                self.button_with_icon(
-                                                    &label,
-                                                    IconName::Download,
-                                                    Action::OpenUpdateDownload,
-                                                    cx,
-                                                )
-                                                .primary(),
-                                            )
-                                        },
-                                    )
-                                    .child(self.button_with_icon(
-                                        self.tr("快捷键速查", "Shortcuts"),
-                                        IconName::Command,
-                                        Action::ToggleShortcuts,
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .when_some(self.update_note.as_ref(), |el, note| {
-                        el.child(
-                            div()
-                                .text_size(px(11.))
-                                .font_family(self.ui_font())
-                                .text_color(rgb(hex(&t.accent)))
-                                .child(note.clone()),
-                        )
-                    }),
             )
             .into_any_element()
     }

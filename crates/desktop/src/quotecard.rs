@@ -28,16 +28,29 @@ impl QuoteCardStyle {
         Self::Paper,
     ];
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Sky => "晴空旧书房 · 蓝天流云",
-            Self::Totoro => "夏风樟树下 · 林荫晴雨",
-            Self::Spirited => "浅海晚风号 · 浅海黄昏",
-            Self::Howl => "山谷秘密花园 · 晨雾花海",
-            Self::Kiki => "海港烘焙屋 · 海风暖阳",
-            Self::Lantern => "雨夜灯笼巷 · 暖灯夜读",
-            Self::Prism => "星空棱镜",
-            Self::Paper => "素纸晨光",
+        self.label_for(false)
+    }
+
+    pub fn label_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Sky, false) => "晴空旧书房 · 蓝天流云",
+            (Self::Totoro, false) => "夏风樟树下 · 林荫晴雨",
+            (Self::Spirited, false) => "浅海晚风号 · 浅海黄昏",
+            (Self::Howl, false) => "山谷秘密花园 · 晨雾花海",
+            (Self::Kiki, false) => "海港烘焙屋 · 海风暖阳",
+            (Self::Lantern, false) => "雨夜灯笼巷 · 暖灯夜读",
+            (Self::Prism, false) => "月夜星砂",
+            (Self::Paper, false) => "素纸晨光",
+            (Self::Sky, true) => "Clear Sky Study · Daylight",
+            (Self::Totoro, true) => "Camphor Grove · Forest Mist",
+            (Self::Spirited, true) => "Sea Wind · Quiet Dusk",
+            (Self::Howl, true) => "Secret Meadow · Morning Bloom",
+            (Self::Kiki, true) => "Harbor Bakery · Warm Sun",
+            (Self::Lantern, true) => "Lantern Alley · Night Glow",
+            (Self::Prism, true) => "Moonlit Slate",
+            (Self::Paper, true) => "Warm Paper · Morning",
         }
     }
 
@@ -456,35 +469,20 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
         }
         QuoteCardStyle::Prism => {
             canvas.fill_vertical_gradient(&[
-                (0.0, [8, 10, 18]),
-                (0.55, [13, 17, 30]),
-                (1.0, [9, 12, 22]),
+                (0.0, [15, 21, 30]),
+                (0.55, [20, 29, 41]),
+                (1.0, [15, 21, 30]),
             ]);
-            canvas.fill_radial_glow(220.0, 210.0, 340.0, [124, 58, 237], 0.24);
-            canvas.fill_radial_glow(770.0, 320.0, 320.0, [14, 165, 233], 0.20);
-            canvas.fill_radial_glow(680.0, 1040.0, 300.0, [245, 158, 11], 0.14);
-            // Corner optical dot-matrix
-            for row in 0..7 {
-                for col in 0..9 {
-                    let gx = 78 + col * 24;
-                    let gy = 1170 - row * 24;
-                    let fade = (1.0 - col as f32 / 9.0) * (1.0 - row as f32 / 7.0);
-                    canvas.fill_rounded_rect(
-                        BoxRect::new(gx, gy, 3, 3),
-                        1.5,
-                        [155, 135, 255],
-                        0.36 * fade,
-                    );
-                }
-            }
+            canvas.fill_radial_glow(240.0, 220.0, 320.0, [127, 169, 206], 0.14);
+            canvas.fill_radial_glow(740.0, 980.0, 300.0, [100, 120, 142], 0.12);
             (
-                [238, 241, 250],
-                [148, 160, 190],
-                [167, 139, 250],
-                [18, 22, 36],
-                0.94,
-                [155, 135, 255],
-                [28, 34, 54],
+                [231, 237, 245],
+                [155, 169, 188],
+                [127, 169, 206],
+                [22, 31, 43],
+                0.96,
+                [100, 120, 142],
+                [30, 42, 58],
             )
         }
         QuoteCardStyle::Paper => {
@@ -557,11 +555,9 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
     // Top & bottom signature light beams
     let beam_stops: &[(f32, [u8; 3])] = match draft.style {
         QuoteCardStyle::Prism => &[
-            (0.0, [251, 191, 36]),
-            (0.25, [251, 113, 133]),
-            (0.50, [168, 85, 247]),
-            (0.75, [56, 189, 248]),
-            (1.0, [52, 211, 153]),
+            (0.0, [100, 120, 142]),
+            (0.5, [127, 169, 206]),
+            (1.0, [155, 169, 188]),
         ],
         QuoteCardStyle::Sky => &[
             (0.0, [147, 197, 253]),
@@ -615,7 +611,7 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
         QuoteCardStyle::Howl => "GLOW · 秘密花园书摘",
         QuoteCardStyle::Kiki => "GLOW · 海港暖阳书摘",
         QuoteCardStyle::Lantern => "GLOW · 雨夜灯巷书摘",
-        QuoteCardStyle::Prism => "GLOW · 星空棱镜书摘",
+        QuoteCardStyle::Prism => "GLOW · 月夜星砂书摘",
         QuoteCardStyle::Paper => "GLOW · 素纸晨光书摘",
     };
     draw_text(
@@ -801,16 +797,27 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
     let mut canvas = Canvas::new(WIDTH, HEIGHT);
     let (bg_top, bg_mid, bg_bot, ink, muted, accent, card_bg, card_border, seal_bg) =
         match draft.style {
-            QuoteCardStyle::Lantern | QuoteCardStyle::Prism => (
+            QuoteCardStyle::Lantern => (
                 [16, 15, 28],
                 [26, 22, 42],
                 [14, 14, 24],
                 [245, 235, 218],
                 [186, 170, 152],
-                [230, 159, 82],
+                [217, 152, 82],
                 [32, 28, 42],
-                [230, 159, 82],
+                [217, 152, 82],
                 [186, 68, 56],
+            ),
+            QuoteCardStyle::Prism => (
+                [15, 21, 30],
+                [22, 31, 43],
+                [15, 21, 30],
+                [231, 237, 245],
+                [155, 169, 188],
+                [127, 169, 206],
+                [22, 31, 43],
+                [100, 120, 142],
+                [180, 61, 44],
             ),
             QuoteCardStyle::Totoro => (
                 [152, 200, 160],

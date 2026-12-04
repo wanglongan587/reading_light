@@ -481,10 +481,14 @@ pub struct LocalSecrets {
     pub sync_passphrase: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Bookmark {
     pub label: String,
     pub location: Location,
+}
+
+pub fn bookmark_tombstone_key(book_id: &str, cfi: &str) -> String {
+    format!("{book_id}::{cfi}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -624,8 +628,8 @@ impl Default for Theme {
             paper: "#F8FCFF".into(),
             text: "#1A324C".into(),
             muted: "#425F7D".into(),
-            accent: "#2573B8".into(),
-            font: "SimSun, Songti SC, Noto Serif CJK SC, serif".into(),
+            accent: "#1F66A6".into(),
+            font: "LXGW WenKai, Source Han Serif SC, Noto Serif SC, STZhongsong, FangSong, Songti SC, Noto Serif CJK SC, serif".into(),
             font_size: 20.0,
             line_height: 1.9,
             width: 720,
@@ -639,13 +643,14 @@ impl Default for Theme {
     }
 }
 
-/// Migrates built-in legacy v0.1.x theme names to original Glow Space names without touching user-renamed themes.
+/// Migrates built-in legacy v0.1.x theme names to original Glow Space names without touching user-renamed themes,
+/// and upgrades legacy `SimSun` default font stacks to the modern editorial serif stack.
 pub fn migrate_legacy_theme_name(theme: &mut Theme) {
     let replacement = match (theme.id.as_str(), theme.name.as_str()) {
         ("forest", "林间暖光") => Some("晴空旧书房"),
         ("paper", "素纸") => Some("素纸晨光"),
         ("night", "静夜") => Some("静夜台灯"),
-        ("prism", "黑曜棱镜") => Some("星空棱镜"),
+        ("prism", "黑曜棱镜" | "星空棱镜") => Some("月夜星砂"),
         ("totoro", "龙猫林荫") => Some("夏风樟树下"),
         ("spirited", "千寻海轨") => Some("浅海晚风号"),
         ("howl", "哈尔花原") => Some("山谷秘密花园"),
@@ -655,6 +660,20 @@ pub fn migrate_legacy_theme_name(theme: &mut Theme) {
     };
     if let Some(next_name) = replacement {
         theme.name = next_name.into();
+    }
+    if theme.font.to_ascii_lowercase().contains("simsun") {
+        let filtered: Vec<&str> = theme
+            .font
+            .split(',')
+            .map(str::trim)
+            .filter(|face| !face.is_empty() && !face.eq_ignore_ascii_case("simsun"))
+            .collect();
+        theme.font =
+            if filtered.is_empty() || theme.font == "SimSun, Songti SC, Noto Serif CJK SC, serif" {
+                Theme::default().font
+            } else {
+                filtered.join(", ")
+            };
     }
 }
 
@@ -678,17 +697,17 @@ pub fn themes() -> Vec<Theme> {
             paper: "#192825".into(),
             text: "#E8EFEA".into(),
             muted: "#9FB8AF".into(),
-            accent: "#7CD4B0".into(),
+            accent: "#6BC29E".into(),
             ..Theme::default()
         },
         Theme {
             id: "prism".into(),
-            name: "星空棱镜".into(),
-            background: "#090A0F".into(),
-            paper: "#121520".into(),
-            text: "#EEF1FA".into(),
-            muted: "#9CA7C4".into(),
-            accent: "#9B87FF".into(),
+            name: "月夜星砂".into(),
+            background: "#0F151E".into(),
+            paper: "#161F2B".into(),
+            text: "#E7EDF5".into(),
+            muted: "#9BA9BC".into(),
+            accent: "#7FA9CE".into(),
             ..Theme::default()
         },
         Theme {
@@ -698,7 +717,7 @@ pub fn themes() -> Vec<Theme> {
             paper: "#F9FCF6".into(),
             text: "#1F3626".into(),
             muted: "#405C48".into(),
-            accent: "#3D7A52".into(),
+            accent: "#336E47".into(),
             ..Theme::default()
         },
         Theme {
@@ -708,7 +727,7 @@ pub fn themes() -> Vec<Theme> {
             paper: "#FFF9F5".into(),
             text: "#3B2427".into(),
             muted: "#634549".into(),
-            accent: "#B84B42".into(),
+            accent: "#A8443C".into(),
             ..Theme::default()
         },
         Theme {
@@ -718,7 +737,7 @@ pub fn themes() -> Vec<Theme> {
             paper: "#FCFBF7".into(),
             text: "#2B2740".into(),
             muted: "#514B6D".into(),
-            accent: "#63549E".into(),
+            accent: "#5F5196".into(),
             ..Theme::default()
         },
         Theme {
@@ -728,7 +747,7 @@ pub fn themes() -> Vec<Theme> {
             paper: "#FFFDF7".into(),
             text: "#3B2A1E".into(),
             muted: "#634C3A".into(),
-            accent: "#AE572A".into(),
+            accent: "#9F5027".into(),
             ..Theme::default()
         },
         Theme {
@@ -738,7 +757,7 @@ pub fn themes() -> Vec<Theme> {
             paper: "#201B26".into(),
             text: "#F5E9D6".into(),
             muted: "#C4B09D".into(),
-            accent: "#E69F52".into(),
+            accent: "#D99852".into(),
             ..Theme::default()
         },
     ]
@@ -820,11 +839,11 @@ pub struct State {
     #[serde(default)]
     pub deleted_highlight_ids: Vec<String>,
     #[serde(default)]
+    pub deleted_bookmark_keys: Vec<String>,
+    #[serde(default)]
     pub daylight_auto: bool,
     #[serde(default)]
     pub journal_locked: bool,
-    #[serde(default)]
-    pub show_ambient_presence: bool,
     #[serde(default)]
     pub show_companions: bool,
     #[serde(default)]
@@ -868,9 +887,9 @@ impl Default for State {
             deleted_book_ids: vec![],
             deleted_journal_ids: vec![],
             deleted_highlight_ids: vec![],
+            deleted_bookmark_keys: vec![],
             daylight_auto: false,
             journal_locked: false,
-            show_ambient_presence: true,
             show_companions: false,
             opds_feeds: vec![],
             rss_feeds: vec![],

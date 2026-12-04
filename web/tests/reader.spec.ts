@@ -679,3 +679,93 @@ test('hidden reflow mid-chapter verifies real WebView mode, manager, CFI range, 
  expect(restorePaginated.anchorVisible||restorePaginated.inCfiRange||restorePaginated.adjacentPage).toBe(true);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error'))).toEqual([]);
 });
+
+test('phase4: color-scheme sync, semantic progress, tabular-nums, popover keyboard selection, hit targets, toolbar roving focus, and blockquote preservation',async({page})=>{
+ await open(page,'paginated','/book.epub',{...theme,id:'paper',paper:'#F4ECE0',text:'#261F18',accent:'#8E4F24',focus_mode:true,reduced_motion:true,locale:'zh-CN',book_title:'测试书名'});
+
+ // 1. Meta color-scheme + light/dark sync on :root and EPUB iframe
+ await expect(page.locator('meta[name="color-scheme"]')).toHaveAttribute('content','light dark');
+ expect(await page.evaluate(()=>getComputedStyle(document.documentElement).colorScheme)).toBe('light');
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ expect(await frame.evaluate(()=>getComputedStyle(document.documentElement).colorScheme)).toBe('light');
+
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,id:'night',paper:'#14161A',text:'#E4DDD3',accent:'#D97745',focus_mode:true,reduced_motion:true,locale:'zh-CN',book_title:'测试书名'},mode:'paginated'});
+ expect(await page.evaluate(()=>document.documentElement.style.colorScheme)).toBe('dark');
+ expect(await frame.evaluate(()=>document.documentElement.style.colorScheme)).toBe('dark');
+
+ // 2. Semantic <progress> + tabular-nums + localized iframe title + pre/code/blockquote background preservation
+ await expect(page.locator('progress#reading-progress')).toHaveCount(1);
+ const pctNum=await page.locator('#zen-pct').evaluate(el=>getComputedStyle(el).fontVariantNumeric);
+ expect(pctNum).toContain('tabular-nums');
+ await expect(page.locator('#reader iframe').first()).toHaveAttribute('title',/测试书名/);
+ const codeBgPreserved=await frame.evaluate(()=>{
+  const bq=document.createElement('blockquote');
+  bq.style.backgroundColor='rgb(36, 48, 60)';
+  bq.textContent='Quoted code block';
+  document.body.appendChild(bq);
+  return getComputedStyle(bq).backgroundColor;
+ });
+ expect(codeBgPreserved).toBe('rgb(36, 48, 60)');
+
+ // 3. Popover #selection-pill opens from debounced selectionchange (no mouseup), separator ARIA, >= 28px dot targets, polite live feedback
+ await expect(page.locator('#selection-pill')).toHaveAttribute('popover','manual');
+ await expect(page.locator('#selection-pill')).toHaveAttribute('focusgroup','toolbar wrap');
+ await expect(page.locator('#selection-pill .pill-sep')).toHaveAttribute('role','separator');
+ await expect(page.locator('#selection-pill .pill-sep')).toHaveAttribute('aria-orientation','vertical');
+
+ await frame.evaluate(()=>{
+  const p=document.querySelector('p')!;
+  const range=document.createRange();
+  range.selectNodeContents(p);
+  const sel=getSelection()!;
+  sel.removeAllRanges();
+  sel.addRange(range);
+ });
+ await expect(page.locator('#selection-pill')).toBeVisible();
+ const dotBox=await page.locator('.hl-dot').first().boundingBox();
+ expect(dotBox).not.toBeNull();
+ expect(dotBox!.width).toBeGreaterThanOrEqual(28);
+ expect(dotBox!.height).toBeGreaterThanOrEqual(28);
+
+ await page.locator('#copy-btn').click();
+ await expect(page.locator('#selection-pill')).toBeHidden();
+ await expect(page.locator('#live-feedback')).toHaveText('已复制摘录');
+
+ // 4. Role="toolbar" roving focus inside #zen-bar does not flip paginated pages
+ const beforeCfi=(await latestLocation(page))?.cfi;
+ const tocBtn=page.locator('#zen-bar .zen-btn[data-zen-action="toc"]');
+ await tocBtn.focus();
+ await expect(tocBtn).toBeFocused();
+ await page.keyboard.press('ArrowRight');
+ await expect(page.locator('#zen-bar .zen-btn[data-zen-action="search"]')).toBeFocused();
+ await page.keyboard.press('ArrowLeft');
+ await expect(tocBtn).toBeFocused();
+ expect((await latestLocation(page))?.cfi).toBe(beforeCfi);
+});
+
+test('phase4: en-US locale exposes localized progress, iframe title, live feedback, and zero Chinese in error alerts',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,id:'forest',locale:'en-US',reduced_motion:true,book_title:'Test Book'});
+ await expect(page.locator('html')).toHaveAttribute('lang','en-US');
+ await expect(page.locator('#reading-progress')).toHaveAttribute('aria-label','Reading progress');
+ await expect(page.locator('#reader iframe').first()).toHaveAttribute('title',/Test Book/);
+
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ await frame.evaluate(()=>{
+  const p=document.querySelector('p')!;
+  const range=document.createRange();
+  range.selectNodeContents(p);
+  const sel=getSelection()!;
+  sel.removeAllRanges();
+  sel.addRange(range);
+ });
+ await expect(page.locator('#selection-pill')).toBeVisible();
+ await expect(page.locator('#copy-btn')).toHaveText('Copy');
+ await page.locator('#copy-btn').click();
+ await expect(page.locator('#live-feedback')).toHaveText('Excerpt copied');
+
+ await command(page,{version:1,session:'test',request_id:2,kind:'open',url:'/missing.epub',theme:{...theme,id:'forest',locale:'en-US',reduced_motion:true},mode:'scrolled'});
+ await expect(page.locator('#status')).toHaveAttribute('role','alert');
+ await expect(page.locator('#status')).toContainText('Could not open this page right now');
+ const statusText=await page.locator('#status').innerText();
+ expect(statusText).not.toMatch(/[\u4e00-\u9fff]/);
+});

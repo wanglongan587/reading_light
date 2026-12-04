@@ -26,8 +26,8 @@ use crate::{
 };
 use anyhow::Context as _;
 use glow_core::{
-    AiSettings, BookCompanionCache, Bookmark, EchoResult, JournalEntry, LocalSecrets, Location,
-    MemoryHit, SoundscapeMix, Store, Theme as ReadingTheme,
+    AiSettings, BookCompanionCache, EchoResult, JournalEntry, LocalSecrets, Location, MemoryHit,
+    SoundscapeMix, Store, Theme as ReadingTheme,
     bridge::{
         BRIDGE_PROTOCOL_VERSION, BridgeCommand, BridgeCommandEnvelope, BridgeEvent,
         BridgeHighlight, BridgeTheme, EdgePosition, ReaderMode, SearchHit, TocEntry, ZenAction,
@@ -67,6 +67,11 @@ type RediscoveryItem = (String, String, Option<RediscoveryTarget>);
 type DailyRediscovery = (String, String, Option<RediscoveryTarget>, usize);
 type ClipResult = anyhow::Result<(Vec<u8>, bool)>;
 
+pub(super) const TEXT_DISPLAY: f32 = 24.0;
+pub(super) const TEXT_HEADING: f32 = 17.0;
+pub(super) const TEXT_BODY: f32 = 14.0;
+pub(super) const TEXT_SM: f32 = 12.5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShelfFilter {
     All,
@@ -93,14 +98,100 @@ enum JournalFilter {
     Ticket,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    Spaces,
+    Ai,
+    Tts,
+    SyncBackup,
+    General,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SliderTarget {
+    ReaderFontSize,
+    ReaderLineHeight,
+    ReaderWidth,
+    MixTrack(SoundscapePreset),
+    MasterVolume,
+    DraftFontSize,
+    DraftLineHeight,
+    DraftWidth,
+    DraftOverlay,
+    DraftVolume,
+}
+
+impl SliderTarget {
+    pub(super) const COUNT: usize = 15;
+
+    pub(super) fn index(self) -> usize {
+        match self {
+            Self::ReaderFontSize => 0,
+            Self::ReaderLineHeight => 1,
+            Self::ReaderWidth => 2,
+            Self::MixTrack(preset) => {
+                3 + SoundscapePreset::ALL
+                    .iter()
+                    .position(|p| *p == preset)
+                    .unwrap_or(0)
+            }
+            Self::MasterVolume => 9,
+            Self::DraftFontSize => 10,
+            Self::DraftLineHeight => 11,
+            Self::DraftWidth => 12,
+            Self::DraftOverlay => 13,
+            Self::DraftVolume => 14,
+        }
+    }
+
+    pub(super) fn spec(self) -> (f32, f32, f32) {
+        match self {
+            Self::ReaderFontSize | Self::DraftFontSize => (14.0, 36.0, 1.0),
+            Self::ReaderLineHeight | Self::DraftLineHeight => (1.3, 2.6, 0.1),
+            Self::ReaderWidth | Self::DraftWidth => (400.0, 1100.0, 20.0),
+            Self::MixTrack(_) | Self::DraftOverlay => (0.0, 1.0, 0.05),
+            Self::MasterVolume | Self::DraftVolume => (0.05, 1.0, 0.05),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Page {
     Shelf,
     Reader,
-    Mood,
     Radio,
     Journal,
     Themes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfirmAction {
+    RemoveBook(String),
+    ClearJournal,
+    DeleteJournalEntry(String),
+    DeleteCustomTheme(String),
+    RemoveCustomRadioStation(String),
+}
+
+#[derive(Clone, Debug)]
+enum ActiveModal {
+    Confirm(ConfirmAction),
+    QuoteCard(QuoteCardDraft),
+    Completion {
+        book_id: String,
+    },
+    ThemePreview {
+        path: PathBuf,
+        preview: Box<glow_core::theme::ThemePackagePreview>,
+    },
+    FocusTimer,
+    SoundscapeMixer,
+    RadioDrawer,
+    CommandPalette,
+    Shortcuts,
+    ThemeSwitcher,
+    ThemeEditor,
+    BookMenu(String),
 }
 #[derive(Clone, Debug)]
 enum Action {
@@ -109,8 +200,12 @@ enum Action {
     Open(String),
     OpenAt(Box<(String, String)>),
     Remove(String),
-    ConfirmRemove,
+    ConfirmDestructive,
     Cancel,
+    DismissNotice,
+    DismissError,
+    ResetShelfFilter,
+    CopySyncPassphrase,
     Mode,
     Prev,
     Next,
@@ -130,18 +225,23 @@ enum Action {
     AskAiPassage,
     CancelAiPassage,
     Typography,
+    #[allow(dead_code)]
     TypeSize(i8),
+    #[allow(dead_code)]
     TypeLeading(i8),
+    #[allow(dead_code)]
     TypeWidth(i16),
     ToggleWarmFilter,
     ResetTypography,
     Bookmarks,
     Bookmark,
+    DeleteBookmark(String),
     Locate(String),
     CloseEcho,
     Mood(String),
     SubmitMood,
     CancelMood,
+    OpenBreathingRoom,
     ToggleBreathing,
     ToggleTimerPicker,
     CloseTimerPicker,
@@ -153,7 +253,6 @@ enum Action {
     Favorite(String),
     DeleteEntry(String),
     ClearJournal,
-    ConfirmClear,
     ShelfFilter(ShelfFilter),
     NextRediscovery,
     JournalFilter(JournalFilter),
@@ -170,12 +269,17 @@ enum Action {
     PreviewTheme,
     SaveTheme,
     CancelTheme,
+    RequestCloseThemeEditor,
+    KeepEditingTheme,
+    SelectDraftFont(String),
+    SetDraftSwatch(usize, String),
     ResetTheme,
     ImportTheme,
     ExportTheme,
     Asset(String),
     Audio,
     Soundscape(SoundscapePreset),
+    #[allow(dead_code)]
     AudioVolume(i8),
     ReducedMotion,
     ToggleFlow,
@@ -186,7 +290,6 @@ enum Action {
     // Multi-Track Soundscape Mixer
     ToggleMixer,
     CloseMixer,
-    StepMixTrack(SoundscapePreset, i8),
     SetMixTrack(SoundscapePreset, f32),
     ApplyMixRecipe(&'static str),
     // Spoiler-Free AI Companion (Recap & Character Graph)
@@ -275,11 +378,12 @@ enum Action {
     CloseCompletionModal,
     ToggleJournalLock,
     ToggleDaylightAuto,
-    ToggleAmbientPresence,
-    // Polish: Theme package inspection, custom theme deletion, TTS engine config & cache, catalog filter
+    // Polish: Theme package inspection, custom theme editing/export/deletion, TTS engine config & cache, catalog filter
     InspectThemePackage(PathBuf),
     ConfirmImportThemePackage,
     CancelImportThemePackage,
+    EditCustomTheme(String),
+    ExportCustomTheme(String),
     DeleteCustomTheme(String),
     TtsProvider(String),
     SaveTtsSettings,
@@ -320,6 +424,8 @@ enum Action {
     ToggleReaderTools,
     ToggleShowCompanions,
     ExitFocus,
+    SettingsTab(SettingsTab),
+    OpenSettingsTab(SettingsTab),
 }
 
 struct PassageGenerated {
@@ -368,12 +474,13 @@ pub struct ReadingApp {
     mood_unsaved: Option<mood::Generated>,
     mood_worker: fn(&str, &str) -> anyhow::Result<EchoResult>,
     mood_scroll: ScrollHandle,
+    journal_breathing_open: bool,
     mood: String,
     mood_input: Entity<TextareaState>,
     breathing_started: Option<Instant>,
     focus_timer_started: Option<Instant>,
     focus_timer_total_secs: u32,
-    focus_timer_picker_open: bool,
+    last_focus_timer_sec: Option<u32>,
     focus_timer_input: Entity<InputState>,
     focus_timer_with_audio: bool,
     shelf_search: Entity<InputState>,
@@ -406,29 +513,31 @@ pub struct ReadingApp {
     footnote_dict: Option<dictionary::DictEntry>,
     footnote_ai_reply: Option<String>,
     footnote_ai_rx: Option<mpsc::Receiver<anyhow::Result<String>>>,
-    completion_book_id: Option<String>,
     completion_draft_letter: String,
     completion_letter_rx: Option<mpsc::Receiver<anyhow::Result<String>>>,
     rediscovery_offset: usize,
     journal_search: Entity<InputState>,
     journal_filter: JournalFilter,
-    quote_card: Option<QuoteCardDraft>,
-    palette_open: bool,
     palette_selected: usize,
+    palette_scroll: ScrollHandle,
     palette_input: Entity<InputState>,
-    shortcuts_open: bool,
-    theme_popover_open: bool,
-    book_menu_id: Option<String>,
+    active_modal: Option<ActiveModal>,
+    modal_error: Option<String>,
+    settings_tab: SettingsTab,
     page_transition_at: Instant,
     drawer_opened_at: Instant,
     error: Option<String>,
     notice: Option<String>,
-    confirm: Option<String>,
+    notice_set_at: Option<Instant>,
     focus: FocusHandle,
     draft: Option<ReadingTheme>,
+    theme_draft_baseline: Option<ReadingTheme>,
+    theme_editor_confirm_discard: bool,
     preview: Option<ReadingTheme>,
-    pending_theme_preview: Option<(PathBuf, glow_core::theme::ThemePackagePreview)>,
     fields: Vec<Entity<InputState>>,
+    active_slider_drag: Option<SliderTarget>,
+    slider_bounds: Vec<Arc<Mutex<Option<Bounds<Pixels>>>>>,
+    slider_focuses: Vec<FocusHandle>,
     spoilers: HashSet<String>,
     audio: Option<(rodio::OutputStream, rodio::Sink, Option<SoundscapeHandle>)>,
     fading_audio: Vec<(rodio::OutputStream, rodio::Sink)>,
@@ -468,10 +577,10 @@ pub struct ReadingApp {
     #[cfg(feature = "smoke-test")]
     smoke_last_reader_error: Option<(u8, String)>,
     busy: bool,
+    editorial_font_family: SharedString,
     motion: MotionEngine,
     frame_scheduled: bool,
     // Feature pillars state
-    mixer_open: bool,
     companion_tab: u8,
     companion_selected_char: usize,
     companion_rx: Option<mpsc::Receiver<anyhow::Result<(String, BookCompanionCache)>>>,
@@ -522,11 +631,11 @@ pub struct ReadingApp {
     radio_last_motion_at: Instant,
     radio_last_wheel_at: Instant,
     radio_toast_at: Option<Instant>,
-    radio_drawer_open: bool,
     radio_drawer_tab: u8,
     radio_only_favorites: bool,
     radio_sleep_started: Option<Instant>,
     radio_sleep_total_secs: u32,
+    last_radio_sleep_sec: Option<u32>,
     radio_search_input: Entity<InputState>,
     radio_search_rx: Option<mpsc::Receiver<anyhow::Result<Vec<radio::OnlineStationHit>>>>,
     radio_search_results: Vec<radio::OnlineStationHit>,
@@ -536,21 +645,35 @@ pub struct ReadingApp {
 
 impl ReadingApp {
     pub fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let en = i18n::Locale::from_code(&store.state.locale).is_english();
+        let ph = |zh: &'static str, en_text: &'static str| -> &'static str {
+            if en { en_text } else { zh }
+        };
         let mood_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("想说的话，可以写在这里（选填）")
+                .placeholder(ph(
+                    "想说的话，可以写在这里（选填）",
+                    "Write what is on your mind (optional)",
+                ))
                 .auto_grow(4, 8)
         });
         cx.observe(&mood_input, |_, _, cx| cx.notify()).detach();
         let highlight_note_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("写下读到这一句时的想法（最多 1000 字）")
+                .placeholder(ph(
+                    "写下读到这一句时的想法（最多 1000 字）",
+                    "Write a margin note for this passage (max 1000 chars)",
+                ))
                 .auto_grow(3, 6)
         });
         cx.observe(&highlight_note_input, |_, _, cx| cx.notify())
             .detach();
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索书名、人物或书中一句话"));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(ph(
+                "搜索书名、人物或书中一句话",
+                "Search chapter, character, or phrase in book",
+            ))
+        });
         cx.subscribe_in(
             &search_input,
             window,
@@ -561,15 +684,25 @@ impl ReadingApp {
             },
         )
         .detach();
-        let shelf_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("按书名或作者筛选藏书…"));
+        let shelf_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(ph(
+                "按书名或作者筛选藏书…",
+                "Filter library by title or author...",
+            ))
+        });
         cx.observe(&shelf_search, |_, _, cx| cx.notify()).detach();
-        let journal_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("检索日记中的句子、心情或回响…"));
+        let journal_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(ph(
+                "检索日记中的句子、心情或回响…",
+                "Search journal reflections, moods, or quotes...",
+            ))
+        });
         cx.observe(&journal_search, |_, _, cx| cx.notify()).detach();
         let palette_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("输入指令：切主题、开声景、呼吸放松、静读、导出…")
+            InputState::new(window, cx).placeholder(ph(
+                "输入指令：切主题、开声景、呼吸放松、静读、导出…",
+                "Type a command: theme, soundscape, timer, focus, export...",
+            ))
         });
         cx.subscribe_in(
             &palette_input,
@@ -577,9 +710,10 @@ impl ReadingApp {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.palette_selected = 0;
+                    this.palette_scroll.scroll_to_item(0);
                     cx.notify();
                 }
-                InputEvent::PressEnter { .. } if this.palette_open => {
+                InputEvent::PressEnter { .. } if this.is_palette_open() => {
                     this.execute_selected_palette_command(window, cx);
                 }
                 _ => {}
@@ -588,7 +722,7 @@ impl ReadingApp {
         .detach();
         cx.observe(&palette_input, |_, _, cx| cx.notify()).detach();
         let focus_timer_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("1—180");
+            let mut state = InputState::new(window, cx).placeholder(ph("1 至 180", "1 to 180"));
             state.set_value("30", window, cx);
             state
         });
@@ -597,7 +731,7 @@ impl ReadingApp {
             window,
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } if this.focus_timer_picker_open => {
+                InputEvent::PressEnter { .. } if this.is_timer_picker_open() => {
                     this.act(Action::StartCustomFocusTimer, window, cx);
                 }
                 _ => {}
@@ -616,15 +750,18 @@ impl ReadingApp {
         let tts_api_base_val = store.state.tts.api_base_url.clone();
         let tts_model_val = store.state.tts.model.clone();
         let tts_api_base_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(
+            let mut s = InputState::new(window, cx).placeholder(ph(
                 "可选独立语音服务地址（留空则复用 AI URL；如 http://127.0.0.1:8880/v1）",
-            );
+                "Optional speech endpoint (blank reuses AI URL, e.g. http://127.0.0.1:8880/v1)",
+            ));
             s.set_value(tts_api_base_val, window, cx);
             s
         });
         let tts_model_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("语音模型名（默认 tts-1，本地 Kokoro 可填 kokoro）");
+            let mut s = InputState::new(window, cx).placeholder(ph(
+                "语音模型名（默认 tts-1，本地 Kokoro 可填 kokoro）",
+                "Voice model (default tts-1, or kokoro for local)",
+            ));
             s.set_value(tts_model_val, window, cx);
             s
         });
@@ -632,21 +769,28 @@ impl ReadingApp {
         let ai_model_val = store.state.ai.model.clone();
         let ai_key_val = secrets.ai_api_key.clone();
         let ai_base_url_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder(
+            let mut s = InputState::new(window, cx).placeholder(ph(
                 "Base URL 或完整接口（如 https://your-api/v1 或 http://127.0.0.1:11434/v1）",
-            );
+                "Base URL or endpoint (e.g. https://your-api/v1 or http://127.0.0.1:11434/v1)",
+            ));
             s.set_value(ai_base_url_val, window, cx);
             s
         });
         let ai_model_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("例如 deepseek-chat 或 qwen2.5:7b");
+            let mut s = InputState::new(window, cx).placeholder(ph(
+                "例如 deepseek-chat 或 qwen2.5:7b",
+                "e.g. gpt-4o-mini or qwen2.5:7b",
+            ));
             s.set_value(ai_model_val, window, cx);
             s
         });
         let ai_key_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("API Key（本地 Ollama/LM Studio 无需填写）");
+            let mut s = InputState::new(window, cx).placeholder(ph(
+                "API Key（本地 Ollama/LM Studio 无需填写）",
+                "API key (optional for local Ollama / LM Studio)",
+            ));
             s.set_value(ai_key_val, window, cx);
+            s.set_masked(true, window, cx);
             s
         });
         let sync_owner_val = store.state.sync.github_owner.clone();
@@ -656,72 +800,107 @@ impl ReadingApp {
         let sync_token_val = secrets.github_token.clone();
         let sync_passphrase_val = secrets.sync_passphrase.clone();
         let sync_owner_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("你的 GitHub 用户名");
+            let mut s = InputState::new(window, cx)
+                .placeholder(ph("你的 GitHub 用户名", "Your GitHub username"));
             s.set_value(sync_owner_val, window, cx);
             s
         });
         let sync_repo_input = cx.new(|cx| {
-            let mut s =
-                InputState::new(window, cx).placeholder("私有同步仓库名（如 glow-reading-sync）");
+            let mut s = InputState::new(window, cx).placeholder(ph(
+                "私有同步仓库名（如 glow-reading-sync）",
+                "Private sync repository (e.g. glow-reading-sync)",
+            ));
             s.set_value(sync_repo_val, window, cx);
             s
         });
         let sync_branch_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("默认 main");
+            let mut s = InputState::new(window, cx).placeholder(ph("默认 main", "Default: main"));
             s.set_value(sync_branch_val, window, cx);
             s
         });
         let sync_api_base_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("默认 https://api.github.com");
+            let mut s = InputState::new(window, cx).placeholder(ph(
+                "默认 https://api.github.com",
+                "Default: https://api.github.com",
+            ));
             s.set_value(sync_api_val, window, cx);
             s
         });
         let sync_token_input = cx.new(|cx| {
-            let mut s =
-                InputState::new(window, cx).placeholder("GitHub Personal Access Token（仅存本机）");
+            let mut s = InputState::new(window, cx).placeholder(ph(
+                "GitHub Personal Access Token（仅存本机）",
+                "GitHub Personal Access Token (stored locally only)",
+            ));
             s.set_value(sync_token_val, window, cx);
+            s.set_masked(true, window, cx);
             s
         });
         let sync_passphrase_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx)
-                .placeholder("零知识端到端加密密钥（至少 6 位，或点击右侧生成恢复密钥）");
+            let mut s = InputState::new(window, cx).placeholder(ph(
+                "零知识端到端加密密钥（至少 6 位，或点击右侧生成恢复密钥）",
+                "Zero-knowledge E2EE passphrase (6+ chars, or click Generate)",
+            ));
             s.set_value(sync_passphrase_val, window, cx);
+            s.set_masked(true, window, cx);
             s
         });
         cx.observe(&sync_passphrase_input, |_, _, cx| cx.notify())
             .detach();
         let radio_search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("输入电台名或关键词，如 lofi、jazz、piano、sleep…")
+            InputState::new(window, cx).placeholder(ph(
+                "输入电台名或关键词，如 lofi、jazz、piano、sleep…",
+                "Filter stations by name or style: lofi, jazz, piano, sleep...",
+            ))
         });
         cx.subscribe_in(
             &radio_search_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) && this.radio_drawer_open {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.is_radio_drawer_open() {
                     this.act(Action::RadioSearchSubmit, window, cx);
                 }
             },
         )
         .detach();
         let radio_custom_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("自定义电台名称（如：雨夜东京爵士）")
+            InputState::new(window, cx).placeholder(ph(
+                "自定义电台名称（如：雨夜东京爵士）",
+                "Custom station name (e.g. Rainy Night Jazz)",
+            ))
         });
         let radio_custom_url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("音频流地址（https://...mp3 或 .ogg）")
+            InputState::new(window, cx).placeholder(ph(
+                "音频流地址（https://...mp3 或 .ogg）",
+                "Audio stream URL (https://...mp3 or .ogg)",
+            ))
         });
-        let book_meta_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("书名"));
-        let book_meta_author_input = cx.new(|cx| InputState::new(window, cx).placeholder("作者"));
+        let book_meta_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph("书名", "Title")));
+        let book_meta_author_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(ph("作者", "Author")));
         let book_meta_tags_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("书单标签（逗号分隔，如：睡前, 散文）")
+            InputState::new(window, cx).placeholder(ph(
+                "书单标签（逗号分隔，如：睡前, 散文）",
+                "Tags separated by commas (e.g. bedtime, essays)",
+            ))
         });
-        let opds_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("书源名称（如：Calibre 书房）"));
-        let opds_url_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("OPDS 1.2 地址（https://.../opds）"));
+        let opds_name_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(ph(
+                "书源名称（如：Calibre 书房）",
+                "Catalog name (e.g. Calibre Study)",
+            ))
+        });
+        let opds_url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(ph(
+                "OPDS 1.2 地址（https://.../opds）",
+                "OPDS 1.2 URL (https://.../opds)",
+            ))
+        });
         let clip_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("粘贴长文网页 URL（https://...），自动去噪提纯为微光书页")
+            InputState::new(window, cx).placeholder(ph(
+                "粘贴长文网页 URL（https://...），自动去噪提纯为微光书页",
+                "Paste an article URL (https://...) to clip as a clean book page",
+            ))
         });
         cx.subscribe_in(
             &clip_url_input,
@@ -737,16 +916,22 @@ impl ReadingApp {
         )
         .detach();
         let rss_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("订阅名称（如：林间周刊 / 个人博客）")
+            InputState::new(window, cx).placeholder(ph(
+                "订阅名称（如：林间周刊 / 个人博客）",
+                "Feed name (e.g. Weekly Essays / Blog)",
+            ))
         });
         let rss_url_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("RSS / Atom 订阅地址（https://.../rss.xml）")
+            InputState::new(window, cx).placeholder(ph(
+                "RSS / Atom 订阅地址（https://.../rss.xml）",
+                "RSS / Atom feed URL (https://.../rss.xml)",
+            ))
         });
         cx.subscribe_in(
             &radio_custom_url_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) && this.radio_drawer_open {
+                if matches!(event, InputEvent::PressEnter { .. }) && this.is_radio_drawer_open() {
                     this.act(Action::RadioAddCustomStream, window, cx);
                 }
             },
@@ -758,6 +943,46 @@ impl ReadingApp {
         };
         #[cfg(feature = "smoke-test")]
         let smoke = std::env::args().any(|a| a == "--smoke-test");
+        let available_fonts = cx.text_system().all_font_names();
+        let editorial_candidates: &[&str] = if cfg!(target_os = "windows") {
+            &[
+                "LXGW WenKai",
+                "Source Han Serif SC",
+                "Noto Serif SC",
+                "STZhongsong",
+                "FangSong",
+                "Microsoft YaHei UI",
+            ]
+        } else if cfg!(target_os = "macos") {
+            &[
+                "LXGW WenKai",
+                "Source Han Serif SC",
+                "Noto Serif SC",
+                "Songti SC",
+                "PingFang SC",
+            ]
+        } else {
+            &[
+                "LXGW WenKai",
+                "Source Han Serif SC",
+                "Noto Serif SC",
+                "Noto Serif CJK SC",
+                "Noto Sans CJK SC",
+            ]
+        };
+        let editorial_fallback = if cfg!(target_os = "windows") {
+            "FangSong"
+        } else if cfg!(target_os = "macos") {
+            "Songti SC"
+        } else {
+            "Noto Serif CJK SC"
+        };
+        let editorial_font_family: SharedString = editorial_candidates
+            .iter()
+            .find(|name| available_fonts.iter().any(|f| f.eq_ignore_ascii_case(name)))
+            .copied()
+            .unwrap_or(editorial_fallback)
+            .into();
         let app = Self {
             store,
             page: Page::Shelf,
@@ -797,12 +1022,13 @@ impl ReadingApp {
             mood_unsaved: None,
             mood_worker: mood::generate,
             mood_scroll: ScrollHandle::new(),
+            journal_breathing_open: false,
             mood: "疲惫".into(),
             mood_input,
             breathing_started: None,
             focus_timer_started: None,
             focus_timer_total_secs: 25 * 60,
-            focus_timer_picker_open: false,
+            last_focus_timer_sec: None,
             focus_timer_input,
             focus_timer_with_audio: false,
             shelf_search,
@@ -835,29 +1061,35 @@ impl ReadingApp {
             footnote_dict: None,
             footnote_ai_reply: None,
             footnote_ai_rx: None,
-            completion_book_id: None,
             completion_draft_letter: String::new(),
             completion_letter_rx: None,
             rediscovery_offset: 0,
             journal_search,
             journal_filter: JournalFilter::All,
-            quote_card: None,
-            palette_open: false,
             palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
             palette_input,
-            shortcuts_open: false,
-            theme_popover_open: false,
-            book_menu_id: None,
+            active_modal: None,
+            modal_error: None,
+            settings_tab: SettingsTab::Spaces,
             page_transition_at: Instant::now() - Duration::from_secs(1),
             drawer_opened_at: Instant::now() - Duration::from_secs(1),
             error: None,
             notice: None,
-            confirm: None,
+            notice_set_at: None,
             focus: cx.focus_handle(),
             draft: None,
+            theme_draft_baseline: None,
+            theme_editor_confirm_discard: false,
             preview: None,
-            pending_theme_preview: None,
             fields,
+            active_slider_drag: None,
+            slider_bounds: (0..SliderTarget::COUNT)
+                .map(|_| Arc::new(Mutex::new(None)))
+                .collect(),
+            slider_focuses: (0..SliderTarget::COUNT)
+                .map(|_| cx.focus_handle())
+                .collect(),
             spoilers: HashSet::new(),
             audio: None,
             fading_audio: vec![],
@@ -897,9 +1129,9 @@ impl ReadingApp {
             #[cfg(feature = "smoke-test")]
             smoke_last_reader_error: None,
             busy: false,
+            editorial_font_family,
             motion: MotionEngine::new(),
             frame_scheduled: false,
-            mixer_open: false,
             companion_tab: 0,
             companion_selected_char: 0,
             companion_rx: None,
@@ -949,11 +1181,11 @@ impl ReadingApp {
             radio_last_motion_at: Instant::now(),
             radio_last_wheel_at: Instant::now() - Duration::from_secs(1),
             radio_toast_at: None,
-            radio_drawer_open: false,
             radio_drawer_tab: 0,
             radio_only_favorites: false,
             radio_sleep_started: None,
             radio_sleep_total_secs: 30 * 60,
+            last_radio_sleep_sec: None,
             radio_search_input,
             radio_search_rx: None,
             radio_search_results: vec![],
@@ -1020,13 +1252,7 @@ impl ReadingApp {
         if self.theme().font_asset.is_some() {
             return self.theme().font.clone().into();
         }
-        if cfg!(target_os = "windows") {
-            "SimSun".into()
-        } else if cfg!(target_os = "macos") {
-            "Songti SC".into()
-        } else {
-            "Noto Serif CJK SC".into()
-        }
+        self.editorial_font_family.clone()
     }
     fn ui_font(&self) -> SharedString {
         if cfg!(target_os = "windows") {
@@ -1048,23 +1274,35 @@ impl ReadingApp {
                 .add_fonts(vec![std::borrow::Cow::Owned(bytes)]);
         }
         KitTheme::change(
-            if glow_core::theme::color(&t.paper).unwrap_or(0) > 0x808080 {
-                ThemeMode::Light
-            } else {
+            if dark {
                 ThemeMode::Dark
+            } else {
+                ThemeMode::Light
             },
             None,
             cx,
         );
         let accent_hex = hex(&t.accent);
+        let danger_hex = self.danger_hex();
+        let input_border_hex = self.input_border_hex();
         let primary_base: Hsla = rgb(accent_hex).into();
         let primary_hover: Hsla = shift_rgb(accent_hex, if dark { 0.08 } else { -0.07 }).into();
         let primary_active: Hsla = shift_rgb(accent_hex, if dark { -0.08 } else { -0.14 }).into();
+        let danger_base: Hsla = rgb(danger_hex).into();
+        let danger_hover: Hsla = shift_rgb(danger_hex, if dark { 0.08 } else { -0.08 }).into();
+        let danger_active: Hsla = shift_rgb(danger_hex, if dark { -0.08 } else { -0.14 }).into();
         let kit = KitTheme::global_mut(cx);
-        kit.colors.background = rgb(hex(&t.background)).into();
+        kit.colors.background = rgb(hex(&t.paper)).into();
         kit.colors.foreground = rgb(hex(&t.text)).into();
+        kit.colors.border = rgb(input_border_hex).into();
+        kit.colors.input = rgb(input_border_hex).into();
+        kit.colors.ring = primary_base;
         kit.colors.primary = primary_base;
         kit.colors.primary_foreground = rgb(hex(&t.paper)).into();
+        kit.colors.danger = danger_base;
+        kit.colors.danger_hover = danger_hover;
+        kit.colors.danger_active = danger_active;
+        kit.colors.danger_foreground = rgb(hex(&t.paper)).into();
         kit.colors.button_primary = primary_base;
         kit.colors.button_primary_foreground = kit.colors.primary_foreground;
         kit.tokens.button_primary = primary_base.into();
@@ -1075,7 +1313,7 @@ impl ReadingApp {
         kit.colors.accent = rgb(hex(&t.background)).into();
         kit.colors.accent_foreground = rgb(hex(&t.text)).into();
         kit.radius = px(10.);
-        kit.font_size = px(14.);
+        kit.font_size = px(TEXT_BODY);
     }
     fn save(&mut self) {
         if let Err(e) = self.store.save() {
@@ -1095,19 +1333,289 @@ impl ReadingApp {
             request_id: self.request,
             command,
         };
+        let en = self.locale().is_english();
         let payload = match serde_json::to_string(&envelope) {
             Ok(payload) => payload,
             Err(e) => {
-                self.error = Some(format!("阅读消息编码失败：{e}"));
+                self.error = Some(if en {
+                    format!("Failed to encode reader command: {e}")
+                } else {
+                    format!("阅读消息编码失败：{e}")
+                });
                 return;
             }
         };
         if let Some(view) = &self.webview {
             let script = format!("window.glowReceive({});", payload);
             if let Err(e) = view.read(cx).raw().evaluate_script(&script) {
-                self.error = Some(format!("阅读消息未送达：{e}"));
+                self.error = Some(if en {
+                    format!("Reader message could not be delivered: {e}")
+                } else {
+                    format!("阅读消息未送达：{e}")
+                });
             }
         }
+    }
+    pub(super) fn sync_input_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let en = self.locale().is_english();
+        let ph = |zh: &'static str, en_text: &'static str| -> &'static str {
+            if en { en_text } else { zh }
+        };
+        self.mood_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "想说的话，可以写在这里（选填）",
+                    "Write what is on your mind (optional)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.highlight_note_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "写下读到这一句时的想法（最多 1000 字）",
+                    "Write a margin note for this passage (max 1000 chars)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.search_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "搜索书名、人物或书中一句话",
+                    "Search chapter, character, or phrase in book",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.shelf_search.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "按书名或作者筛选藏书…",
+                    "Filter library by title or author...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.journal_search.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "检索日记中的句子、心情或回响…",
+                    "Search journal reflections, moods, or quotes...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.palette_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "输入指令：切主题、开声景、呼吸放松、静读、导出…",
+                    "Type a command: theme, soundscape, timer, focus, export...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.focus_timer_input.update(cx, |s, cx| {
+            s.set_placeholder(ph("1 至 180", "1 to 180"), window, cx);
+        });
+        self.tts_api_base_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "可选独立语音服务地址（留空则复用 AI URL；如 http://127.0.0.1:8880/v1）",
+                    "Optional speech endpoint (blank reuses AI URL, e.g. http://127.0.0.1:8880/v1)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.tts_model_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "语音模型名（默认 tts-1，本地 Kokoro 可填 kokoro）",
+                    "Voice model (default tts-1, or kokoro for local)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.ai_base_url_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "Base URL 或完整接口（如 https://your-api/v1 或 http://127.0.0.1:11434/v1）",
+                    "Base URL or endpoint (e.g. https://your-api/v1 or http://127.0.0.1:11434/v1)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.ai_model_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "例如 deepseek-chat 或 qwen2.5:7b",
+                    "e.g. gpt-4o-mini or qwen2.5:7b",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.ai_key_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "API Key（本地 Ollama/LM Studio 无需填写）",
+                    "API key (optional for local Ollama / LM Studio)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.sync_owner_input.update(cx, |s, cx| {
+            s.set_placeholder(ph("你的 GitHub 用户名", "Your GitHub username"), window, cx);
+        });
+        self.sync_repo_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "私有同步仓库名（如 glow-reading-sync）",
+                    "Private sync repository (e.g. glow-reading-sync)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.sync_branch_input.update(cx, |s, cx| {
+            s.set_placeholder(ph("默认 main", "Default: main"), window, cx);
+        });
+        self.sync_api_base_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "默认 https://api.github.com",
+                    "Default: https://api.github.com",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.sync_token_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "GitHub Personal Access Token（仅存本机）",
+                    "GitHub Personal Access Token (stored locally only)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.sync_passphrase_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "零知识端到端加密密钥（至少 6 位，或点击右侧生成恢复密钥）",
+                    "Zero-knowledge E2EE passphrase (6+ chars, or click Generate)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.radio_search_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "输入电台名或关键词，如 lofi、jazz、piano、sleep…",
+                    "Filter stations by name or style: lofi, jazz, piano, sleep...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.radio_custom_name_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "自定义电台名称（如：雨夜东京爵士）",
+                    "Custom station name (e.g. Rainy Night Jazz)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.radio_custom_url_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "音频流地址（https://...mp3 或 .ogg）",
+                    "Audio stream URL (https://...mp3 or .ogg)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.book_meta_title_input.update(cx, |s, cx| {
+            s.set_placeholder(ph("书名", "Title"), window, cx);
+        });
+        self.book_meta_author_input.update(cx, |s, cx| {
+            s.set_placeholder(ph("作者", "Author"), window, cx);
+        });
+        self.book_meta_tags_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "书单标签（逗号分隔，如：睡前, 散文）",
+                    "Tags separated by commas (e.g. bedtime, essays)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.opds_name_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "书源名称（如：Calibre 书房）",
+                    "Catalog name (e.g. Calibre Study)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.opds_url_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "OPDS 1.2 地址（https://.../opds）",
+                    "OPDS 1.2 URL (https://.../opds)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.clip_url_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "粘贴长文网页 URL（https://...），自动去噪提纯为微光书页",
+                    "Paste an article URL (https://...) to clip as a clean book page",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.rss_name_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "订阅名称（如：林间周刊 / 个人博客）",
+                    "Feed name (e.g. Weekly Essays / Blog)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.rss_url_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "RSS / Atom 订阅地址（https://.../rss.xml）",
+                    "RSS / Atom feed URL (https://.../rss.xml)",
+                ),
+                window,
+                cx,
+            );
+        });
     }
     fn bridge_theme(&self) -> BridgeTheme {
         let t = self.theme();
@@ -1179,17 +1687,32 @@ impl ReadingApp {
                     .join(&self.theme().id)
                     .join(path),
             )?))?;
-            let (stream, handle) = crate::soundscape::try_default_output_stream()
-                .map_err(|_| anyhow::anyhow!("未检测到可用的音频输出设备"))?;
+            let (stream, handle) =
+                crate::soundscape::try_default_output_stream().map_err(|_| {
+                    anyhow::anyhow!(
+                        "{}",
+                        self.tr(
+                            "未检测到可用的音频输出设备",
+                            "No audio output device detected"
+                        )
+                    )
+                })?;
             let sink = rodio::Sink::try_new(&handle)?;
             sink.set_volume(vol);
             sink.append(source.repeat_infinite());
             self.stop_audio_smoothly();
             self.audio = Some((stream, sink, None));
-            return Ok("自定义环境音".into());
+            return Ok(self.tr("自定义环境音", "Custom Soundscape").into());
         }
         let mix = self.active_soundscape_mix();
-        let label = mix.summary_label();
+        let label = if self.locale().is_english() {
+            SoundscapePreset::from_id(self.active_soundscape_preset().id())
+                .filter(|_| !mix.is_silent())
+                .map(|p| p.label_for(true).to_owned())
+                .unwrap_or_else(|| mix.summary_label())
+        } else {
+            mix.summary_label()
+        };
         if let Some((_, sink, Some(handle))) = &self.audio {
             handle.apply_mix(&mix);
             handle.set_ducking(
@@ -1200,8 +1723,15 @@ impl ReadingApp {
             sink.set_volume(vol);
             return Ok(label);
         }
-        let (stream, handle) = crate::soundscape::try_default_output_stream()
-            .map_err(|_| anyhow::anyhow!("未检测到可用的音频输出设备"))?;
+        let (stream, handle) = crate::soundscape::try_default_output_stream().map_err(|_| {
+            anyhow::anyhow!(
+                "{}",
+                self.tr(
+                    "未检测到可用的音频输出设备",
+                    "No audio output device detected"
+                )
+            )
+        })?;
         let sink = rodio::Sink::try_new(&handle)?;
         sink.set_volume(vol);
         let (src, stop_handle) = SoundscapeSource::with_mix_handle(&mix);
@@ -1229,78 +1759,142 @@ impl ReadingApp {
         let h = f32::from(sz.height).max(240.0);
         match self.page {
             Page::Reader => point(px((w - 220.0).max(160.0)), px((h - 32.0).max(80.0))),
-            Page::Mood => point(px(580.0_f32.min(w - 80.0)), px(150.0)),
+            Page::Journal => point(px(580.0_f32.min(w - 80.0)), px(150.0)),
             _ => point(px((w - 92.0).max(160.0)), px(44.0)),
         }
     }
     fn is_narrow_reader(&self, window: &Window) -> bool {
-        f32::from(window.viewport_size().width) - if self.focus_mode { 0. } else { 236. } - 364.
+        f32::from(window.viewport_size().width) - if self.focus_mode { 0. } else { 228. } - 364.
             < 480.
+    }
+    fn is_palette_open(&self) -> bool {
+        matches!(self.active_modal, Some(ActiveModal::CommandPalette))
+    }
+    fn is_timer_picker_open(&self) -> bool {
+        matches!(self.active_modal, Some(ActiveModal::FocusTimer))
+    }
+    fn is_mixer_open(&self) -> bool {
+        matches!(self.active_modal, Some(ActiveModal::SoundscapeMixer))
+    }
+    fn is_radio_drawer_open(&self) -> bool {
+        matches!(self.active_modal, Some(ActiveModal::RadioDrawer))
+    }
+    fn is_shortcuts_open(&self) -> bool {
+        matches!(self.active_modal, Some(ActiveModal::Shortcuts))
+    }
+    fn is_theme_popover_open(&self) -> bool {
+        matches!(self.active_modal, Some(ActiveModal::ThemeSwitcher))
+    }
+    fn is_theme_editor_open(&self) -> bool {
+        matches!(self.active_modal, Some(ActiveModal::ThemeEditor))
+    }
+    fn active_book_menu_id(&self) -> Option<&str> {
+        match &self.active_modal {
+            Some(ActiveModal::BookMenu(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+    fn active_completion_book_id(&self) -> Option<&str> {
+        match &self.active_modal {
+            Some(ActiveModal::Completion { book_id }) => Some(book_id.as_str()),
+            _ => None,
+        }
+    }
+    fn active_quote_card(&self) -> Option<&QuoteCardDraft> {
+        match &self.active_modal {
+            Some(ActiveModal::QuoteCard(draft)) => Some(draft),
+            _ => None,
+        }
+    }
+    fn active_quote_card_mut(&mut self) -> Option<&mut QuoteCardDraft> {
+        match &mut self.active_modal {
+            Some(ActiveModal::QuoteCard(draft)) => Some(draft),
+            _ => None,
+        }
+    }
+    #[cfg(all(test, feature = "ui-test"))]
+    fn active_confirm(&self) -> Option<&ConfirmAction> {
+        match &self.active_modal {
+            Some(ActiveModal::Confirm(action)) => Some(action),
+            _ => None,
+        }
+    }
+    fn set_notice(&mut self, message: impl Into<String>) {
+        self.notice = Some(message.into());
+        self.notice_set_at = Some(Instant::now());
+    }
+    fn set_error(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        if self.active_modal.is_some() {
+            self.modal_error = Some(msg.clone());
+        }
+        self.error = Some(msg);
+    }
+    fn open_modal(&mut self, modal: ActiveModal, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.active_modal, Some(ActiveModal::Completion { .. })) {
+            self.completion_letter_rx = None;
+        }
+        if matches!(modal, ActiveModal::RadioDrawer) {
+            self.radio_pure_glow = false;
+        }
+        self.modal_error = None;
+        self.hide(cx);
+        let focus_target = match &modal {
+            ActiveModal::CommandPalette => {
+                self.palette_selected = 0;
+                self.palette_scroll.scroll_to_item(0);
+                self.palette_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                Some(self.palette_input.read(cx).focus_handle(cx).clone())
+            }
+            ActiveModal::FocusTimer => {
+                let cur = self.focus_timer_input.read(cx).value().trim().to_owned();
+                if cur.parse::<u32>().is_err() {
+                    let fallback = (self.focus_timer_total_secs / 60).clamp(1, 180);
+                    self.focus_timer_input
+                        .update(cx, |s, cx| s.set_value(fallback.to_string(), window, cx));
+                }
+                Some(self.focus_timer_input.read(cx).focus_handle(cx).clone())
+            }
+            _ => None,
+        };
+        self.active_modal = Some(modal);
+        if let Some(target) = focus_target {
+            window.focus(&target, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+    }
+    pub(super) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.active_modal, Some(ActiveModal::Completion { .. })) {
+            self.completion_letter_rx = None;
+        }
+        if let Some(modal_err) = self.modal_error.take()
+            && self.error.as_deref() == Some(modal_err.as_str())
+        {
+            self.error = None;
+        }
+        self.active_modal = None;
+        window.focus(&self.focus, cx);
     }
     pub(super) fn has_visible_companion(&self) -> bool {
         self.store.state.show_companions
             && self.store.state.privacy_seen
-            && self.confirm.is_none()
-            && matches!(self.page, Page::Shelf | Page::Mood | Page::Reader)
-            && !(self.page == Page::Reader && self.focus_mode)
+            && self.active_modal.is_none()
+            && self.page == Page::Journal
     }
     pub(super) fn should_track_pointer(&self) -> bool {
-        !self.theme().reduced_motion && (self.is_prism() || self.has_visible_companion())
+        !self.theme().reduced_motion && self.has_visible_companion()
     }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.book_menu_id.is_some() {
-            self.book_menu_id = None;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.theme_popover_open {
-            self.theme_popover_open = false;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.shortcuts_open {
-            self.shortcuts_open = false;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.palette_open {
-            self.palette_open = false;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.radio_drawer_open {
-            self.radio_drawer_open = false;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.page == Page::Radio && self.radio_pure_glow {
-            self.radio_pure_glow = false;
-            cx.notify();
-        } else if self.page == Page::Radio && self.radio_hide_sidebar {
-            self.radio_hide_sidebar = false;
-            cx.notify();
-        } else if self.mixer_open {
-            self.mixer_open = false;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.focus_timer_picker_open {
-            self.focus_timer_picker_open = false;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.quote_card.is_some() {
-            self.quote_card = None;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.pending_theme_preview.is_some() {
-            self.pending_theme_preview = None;
-            window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.completion_book_id.is_some() {
-            self.completion_book_id = None;
-            self.completion_letter_rx = None;
-            window.focus(&self.focus, cx);
+        if self.is_theme_editor_open() {
+            self.act(Action::RequestCloseThemeEditor, window, cx);
+        } else if self.active_modal.is_some() {
+            self.close_modal(window, cx);
             cx.notify();
         } else if self.editing_book_id.is_some() {
             self.editing_book_id = None;
             window.focus(&self.focus, cx);
-            cx.notify();
-        } else if self.confirm.is_some() {
-            self.confirm = None;
             cx.notify();
         } else if self.highlight_note_target.is_some() {
             self.highlight_note_target = None;
@@ -1309,8 +1903,14 @@ impl ReadingApp {
         } else if !self.drawer.is_empty() {
             self.act(Action::CloseEcho, window, cx);
             window.focus(&self.focus, cx);
-        } else if self.focus_mode {
+        } else if self.page == Page::Reader && self.focus_mode {
             self.act(Action::ExitFocus, window, cx);
+        } else if self.page == Page::Radio && self.radio_pure_glow {
+            self.radio_pure_glow = false;
+            cx.notify();
+        } else if self.page == Page::Radio && self.radio_hide_sidebar {
+            self.radio_hide_sidebar = false;
+            cx.notify();
         } else {
             self.act(Action::CloseEcho, window, cx);
         }
@@ -1340,7 +1940,12 @@ impl ReadingApp {
             .books
             .iter()
             .find(|b| b.id == id)
-            .ok_or_else(|| anyhow::anyhow!("书籍已不在书架中"))?;
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{}",
+                    self.tr("书籍已不在书架中", "Book is no longer in your library")
+                )
+            })?;
         let bytes = fs::read(
             self.store
                 .root
@@ -1410,15 +2015,22 @@ impl Render for ReadingApp {
         }
         let t = self.theme().clone();
         let dark = self.is_dark();
-        let is_prism = self.is_prism();
+        let radio_live_on_stage = self.page == Page::Radio
+            && ((self.radio_status.playing && !self.radio_status.paused)
+                || self.store.state.radio.lamp_mode == "breathe_478");
+        let tts_meter_visible = self.page == Page::Reader
+            && self.drawer == "tts"
+            && self.tts_status.active
+            && !self.tts_status.paused
+            && !self.tts_status.loading;
+        let breathing_visible = self.page == Page::Journal && self.breathing_started.is_some();
+        let focus_vial_visible = matches!(self.active_modal, Some(ActiveModal::FocusTimer))
+            && self.focus_timer_started.is_some();
         let continuous_flow = !t.reduced_motion
-            && (is_prism
-                || self.page == Page::Radio
-                || (self.radio_status.playing && !self.radio_status.paused)
-                || self.audio.is_some()
-                || self.tts_status.active
-                || self.breathing_started.is_some()
-                || self.focus_timer_started.is_some());
+            && (radio_live_on_stage
+                || tts_meter_visible
+                || breathing_visible
+                || focus_vial_visible);
         let track_pointer = self.should_track_pointer();
         let page_fade_progress = if t.reduced_motion || cfg!(test) || self.is_smoke() {
             1.0
@@ -1449,19 +2061,9 @@ impl Render for ReadingApp {
         let narrow = self.is_narrow_reader(window);
         let visible = self.page == Page::Reader
             && !self.busy
-            && self.confirm.is_none()
-            && self.quote_card.is_none()
-            && self.pending_theme_preview.is_none()
-            && self.completion_book_id.is_none()
-            && !self.focus_timer_picker_open
-            && !self.mixer_open
-            && !self.radio_drawer_open
-            && !self.palette_open
-            && !self.shortcuts_open
-            && !self.theme_popover_open
-            && self.book_menu_id.is_none()
+            && self.active_modal.is_none()
             && self.store.state.privacy_seen
-            && (self.drawer.is_empty() || !narrow);
+            && (self.drawer.is_empty() || !narrow || self.drawer == "type");
         if let Some(view) = &self.webview {
             if visible {
                 view.update(cx, |v, _| v.show());
@@ -1469,54 +2071,14 @@ impl Render for ReadingApp {
                 view.update(cx, |v, _| v.hide());
             }
         }
-        let page = if !self.store.state.privacy_seen {
-            self.render_welcome(&t, cx)
-        } else if let Some(confirm) = &self.confirm {
-            self.render_confirm(&t, confirm, cx)
-        } else {
-            match self.page {
-                Page::Shelf => self.shelf(cx),
-                Page::Reader => self.reader(window, cx),
-                Page::Mood => self.mood_page(cx),
-                Page::Radio => self.radio_page(window, cx),
-                Page::Journal => self.journal(cx),
-                Page::Themes => self.theme_page(cx),
-            }
+        let page = match self.page {
+            Page::Shelf => self.shelf(window, cx),
+            Page::Reader => self.reader(window, cx),
+            Page::Radio => self.radio_page(window, cx),
+            Page::Journal => self.journal(cx),
+            Page::Themes => self.theme_page(cx),
         };
-        let mut main = v_flex().flex_1().h_full().min_w_0();
-        let show_top_banner = self.page != Page::Reader && self.page != Page::Radio;
-        if show_top_banner && let Some(message) = self.error.as_ref().or(self.notice.as_ref()) {
-            main = main.child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .px_5()
-                    .py_2p5()
-                    .bg(rgb(hex(&t.paper)).opacity(0.96))
-                    .border_b_1()
-                    .border_color(self.border_subtle())
-                    .text_color(if self.error.is_some() {
-                        rgb(0xb34f36)
-                    } else {
-                        rgb(hex(&t.accent))
-                    })
-                    .child(
-                        Icon::new(if self.error.is_some() {
-                            IconName::CircleAlert
-                        } else {
-                            IconName::Sparkles
-                        })
-                        .size(px(15.)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_family(self.ui_font())
-                            .child(message.clone()),
-                    ),
-            );
-        }
-        main = main.child(
+        let main = v_flex().flex_1().h_full().min_w_0().child(
             div()
                 .flex_1()
                 .min_h_0()
@@ -1537,7 +2099,6 @@ impl Render for ReadingApp {
             .text_color(rgb(hex(&t.text)))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 let reduced = this.theme().reduced_motion;
-                let is_prism = this.is_prism();
                 let mut should_notify = false;
                 if this.radio_dial_dragging {
                     if event.pressed_button == Some(MouseButton::Left) {
@@ -1555,9 +2116,17 @@ impl Render for ReadingApp {
                     }
                     should_notify = true;
                 }
+                if this.active_slider_drag.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.update_slider_drag(event.position, window, cx);
+                    } else {
+                        this.finish_slider_drag(window, cx);
+                    }
+                    should_notify = true;
+                }
                 let track_pointer = this.should_track_pointer();
                 if track_pointer {
-                    this.motion.on_mouse_move(event.position, reduced, is_prism);
+                    this.motion.on_mouse_move(event.position, reduced, false);
                     this.schedule_motion_frame(window, cx);
                     should_notify = true;
                 }
@@ -1569,23 +2138,16 @@ impl Render for ReadingApp {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.finish_radio_drags(window, cx);
+                    this.finish_slider_drag(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.finish_radio_drags(window, cx);
+                    this.finish_slider_drag(window, cx);
                 }),
             )
-            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                let reduced = this.theme().reduced_motion;
-                let is_prism = this.is_prism();
-                if is_prism && !reduced {
-                    this.motion.on_click(event.position, reduced, is_prism);
-                    this.schedule_motion_frame(window, cx);
-                    cx.notify();
-                }
-            }))
             .on_action(cx.listener(|this, _: &Escape, window, cx| {
                 this.handle_escape(window, cx);
             }))
@@ -1628,19 +2190,6 @@ impl Render for ReadingApp {
                         .bg(rgb(hex(&t.background)).opacity(t.overlay)),
                 );
         }
-        // Preload builtin scenic textures so theme switching has zero first-frame blanking
-        for preload in [
-            "scene.png",
-            "scene-totoro.png",
-            "scene-spirited.png",
-            "scene-howl.png",
-            "scene-kiki.png",
-            "scene-lantern.png",
-            "scene-night.png",
-            "scene-prism.png",
-        ] {
-            root = root.child(img(preload).absolute().size(px(1.)).opacity(0.001));
-        }
         if self.page != Page::Reader
             && let Some(scene) = Self::scene_asset_for(&t.id)
         {
@@ -1649,21 +2198,8 @@ impl Render for ReadingApp {
                     .absolute()
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .opacity(if is_prism {
-                        0.10
-                    } else if dark {
-                        0.05
-                    } else {
-                        0.035
-                    }),
+                    .opacity(if dark { 0.05 } else { 0.035 }),
             );
-        }
-        // Ambient GPU optical stage: active only in Prism theme
-        if is_prism {
-            root = root.child(prism::ambient_stage_canvas(
-                snap.clone(),
-                self.page == Page::Reader,
-            ));
         }
         let hide_sidebar = (self.focus_mode && self.page == Page::Reader)
             || (self.page == Page::Radio && (self.radio_pure_glow || self.radio_hide_sidebar));
@@ -1671,37 +2207,36 @@ impl Render for ReadingApp {
             root = root.child(self.render_sidebar(&t, snap.clone(), cx).relative());
         }
         root = root.child(main.relative());
-        if let Some(draft) = &self.quote_card {
-            root = root.child(self.quote_card_modal(draft, cx));
+        // Unified floating non-shifting Toast overlay (zero layout shift; WebView2-safe band on Reader)
+        if self.store.state.privacy_seen
+            && self.active_modal.is_none()
+            && let Some(toast) = self.render_floating_toast(&t, visible, cx)
+        {
+            root = root.child(toast);
         }
-        if let Some(book_id) = &self.completion_book_id {
-            root = root.child(self.completion_ceremony_modal(book_id, cx));
+        // Blocking root-level Onboarding locks sidebar and entire shell
+        if !self.store.state.privacy_seen {
+            root = root.child(self.render_welcome(&t, cx));
+        } else if let Some(modal) = &self.active_modal {
+            let modal_el = match modal {
+                ActiveModal::Confirm(confirm) => self.render_confirm(&t, confirm, cx),
+                ActiveModal::QuoteCard(draft) => self.quote_card_modal(draft, cx),
+                ActiveModal::Completion { book_id } => self.completion_ceremony_modal(book_id, cx),
+                ActiveModal::ThemePreview { preview, .. } => self.theme_preview_modal(preview, cx),
+                ActiveModal::FocusTimer => self.focus_timer_modal(snap.clone(), cx),
+                ActiveModal::SoundscapeMixer => {
+                    self.soundscape_mixer_modal(snap.clone(), window, cx)
+                }
+                ActiveModal::RadioDrawer => self.radio_drawer_modal(cx),
+                ActiveModal::CommandPalette => self.command_palette_modal(snap.clone(), cx),
+                ActiveModal::Shortcuts => self.shortcuts_modal(snap.clone(), cx),
+                ActiveModal::ThemeSwitcher => self.theme_switcher_modal(cx),
+                ActiveModal::ThemeEditor => self.theme_editor_modal(window, cx),
+                ActiveModal::BookMenu(book_id) => self.book_action_menu_modal(book_id, cx),
+            };
+            root = root.child(modal_el);
         }
-        if let Some((_, preview)) = &self.pending_theme_preview {
-            root = root.child(self.theme_preview_modal(preview, cx));
-        }
-        if self.focus_timer_picker_open {
-            root = root.child(self.focus_timer_modal(snap.clone(), cx));
-        }
-        if self.mixer_open {
-            root = root.child(self.soundscape_mixer_modal(snap.clone(), cx));
-        }
-        if self.radio_drawer_open {
-            root = root.child(self.radio_drawer_modal(cx));
-        }
-        if self.palette_open {
-            root = root.child(self.command_palette_modal(snap.clone(), cx));
-        }
-        if self.shortcuts_open {
-            root = root.child(self.shortcuts_modal(snap.clone(), cx));
-        }
-        if self.theme_popover_open {
-            root = root.child(self.theme_switcher_modal(cx));
-        }
-        if let Some(book_id) = self.book_menu_id.clone() {
-            root = root.child(self.book_action_menu_modal(&book_id, cx));
-        }
-        if is_prism || !snap.pet_sparks.is_empty() {
+        if !snap.pet_sparks.is_empty() {
             root = root.child(prism::cursor_fx_overlay_canvas(snap));
         }
         root
@@ -1746,8 +2281,14 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-/", Shortcuts, Some("GlowReading")),
         KeyBinding::new("f1", Shortcuts, Some("GlowReading")),
         KeyBinding::new("ctrl-o", Import, Some("GlowReading")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-o", Import, Some("GlowReading")),
         KeyBinding::new("ctrl-f", Search, Some("GlowReading")),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-f", Search, Some("GlowReading")),
         KeyBinding::new("pageup", Previous, Some("GlowReading")),
         KeyBinding::new("pagedown", Next, Some("GlowReading")),
+        KeyBinding::new("left", Previous, Some("GlowReading")),
+        KeyBinding::new("right", Next, Some("GlowReading")),
     ]
 }

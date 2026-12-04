@@ -18,6 +18,36 @@ pub struct VoiceOption {
     pub lang: &'static str,
 }
 
+impl VoiceOption {
+    pub fn localized_label(&self, en: bool) -> &'static str {
+        if !en {
+            return self.label;
+        }
+        match self.id {
+            "zh-CN-XiaoxiaoNeural" => "Xiaoxiao",
+            "zh-CN-YunxiNeural" => "Yunxi",
+            "zh-CN-XiaoyiNeural" => "Xiaoyi",
+            "zh-CN-YunjianNeural" => "Yunjian",
+            "zh-CN-liaoning-XiaobeiNeural" => "Xiaobei",
+            _ => self.label,
+        }
+    }
+
+    pub fn localized_style(&self, en: bool) -> &'static str {
+        if !en {
+            return self.style;
+        }
+        match self.id {
+            "zh-CN-XiaoxiaoNeural" => "Warm calming female",
+            "zh-CN-YunxiNeural" => "Clear young male",
+            "zh-CN-XiaoyiNeural" => "Gentle storyteller female",
+            "zh-CN-YunjianNeural" => "Steady narrator male",
+            "zh-CN-liaoning-XiaobeiNeural" => "Friendly natural female",
+            _ => "Multilingual natural female",
+        }
+    }
+}
+
 pub const VOICES: &[VoiceOption] = &[
     VoiceOption {
         id: "zh-CN-XiaoxiaoNeural",
@@ -199,27 +229,52 @@ impl TtsRuntimeConfig {
 }
 
 pub fn provider_label(provider: &str) -> &'static str {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "system" => "纯离线系统语音",
-        "openai_compatible" => "神经语音 API",
-        _ => "自动双轨",
+    provider_label_for(provider, false)
+}
+
+pub fn provider_label_for(provider: &str, en: bool) -> &'static str {
+    match (provider.trim().to_ascii_lowercase().as_str(), en) {
+        ("system", false) => "纯离线系统语音",
+        ("system", true) => "Offline System Voice",
+        ("openai_compatible", false) => "神经语音 API",
+        ("openai_compatible", true) => "Neural Speech API",
+        (_, false) => "自动双轨",
+        (_, true) => "Auto Dual-Track",
     }
 }
 
 pub fn detect_local_engine_hint() -> (&'static str, &'static str) {
+    detect_local_engine_hint_for(false)
+}
+
+pub fn detect_local_engine_hint_for(en: bool) -> (&'static str, &'static str) {
     #[cfg(target_os = "windows")]
     {
-        (
-            "离线就绪",
-            "Windows SAPI 本机离线语音可用，断网也能安静听书",
-        )
+        if en {
+            (
+                "Offline Ready",
+                "Windows SAPI local speech is available for offline reading",
+            )
+        } else {
+            (
+                "离线就绪",
+                "Windows SAPI 本机离线语音可用，断网也能安静听书",
+            )
+        }
     }
     #[cfg(target_os = "macos")]
     {
-        (
-            "离线就绪",
-            "macOS 系统 say 本机离线语音可用，断网也能安静听书",
-        )
+        if en {
+            (
+                "Offline Ready",
+                "macOS system voice is available for offline reading",
+            )
+        } else {
+            (
+                "离线就绪",
+                "macOS 系统 say 本机离线语音可用，断网也能安静听书",
+            )
+        }
     }
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     {
@@ -230,12 +285,26 @@ pub fn detect_local_engine_hint() -> (&'static str, &'static str) {
             })
             .unwrap_or(false);
         if has_espeak {
-            ("离线就绪", "检测到本机 espeak-ng 离线语音引擎，断网可听书")
+            if en {
+                (
+                    "Offline Ready",
+                    "Local espeak-ng engine detected for offline reading",
+                )
+            } else {
+                ("离线就绪", "检测到本机 espeak-ng 离线语音引擎，断网可听书")
+            }
         } else {
-            (
-                "需安装或配 API",
-                "Linux 可安装 espeak-ng，或在下方接入本地 Kokoro / 云端语音 API",
-            )
+            if en {
+                (
+                    "Setup Needed",
+                    "Install espeak-ng or configure a local Kokoro / speech API below",
+                )
+            } else {
+                (
+                    "需安装或配 API",
+                    "Linux 可安装 espeak-ng，或在下方接入本地 Kokoro / 云端语音 API",
+                )
+            }
         }
     }
 }

@@ -27,10 +27,15 @@ impl ReadingApp {
         }
     }
     pub(super) fn read_fields(&self, cx: &App) -> anyhow::Result<ReadingTheme> {
-        let mut t = self
-            .draft
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("请先创建主题"))?;
+        let mut t = self.draft.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}",
+                self.tr(
+                    "请先创建主题",
+                    "Please create or select a theme draft first"
+                )
+            )
+        })?;
         let v = self
             .fields
             .iter()
@@ -51,8 +56,53 @@ impl ReadingApp {
         Ok(t)
     }
     pub(super) fn is_dark(&self) -> bool {
-        glow_core::theme::color(&self.theme().paper).unwrap_or(0) <= 0x606060
+        glow_core::theme::is_dark_hex(&self.theme().paper)
     }
+    pub(super) fn danger_hex(&self) -> u32 {
+        if self.is_dark() { 0xe68a82 } else { 0xb43d2c }
+    }
+    pub(super) fn success_hex(&self) -> u32 {
+        if self.is_dark() { 0x78c29b } else { 0x2b6b4a }
+    }
+    pub(super) fn warning_hex(&self) -> u32 {
+        if self.is_dark() { 0xdfac60 } else { 0x8d551a }
+    }
+    pub(super) fn input_border_hex(&self) -> u32 {
+        if self.is_dark() {
+            0x64788e
+        } else if matches!(self.theme().id.as_str(), "paper" | "spirited" | "kiki") {
+            0x7b736a
+        } else {
+            0x6b7f94
+        }
+    }
+    /// Adapts a public-domain catalog card accent hex so it stays WCAG AA legible on both light and dark paper.
+    pub(super) fn catalog_accent_hex(&self, raw_hex: &str) -> u32 {
+        if !self.is_dark() {
+            return hex(raw_hex);
+        }
+        let paper = &self.theme().paper;
+        if glow_core::theme::contrast(raw_hex, paper) >= 4.5 {
+            return hex(raw_hex);
+        }
+        let c = hex(raw_hex);
+        let lift = |channel: u32| -> u32 {
+            let v = channel as f32 / 255.0;
+            let lifted = (v * 0.45 + 0.52).clamp(0.0, 1.0);
+            (lifted * 255.0).round() as u32
+        };
+        let r = lift((c >> 16) & 0xff);
+        let g = lift((c >> 8) & 0xff);
+        let b = lift(c & 0xff);
+        let adapted = (r << 16) | (g << 8) | b;
+        let adapted_str = format!("#{adapted:06X}");
+        if glow_core::theme::contrast(&adapted_str, paper) >= 4.5 {
+            adapted
+        } else {
+            hex(&self.theme().accent)
+        }
+    }
+    #[allow(dead_code)]
     pub(super) fn is_prism(&self) -> bool {
         self.theme().id == "prism"
     }
@@ -91,7 +141,7 @@ impl ReadingApp {
             ("forest", "晴空旧书房" | "林间暖光") => Some("Sunlit Study"),
             ("paper", "素纸晨光" | "素纸") => Some("Morning Paper"),
             ("night", "静夜台灯" | "静夜") => Some("Night Lamp"),
-            ("prism", "星空棱镜" | "黑曜棱镜") => Some("Starlight Prism"),
+            ("prism", "月夜星砂" | "星空棱镜" | "黑曜棱镜") => Some("Moonlit Slate"),
             ("totoro", "夏风樟树下" | "龙猫林荫") => Some("Camphor Shade"),
             ("spirited", "浅海晚风号" | "千寻海轨") => Some("Evening Tide"),
             ("howl", "山谷秘密花园" | "哈尔花原") => Some("Meadow Breeze"),
@@ -103,107 +153,32 @@ impl ReadingApp {
             .map(str::to_owned)
             .unwrap_or_else(|| theme.name.clone())
     }
-    pub(super) fn theme_card_meta(
-        id: &str,
-        locale: i18n::Locale,
-    ) -> (&'static str, Option<&'static str>, &'static str) {
+    pub(super) fn theme_card_meta(id: &str, locale: i18n::Locale) -> &'static str {
         if locale.is_english() {
             return match id {
-                "forest" => (
-                    "SKY STUDY · 88.6 FM",
-                    Some("✦ Glow Space"),
-                    "Bright clouds & high-window desk, clear and airy",
-                ),
-                "totoro" => (
-                    "CAMPHOR SHADE · 90.2 FM",
-                    Some("✦ Glow Space"),
-                    "Ancient camphor shade & soft breeze, gentle on eyes",
-                ),
-                "spirited" => (
-                    "TWILIGHT SEA · 94.8 FM",
-                    Some("✦ Glow Space"),
-                    "Shallow twilight sea & distant lighthouse, unhurried dusk",
-                ),
-                "howl" => (
-                    "MEADOW BREEZE · 96.5 FM",
-                    Some("✦ Glow Space"),
-                    "Morning mist & alpine meadow, crisp and spacious",
-                ),
-                "kiki" => (
-                    "HARBOR BAKERY · 98.4 FM",
-                    Some("✦ Glow Space"),
-                    "Red-tile harbor & sunlit sill, warm everyday calm",
-                ),
-                "lantern" => (
-                    "LANTERN RAIN · 103.6 FM",
-                    Some("✦ Night Glow"),
-                    "Warm lanterns on a rainy alley, cozy late-night reading",
-                ),
-                "paper" => (
-                    "MORNING PAPER · 92.4 FM",
-                    None,
-                    "Classic warm uncoated paper, pure focus on text",
-                ),
-                "night" => (
-                    "NIGHT LAMP · 101.7 FM",
-                    None,
-                    "Low-glare deep ink night mode for quiet reading",
-                ),
-                "prism" => (
-                    "STARLIGHT PRISM · 108.0 FM",
-                    Some("✦ Cursor Shimmer"),
-                    "Starlight spectrum with interactive ambient shimmer",
-                ),
-                _ => (
-                    "PERSONAL SPACE · 96.0 FM",
-                    None,
-                    "Custom reading space crafted by you",
-                ),
+                "forest" => "Bright clouds & high-window desk, clear and airy",
+                "totoro" => "Ancient camphor shade & soft breeze, gentle on eyes",
+                "spirited" => "Shallow twilight sea & distant lighthouse, unhurried dusk",
+                "howl" => "Morning mist & alpine meadow, crisp and spacious",
+                "kiki" => "Red-tile harbor & sunlit sill, warm everyday calm",
+                "lantern" => "Warm lanterns on a rainy alley, cozy late-night reading",
+                "paper" => "Classic warm uncoated paper, pure focus on text",
+                "night" => "Low-glare deep ink night mode for quiet reading",
+                "prism" => "Calm steel-blue slate sanctuary for late-night reading",
+                _ => "Custom reading space crafted by you",
             };
         }
         match id {
-            "forest" => (
-                "SKY STUDY · 晴空旧书房 · 88.6 FM",
-                Some("✦ 微光空间"),
-                "蓝天流云与高窗书桌，清澈舒展",
-            ),
-            "totoro" => (
-                "CAMPHOR SHADE · 夏风樟树下 · 90.2 FM",
-                Some("✦ 微光空间"),
-                "古樟树荫与林间晴雨，温柔护眼",
-            ),
-            "spirited" => (
-                "TWILIGHT SEA · 浅海晚风号 · 94.8 FM",
-                Some("✦ 微光空间"),
-                "浅海黄昏与远岸灯塔，卸下疲惫",
-            ),
-            "howl" => (
-                "MEADOW BREEZE · 山谷秘密花园 · 96.5 FM",
-                Some("✦ 微光空间"),
-                "晨雾花海与雪山微风，轻盈开阔",
-            ),
-            "kiki" => (
-                "HARBOR BAKERY · 海港烘焙屋 · 98.4 FM",
-                Some("✦ 微光空间"),
-                "红瓦海港与暖阳窗台，惬意日常",
-            ),
-            "lantern" => (
-                "LANTERN RAIN · 雨夜灯笼巷 · 103.6 FM",
-                Some("✦ 微光夜读"),
-                "暖灯雨窗与静谧暮川，治愈夜读",
-            ),
-            "paper" => (
-                "MORNING PAPER · 92.4 FM",
-                None,
-                "温润古典素纸，专注文字本身",
-            ),
-            "night" => ("NIGHT LAMP · 101.7 FM", None, "低亮度青墨夜色，静心深读"),
-            "prism" => (
-                "STARLIGHT PRISM · 108.0 FM",
-                Some("✦ 鼠标流光"),
-                "星夜光谱与流光粒子交互",
-            ),
-            _ => ("PERSONAL SPACE · 96.0 FM", None, "你亲手调制的私人阅读空间"),
+            "forest" => "蓝天流云与高窗书桌，清澈舒展",
+            "totoro" => "古樟树荫与林间晴雨，温柔护眼",
+            "spirited" => "浅海黄昏与远岸灯塔，卸下疲惫",
+            "howl" => "晨雾花海与雪山微风，轻盈开阔",
+            "kiki" => "红瓦海港与暖阳窗台，惬意日常",
+            "lantern" => "暖灯雨窗与静谧暮川，治愈夜读",
+            "paper" => "温润古典素纸，专注文字本身",
+            "night" => "低亮度青墨夜色，静心深读",
+            "prism" => "低饱和深蓝灰护眼夜读，安静沉稳",
+            _ => "你亲手调制的私人阅读空间",
         }
     }
     pub(super) fn theme_cover_palette(&self) -> [u32; 4] {
@@ -217,27 +192,15 @@ impl ReadingApp {
             _ => [0x385043, 0x69503d, 0x364d56, 0x524656],
         }
     }
-    pub(super) fn theme_hud_palette(&self) -> (u32, Rgba, Option<u32>) {
+    pub(super) fn theme_hud_palette(&self) -> (u32, Rgba) {
         match self.theme().id.as_str() {
-            "forest" => (0x133352, rgb(0xbae6fd), Some(0x93c5fd)),
-            "totoro" => (0x183022, rgb(0xd9f2d0), Some(0xa7ddb0)),
-            "spirited" => (0x361d24, rgb(0xffdfc9), Some(0xf5bfa8)),
-            "howl" => (0x241f3d, rgb(0xe4dcff), Some(0xc7bef2)),
-            "kiki" => (0x382418, rgb(0xffe6bd), Some(0xf2c89b)),
-            "lantern" => (0x1a1322, rgb(0xfde2a6), Some(0xe69f52)),
-            _ => (0x0b1512, rgb(0xf5dc9c), Some(0xf5dc9c)),
-        }
-    }
-    pub(super) fn theme_shelf_cue(&self) -> &'static str {
-        match self.theme().id.as_str() {
-            "forest" => "云端晴空 · 今天的一小段",
-            "totoro" => "樟树林荫 · 今天的一小段",
-            "spirited" => "浅海黄昏 · 今天的一小段",
-            "howl" => "秘密花原 · 今天的一小段",
-            "kiki" => "海风晴午 · 今天的一小段",
-            "lantern" => "暖灯夜读 · 今天的一小段",
-            "prism" => "棱镜星穹 · 今天的一小段",
-            _ => "今天的一小段",
+            "forest" => (0x133352, rgb(0xbae6fd)),
+            "totoro" => (0x183022, rgb(0xd9f2d0)),
+            "spirited" => (0x361d24, rgb(0xffdfc9)),
+            "howl" => (0x241f3d, rgb(0xe4dcff)),
+            "kiki" => (0x382418, rgb(0xffe6bd)),
+            "lantern" => (0x1a1322, rgb(0xfde2a6)),
+            _ => (0x0b1512, rgb(0xf5dc9c)),
         }
     }
     pub(super) fn schedule_motion_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -262,7 +225,7 @@ impl ReadingApp {
     }
     pub(super) fn motion_snapshot(&self) -> MotionSnapshot {
         let t = self.theme();
-        let active_mood = if self.page == Page::Mood {
+        let active_mood = if self.page == Page::Journal {
             Some(self.mood.clone())
         } else {
             self.store
@@ -316,12 +279,16 @@ impl ReadingApp {
             for hl in &book.highlights {
                 pool.push((
                     hl.text.clone(),
-                    format!("《{}》", book.title),
+                    if self.locale().is_english() {
+                        book.title.clone()
+                    } else {
+                        format!("《{}》", book.title)
+                    },
                     Some((book.id.clone(), hl.cfi.clone())),
                 ));
             }
         }
-        if pool.is_empty() {
+        if pool.is_empty() && !self.store.state.journal_locked {
             for entry in self.store.state.journal.iter().filter(|e| e.favorite) {
                 let text = if !entry.input.trim().is_empty() {
                     entry.input.clone()
@@ -336,13 +303,21 @@ impl ReadingApp {
                             && self.store.state.books.iter().any(|b| b.id == loc.book_id)
                     })
                     .map(|loc| (loc.book_id.clone(), loc.cfi.clone()));
+                let en = self.locale().is_english();
                 pool.push((
                     text,
                     entry
                         .mood
                         .as_ref()
-                        .map(|m| format!("收藏心情 · {m}"))
-                        .unwrap_or_else(|| "收藏回响".into()),
+                        .map(|m| {
+                            let m_label = i18n::mood_name(self.locale(), m);
+                            if en {
+                                format!("Starred Mood · {m_label}")
+                            } else {
+                                format!("收藏心情 · {m_label}")
+                            }
+                        })
+                        .unwrap_or_else(|| self.tr("收藏回响", "Starred Echo").into()),
                     target,
                 ));
             }
@@ -365,30 +340,25 @@ impl ReadingApp {
             .cursor_pointer()
             .rounded_xl()
             .px_1()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.act(Action::PetInteract(event.position), window, cx);
-                }),
-            )
+            .min_w(px(32.))
+            .min_h(px(32.))
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                this.act(Action::PetInteract(event.position()), window, cx);
+            }))
             .child(prism::prism_companion_canvas(snap))
     }
     pub(super) fn border_subtle(&self) -> Hsla {
-        if self.is_prism() {
-            rgb(0xa5b4fc).opacity(0.18).into()
-        } else if self.is_dark() {
-            rgb(0xffffff).opacity(0.12).into()
+        if self.is_dark() {
+            rgb(0xe7edf5).opacity(0.12).into()
         } else {
-            rgb(hex(&self.theme().text)).opacity(0.11).into()
+            rgb(hex(&self.theme().text)).opacity(0.12).into()
         }
     }
     pub(super) fn border_strong(&self) -> Hsla {
-        if self.is_prism() {
-            rgb(0xc4b5fd).opacity(0.28).into()
-        } else if self.is_dark() {
-            rgb(0xffffff).opacity(0.20).into()
+        if self.is_dark() {
+            rgb(0xe7edf5).opacity(0.22).into()
         } else {
-            rgb(hex(&self.theme().text)).opacity(0.18).into()
+            rgb(hex(&self.theme().text)).opacity(0.20).into()
         }
     }
     pub(super) fn card_surface(&self) -> Rgba {
@@ -420,90 +390,615 @@ impl ReadingApp {
             .h(px(1.))
             .bg(rgb(0xffffff).opacity(if self.is_dark() { 0.14 } else { 0.62 }))
     }
-    #[allow(dead_code)]
-    pub(super) fn frequency_for_theme(id: &str) -> &'static str {
-        match id {
-            "forest" => "FM 88.6",
-            "totoro" => "FM 90.2",
-            "paper" => "FM 92.4",
-            "spirited" => "FM 94.8",
-            "howl" => "FM 96.5",
-            "kiki" => "FM 98.4",
-            "night" => "FM 101.7",
-            "lantern" => "FM 103.6",
-            "prism" => "FM 108.0",
-            _ => "FM 96.0",
-        }
-    }
     pub(super) fn waveform_bars(&self, active: bool, heights: &[f32]) -> Div {
-        self.waveform_bars_tinted(active, heights, None)
-    }
-    pub(super) fn waveform_bars_tinted(
-        &self,
-        active: bool,
-        heights: &[f32],
-        tint: Option<u32>,
-    ) -> Div {
+        if !active {
+            return div();
+        }
         let t = self.theme();
-        let prism = self.is_prism();
-        let animate = !t.reduced_motion && (active || prism);
+        let animate = !t.reduced_motion;
         let mut row = h_flex().gap_1().items_center().h(px(18.));
         for (idx, h) in heights.iter().enumerate() {
             let dyn_h = if animate {
                 let wave = (self.motion.phase * 2.6 + idx as f32 * 0.78).sin() * 0.34 + 0.86;
-                (*h * wave).clamp(3.5, 17.5)
+                (*h * wave).clamp(4.0, 16.0)
             } else {
                 *h
             };
-            let opacity = if active {
-                if idx % 2 == 0 { 0.94 } else { 0.68 }
-            } else if prism {
-                if idx % 2 == 0 { 0.82 } else { 0.56 }
-            } else if idx % 2 == 0 {
-                0.42
-            } else {
-                0.24
-            };
-            let bar_bg: Hsla = if prism && tint.is_none() {
-                prism::spectral_color(
-                    (idx as f32 / heights.len().max(1) as f32) + self.motion.phase * 0.06,
-                    opacity,
-                )
-            } else {
-                rgb(tint.unwrap_or_else(|| hex(&t.accent)))
-                    .opacity(opacity)
-                    .into()
-            };
-            row = row.child(div().w(px(2.5)).h(px(dyn_h)).rounded_full().bg(bar_bg));
+            let opacity = if idx % 2 == 0 { 0.94 } else { 0.68 };
+            let bar_bg: Hsla = rgb(hex(&t.accent)).opacity(opacity).into();
+            row = row.child(div().w(px(3.)).h(px(dyn_h)).rounded_full().bg(bar_bg));
         }
         row
     }
-    pub(super) fn studio_badge(&self, code: &str, label: &str, active: bool) -> Div {
+    pub(super) fn breathing_visible(&self) -> bool {
+        self.breathing_started.is_some() || self.journal_breathing_open
+    }
+    pub(super) fn render_toggle_switch(
+        &self,
+        id: &'static str,
+        label: &str,
+        checked: bool,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let t = self.theme();
-        let dot_color: Hsla = if active && self.is_prism() {
-            prism::spectral_color(self.motion.phase * 0.08 + 0.55, 1.0)
-        } else if active {
-            rgb(hex(&t.accent)).into()
-        } else {
-            rgb(hex(&t.muted)).into()
-        };
         h_flex()
-            .gap_2()
+            .id(id)
+            .debug_selector({
+                let id = id.to_owned();
+                move || id.clone()
+            })
+            .cursor_pointer()
+            .min_h(px(32.))
+            .gap_2p5()
             .items_center()
             .px_2p5()
-            .py_1()
-            .rounded_full()
-            .bg(rgb(hex(&t.accent)).opacity(if self.is_dark() { 0.18 } else { 0.11 }))
-            .border_1()
-            .border_color(rgb(hex(&t.accent)).opacity(0.26))
-            .child(div().size(px(6.)).rounded_full().bg(dot_color))
+            .py_1p5()
+            .rounded_xl()
+            .hover(|s| s.bg(self.hover_surface()))
+            .active(|s| s.bg(self.active_surface()))
+            .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)))
             .child(
                 div()
-                    .text_size(px(11.5))
+                    .text_size(px(TEXT_BODY))
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(self.ui_font())
-                    .text_color(rgb(hex(&t.accent)))
-                    .child(format!("{code}  ·  {label}")),
+                    .text_color(rgb(hex(&t.text)))
+                    .child(label.to_owned()),
+            )
+            .child(self.switch_pill_visual(checked))
+    }
+    pub(super) fn switch_pill_visual(&self, checked: bool) -> Div {
+        let t = self.theme();
+        let accent_hex = hex(&t.accent);
+        let track_bg: Hsla = if checked {
+            rgb(accent_hex).into()
+        } else {
+            rgb(hex(&t.background)).into()
+        };
+        let track_border: Hsla = if checked {
+            rgb(accent_hex).into()
+        } else {
+            rgb(self.input_border_hex()).into()
+        };
+        let thumb_bg: Rgba = if checked {
+            rgb(hex(&t.paper))
+        } else {
+            rgb(hex(&t.muted))
+        };
+        h_flex()
+            .flex_shrink_0()
+            .w(px(40.))
+            .h(px(22.))
+            .px(px(2.))
+            .items_center()
+            .justify_between()
+            .rounded_full()
+            .bg(track_bg)
+            .border_1()
+            .border_color(track_border)
+            .when(!checked, |el| {
+                el.child(div().size(px(18.)).rounded_full().bg(thumb_bg))
+                    .child(div().w(px(16.)))
+            })
+            .when(checked, |el| {
+                el.child(div().w(px(16.)))
+                    .child(div().size(px(18.)).rounded_full().bg(thumb_bg))
+            })
+    }
+    pub(super) fn render_switch_setting_row(
+        &self,
+        id: &'static str,
+        title: &str,
+        desc: &str,
+        checked: bool,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        h_flex()
+            .id(id)
+            .debug_selector({
+                let id = id.to_owned();
+                move || id.clone()
+            })
+            .cursor_pointer()
+            .w_full()
+            .min_h(px(44.))
+            .justify_between()
+            .items_center()
+            .gap_3()
+            .p_3()
+            .rounded_xl()
+            .bg(rgb(hex(&t.background)).opacity(if self.is_dark() { 0.56 } else { 0.62 }))
+            .border_1()
+            .border_color(self.border_subtle())
+            .hover(|s| {
+                s.bg(self.hover_surface())
+                    .border_color(rgb(hex(&t.accent)).opacity(0.45))
+            })
+            .active(|s| s.bg(self.active_surface()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.act(action.clone(), window, cx);
+            }))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BODY))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(title.to_owned()),
+                    )
+                    .when(!desc.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(desc.to_owned()),
+                        )
+                    }),
+            )
+            .child(self.switch_pill_visual(checked))
+    }
+    pub(super) fn render_labeled_field(
+        &self,
+        label_selector: &'static str,
+        label: &str,
+        input: AnyElement,
+    ) -> Div {
+        let t = self.theme();
+        v_flex()
+            .w_full()
+            .gap_1p5()
+            .child(
+                div()
+                    .debug_selector(move || label_selector.to_owned())
+                    .text_size(px(TEXT_SM))
+                    .font_weight(FontWeight::MEDIUM)
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(label.to_owned()),
+            )
+            .child(input)
+    }
+    pub(super) fn render_segmented_control<T: Clone + PartialEq + 'static>(
+        &self,
+        prefix: &'static str,
+        options: Vec<(&str, &'static str, T)>,
+        current: &T,
+        to_action: impl Fn(T) -> Action + Clone + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = self.theme();
+        let mut bar = h_flex()
+            .p_1()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .rounded_xl()
+            .bg(self.subtle_surface())
+            .border_1()
+            .border_color(self.border_subtle());
+        for (idx, (label, selector, val)) in options.into_iter().enumerate() {
+            let active = &val == current;
+            let action = to_action(val);
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-{idx}")))
+                    .debug_selector(move || selector.to_owned())
+                    .cursor_pointer()
+                    .min_h(px(32.))
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_lg()
+                    .bg(if active {
+                        self.card_surface().into()
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .hover(|s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(self.hover_surface())
+                        }
+                    })
+                    .text_size(px(TEXT_SM))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .font_family(self.ui_font())
+                    .text_color(if active {
+                        rgb(hex(&t.accent))
+                    } else {
+                        rgb(hex(&t.muted))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(action.clone(), window, cx);
+                    }))
+                    .child(label.to_owned()),
+            );
+        }
+        bar
+    }
+    pub(super) fn slider_value_from_x(&self, target: SliderTarget, x: Pixels) -> Option<f32> {
+        let bounds = self.slider_bounds[target.index()]
+            .lock()
+            .ok()
+            .and_then(|g| *g)?;
+        let (min, max, step) = target.spec();
+        let pad = 10.0_f32;
+        let track_w = (f32::from(bounds.size.width) - pad * 2.0).max(8.0);
+        let frac = ((f32::from(x) - (f32::from(bounds.origin.x) + pad)) / track_w).clamp(0.0, 1.0);
+        let raw = min + frac * (max - min);
+        let stepped = ((raw - min) / step).round() * step + min;
+        Some(stepped.clamp(min, max))
+    }
+    pub(super) fn apply_slider_value(
+        &mut self,
+        target: SliderTarget,
+        value: f32,
+        commit: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let (min, max, step) = target.spec();
+        let snapped = (((value.clamp(min, max) - min) / step).round() * step + min).clamp(min, max);
+        match target {
+            SliderTarget::ReaderFontSize => {
+                let next = snapped.round().clamp(14.0, 36.0);
+                let changed = self.store.state.reader_font_size != Some(next);
+                self.store.state.reader_font_size = Some(next);
+                if changed || commit {
+                    self.configure(cx);
+                }
+                if commit {
+                    self.save();
+                }
+            }
+            SliderTarget::ReaderLineHeight => {
+                let next = ((snapped * 10.0).round() / 10.0).clamp(1.3, 2.6);
+                let changed = self.store.state.reader_line_height != Some(next);
+                self.store.state.reader_line_height = Some(next);
+                if changed || commit {
+                    self.configure(cx);
+                }
+                if commit {
+                    self.save();
+                }
+            }
+            SliderTarget::ReaderWidth => {
+                let next = (snapped.round() as u32).clamp(400, 1100);
+                let changed = self.store.state.reader_width != Some(next);
+                self.store.state.reader_width = Some(next);
+                if changed || commit {
+                    self.configure(cx);
+                }
+                if commit {
+                    self.save();
+                }
+            }
+            SliderTarget::MixTrack(preset) => {
+                let next = ((snapped * 20.0).round() / 20.0).clamp(0.0, 1.0);
+                preset.set_mix_value(&mut self.store.state.soundscape_mix, next);
+                self.store.state.soundscape_preset = Some(preset.id().into());
+                if self.store.state.soundscape_mix.is_silent() {
+                    self.stop_audio_smoothly();
+                } else if let Some((_, _, Some(handle))) = &self.audio {
+                    handle.apply_mix(&self.active_soundscape_mix());
+                } else if commit {
+                    self.stop_radio_if_playing();
+                    let _ = self.start_audio(true);
+                }
+                if commit {
+                    self.save();
+                }
+            }
+            SliderTarget::MasterVolume => {
+                let next = ((snapped * 20.0).round() / 20.0).clamp(0.05, 1.0);
+                self.store.state.theme.volume = next;
+                if let Some(preview) = &mut self.preview {
+                    preview.volume = next;
+                }
+                if let Some((_, sink, _)) = &self.audio {
+                    sink.set_volume(next);
+                }
+                if commit {
+                    self.save();
+                }
+            }
+            SliderTarget::DraftFontSize => {
+                let next = snapped.round().clamp(14.0, 36.0);
+                if let Some(d) = &mut self.draft {
+                    d.font_size = next;
+                }
+                if let Some(win) = window {
+                    self.fields[7].update(cx, |s, cx| s.set_value(format!("{next:.0}"), win, cx));
+                }
+            }
+            SliderTarget::DraftLineHeight => {
+                let next = ((snapped * 10.0).round() / 10.0).clamp(1.3, 2.6);
+                if let Some(d) = &mut self.draft {
+                    d.line_height = next;
+                }
+                if let Some(win) = window {
+                    self.fields[8].update(cx, |s, cx| s.set_value(format!("{next:.1}"), win, cx));
+                }
+            }
+            SliderTarget::DraftWidth => {
+                let next = (snapped.round() as u32).clamp(400, 1100);
+                if let Some(d) = &mut self.draft {
+                    d.width = next;
+                }
+                if let Some(win) = window {
+                    self.fields[9].update(cx, |s, cx| s.set_value(format!("{next}"), win, cx));
+                }
+            }
+            SliderTarget::DraftOverlay => {
+                let next = ((snapped * 20.0).round() / 20.0).clamp(0.0, 1.0);
+                if let Some(d) = &mut self.draft {
+                    d.overlay = next;
+                }
+                if let Some(win) = window {
+                    self.fields[10].update(cx, |s, cx| s.set_value(format!("{next:.2}"), win, cx));
+                }
+            }
+            SliderTarget::DraftVolume => {
+                let next = ((snapped * 20.0).round() / 20.0).clamp(0.05, 1.0);
+                if let Some(d) = &mut self.draft {
+                    d.volume = next;
+                }
+                if let Some(win) = window {
+                    self.fields[11].update(cx, |s, cx| s.set_value(format!("{next:.2}"), win, cx));
+                }
+            }
+        }
+    }
+    pub(super) fn current_slider_value(&self, target: SliderTarget) -> f32 {
+        match target {
+            SliderTarget::ReaderFontSize => self
+                .store
+                .state
+                .reader_font_size
+                .unwrap_or_else(|| self.theme().font_size),
+            SliderTarget::ReaderLineHeight => self
+                .store
+                .state
+                .reader_line_height
+                .unwrap_or_else(|| self.theme().line_height),
+            SliderTarget::ReaderWidth => {
+                self.store
+                    .state
+                    .reader_width
+                    .unwrap_or_else(|| self.theme().width) as f32
+            }
+            SliderTarget::MixTrack(preset) => preset.mix_value(&self.store.state.soundscape_mix),
+            SliderTarget::MasterVolume => self.theme().volume,
+            SliderTarget::DraftFontSize => self
+                .draft
+                .as_ref()
+                .map(|d| d.font_size)
+                .unwrap_or_else(|| self.theme().font_size),
+            SliderTarget::DraftLineHeight => self
+                .draft
+                .as_ref()
+                .map(|d| d.line_height)
+                .unwrap_or_else(|| self.theme().line_height),
+            SliderTarget::DraftWidth => self
+                .draft
+                .as_ref()
+                .map(|d| d.width as f32)
+                .unwrap_or_else(|| self.theme().width as f32),
+            SliderTarget::DraftOverlay => self.draft.as_ref().map(|d| d.overlay).unwrap_or(0.86),
+            SliderTarget::DraftVolume => self.draft.as_ref().map(|d| d.volume).unwrap_or(0.55),
+        }
+    }
+    pub(super) fn begin_slider_drag(
+        &mut self,
+        target: SliderTarget,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_slider_drag = Some(target);
+        if let Some(val) = self.slider_value_from_x(target, pos.x) {
+            self.apply_slider_value(target, val, false, Some(window), cx);
+        }
+        cx.notify();
+    }
+    pub(super) fn update_slider_drag(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_slider_drag else {
+            return;
+        };
+        if let Some(val) = self.slider_value_from_x(target, pos.x) {
+            self.apply_slider_value(target, val, false, Some(window), cx);
+        }
+    }
+    pub(super) fn finish_slider_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.active_slider_drag.take() else {
+            return;
+        };
+        let cur = self.current_slider_value(target);
+        self.apply_slider_value(target, cur, true, Some(window), cx);
+        cx.notify();
+    }
+    pub(super) fn render_interactive_slider(
+        &self,
+        id: &'static str,
+        target: SliderTarget,
+        value: f32,
+        aria_label: &str,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        let idx = target.index();
+        let (min, max, step) = target.spec();
+        let frac = if max > min {
+            ((value - min) / (max - min)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let is_dragging = self.active_slider_drag == Some(target);
+        let focus_handle = &self.slider_focuses[idx];
+        let is_focused = focus_handle.is_focused(window);
+        let bounds_slot = Arc::clone(&self.slider_bounds[idx]);
+        let track_bg = Hsla::from(rgb(self.input_border_hex()).opacity(0.40));
+        let track_border = Hsla::from(rgb(self.input_border_hex()).opacity(0.85));
+        let fill_color = Hsla::from(rgb(hex(&t.accent)));
+        let thumb_halo = Hsla::from(rgb(hex(&t.paper)));
+        let ring_color = Hsla::from(rgb(hex(&t.accent)).opacity(0.32));
+        let focus_for_click = focus_handle.clone();
+
+        div()
+            .id(id)
+            .debug_selector({
+                let id = id.to_owned();
+                move || id.clone()
+            })
+            .role(Role::Slider)
+            .aria_label(aria_label.to_owned())
+            .aria_numeric_value(value as f64)
+            .aria_min_numeric_value(min as f64)
+            .aria_max_numeric_value(max as f64)
+            .aria_numeric_value_step(step as f64)
+            .track_focus(focus_handle)
+            .on_action(cx.listener(move |this, _: &Previous, window, cx| {
+                let cur = this.current_slider_value(target);
+                let next_val = (cur - step).clamp(min, max);
+                this.apply_slider_value(target, next_val, true, Some(window), cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(move |this, _: &Next, window, cx| {
+                let cur = this.current_slider_value(target);
+                let next_val = (cur + step).clamp(min, max);
+                this.apply_slider_value(target, next_val, true, Some(window), cx);
+                cx.notify();
+            }))
+            .cursor(if is_dragging {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::PointingHand
+            })
+            .w_full()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&focus_for_click, cx);
+                    this.begin_slider_drag(target, event.position, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                let cur = this.current_slider_value(target);
+                let next = match event.keystroke.key.as_str() {
+                    "left" | "down" => Some((cur - step).clamp(min, max)),
+                    "right" | "up" => Some((cur + step).clamp(min, max)),
+                    "home" => Some(min),
+                    "end" => Some(max),
+                    _ => None,
+                };
+                if let Some(next_val) = next {
+                    this.apply_slider_value(target, next_val, true, Some(window), cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if let Ok(mut slot) = bounds_slot.lock() {
+                            *slot = Some(bounds);
+                        }
+                        let ox = f32::from(bounds.origin.x);
+                        let oy = f32::from(bounds.origin.y);
+                        let w = f32::from(bounds.size.width).max(16.0);
+                        let h = f32::from(bounds.size.height).max(16.0);
+                        let pad = 10.0_f32;
+                        let track_w = (w - pad * 2.0).max(8.0);
+                        let cy = oy + h * 0.5;
+                        let track_h = 6.0_f32;
+
+                        // Base track (>= 3:1 visible boundary)
+                        window.paint_quad(PaintQuad {
+                            bounds: Bounds::new(
+                                point(px(ox + pad), px(cy - track_h * 0.5)),
+                                size(px(track_w), px(track_h)),
+                            ),
+                            corner_radii: Corners::all(px(track_h * 0.5)),
+                            background: track_bg.into(),
+                            border_widths: Edges::all(px(1.0)),
+                            border_color: track_border,
+                            border_style: BorderStyle::Solid,
+                        });
+
+                        // Active filled portion
+                        let fill_w = (track_w * frac).max(0.0);
+                        if fill_w > 1.0 {
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds::new(
+                                    point(px(ox + pad), px(cy - track_h * 0.5)),
+                                    size(px(fill_w), px(track_h)),
+                                ),
+                                corner_radii: Corners::all(px(track_h * 0.5)),
+                                background: fill_color.into(),
+                                border_widths: Edges::default(),
+                                border_color: transparent_black(),
+                                border_style: BorderStyle::default(),
+                            });
+                        }
+
+                        // Visible >= 14px draggable thumb (16x16px, 18x18px while dragging)
+                        let kx = ox + pad + track_w * frac;
+                        let kr = if is_dragging { 9.0_f32 } else { 8.0_f32 };
+                        if is_focused || is_dragging {
+                            let hr = kr + 4.0;
+                            window.paint_quad(PaintQuad {
+                                bounds: Bounds::new(
+                                    point(px(kx - hr), px(cy - hr)),
+                                    size(px(hr * 2.0), px(hr * 2.0)),
+                                ),
+                                corner_radii: Corners::all(px(hr)),
+                                background: ring_color.into(),
+                                border_widths: Edges::default(),
+                                border_color: transparent_black(),
+                                border_style: BorderStyle::default(),
+                            });
+                        }
+                        window.paint_quad(PaintQuad {
+                            bounds: Bounds::new(
+                                point(px(kx - kr), px(cy - kr)),
+                                size(px(kr * 2.0), px(kr * 2.0)),
+                            ),
+                            corner_radii: Corners::all(px(kr)),
+                            background: fill_color.into(),
+                            border_widths: Edges::all(px(2.0)),
+                            border_color: thumb_halo,
+                            border_style: BorderStyle::Solid,
+                        });
+                    },
+                )
+                .size_full(),
             )
     }
     pub(super) fn button(&self, label: &str, action: Action, cx: &Context<Self>) -> Button {
@@ -511,7 +1006,7 @@ impl ReadingApp {
             .label(label.to_owned())
             .ghost()
             .font_family(self.ui_font())
-            .text_size(px(12.5))
+            .text_size(px(TEXT_BODY))
             .disabled(self.busy)
             .debug_selector({
                 let label = label.to_owned();
@@ -566,7 +1061,7 @@ impl ReadingApp {
             .h(px(34.))
             .px_3p5()
             .font_family(self.ui_font())
-            .text_size(px(12.5))
+            .text_size(px(TEXT_BODY))
             .toggled(active)
             .disabled(self.busy)
             .debug_selector({
@@ -643,7 +1138,7 @@ impl ReadingApp {
             .w_full()
             .h(px(38.))
             .font_family(self.ui_font())
-            .text_size(px(13.5))
+            .text_size(px(TEXT_BODY))
             .font_weight(if active {
                 FontWeight::SEMIBOLD
             } else {
@@ -707,14 +1202,14 @@ impl ReadingApp {
                 self.active_surface()
             });
         let button = Button::new(SharedString::from(format!("mood-{mood}")))
-            .label(mood.clone())
+            .label(i18n::mood_name(self.locale(), &mood).to_owned())
             .icon(IconName::Heart)
             .custom(style)
             .rounded(px(20.))
             .h(px(36.))
             .px_3p5()
             .font_family(self.ui_font())
-            .text_size(px(13.))
+            .text_size(px(TEXT_BODY))
             .font_weight(FontWeight::MEDIUM)
             .toggled(active)
             .disabled(self.busy)
@@ -743,7 +1238,7 @@ impl ReadingApp {
             .when(!kicker.is_empty(), |this| {
                 this.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(px(TEXT_SM))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&self.theme().accent)))
@@ -752,21 +1247,21 @@ impl ReadingApp {
             })
             .child(
                 div()
-                    .text_size(px(26.))
+                    .text_size(px(TEXT_DISPLAY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .font_family(self.editorial_font())
-                    .line_height(relative(1.26))
+                    .line_height(relative(1.28))
                     .text_color(rgb(hex(&self.theme().text)))
                     .child(title.to_owned()),
             )
             .when(!sub.is_empty(), |this| {
                 this.child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(px(TEXT_BODY))
                         .font_family(self.ui_font())
                         .line_height(relative(1.6))
                         .text_color(rgb(hex(&self.theme().muted)))
-                        .max_w(px(680.))
+                        .max_w(px(640.))
                         .child(sub.to_owned()),
                 )
             })
@@ -798,10 +1293,10 @@ pub(super) fn hex(s: &str) -> u32 {
 
 pub(super) fn highlight_color_hex(color: Option<&str>, fallback: u32) -> u32 {
     match color {
-        Some("amber") => 0xb45309,
-        Some("sage") => 0x047857,
-        Some("rose") => 0xbe123c,
-        Some("prism") => 0x7e22ce,
+        Some("amber") => 0x9e5e16,
+        Some("sage") => 0x2c7352,
+        Some("rose") => 0xaf4556,
+        Some("prism") => 0x4d5e91,
         _ => fallback,
     }
 }
@@ -809,10 +1304,10 @@ pub(super) fn highlight_color_hex(color: Option<&str>, fallback: u32) -> u32 {
 pub(super) fn highlight_color_hex_for(color: Option<&str>, fallback: u32, is_dark: bool) -> u32 {
     if is_dark {
         match color {
-            Some("amber") => 0xfbbf24,
-            Some("sage") => 0x34d399,
-            Some("rose") => 0xfb7185,
-            Some("prism") => 0xc084fc,
+            Some("amber") => 0xe0a854,
+            Some("sage") => 0x6cc096,
+            Some("rose") => 0xdf8a97,
+            Some("prism") => 0x92a8d6,
             _ => fallback,
         }
     } else {
@@ -820,13 +1315,23 @@ pub(super) fn highlight_color_hex_for(color: Option<&str>, fallback: u32, is_dar
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn highlight_color_name(color: Option<&str>) -> &'static str {
-    match color {
-        Some("amber") => "琥珀暖黄",
-        Some("sage") => "苔藓微绿",
-        Some("rose") => "樱雾淡粉",
-        Some("prism") => "棱镜暮紫",
-        _ => "原文摘录",
+    highlight_color_name_for(color, false)
+}
+
+pub(super) fn highlight_color_name_for(color: Option<&str>, en: bool) -> &'static str {
+    match (color, en) {
+        (Some("amber"), false) => "琥珀暖黄",
+        (Some("sage"), false) => "苔藓微绿",
+        (Some("rose"), false) => "干枯玫瑰",
+        (Some("prism"), false) => "暮蓝星砂",
+        (_, false) => "原文摘录",
+        (Some("amber"), true) => "Amber Highlight",
+        (Some("sage"), true) => "Sage Highlight",
+        (Some("rose"), true) => "Rose Highlight",
+        (Some("prism"), true) => "Slate Highlight",
+        (_, true) => "Original Excerpt",
     }
 }
 
@@ -858,36 +1363,11 @@ pub(super) fn mood_badge_text_color(mood: Option<&str>, is_dark: bool) -> u32 {
     }
 }
 
-pub(super) fn circadian_greeting() -> (&'static str, &'static str, &'static str, bool) {
+pub(super) fn is_late_night_hour() -> bool {
     let hour = time::OffsetDateTime::now_local()
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
         .hour();
-    match hour {
-        5..=10 => (
-            "MORNING SKY · 晨光慢读",
-            "早安，乘着晨光，\n翻开今天的第一页。",
-            "云层刚被阳光照亮，不赶时间，按自己的步子读几页吧。",
-            false,
-        ),
-        11..=16 => (
-            "AFTERNOON CLOUD · 午后云影",
-            "午后的风很轻，\n适合躲进书页里。",
-            "这里没有读完的期限。蓝天、白云和故事，都会等你。",
-            false,
-        ),
-        17..=20 => (
-            "TWILIGHT GLOW · 暮色微澜",
-            "傍晚的光慢慢暗下来，\n让文字陪你歇一会儿。",
-            "把白天的喧嚣留在门外，挑一首轻缓声景慢慢读。",
-            false,
-        ),
-        _ => (
-            "MIDNIGHT SANCTUARY · 深夜书灯",
-            "夜深了，\n这盏小灯还在为你亮着。",
-            "晚风安静，若觉得屏幕太亮，可以一键切到护眼的静夜空间。",
-            true,
-        ),
-    }
+    !(5..=20).contains(&hour)
 }
 
 pub(super) fn today_ymd() -> String {
@@ -919,30 +1399,23 @@ pub(super) fn days_in_month(year: i32, month: u8) -> u8 {
 
 /// Returns `(stage_label, should_enable_warm_evening_tint)` based on local clock hour.
 pub(super) fn circadian_daylight_stage() -> (&'static str, bool) {
+    circadian_daylight_stage_for(false)
+}
+
+pub(super) fn circadian_daylight_stage_for(en: bool) -> (&'static str, bool) {
     let hour = time::OffsetDateTime::now_local()
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc())
         .hour();
-    match hour {
-        5..=10 => ("晨光", false),
-        11..=16 => ("晴午", false),
-        17..=20 => ("暮色", true),
-        _ => ("深夜", true),
+    match (hour, en) {
+        (5..=10, false) => ("晨光", false),
+        (11..=16, false) => ("晴午", false),
+        (17..=20, false) => ("暮色", true),
+        (_, false) => ("深夜", true),
+        (5..=10, true) => ("Morning", false),
+        (11..=16, true) => ("Daylight", false),
+        (17..=20, true) => ("Dusk", true),
+        (_, true) => ("Night", true),
     }
-}
-
-/// Gentle, zero-tracking circadian quiet-presence number for optional ambient companionship.
-pub(super) fn ambient_presence_count() -> u32 {
-    let dt = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
-    let hour = dt.hour() as u32;
-    let minute_bucket = (dt.minute() as u32) / 5;
-    let base = match hour {
-        21..=23 | 0..=1 => 46,
-        18..=20 => 34,
-        13..=17 => 26,
-        7..=12 => 22,
-        _ => 14,
-    };
-    base + ((hour * 7 + minute_bucket * 3) % 13)
 }
 
 pub(super) fn format_journal_markdown(entries: &[JournalEntry]) -> String {

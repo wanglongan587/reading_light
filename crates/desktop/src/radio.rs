@@ -31,13 +31,23 @@ pub enum RadioStationKind {
 }
 
 impl RadioStationKind {
+    #[allow(dead_code)]
     pub fn badge_label(self) -> &'static str {
-        match self {
-            Self::OnlineStream => "在线电台流",
-            Self::NightHost => "深夜主播夜话",
-            Self::BookEchoHost => "书摘回声台",
-            Self::AmbientSynth => "离线微光琴房",
-            Self::LocalFolder => "本地私藏磁带",
+        self.badge_label_for(false)
+    }
+
+    pub fn badge_label_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::OnlineStream, false) => "在线电台流",
+            (Self::NightHost, false) => "深夜主播夜话",
+            (Self::BookEchoHost, false) => "书摘回声台",
+            (Self::AmbientSynth, false) => "离线微光琴房",
+            (Self::LocalFolder, false) => "本地私藏磁带",
+            (Self::OnlineStream, true) => "Internet Stream",
+            (Self::NightHost, true) => "Night Talk",
+            (Self::BookEchoHost, true) => "Book Echoes",
+            (Self::AmbientSynth, true) => "Ambient Synth",
+            (Self::LocalFolder, true) => "Local Tape Folder",
         }
     }
 }
@@ -54,6 +64,91 @@ pub struct RadioStation {
     pub suggested_lamp: &'static str,
     pub tags: Vec<String>,
     pub is_custom: bool,
+}
+
+impl RadioStation {
+    pub fn display_name(&self, en: bool) -> String {
+        if !en || self.is_custom {
+            return self.name.clone();
+        }
+        match self.id.as_str() {
+            "lofi-rain" => "Rainy Study Soundscape".into(),
+            "midnight-jazz" => "Midnight Hearth Glow".into(),
+            "glow-night-talk" => "Late-Night Story Hour".into(),
+            "classical-nocturne" => "Moonlit Piano Room".into(),
+            "book-echo-fm" => "Book Page Echoes".into(),
+            "deep-space-sleep" => "Deep Space Slumber".into(),
+            "offline-piano-rain" => "Rainy Window Piano".into(),
+            "local-tape-fm" => "Local Tape Collection".into(),
+            _ => self.name.clone(),
+        }
+    }
+
+    pub fn display_subtitle(&self, en: bool) -> String {
+        if !en {
+            return self.subtitle.clone();
+        }
+        if self.is_custom {
+            return if self.subtitle == "自定义在线电台流" || self.subtitle.trim().is_empty()
+            {
+                "Custom internet radio stream".into()
+            } else {
+                self.subtitle.clone()
+            };
+        }
+        match self.id.as_str() {
+            "lofi-rain" => "Procedural synth · eaves rain and soft piano".into(),
+            "midnight-jazz" => "Procedural synth · hearth crackle and warm chords".into(),
+            "glow-night-talk" => "Voice host · late-night reflections with piano".into(),
+            "classical-nocturne" => {
+                "Procedural synth · gentle pentatonic keys and night wind".into()
+            }
+            "book-echo-fm" => "Your highlights and journal lines read softly".into(),
+            "deep-space-sleep" => "Procedural synth · floating ambient pads for sleep".into(),
+            "offline-piano-rain" => "Offline healing synth · rain, hearth, and piano".into(),
+            "local-tape-fm" => "Play tracks from your local folder · MP3 / WAV / OGG".into(),
+            _ => self.subtitle.clone(),
+        }
+    }
+
+    pub fn display_mood_line(&self, en: bool) -> String {
+        if !en {
+            return self.mood_line.clone();
+        }
+        if self.is_custom {
+            return format!(
+                "Listening to your saved station \"{}\". Let the night move slowly.",
+                self.name
+            );
+        }
+        match self.id.as_str() {
+            "lofi-rain" => {
+                "Soft rain taps outside the window. Take the night at your own pace.".into()
+            }
+            "midnight-jazz" => {
+                "Under a warm bedside lamp, listen to the hearth crackle and unwind.".into()
+            }
+            "glow-night-talk" => {
+                "Rest your eyes whenever you like; soft company stays right here.".into()
+            }
+            "classical-nocturne" => {
+                "Moonlight settles over the keys, easing tired eyes after long reading.".into()
+            }
+            "book-echo-fm" => {
+                "Sentences that once moved you return softly on tonight's quiet airwaves.".into()
+            }
+            "deep-space-sleep" => {
+                "No hurried beat, just drifting ambient chords across a calm night sea.".into()
+            }
+            "offline-piano-rain" => {
+                "Even offline, this small rainy piano room keeps a warm light waiting.".into()
+            }
+            "local-tape-fm" => {
+                "Turn your saved recordings and melodies into a personal late-night tape.".into()
+            }
+            _ => self.mood_line.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -293,9 +388,17 @@ pub fn initial_copy_for_station(
     station: &RadioStation,
     book_echoes: &[NightSegment],
 ) -> (String, String, String) {
+    initial_copy_for_station_for(station, book_echoes, false)
+}
+
+pub fn initial_copy_for_station_for(
+    station: &RadioStation,
+    book_echoes: &[NightSegment],
+    en: bool,
+) -> (String, String, String) {
     match station.kind {
         RadioStationKind::NightHost => {
-            if let Some(first) = curated_night_talk_segments().into_iter().next() {
+            if let Some(first) = curated_night_talk_segments_for(en).into_iter().next() {
                 return (first.title, first.script, first.source_hint);
             }
         }
@@ -303,7 +406,7 @@ pub fn initial_copy_for_station(
             if let Some(first) = book_echoes
                 .first()
                 .cloned()
-                .or_else(|| default_book_echo_segments().into_iter().next())
+                .or_else(|| default_book_echo_segments_for(en).into_iter().next())
             {
                 return (first.title, first.script, first.source_hint);
             }
@@ -311,13 +414,44 @@ pub fn initial_copy_for_station(
         _ => {}
     }
     (
-        station.name.clone(),
-        station.mood_line.clone(),
-        station.subtitle.clone(),
+        station.display_name(en),
+        station.display_mood_line(en),
+        station.display_subtitle(en),
     )
 }
 
 pub fn curated_night_talk_segments() -> Vec<NightSegment> {
+    curated_night_talk_segments_for(false)
+}
+
+pub fn curated_night_talk_segments_for(en: bool) -> Vec<NightSegment> {
+    const ITEMS_EN: &[(&str, &str, &str)] = &[
+        (
+            "For Tired Eyes After Reading",
+            "Welcome to Glow Late-Night Radio. If you just closed a chapter and your eyes feel tired, let your gaze rest on this gently breathing bedside lamp. Tonight requires finishing nothing else; just stay awhile in calm company.",
+            "Glow Night Talk · Letter 01",
+        ),
+        (
+            "Allowing Yourself to Slow Down",
+            "Daytime schedules rush everything forward, sometimes even turning reading into a chore. On the late-night dial, time softens. Listen to the rain outside and let your breath slow down.",
+            "Glow Night Talk · Letter 02",
+        ),
+        (
+            "A Quiet Lamp at the Window",
+            "When the city settles into dark, a few warm amber windows always remain lit. Let this quiet bedside light carry a little comfort at the end of your day.",
+            "Glow Night Talk · Letter 03",
+        ),
+    ];
+    if en {
+        return ITEMS_EN
+            .iter()
+            .map(|(title, script, hint)| NightSegment {
+                title: (*title).into(),
+                script: (*script).into(),
+                source_hint: (*hint).into(),
+            })
+            .collect();
+    }
     const ITEMS: &[(&str, &str, &str)] = &[
         (
             "致看书眼睛酸涩的你",
@@ -381,6 +515,24 @@ pub fn curated_night_talk_segments() -> Vec<NightSegment> {
 }
 
 pub fn default_book_echo_segments() -> Vec<NightSegment> {
+    default_book_echo_segments_for(false)
+}
+
+pub fn default_book_echo_segments_for(en: bool) -> Vec<NightSegment> {
+    if en {
+        return vec![
+            NightSegment {
+                title: "Slowly, Among Trees".into(),
+                script: "Wind passing through tall branches never hurries, and neither does quiet reading. Pause on any page you like; the words will wait like an old friend.".into(),
+                source_hint: "Built-in Sample · Quiet Woods".into(),
+            },
+            NightSegment {
+                title: "A Calm Corner of the Mind".into(),
+                script: "Even at the edge of a noisy town, a still mind carries its own forest shade. May this quiet hour keep a serene clearing inside your evening.".into(),
+                source_hint: "Classic Echo · Quiet Evening".into(),
+            },
+        ];
+    }
     vec![
         NightSegment {
             title: "在林间，慢慢来".into(),
@@ -421,10 +573,13 @@ pub fn search_curated_stations(
         .into_iter()
         .filter(|st| {
             let haystack = format!(
-                "{} {} {} {}",
+                "{} {} {} {} {} {} {}",
                 st.name.to_lowercase(),
+                st.display_name(true).to_lowercase(),
                 st.subtitle.to_lowercase(),
+                st.display_subtitle(true).to_lowercase(),
                 st.mood_line.to_lowercase(),
+                st.display_mood_line(true).to_lowercase(),
                 st.tags.join(" ").to_lowercase()
             );
             let q_ok = q.is_empty() || haystack.contains(&q);

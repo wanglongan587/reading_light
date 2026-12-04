@@ -35,22 +35,28 @@ pub fn color(value: &str) -> Option<u32> {
     }
     u32::from_str_radix(&value[1..], 16).ok()
 }
+pub fn relative_luminance(hex_color: u32) -> f32 {
+    let channel = |v: u32| {
+        let f = v as f32 / 255.0;
+        if f <= 0.04045 {
+            f / 12.92
+        } else {
+            ((f + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel((hex_color >> 16) & 255)
+        + 0.7152 * channel((hex_color >> 8) & 255)
+        + 0.0722 * channel(hex_color & 255)
+}
+
+/// Returns `true` when `#RRGGBB` has WCAG relative luminance `L < 0.179` (dark surface).
+pub fn is_dark_hex(value: &str) -> bool {
+    color(value).is_some_and(|c| relative_luminance(c) < 0.179)
+}
+
 pub fn contrast(a: &str, b: &str) -> f32 {
-    fn luminance(c: u32) -> f32 {
-        let channel = |v: u32| {
-            let f = v as f32 / 255.;
-            if f <= 0.04045 {
-                f / 12.92
-            } else {
-                ((f + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * channel((c >> 16) & 255)
-            + 0.7152 * channel((c >> 8) & 255)
-            + 0.0722 * channel(c & 255)
-    }
-    let a = luminance(color(a).unwrap_or(0));
-    let b = luminance(color(b).unwrap_or(0));
+    let a = relative_luminance(color(a).unwrap_or(0));
+    let b = relative_luminance(color(b).unwrap_or(0));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 pub fn validate(theme: &Theme) -> Result<()> {
@@ -307,11 +313,44 @@ mod tests {
                 theme.id
             );
             assert!(
+                contrast(&theme.muted, &theme.paper) >= 4.5,
+                "{} muted text contrast should pass WCAG AA",
+                theme.id
+            );
+            assert!(
                 contrast(&theme.accent, &theme.paper) >= 4.5,
-                "{} accent button contrast should pass WCAG AA",
+                "{} accent button contrast on paper should pass WCAG AA",
+                theme.id
+            );
+            assert!(
+                contrast(&theme.accent, &theme.background) >= 4.5,
+                "{} accent contrast on background should pass WCAG AA",
+                theme.id
+            );
+            let expected_dark = matches!(theme.id.as_str(), "night" | "lantern" | "prism");
+            assert_eq!(
+                is_dark_hex(&theme.paper),
+                expected_dark,
+                "{} paper polarity mismatch",
+                theme.id
+            );
+            assert_eq!(
+                is_dark_hex(&theme.background),
+                expected_dark,
+                "{} background polarity mismatch",
                 theme.id
             );
         }
+    }
+
+    #[test]
+    fn wcag_luminance_polarity_handles_boundary_and_invalid_hex() {
+        assert!(is_dark_hex("#0F151E"));
+        assert!(is_dark_hex("#161F2B"));
+        assert!(is_dark_hex("#757575")); // L ≈ 0.178 < 0.179
+        assert!(!is_dark_hex("#767676")); // L ≈ 0.181 >= 0.179
+        assert!(!is_dark_hex("#F8FCFF"));
+        assert!(!is_dark_hex("invalid"));
     }
     #[test]
     fn package_roundtrip_and_rejection() {

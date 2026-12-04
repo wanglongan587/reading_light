@@ -899,6 +899,68 @@ impl Store {
         }
         Ok(Some(removed))
     }
+
+    pub fn add_bookmark(&mut self, book_id: &str, location: Location) -> Result<bool> {
+        let Some(pos) = self.state.books.iter().position(|b| b.id == book_id) else {
+            return Ok(false);
+        };
+        if self.state.books[pos]
+            .bookmarks
+            .iter()
+            .any(|m| m.location == location)
+        {
+            return Ok(false);
+        }
+        let next_idx = self.state.books[pos].bookmarks.len() + 1;
+        let tombstone_key = bookmark_tombstone_key(book_id, &location.cfi);
+        let prev_deleted = self.state.deleted_bookmark_keys.clone();
+        self.state
+            .deleted_bookmark_keys
+            .retain(|k| k != &tombstone_key);
+        self.state.books[pos].bookmarks.push(Bookmark {
+            label: format!("书签 {next_idx}"),
+            location,
+        });
+        if let Err(error) = self.save() {
+            self.state.books[pos].bookmarks.pop();
+            self.state.deleted_bookmark_keys = prev_deleted;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    pub fn remove_bookmark(&mut self, book_id: &str, cfi: &str) -> Result<Option<Bookmark>> {
+        let (index, removed) = {
+            let Some(book) = self.state.books.iter_mut().find(|book| book.id == book_id) else {
+                return Ok(None);
+            };
+            let Some(index) = book
+                .bookmarks
+                .iter()
+                .position(|bookmark| bookmark.location.cfi == cfi)
+            else {
+                return Ok(None);
+            };
+            (index, book.bookmarks.remove(index))
+        };
+        let key = bookmark_tombstone_key(book_id, cfi);
+        let previous_deleted = self.state.deleted_bookmark_keys.clone();
+        if !self.state.deleted_bookmark_keys.iter().any(|k| k == &key) {
+            self.state.deleted_bookmark_keys.push(key);
+            if self.state.deleted_bookmark_keys.len() > 500 {
+                let drain = self.state.deleted_bookmark_keys.len() - 500;
+                self.state.deleted_bookmark_keys.drain(0..drain);
+            }
+        }
+        if let Err(error) = self.save() {
+            if let Some(book) = self.state.books.iter_mut().find(|book| book.id == book_id) {
+                book.bookmarks.insert(index, removed);
+            }
+            self.state.deleted_bookmark_keys = previous_deleted;
+            return Err(error);
+        }
+        Ok(Some(removed))
+    }
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -1045,6 +1107,43 @@ mod tests {
     }
 
     #[test]
+    fn bookmarks_are_deduplicated_persisted_and_removable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let mut store = Store::open(root.clone()).unwrap();
+        store.install_sample().unwrap();
+        let book_id = store.state.books[0].id.clone();
+        let cfi = "epubcfi(/6/4!/4/2/1:0)";
+        let loc = Location {
+            book_id: book_id.clone(),
+            cfi: cfi.into(),
+        };
+        assert!(store.add_bookmark(&book_id, loc.clone()).unwrap());
+        assert!(!store.add_bookmark(&book_id, loc.clone()).unwrap());
+        assert_eq!(store.state.books[0].bookmarks.len(), 1);
+
+        let removed = store.remove_bookmark(&book_id, cfi).unwrap().unwrap();
+        assert_eq!(removed.location.cfi, cfi);
+        assert!(store.state.books[0].bookmarks.is_empty());
+        assert!(
+            store
+                .state
+                .deleted_bookmark_keys
+                .contains(&bookmark_tombstone_key(&book_id, cfi))
+        );
+
+        let mut reopened = Store::open(root).unwrap();
+        assert!(reopened.state.books[0].bookmarks.is_empty());
+        assert!(reopened.add_bookmark(&book_id, loc).unwrap());
+        assert!(
+            !reopened
+                .state
+                .deleted_bookmark_keys
+                .contains(&bookmark_tombstone_key(&book_id, cfi))
+        );
+    }
+
+    #[test]
     fn legacy_state_deserializes_and_migrates_forest_palette_and_supports_colored_notes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("data");
@@ -1099,7 +1198,7 @@ mod tests {
 
         let mut store = Store::open(root.clone()).unwrap();
         assert_eq!(store.state.theme.paper, "#F8FCFF");
-        assert_eq!(store.state.theme.accent, "#2573B8");
+        assert_eq!(store.state.theme.accent, "#1F66A6");
         assert_eq!(store.state.theme.font_size, 21.0);
         assert_eq!(store.state.books[0].highlights[0].color, None);
         assert_eq!(store.state.books[0].highlights[0].note, None);
@@ -1157,7 +1256,7 @@ mod tests {
         .unwrap();
         let migrated_v015 = Store::open(v015_root).unwrap();
         assert_eq!(migrated_v015.state.theme.paper, "#F8FCFF");
-        assert_eq!(migrated_v015.state.theme.accent, "#2573B8");
+        assert_eq!(migrated_v015.state.theme.accent, "#1F66A6");
 
         let custom_root = dir.path().join("custom-forest");
         fs::create_dir_all(&custom_root).unwrap();
