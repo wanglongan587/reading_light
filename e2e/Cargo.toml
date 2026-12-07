@@ -26,6 +26,7 @@ path = "tests/lifecycle_restart_e2e.rs"
 anyhow = "1"
 base64 = "0.22"
 glow-core = { path = "../crates/core", features = ["network"] }
+glow-mobile-ffi = { path = "../crates/mobile-ffi" }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

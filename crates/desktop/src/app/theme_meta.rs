@@ -1001,8 +1001,21 @@ impl ReadingApp {
                 .size_full(),
             )
     }
-    pub(super) fn button(&self, label: &str, action: Action, cx: &Context<Self>) -> Button {
-        Button::new(SharedString::from(format!("{label}-{action:?}")))
+    #[cfg(all(test, feature = "ui-test"))]
+    pub(super) fn record_rendered_button_id(&self, id: &str) {
+        self.rendered_button_ids.borrow_mut().push(id.to_owned());
+    }
+    pub(super) fn button_with_id(
+        &self,
+        id: impl Into<SharedString>,
+        label: &str,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Button {
+        let id = id.into();
+        #[cfg(all(test, feature = "ui-test"))]
+        self.record_rendered_button_id(id.as_ref());
+        Button::new(id)
             .label(label.to_owned())
             .ghost()
             .font_family(self.ui_font())
@@ -1014,6 +1027,9 @@ impl ReadingApp {
             })
             .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)))
     }
+    pub(super) fn button(&self, label: &str, action: Action, cx: &Context<Self>) -> Button {
+        self.button_with_id(format!("{label}-{action:?}"), label, action, cx)
+    }
     pub(super) fn button_with_icon(
         &self,
         label: &str,
@@ -1022,6 +1038,16 @@ impl ReadingApp {
         cx: &Context<Self>,
     ) -> Button {
         self.button(label, action, cx).icon(icon)
+    }
+    pub(super) fn button_with_icon_id(
+        &self,
+        id: impl Into<SharedString>,
+        label: &str,
+        icon: IconName,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Button {
+        self.button_with_id(id, label, action, cx).icon(icon)
     }
     pub(super) fn pill_button(
         &self,
@@ -1054,7 +1080,10 @@ impl ReadingApp {
             } else {
                 self.active_surface()
             });
-        let mut button = Button::new(SharedString::from(format!("pill-{label}-{action:?}")))
+        let id = format!("pill-{label}-{action:?}");
+        #[cfg(all(test, feature = "ui-test"))]
+        self.record_rendered_button_id(&id);
+        let mut button = Button::new(SharedString::from(id))
             .label(label.to_owned())
             .custom(style)
             .rounded(px(18.))
@@ -1130,7 +1159,10 @@ impl ReadingApp {
             .foreground(foreground)
             .hover(hover)
             .active(pressed);
-        let button = Button::new(SharedString::from(format!("{label}-{action:?}")))
+        let id = format!("nav-{selector}-{action:?}");
+        #[cfg(all(test, feature = "ui-test"))]
+        self.record_rendered_button_id(&id);
+        let button = Button::new(SharedString::from(id))
             .label(label.to_owned())
             .icon(icon)
             .custom(style)
@@ -1201,7 +1233,10 @@ impl ReadingApp {
             } else {
                 self.active_surface()
             });
-        let button = Button::new(SharedString::from(format!("mood-{mood}")))
+        let id = format!("mood-{mood}");
+        #[cfg(all(test, feature = "ui-test"))]
+        self.record_rendered_button_id(&id);
+        let button = Button::new(SharedString::from(id))
             .label(i18n::mood_name(self.locale(), &mood).to_owned())
             .icon(IconName::Heart)
             .custom(style)

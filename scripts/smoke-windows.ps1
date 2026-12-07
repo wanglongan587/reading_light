@@ -66,9 +66,15 @@ try {
         if ($null -eq $output) { $output = '' }
         $errors = if (Test-Path -LiteralPath $stderr) { Get-Content -LiteralPath $stderr -Raw } else { '' }
         if ($null -eq $errors) { $errors = '' }
-        if ($null -eq $exitCode -or $exitCode -ne 0 -or $output -notmatch 'GLOW_SMOKE_OK' -or $errors -match 'GLOW_SMOKE_FAILED|panicked') {
+        $crashContent = ''
+        $crashPath = Join-Path $data 'last-crash.log'
+        if (Test-Path -LiteralPath $crashPath) {
+            $crashContent = Get-Content -LiteralPath $crashPath -Raw
+            if ($null -eq $crashContent) { $crashContent = '' }
+        }
+        if ($null -eq $exitCode -or $exitCode -ne 0 -or $output -notmatch 'GLOW_SMOKE_OK' -or $errors -match 'GLOW_SMOKE_FAILED|panicked|Duplicate a11y node id|RefCell already borrowed' -or $crashContent -match 'panicked|Duplicate a11y node id|RefCell already borrowed') {
             $exitLabel = if ($null -eq $exitCode) { 'unknown' } else { "$exitCode" }
-            throw "Native smoke failed (exit $exitLabel, artifacts: $artifacts): $output $errors"
+            throw "Native smoke failed (exit $exitLabel, artifacts: $artifacts): $output $errors $crashContent"
         }
         Write-Output $output
     } finally {

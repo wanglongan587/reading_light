@@ -1350,6 +1350,35 @@ impl ReadingApp {
         }
         self.act(action, window, cx);
     }
+    pub(super) fn defer_palette_command(
+        &mut self,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            if let Some(entity) = view.upgrade() {
+                entity.update(cx, |this, cx| {
+                    this.run_palette_command(action, window, cx);
+                });
+            }
+        });
+    }
+    pub(super) fn defer_selected_palette_command(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let commands = self.filtered_palette_commands(cx);
+        if commands.is_empty() {
+            return;
+        }
+        let idx = self.palette_selected.min(commands.len() - 1);
+        let action = commands[idx].3.clone();
+        self.defer_palette_command(action, window, cx);
+    }
+    #[allow(dead_code)]
     pub(super) fn execute_selected_palette_command(
         &mut self,
         window: &mut Window,
@@ -1742,7 +1771,7 @@ impl ReadingApp {
                     })
                     .hover(|s| s.bg(rgb(hex(&t.accent)).opacity(0.18)))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run_palette_command(action_clone.clone(), window, cx);
+                        this.defer_palette_command(action_clone.clone(), window, cx);
                     }))
                     .child(
                         h_flex()

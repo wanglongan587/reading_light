@@ -264,7 +264,8 @@ impl ReadingApp {
                                         "4-7-8 Breathing · In progress",
                                     )),
                             )
-                            .child(self.button_with_icon(
+                            .child(self.button_with_icon_id(
+                                "journal-breathing-card-end",
                                 self.tr("结束呼吸", "End Breathing"),
                                 IconName::X,
                                 Action::ToggleBreathing,
@@ -406,7 +407,8 @@ impl ReadingApp {
                                     ),
                             )
                             .child(
-                                self.button_with_icon(
+                                self.button_with_icon_id(
+                                    "journal-breathing-card-start",
                                     self.tr("开始 1 分钟呼吸", "Start 1-Min Breathe"),
                                     IconName::Wind,
                                     Action::ToggleBreathing,
@@ -517,7 +519,8 @@ impl ReadingApp {
                                         ))
                                     })
                                     .child(
-                                        self.button_with_icon(
+                                        self.button_with_icon_id(
+                                            "journal-composer-breathing",
                                             if self.breathing_started.is_some() {
                                                 self.tr("结束呼吸", "End Breathing")
                                             } else {
@@ -597,7 +600,8 @@ impl ReadingApp {
                 let mut actions = h_flex().gap_2().items_center().flex_wrap();
                 if let Some(loc) = target {
                     actions = actions.child(
-                        self.button_with_icon(
+                        self.button_with_icon_id(
+                            "journal-rediscovery-jump",
                             self.tr("回到书中这一段", "Jump to Passage"),
                             IconName::ArrowUpRight,
                             Action::OpenAt(Box::new(loc)),
@@ -714,7 +718,8 @@ impl ReadingApp {
                                     }),
                             )
                             .child(
-                                self.button_with_icon(
+                                self.button_with_icon_id(
+                                    "journal-header-breathing",
                                     if self.breathing_started.is_some() {
                                         self.tr("结束呼吸", "End Breathing")
                                     } else {
@@ -727,7 +732,8 @@ impl ReadingApp {
                                 .toggled(self.breathing_visible()),
                             )
                             .child(
-                                self.button_with_icon(
+                                self.button_with_icon_id(
+                                    "journal-header-lock",
                                     if locked {
                                         self.tr("解锁手账", "Unlock")
                                     } else {
@@ -802,7 +808,8 @@ impl ReadingApp {
                                 )),
                         )
                         .child(
-                            self.button_with_icon(
+                            self.button_with_icon_id(
+                                "journal-overlay-unlock",
                                 self.tr("解锁手账", "Unlock"),
                                 IconName::Focus,
                                 Action::ToggleJournalLock,
@@ -1006,14 +1013,16 @@ impl ReadingApp {
                 );
             if !locked {
                 if entry.kind == "ticket" {
-                    bar = bar.child(self.button_with_icon(
+                    bar = bar.child(self.button_with_icon_id(
+                        format!("journal-entry-ticket-{}", entry.id),
                         self.tr("保存票根 PNG", "Save Ticket PNG"),
                         IconName::ImageDown,
                         Action::SaveJournalTicketPng(entry.id.clone()),
                         cx,
                     ));
                 }
-                bar = bar.child(self.button_with_icon(
+                bar = bar.child(self.button_with_icon_id(
+                    format!("journal-entry-quote-{}", entry.id),
                     self.tr("生成书摘卡", "Quote Card"),
                     IconName::ImageDown,
                     Action::OpenQuoteCard(Box::new(card_draft)),

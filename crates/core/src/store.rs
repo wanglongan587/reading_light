@@ -81,20 +81,50 @@ impl Store {
             migrate_legacy_theme_name(custom);
         }
 
+        let pre_repair_bytes = if Self::needs_recoverable_repair(&state) {
+            Some(match json_bytes.as_deref() {
+                Some(bytes) => bytes.to_vec(),
+                None => serde_json::to_vec_pretty(&state).unwrap_or_default(),
+            })
+        } else {
+            None
+        };
+        let repaired = Self::repair_recoverable_state(&mut state);
+
         Self::validate_state(&state)?;
 
-        if migrated_from_json {
-            let backup = root.join("state.json.v1.bak");
-            if !backup.exists()
-                && let Some(bytes) = json_bytes.as_deref()
-            {
-                let _ = atomic_write(&backup, bytes);
+        if repaired {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut backup = root.join(format!("state.json.recovered-{ts}"));
+            let mut suffix = 1u32;
+            while backup.exists() {
+                backup = root.join(format!("state.json.recovered-{ts}-{suffix}"));
+                suffix += 1;
             }
-        }
-        if !db_has_state || json_bytes.is_some() {
+            if let Some(raw) = pre_repair_bytes.as_deref() {
+                let _ = atomic_write(&backup, raw);
+            }
+            let repaired_bytes = serde_json::to_vec_pretty(&state)?;
+            atomic_write(&json_path, &repaired_bytes)?;
             db.save_state(&state)?;
-            if let Some(bytes) = json_bytes.as_deref() {
-                db.set_meta(META_SNAPSHOT_SHA256, &sha256_hex(bytes))?;
+            db.set_meta(META_SNAPSHOT_SHA256, &sha256_hex(&repaired_bytes))?;
+        } else {
+            if migrated_from_json {
+                let backup = root.join("state.json.v1.bak");
+                if !backup.exists()
+                    && let Some(bytes) = json_bytes.as_deref()
+                {
+                    let _ = atomic_write(&backup, bytes);
+                }
+            }
+            if !db_has_state || json_bytes.is_some() {
+                db.save_state(&state)?;
+                if let Some(bytes) = json_bytes.as_deref() {
+                    db.set_meta(META_SNAPSHOT_SHA256, &sha256_hex(bytes))?;
+                }
             }
         }
 
@@ -105,7 +135,68 @@ impl Store {
         })
     }
 
-    fn validate_state(state: &State) -> Result<()> {
+    fn is_recoverable_empty_online_station(station: &CustomRadioStation) -> bool {
+        station.kind == "online" && station.stream_url.trim().is_empty()
+    }
+
+    fn needs_recoverable_repair(state: &State) -> bool {
+        state
+            .radio
+            .custom_stations
+            .iter()
+            .any(Self::is_recoverable_empty_online_station)
+            || state.books.iter().any(|book| {
+                book.chapter
+                    .as_deref()
+                    .is_some_and(|ch| !crate::model::valid_chapter(ch))
+                    || book
+                        .progress
+                        .is_some_and(|p| !crate::model::valid_progress(p))
+                    || book
+                        .location
+                        .as_ref()
+                        .is_some_and(|loc| !crate::model::valid_cfi(&loc.cfi))
+            })
+    }
+
+    fn repair_recoverable_state(state: &mut State) -> bool {
+        let mut repaired = false;
+        let before_stations = state.radio.custom_stations.len();
+        state
+            .radio
+            .custom_stations
+            .retain(|st| !Self::is_recoverable_empty_online_station(st));
+        if state.radio.custom_stations.len() != before_stations {
+            repaired = true;
+        }
+        for book in &mut state.books {
+            if let Some(ch) = book.chapter.as_deref()
+                && !crate::model::valid_chapter(ch)
+            {
+                book.chapter = Some(crate::model::truncate_chapter(ch));
+                repaired = true;
+            }
+            if let Some(p) = book.progress
+                && !crate::model::valid_progress(p)
+            {
+                book.progress = if p.is_finite() {
+                    Some(p.clamp(0.0, 1.0))
+                } else {
+                    None
+                };
+                repaired = true;
+            }
+            if let Some(loc) = &book.location
+                && !crate::model::valid_cfi(&loc.cfi)
+            {
+                book.location = None;
+                repaired = true;
+            }
+        }
+        repaired
+    }
+
+    pub fn validate_state(state: &State) -> Result<()> {
         ensure!(state.version == 1, "不支持的本地数据版本");
         ensure!(
             state
@@ -122,13 +213,7 @@ impl Store {
         );
         for station in &state.radio.custom_stations {
             ensure!(
-                !station.id.trim().is_empty()
-                    && station.id.len() <= 120
-                    && !station.name.trim().is_empty()
-                    && station.name.chars().count() <= 120
-                    && (88.0..=108.0).contains(&station.frequency_mhz)
-                    && (station.kind != "online"
-                        || crate::model::valid_radio_stream_url(&station.stream_url)),
+                crate::model::valid_custom_radio_station(station),
                 "自定义电台配置损坏"
             );
         }
@@ -156,17 +241,11 @@ impl Store {
             if let Some(cover) = &book.cover {
                 ensure!(crate::library::safe_path(cover), "封面路径损坏");
             }
-            ensure!(
-                book.progress
-                    .is_none_or(|value| (0.0..=1.0).contains(&value)),
-                "阅读进度损坏"
-            );
-            ensure!(
-                book.chapter
-                    .as_ref()
-                    .is_none_or(|chapter| chapter.len() <= 300),
-                "阅读章节损坏"
-            );
+            crate::model::validate_book_progress_fields(
+                book.progress,
+                book.location.as_ref().map(|loc| loc.cfi.as_str()),
+                book.chapter.as_deref(),
+            )?;
             for highlight in &book.highlights {
                 ensure!(
                     !highlight.id.is_empty()
@@ -202,6 +281,7 @@ impl Store {
     }
 
     pub fn save(&self) -> Result<()> {
+        Self::validate_state(&self.state)?;
         let json_bytes = serde_json::to_vec_pretty(&self.state)?;
         let snapshot_hash = sha256_hex(&json_bytes);
         atomic_write(&self.root.join("state.json"), &json_bytes)?;
@@ -1480,5 +1560,195 @@ mod tests {
         assert_eq!(reopened.state.books[0].tags, vec!["睡前必读", "唐诗"]);
         assert_eq!(reopened.state.opds_feeds.len(), 1);
         assert_eq!(reopened.state.opds_feeds[0].id, feed.id);
+    }
+
+    #[test]
+    fn save_rejects_online_station_with_empty_stream_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut store = Store::open(root.clone()).unwrap();
+        store.save().unwrap();
+        let before_json = fs::read(root.join("state.json")).unwrap();
+        let before_db = fs::read(root.join("glow.db")).unwrap();
+
+        store.state.radio.custom_stations.push(CustomRadioStation {
+            id: "lofi-rain".into(),
+            name: "雨夜书房声景".into(),
+            subtitle: "离线微光琴房 · 0 kbps".into(),
+            frequency_mhz: 88.6,
+            kind: "online".into(),
+            stream_url: String::new(),
+            tags: vec!["lofi".into(), "rain".into()],
+        });
+
+        let res = store.save();
+        assert!(
+            res.is_err(),
+            "Store::save must reject online station with empty stream_url"
+        );
+        assert_eq!(
+            fs::read(root.join("state.json")).unwrap(),
+            before_json,
+            "state.json must not be modified on failed save"
+        );
+        assert_eq!(
+            fs::read(root.join("glow.db")).unwrap(),
+            before_db,
+            "glow.db must not be modified on failed save"
+        );
+    }
+
+    #[test]
+    fn store_open_recovers_from_illegal_custom_station() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut store = Store::open(root.clone()).unwrap();
+        let b1 = store.install_catalog_book("wangwei-autumn").unwrap();
+        let b2 = store.install_catalog_book("taohuayuan").unwrap();
+        let b3 = store.install_catalog_book("chibi-sushi").unwrap();
+        store
+            .add_highlight(
+                &b1,
+                "明月松间照，清泉石上流。".into(),
+                "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+            )
+            .unwrap();
+        store
+            .record(
+                "mood",
+                "雨夜读书很安心".into(),
+                Some("平静".into()),
+                EchoResult {
+                    quotes: vec![],
+                    reply: "晚安".into(),
+                    demo: true,
+                },
+                None,
+            )
+            .unwrap();
+
+        // Simulate M5.3.10 bricked state persisted to BOTH state.json and glow.db
+        let mut bricked = store.state.clone();
+        bricked.radio.custom_stations.push(CustomRadioStation {
+            id: "lofi-rain".into(),
+            name: "雨夜书房声景".into(),
+            subtitle: "离线微光琴房 · 0 kbps".into(),
+            frequency_mhz: 88.6,
+            kind: "online".into(),
+            stream_url: String::new(),
+            tags: vec!["lofi".into(), "rain".into()],
+        });
+        let raw_bricked = serde_json::to_vec_pretty(&bricked).unwrap();
+        fs::write(root.join("state.json"), &raw_bricked).unwrap();
+        {
+            let mut db = store.db.lock().unwrap();
+            db.save_state(&bricked).unwrap();
+            db.set_meta(META_SNAPSHOT_SHA256, &sha256_hex(&raw_bricked))
+                .unwrap();
+        }
+        drop(store);
+
+        // 1. Opening the bricked directory must recover cleanly with zero data loss
+        let recovered = Store::open(root.clone())
+            .expect("Store::open must recover from empty-url online station");
+        assert!(
+            recovered.state.radio.custom_stations.is_empty(),
+            "illegal custom station entry must be removed"
+        );
+        assert_eq!(recovered.state.books.len(), 3);
+        assert!(recovered.state.books.iter().any(|b| b.id == b1));
+        assert!(recovered.state.books.iter().any(|b| b.id == b2));
+        assert!(recovered.state.books.iter().any(|b| b.id == b3));
+        assert_eq!(
+            recovered
+                .state
+                .books
+                .iter()
+                .find(|b| b.id == b1)
+                .unwrap()
+                .highlights
+                .len(),
+            1
+        );
+        assert_eq!(recovered.state.journal.len(), 1);
+
+        let has_backup = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.recovered-")
+            });
+        assert!(
+            has_backup,
+            "recovery must write a state.json.recovered-* backup"
+        );
+
+        // 2. Deleting state.json afterwards must still reopen cleanly from glow.db
+        drop(recovered);
+        fs::remove_file(root.join("state.json")).unwrap();
+        let reopened_db =
+            Store::open(root).expect("reopen from glow.db after recovery must succeed");
+        assert!(reopened_db.state.radio.custom_stations.is_empty());
+        assert_eq!(reopened_db.state.books.len(), 3);
+    }
+
+    #[test]
+    fn store_open_repairs_oversized_chapter() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut store = Store::open(root.clone()).unwrap();
+        let book_id = store.install_catalog_book("wangwei-autumn").unwrap();
+
+        // Simulate M7.1.2 bricked 399-byte (133 CJK chars) chapter in state.json & glow.db
+        let mut bricked = store.state.clone();
+        bricked
+            .books
+            .iter_mut()
+            .find(|b| b.id == book_id)
+            .unwrap()
+            .chapter = Some("章".repeat(133)); // 399 bytes
+        let raw_bricked = serde_json::to_vec_pretty(&bricked).unwrap();
+        fs::write(root.join("state.json"), &raw_bricked).unwrap();
+        {
+            let mut db = store.db.lock().unwrap();
+            db.save_state(&bricked).unwrap();
+            db.set_meta(META_SNAPSHOT_SHA256, &sha256_hex(&raw_bricked))
+                .unwrap();
+        }
+        drop(store);
+
+        let recovered =
+            Store::open(root.clone()).expect("Store::open must repair oversized chapter");
+        let ch = recovered
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .unwrap()
+            .chapter
+            .as_deref()
+            .expect("chapter should be truncated, not erased");
+        assert!(ch.chars().count() <= 100, "chapter chars must be <= 100");
+        assert!(ch.len() <= 300, "chapter bytes must be <= 300");
+        assert!(!ch.is_empty());
+        let has_backup = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.recovered-")
+            });
+        assert!(
+            has_backup,
+            "recovery must create state.json.recovered-* backup"
+        );
+
+        // Second open from clean state must succeed without error
+        drop(recovered);
+        let reopened = Store::open(root).expect("subsequent Store::open must succeed");
+        assert_eq!(reopened.state.books.len(), 1);
     }
 }

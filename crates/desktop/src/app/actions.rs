@@ -1525,16 +1525,24 @@ impl ReadingApp {
                 );
                 self.hide(cx);
                 let markdown = format_journal_markdown(&self.store.state.journal);
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("导出微光手账 (Markdown)")
                     .set_file_name("微光手账.md")
-                    .add_filter("Markdown", &["md"])
-                    .save_file()
-                {
-                    glow_core::store::atomic_write(&path, markdown.as_bytes())?;
-                    self.set_notice("已导出为 Markdown 手账文件。");
-                }
+                    .add_filter("Markdown", &["md"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let path = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            match glow_core::store::atomic_write(&path, markdown.as_bytes()) {
+                                Ok(()) => this.set_notice("已导出为 Markdown 手账文件。"),
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::OpenQuoteCard(draft) => {
                 self.open_modal(ActiveModal::QuoteCard(*draft), window, cx);
@@ -1550,16 +1558,27 @@ impl ReadingApp {
                     .cloned()
                     .context("请先选择要生成的书摘")?;
                 self.hide(cx);
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("保存高清微光书摘卡")
                     .set_file_name("微光书摘卡.png")
-                    .add_filter("PNG 图片", &["png"])
-                    .save_file()
-                {
-                    quotecard::save_png(&draft, &path)?;
-                    self.set_notice("微光书摘卡已保存为高清 PNG 图片。");
-                }
+                    .add_filter("PNG 图片", &["png"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let path = handle.path().to_owned();
+                        let res = quotecard::save_png(&draft, &path);
+                        let _ = this.update(cx, |this, cx| {
+                            match res {
+                                Ok(()) => {
+                                    this.set_notice("微光书摘卡已保存为高清 PNG 图片。");
+                                }
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::CopyQuoteCardText => {
                 if let Some(card) = self.active_quote_card().cloned() {
@@ -1732,39 +1751,70 @@ impl ReadingApp {
             }
             Action::ImportTheme => {
                 self.hide(cx);
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("选择微光主题包")
-                    .add_filter("微光主题", &["glowtheme"])
-                    .pick_file()
-                {
-                    self.perform_feature(Action::InspectThemePackage(path), window, cx)?;
-                }
+                    .add_filter("微光主题", &["glowtheme"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.pick_file().await {
+                        let path = handle.path().to_owned();
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if let Err(err) =
+                                this.perform_feature(Action::InspectThemePackage(path), window, cx)
+                            {
+                                this.set_error(err.to_string());
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ExportTheme => {
                 self.hide(cx);
-                if let Some(path) = rfd::FileDialog::new()
+                let theme = self.theme().clone();
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("导出一个微光主题")
-                    .set_file_name("我的微光.glowtheme")
-                    .save_file()
-                {
-                    self.store.export_theme(self.theme(), &path)?;
-                    self.notice = Some("已导出主题包，不包含书籍和日记。".into());
-                }
+                    .set_file_name("我的微光.glowtheme");
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let path = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            match this.store.export_theme(&theme, &path) {
+                                Ok(()) => {
+                                    this.set_notice("已导出主题包，不包含书籍和日记。");
+                                }
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ExportCustomTheme(id) => {
                 if let Some(t) = self.all_themes().into_iter().find(|theme| theme.id == id) {
                     self.hide(cx);
-                    if let Some(path) = rfd::FileDialog::new()
+                    let dialog = rfd::AsyncFileDialog::new()
                         .set_parent(window)
                         .set_title("导出一个微光主题")
-                        .set_file_name(format!("{}.glowtheme", t.name))
-                        .save_file()
-                    {
-                        self.store.export_theme(&t, &path)?;
-                        self.notice = Some("已导出主题包，不包含书籍和日记。".into());
-                    }
+                        .set_file_name(format!("{}.glowtheme", t.name));
+                    cx.spawn_in(window, async move |this, cx| {
+                        if let Some(handle) = dialog.save_file().await {
+                            let path = handle.path().to_owned();
+                            let _ = this.update(cx, |this, cx| {
+                                match this.store.export_theme(&t, &path) {
+                                    Ok(()) => {
+                                        this.set_notice("已导出主题包，不包含书籍和日记。");
+                                    }
+                                    Err(err) => this.set_error(err.to_string()),
+                                }
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
             }
             Action::Asset(kind) => {
@@ -1774,17 +1824,24 @@ impl ReadingApp {
                     "font" => vec!["ttf", "otf"],
                     _ => vec!["wav", "ogg", "mp3"],
                 };
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("选择主题素材")
-                    .add_filter("主题素材", &extensions)
-                    .pick_file()
-                {
-                    let mut t = self.read_fields(cx)?;
-                    self.store.copy_theme_asset(&mut t, &kind, &path)?;
-                    self.fill_fields(&t, window, cx);
-                    self.draft = Some(t);
-                }
+                    .add_filter("主题素材", &extensions);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.pick_file().await {
+                        let path = handle.path().to_owned();
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if let Err(err) =
+                                this.apply_picked_theme_asset(&kind, &path, window, cx)
+                            {
+                                this.set_error(err.to_string());
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::Audio => {
                 let en = self.locale().is_english();
@@ -2044,6 +2101,20 @@ impl ReadingApp {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn apply_picked_theme_asset(
+        &mut self,
+        kind: &str,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let mut t = self.read_fields(cx)?;
+        self.store.copy_theme_asset(&mut t, kind, path)?;
+        self.fill_fields(&t, window, cx);
+        self.draft = Some(t);
+        Ok(())
     }
 
     pub(super) fn hide(&self, cx: &mut App) {

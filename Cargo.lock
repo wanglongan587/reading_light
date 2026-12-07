@@ -2735,6 +2735,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "glow-core",
+ "glow-mobile-ffi",
  "rustls",
  "serde",
  "serde_json",
@@ -2759,6 +2760,7 @@ version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "cosmic-text",
  "futures-timer",
  "glow-core",
  "gpui-kit",

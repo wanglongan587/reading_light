@@ -228,30 +228,42 @@ pub extern "C" fn glow_mobile_update_progress(
         let bid = c_str_to_string(book_id)?;
         let cfi_opt = c_str_opt(cfi)?;
         let chapter_opt = c_str_opt(chapter)?;
+        glow_core::model::validate_book_progress_fields(
+            Some(progress),
+            cfi_opt.as_deref(),
+            chapter_opt.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         with_store(handle, |store| {
-            let book = store
+            let idx = store
                 .state
                 .books
-                .iter_mut()
-                .find(|b| b.id == bid)
+                .iter()
+                .position(|b| b.id == bid)
                 .ok_or_else(|| format!("book not found: {bid}"))?;
-            let clamped = progress.clamp(0.0, 1.0);
-            book.progress = Some(clamped);
-            if let Some(c) = cfi_opt {
-                book.location = Some(Location {
-                    book_id: bid.clone(),
-                    cfi: c,
-                });
+            let previous = store.state.books[idx].clone();
+            {
+                let book = &mut store.state.books[idx];
+                book.progress = Some(progress);
+                if let Some(c) = cfi_opt {
+                    book.location = Some(Location {
+                        book_id: bid.clone(),
+                        cfi: c,
+                    });
+                }
+                if let Some(ch) = chapter_opt {
+                    book.chapter = Some(ch);
+                }
+                if book.shelf_status.as_deref() != Some("finished") {
+                    book.shelf_status = Some("reading".into());
+                }
+                book.updated_at = Some(now());
             }
-            if let Some(ch) = chapter_opt {
-                book.chapter = Some(ch);
+            if let Err(err) = store.save() {
+                store.state.books[idx] = previous;
+                return Err(err.to_string());
             }
-            if book.shelf_status.as_deref() != Some("finished") {
-                book.shelf_status = Some("reading".into());
-            }
-            book.updated_at = Some(now());
-            store.save().map_err(|e| e.to_string())?;
-            Ok(json!({ "book_id": bid, "progress": clamped }))
+            Ok(json!({ "book_id": bid, "progress": progress }))
         })
     })
 }
@@ -619,5 +631,194 @@ mod tests {
             glow_mobile_close(std::ptr::null_mut());
             glow_mobile_free_string(std::ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn update_progress_rejects_oversized_chapter_and_reopen_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let c_dir = CString::new(dir.path().to_string_lossy().as_ref()).unwrap();
+        let handle = glow_mobile_open(c_dir.as_ptr());
+        assert!(!handle.is_null());
+
+        let cid = CString::new("taohuayuan").unwrap();
+        let installed = take_json(glow_mobile_install_catalog_book(handle, cid.as_ptr()));
+        assert_eq!(installed["ok"], true);
+        let book_id = installed["data"]["book_id"].as_str().unwrap().to_owned();
+        let c_bid = CString::new(book_id.clone()).unwrap();
+        let c_cfi = CString::new("epubcfi(/6/2!/4/2,/1:0,/1:8)").unwrap();
+
+        // 399 bytes (133 CJK chars) — exact M7.1.2 bricking payload
+        let long_cjk = CString::new("章".repeat(133)).unwrap();
+        let resp_cjk = take_json(glow_mobile_update_progress(
+            handle,
+            c_bid.as_ptr(),
+            c_cfi.as_ptr(),
+            0.42,
+            long_cjk.as_ptr(),
+        ));
+        assert_eq!(
+            resp_cjk["ok"], false,
+            "399-byte chapter must be rejected by FFI"
+        );
+
+        // 101 ASCII chars (> 100 char limit)
+        let long_ascii = CString::new("a".repeat(101)).unwrap();
+        let resp_ascii = take_json(glow_mobile_update_progress(
+            handle,
+            c_bid.as_ptr(),
+            c_cfi.as_ptr(),
+            0.42,
+            long_ascii.as_ptr(),
+        ));
+        assert_eq!(
+            resp_ascii["ok"], false,
+            "101-char chapter must be rejected by FFI"
+        );
+
+        // 76 4-byte emoji chars = 304 bytes (> 300 byte limit, even though <= 100 chars)
+        let long_bytes = CString::new("📖".repeat(76)).unwrap();
+        let resp_bytes = take_json(glow_mobile_update_progress(
+            handle,
+            c_bid.as_ptr(),
+            c_cfi.as_ptr(),
+            0.42,
+            long_bytes.as_ptr(),
+        ));
+        assert_eq!(
+            resp_bytes["ok"], false,
+            "304-byte chapter must be rejected by FFI"
+        );
+
+        unsafe { glow_mobile_close(handle) };
+
+        // State file must NOT contain the oversized chapter and reopening MUST succeed
+        let state_text = fs::read_to_string(dir.path().join("state.json")).unwrap();
+        assert!(!state_text.contains(&"章".repeat(133)));
+        assert!(!state_text.contains(&"a".repeat(101)));
+
+        let reopened = glow_mobile_open(c_dir.as_ptr());
+        assert!(
+            !reopened.is_null(),
+            "glow_mobile_open must succeed after rejected oversized chapter"
+        );
+        unsafe { glow_mobile_close(reopened) };
+        let core_store =
+            Store::open(dir.path().to_path_buf()).expect("desktop Store::open must succeed");
+        assert_eq!(core_store.state.books.len(), 1);
+    }
+
+    #[test]
+    fn update_progress_rejects_non_finite_progress_and_invalid_cfi() {
+        let dir = tempfile::tempdir().unwrap();
+        let c_dir = CString::new(dir.path().to_string_lossy().as_ref()).unwrap();
+        let handle = glow_mobile_open(c_dir.as_ptr());
+        assert!(!handle.is_null());
+
+        let cid = CString::new("taohuayuan").unwrap();
+        let installed = take_json(glow_mobile_install_catalog_book(handle, cid.as_ptr()));
+        let book_id = installed["data"]["book_id"].as_str().unwrap().to_owned();
+        let c_bid = CString::new(book_id).unwrap();
+        let c_cfi = CString::new("epubcfi(/6/2!/4/2,/1:0,/1:8)").unwrap();
+        let c_chap = CString::new("第一章").unwrap();
+        let before_state = fs::read(dir.path().join("state.json")).unwrap();
+
+        for bad_progress in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.05, 1.05] {
+            let resp = take_json(glow_mobile_update_progress(
+                handle,
+                c_bid.as_ptr(),
+                c_cfi.as_ptr(),
+                bad_progress,
+                c_chap.as_ptr(),
+            ));
+            assert_eq!(
+                resp["ok"], false,
+                "invalid progress {bad_progress:?} must be rejected"
+            );
+        }
+
+        let bad_cfi = CString::new("javascript:alert(1)").unwrap();
+        let resp_cfi = take_json(glow_mobile_update_progress(
+            handle,
+            c_bid.as_ptr(),
+            bad_cfi.as_ptr(),
+            0.5,
+            c_chap.as_ptr(),
+        ));
+        assert_eq!(resp_cfi["ok"], false, "invalid CFI must be rejected");
+
+        assert_eq!(
+            fs::read(dir.path().join("state.json")).unwrap(),
+            before_state,
+            "state.json must not be modified on invalid progress/CFI"
+        );
+        unsafe { glow_mobile_close(handle) };
+    }
+
+    #[test]
+    fn validate_state_and_ffi_progress_validation_stay_in_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let c_dir = CString::new(dir.path().to_string_lossy().as_ref()).unwrap();
+        let handle = glow_mobile_open(c_dir.as_ptr());
+        assert!(!handle.is_null());
+
+        let cid = CString::new("taohuayuan").unwrap();
+        let installed = take_json(glow_mobile_install_catalog_book(handle, cid.as_ptr()));
+        let book_id = installed["data"]["book_id"].as_str().unwrap().to_owned();
+        let c_bid = CString::new(book_id.clone()).unwrap();
+
+        let base_store = Store::open(dir.path().to_path_buf()).unwrap();
+        let cases: Vec<(f32, &str, String)> = vec![
+            (0.0, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "a".repeat(100)),
+            (1.0, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "章".repeat(100)), // 100 chars, 300 bytes -> valid
+            (0.5, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "a".repeat(101)),  // 101 chars -> invalid
+            (0.5, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "章".repeat(101)), // 303 bytes -> invalid
+            (0.5, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "📖".repeat(75)),  // 75 chars, 300 bytes -> valid
+            (0.5, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "📖".repeat(76)), // 76 chars, 304 bytes -> invalid
+            (f32::NAN, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "第一章".into()),
+            (
+                f32::INFINITY,
+                "epubcfi(/6/2!/4/2,/1:0,/1:4)",
+                "第一章".into(),
+            ),
+            (-0.01, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "第一章".into()),
+            (1.01, "epubcfi(/6/2!/4/2,/1:0,/1:4)", "第一章".into()),
+            (0.5, "invalid-cfi", "第一章".into()),
+        ];
+
+        for (prog, cfi, chapter) in cases {
+            let mut candidate = base_store.state.clone();
+            let b = candidate
+                .books
+                .iter_mut()
+                .find(|b| b.id == book_id)
+                .unwrap();
+            b.progress = Some(prog);
+            b.location = Some(Location {
+                book_id: book_id.clone(),
+                cfi: cfi.to_owned(),
+            });
+            b.chapter = Some(chapter.clone());
+            let core_ok = Store::validate_state(&candidate).is_ok();
+
+            let c_cfi = CString::new(cfi).unwrap();
+            let c_ch = CString::new(chapter.as_str()).unwrap();
+            let ffi_resp = take_json(glow_mobile_update_progress(
+                handle,
+                c_bid.as_ptr(),
+                c_cfi.as_ptr(),
+                prog,
+                c_ch.as_ptr(),
+            ));
+            let ffi_ok = ffi_resp["ok"] == true;
+            assert_eq!(
+                core_ok,
+                ffi_ok,
+                "Store::validate_state and FFI disagreed on prog={prog:?} cfi={cfi:?} chapter_chars={} chapter_bytes={}",
+                chapter.chars().count(),
+                chapter.len()
+            );
+        }
+
+        unsafe { glow_mobile_close(handle) };
     }
 }

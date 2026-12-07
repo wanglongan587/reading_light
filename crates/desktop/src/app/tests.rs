@@ -3670,3 +3670,397 @@ fn phase4_bilingual_en_us_palette_radio_modals_and_placeholders_work(cx: &mut Te
     assert!(reader_css.contains("color-mix(in oklab"));
     assert!(reader_css.contains("@media (forced-colors:active)"));
 }
+
+#[gpui::test]
+fn radio_add_hit_on_builtin_station_keeps_restartable_state(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let mut store = Store::open(root.clone()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Radio), window, cx);
+        let hits = crate::radio::search_curated_stations(
+            "rain",
+            None,
+            &app.store.state.radio.custom_stations,
+        )
+        .expect("search built-in stations");
+        assert!(!hits.is_empty(), "expected built-in rain station hit");
+        app.radio_search_results = hits;
+        app.act(Action::RadioAddHit(0), window, cx);
+    });
+
+    app.read_with(cx, |app, _| {
+        assert!(
+            !app.store
+                .state
+                .radio
+                .custom_stations
+                .iter()
+                .any(|s| s.kind == "online" && s.stream_url.trim().is_empty()),
+            "built-in RadioAddHit must never write an online custom station with empty stream_url"
+        );
+        assert!(
+            app.store
+                .state
+                .radio
+                .favorites
+                .iter()
+                .any(|f| f == "lofi-rain"),
+            "built-in station should still be pinned/favorited"
+        );
+    });
+
+    // Critical restart check: reopening the persisted data directory MUST succeed!
+    let reopened = Store::open(root.clone())
+        .expect("Store::open must succeed after Action::RadioAddHit on built-in station");
+    assert!(
+        !reopened
+            .state
+            .radio
+            .custom_stations
+            .iter()
+            .any(|s| s.kind == "online" && s.stream_url.trim().is_empty())
+    );
+
+    // Also test a non-builtin hit with invalid/empty URL must be rejected cleanly
+    app.update_in(cx, |app, window, cx| {
+        app.radio_search_results = vec![crate::radio::OnlineStationHit {
+            id: "broken-online-hit".into(),
+            name: "Broken Stream".into(),
+            country: "Test".into(),
+            tags: vec!["lofi".into()],
+            stream_url: String::new(),
+            bitrate: 128,
+            suggested_mhz: 94.2,
+        }];
+        app.act(Action::RadioAddHit(0), window, cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert!(
+            !app.store
+                .state
+                .radio
+                .custom_stations
+                .iter()
+                .any(|s| s.id == "broken-online-hit"),
+            "invalid online hit must not be added to custom_stations"
+        );
+    });
+    Store::open(root).expect("Store::open must still succeed after rejecting invalid hit");
+}
+
+fn assert_unique_rendered_button_ids(
+    app: &Entity<ReadingApp>,
+    cx: &mut VisualTestContext,
+    label: &str,
+) {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        let ids = app.rendered_button_ids.borrow();
+        let mut seen = std::collections::HashSet::new();
+        let mut dupes = Vec::new();
+        for id in ids.iter() {
+            if !seen.insert(id.as_str()) {
+                dupes.push(id.clone());
+            }
+        }
+        assert!(
+            dupes.is_empty(),
+            "[{label}] duplicate button/a11y ElementIds rendered in the same frame: {dupes:?}"
+        );
+    });
+}
+
+#[gpui::test]
+fn a11y_ids_are_unique_on_journal_first_frame(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("wangwei-autumn").unwrap();
+    let loc = Location {
+        book_id: book_id.clone(),
+        cfi: "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+    };
+    store
+        .record(
+            "mood",
+            "静夜独读一篇".into(),
+            Some("平静".into()),
+            EchoResult {
+                quotes: vec![],
+                reply: "晚安".into(),
+                demo: true,
+            },
+            Some(loc),
+        )
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // State 1: Journal unlocked (first frame — exact G8 smoke crash frame!)
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+    });
+    assert_unique_rendered_button_ids(&app, cx, "journal-unlocked");
+
+    // State 2: Journal breathing active (third ToggleBreathing button in breathing card)
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleBreathing, window, cx);
+    });
+    assert_unique_rendered_button_ids(&app, cx, "journal-breathing");
+
+    // State 3: Journal locked (header Unlock + veil bar Unlock)
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleBreathing, window, cx);
+        app.act(Action::ToggleJournalLock, window, cx);
+    });
+    assert_unique_rendered_button_ids(&app, cx, "journal-locked");
+}
+
+#[gpui::test]
+fn a11y_ids_are_unique_on_all_pages(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("wangwei-autumn").unwrap();
+    let _ = store.install_catalog_book("taohuayuan").unwrap();
+    store
+        .add_highlight(
+            &book_id,
+            "明月松间照".into(),
+            "epubcfi(/6/2!/4/2,/1:0,/1:5)".into(),
+        )
+        .unwrap();
+    store
+        .record(
+            "mood",
+            "测试手账条目".into(),
+            Some("平静".into()),
+            EchoResult {
+                quotes: vec![],
+                reply: "回响".into(),
+                demo: true,
+            },
+            Some(Location {
+                book_id: book_id.clone(),
+                cfi: "epubcfi(/6/2!/4/2,/1:0,/1:5)".into(),
+            }),
+        )
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Shelf across tabs
+    for tab in [
+        ShelfTab::Library,
+        ShelfTab::Catalog,
+        ShelfTab::SlowRead,
+        ShelfTab::Opds,
+    ] {
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Shelf), window, cx);
+            app.act(Action::ShelfTab(tab), window, cx);
+        });
+        assert_unique_rendered_button_ids(&app, cx, &format!("shelf-{tab:?}"));
+    }
+
+    // 2. Reader across drawers
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Open(book_id.clone()), window, cx);
+    });
+    assert_unique_rendered_button_ids(&app, cx, "reader-default");
+    for action in [Action::Toc, Action::Highlights, Action::Bookmarks] {
+        app.update_in(cx, |app, window, cx| {
+            app.act(action.clone(), window, cx);
+        });
+        assert_unique_rendered_button_ids(&app, cx, &format!("reader-{action:?}"));
+    }
+
+    // 3. Journal (unlocked / breathing / locked)
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+    });
+    assert_unique_rendered_button_ids(&app, cx, "all-journal-unlocked");
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleBreathing, window, cx);
+    });
+    assert_unique_rendered_button_ids(&app, cx, "all-journal-breathing");
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleBreathing, window, cx);
+        app.act(Action::ToggleJournalLock, window, cx);
+    });
+    assert_unique_rendered_button_ids(&app, cx, "all-journal-locked");
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleJournalLock, window, cx);
+    });
+
+    // 4. Radio
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Radio), window, cx);
+    });
+    assert_unique_rendered_button_ids(&app, cx, "radio-main");
+
+    // 5. Settings (Themes page) across all 5 tabs
+    for tab in [
+        SettingsTab::Spaces,
+        SettingsTab::Ai,
+        SettingsTab::Tts,
+        SettingsTab::SyncBackup,
+        SettingsTab::General,
+    ] {
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Themes), window, cx);
+            app.act(Action::SettingsTab(tab), window, cx);
+        });
+        assert_unique_rendered_button_ids(&app, cx, &format!("settings-{tab:?}"));
+    }
+}
+
+#[test]
+fn no_blocking_rfd_file_dialog_inside_gpui_callbacks() {
+    let files = [
+        ("actions.rs", include_str!("actions.rs")),
+        ("features.rs", include_str!("features.rs")),
+        ("radio_view.rs", include_str!("radio_view.rs")),
+        ("themes_view.rs", include_str!("themes_view.rs")),
+        ("modals.rs", include_str!("modals.rs")),
+    ];
+    let mut violations = Vec::new();
+    for (name, src) in files {
+        for (idx, line) in src.lines().enumerate() {
+            if line.contains("rfd::FileDialog::new") {
+                violations.push(format!("{name}:{}: {}", idx + 1, line.trim()));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Synchronous rfd::FileDialog inside GPUI callbacks pumps nested OS messages while App RefCell is mutably borrowed (FIX-19). Use rfd::AsyncFileDialog via cx.spawn_in instead. Violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[gpui::test]
+fn palette_navigation_does_not_reenter_app_borrow(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let _ = store.install_catalog_book("wangwei-autumn").unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Stress 6 cross-page palette commands x 20 iterations (= 120 deferred command executions)
+    let queries = [
+        ("Navigate · Library", Page::Shelf),
+        ("Navigate · Personal Journal", Page::Journal),
+        ("Navigate · Late-Night Radio", Page::Radio),
+        ("Navigate · Preferences & Spaces", Page::Themes),
+        ("Navigate · Library", Page::Shelf),
+        ("4-7-8", Page::Journal),
+    ];
+
+    for round in 0..20 {
+        for (query, expected_page) in &queries {
+            app.update_in(cx, |app, window, cx| {
+                app.act(Action::TogglePalette, window, cx);
+                app.palette_input
+                    .update(cx, |s, cx| s.set_value(*query, window, cx));
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            app.update_in(cx, |app, window, cx| {
+                app.defer_selected_palette_command(window, cx);
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            app.read_with(cx, |app, _| {
+                assert!(
+                    !app.is_palette_open(),
+                    "round {round} query {query}: palette must close cleanly"
+                );
+                assert_eq!(
+                    app.page, *expected_page,
+                    "round {round} query {query}: expected page {expected_page:?}"
+                );
+            });
+        }
+    }
+    assert!(
+        !dir.path().join("last-crash.log").exists(),
+        "no crash log may be produced during palette navigation stress"
+    );
+}
+
+#[gpui::test]
+fn theme_asset_picker_callback_defers_state_mutation(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+
+    // Create a real minimal valid WAV audio file (44-byte RIFF/WAVE header + silence)
+    let wav_path = dir.path().join("rain_sample.wav");
+    let mut wav = Vec::with_capacity(64);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&56u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&44100u32.to_le_bytes());
+    wav.extend_from_slice(&88200u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&20u32.to_le_bytes());
+    wav.extend_from_slice(&[0u8; 20]);
+    std::fs::write(&wav_path, &wav).unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::EditTheme, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Simulate 20 deferred file-picker callbacks updating theme audio asset without re-entering App borrow
+    for _ in 0..20 {
+        let wav_clone = wav_path.clone();
+        app.update_in(cx, |_, window, cx| {
+            let view = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if let Some(entity) = view.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this.apply_picked_theme_asset("audio", &wav_clone, window, cx)
+                            .expect("deferred asset pick must succeed");
+                        cx.notify();
+                    });
+                }
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    app.read_with(cx, |app, _| {
+        let draft = app.draft.as_ref().expect("draft theme open");
+        let audio = draft.audio.as_deref().expect("audio asset set on draft");
+        assert!(
+            dir.path()
+                .join("themes")
+                .join(&draft.id)
+                .join(audio)
+                .is_file(),
+            "picked audio asset must exist on disk"
+        );
+    });
+    assert!(
+        !dir.path().join("last-crash.log").exists(),
+        "no crash log may be produced during asset picker stress"
+    );
+}

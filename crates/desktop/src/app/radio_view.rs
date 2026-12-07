@@ -890,31 +890,42 @@ impl ReadingApp {
             }
             Action::RadioAddHit(idx) => {
                 if let Some(hit) = self.radio_search_results.get(idx).cloned() {
-                    let exists = self
-                        .store
-                        .state
-                        .radio
-                        .custom_stations
-                        .iter()
-                        .any(|s| s.id == hit.id || s.stream_url == hit.stream_url);
-                    if !exists {
-                        self.store
+                    let is_builtin = radio::builtin_stations().iter().any(|s| s.id == hit.id);
+                    if !is_builtin {
+                        anyhow::ensure!(
+                            glow_core::model::valid_radio_stream_url(&hit.stream_url),
+                            "{}",
+                            self.tr(
+                                "该电台缺少有效的 http(s) 音频流地址，无法加入自定义刻度尺。",
+                                "This station lacks a valid http(s) stream URL and cannot be pinned as a custom stream.",
+                            )
+                        );
+                        let exists = self
+                            .store
                             .state
                             .radio
                             .custom_stations
-                            .push(CustomRadioStation {
-                                id: hit.id.clone(),
-                                name: hit.name.clone(),
-                                subtitle: if hit.country.is_empty() {
-                                    "在线收藏电台".into()
-                                } else {
-                                    format!("{} · {} kbps", hit.country, hit.bitrate)
-                                },
-                                frequency_mhz: hit.suggested_mhz,
-                                kind: "online".into(),
-                                stream_url: hit.stream_url.clone(),
-                                tags: hit.tags.clone(),
-                            });
+                            .iter()
+                            .any(|s| s.id == hit.id || s.stream_url == hit.stream_url);
+                        if !exists {
+                            self.store
+                                .state
+                                .radio
+                                .custom_stations
+                                .push(CustomRadioStation {
+                                    id: hit.id.clone(),
+                                    name: hit.name.clone(),
+                                    subtitle: if hit.country.is_empty() {
+                                        "在线收藏电台".into()
+                                    } else {
+                                        format!("{} · {} kbps", hit.country, hit.bitrate)
+                                    },
+                                    frequency_mhz: hit.suggested_mhz.clamp(88.0, 108.0),
+                                    kind: "online".into(),
+                                    stream_url: hit.stream_url.clone(),
+                                    tags: hit.tags.clone(),
+                                });
+                        }
                     }
                     if !self
                         .store
@@ -1017,36 +1028,44 @@ impl ReadingApp {
             Action::RadioPickLocalFolder => {
                 let en = self.locale().is_english();
                 self.hide(cx);
-                if let Some(dir) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title(self.tr(
                         "选择私藏本地音乐或播客文件夹（支持 MP3 / WAV / OGG）",
                         "Select Local Audio Folder (MP3 / WAV / OGG)",
-                    ))
-                    .pick_folder()
-                {
-                    let tracks = radio::scan_local_audio_files(&dir);
-                    let count = tracks.len();
-                    self.store.state.radio.local_audio_folder =
-                        Some(dir.to_string_lossy().into_owned());
-                    self.save();
-                    let stations = self.all_radio_stations();
-                    let st = radio::station_by_id(&stations, "local-tape-fm");
-                    self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(if count > 0 {
-                        if en {
-                            format!("Loaded local tape folder with {count} audio tracks.")
-                        } else {
-                            format!("已载入本地私藏磁带目录，共发现 {count} 首音频，正在温柔连播。")
-                        }
-                    } else {
-                        self.tr(
-                            "已保存该目录，但未找到 MP3 / WAV / OGG 文件，暂以雨夜炉火陪伴。",
-                            "Saved folder, though no MP3 / WAV / OGG files were found yet.",
-                        )
-                        .into()
-                    });
-                }
+                    ));
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.pick_folder().await {
+                        let dir = handle.path().to_owned();
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            let tracks = radio::scan_local_audio_files(&dir);
+                            let count = tracks.len();
+                            this.store.state.radio.local_audio_folder =
+                                Some(dir.to_string_lossy().into_owned());
+                            this.save();
+                            let stations = this.all_radio_stations();
+                            let st = radio::station_by_id(&stations, "local-tape-fm");
+                            this.tune_to_station(st, true, window, cx);
+                            this.set_radio_toast(if count > 0 {
+                                if en {
+                                    format!("Loaded local tape folder with {count} audio tracks.")
+                                } else {
+                                    format!(
+                                        "已载入本地私藏磁带目录，共发现 {count} 首音频，正在温柔连播。"
+                                    )
+                                }
+                            } else {
+                                this.tr(
+                                    "已保存该目录，但未找到 MP3 / WAV / OGG 文件，暂以雨夜炉火陪伴。",
+                                    "Saved folder, though no MP3 / WAV / OGG files were found yet.",
+                                )
+                                .into()
+                            });
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::RadioSetHostVoice(voice_id) => {
                 let en = self.locale().is_english();

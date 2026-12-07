@@ -456,3 +456,84 @@ fn github_sync_fault_injection_and_recovery() {
     assert!(ok.encrypted);
     assert!(stub.github_file("glow-sync/snapshot.json").is_some());
 }
+
+#[test]
+fn large_book_sync_plaintext_and_e2ee_over_github_api() {
+    use sha2::Digest as _;
+    let fixture_big = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("target")
+        .join("fixtures")
+        .join("hundred-years.epub");
+    let big_bytes = if fixture_big.is_file() {
+        fs::read(&fixture_big).unwrap()
+    } else {
+        let mut text = String::with_capacity(2_200_000);
+        text.push_str("第一章 远航\n");
+        let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
+        for i in 0..24_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            text.push_str(&format!(
+                "段落{i:05}：夜读同步样本 {:016x} {:016x} {:016x}。\n",
+                seed,
+                seed.rotate_left(13),
+                seed.rotate_right(9)
+            ));
+        }
+        library::text_epub(&text, "大书同步E2E", "微光测试").unwrap()
+    };
+    assert!(
+        big_bytes.len() > 1_000_000,
+        "test sample must be > 1 MB, got {} bytes",
+        big_bytes.len()
+    );
+
+    for e2ee_mode in [false, true] {
+        let setup_a = GlowTestSetup::with_stubs().unwrap();
+        let stub = setup_a.stubs();
+        stub.set_repo_visibility(true, true);
+        let pass = if e2ee_mode {
+            e2ee::generate_recovery_passphrase()
+        } else {
+            String::new()
+        };
+        let settings = github_sync_settings(stub, e2ee_mode, true);
+
+        let mut store_a = setup_a.open_store().unwrap();
+        let src_file = setup_a.data_dir().join("source-big.epub");
+        fs::write(&src_file, &big_bytes).unwrap();
+        let book_id = store_a.import_book(&src_file, None).unwrap();
+        let a_epub = fs::read(
+            setup_a
+                .data_dir()
+                .join("books")
+                .join(&book_id)
+                .join("book.epub"),
+        )
+        .unwrap();
+        let a_sha = format!("{:x}", sha2::Sha256::digest(&a_epub));
+
+        let out_a = run_sync(setup_a.data_dir(), &store_a.state, &settings, "tok", &pass).unwrap();
+        assert_eq!(out_a.books_uploaded, 1);
+
+        // Device B pulls >1MB book (plaintext & E2EE)
+        let setup_b = GlowTestSetup::new().unwrap();
+        let store_b = setup_b.open_store().unwrap();
+        let out_b = run_sync(setup_b.data_dir(), &store_b.state, &settings, "tok", &pass).unwrap();
+        assert_eq!(out_b.books_downloaded, 1);
+        assert_eq!(out_b.books_failed, 0);
+
+        let b_epub_path = setup_b
+            .data_dir()
+            .join("books")
+            .join(&book_id)
+            .join("book.epub");
+        let b_epub = fs::read(&b_epub_path).unwrap();
+        let b_sha = format!("{:x}", sha2::Sha256::digest(&b_epub));
+        assert_eq!(b_epub.len(), a_epub.len());
+        assert_eq!(b_sha, a_sha);
+        assert_eq!(&b_epub[..4], b"PK\x03\x04");
+        library::prepare_book(&b_epub_path, None)
+            .expect("downloaded >1MB book must pass prepare_book cleanly");
+    }
+}

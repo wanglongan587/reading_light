@@ -1,5 +1,11 @@
-use anyhow::{Context, Result};
-use std::path::Path;
+use anyhow::{Context, Result, ensure};
+use cosmic_text::{
+    Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight, Wrap, fontdb,
+};
+use std::{
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
 
 const WIDTH: usize = 960;
 const HEIGHT: usize = 1240;
@@ -102,7 +108,6 @@ impl BoxRect {
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[derive(Clone, Copy)]
 struct TextStyle<'a> {
     font_family: &'a str,
@@ -310,7 +315,45 @@ fn rounded_rect_coverage(px: f32, py: f32, rx: f32, ry: f32, rw: f32, rh: f32, r
     (0.5 - d).clamp(0.0, 1.0)
 }
 
+fn shared_font_system() -> &'static Mutex<FontSystem> {
+    static FONT_SYSTEM: OnceLock<Mutex<FontSystem>> = OnceLock::new();
+    FONT_SYSTEM.get_or_init(|| Mutex::new(FontSystem::new()))
+}
+
+struct TextCtx<'a> {
+    font_system: &'a mut FontSystem,
+    cache: SwashCache,
+    requested_chars: usize,
+    drawn_pixels: usize,
+}
+
+impl<'a> TextCtx<'a> {
+    fn new(font_system: &'a mut FontSystem) -> Self {
+        Self {
+            font_system,
+            cache: SwashCache::new(),
+            requested_chars: 0,
+            drawn_pixels: 0,
+        }
+    }
+}
+
 pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
+    let mut font_system = shared_font_system()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("字体渲染系统锁已损坏"))?;
+    render_png_with_font_system(draft, &mut font_system)
+}
+
+fn render_png_with_font_system(
+    draft: &QuoteCardDraft,
+    font_system: &mut FontSystem,
+) -> Result<Vec<u8>> {
+    ensure!(
+        font_system.db().faces().next().is_some(),
+        "未找到可用系统字体，无法渲染书摘卡文字，已中止导出以免生成空白图片。"
+    );
+    let mut text_ctx = TextCtx::new(font_system);
     let mut canvas = Canvas::new(WIDTH, HEIGHT);
     let (ink, muted, accent, card_bg, card_alpha, card_border, note_bg) = match draft.style {
         QuoteCardStyle::Sky => {
@@ -616,6 +659,7 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
     };
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         header_tag,
         BoxRect::new(pad_x + 34, cy + 61, 220, 28),
         TextStyle::fixed("Microsoft YaHei UI", 19, 600, accent),
@@ -624,6 +668,7 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
     // Big decorative open quote glyph
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         "“",
         BoxRect::new(pad_x - 8, cy + 116, 96, 96),
         TextStyle::fixed("KaiTi", 92, 400, accent),
@@ -654,6 +699,7 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
     };
     let used_h = draw_text_fitted(
         &mut canvas,
+        &mut text_ctx,
         &quote_clean,
         BoxRect::new(pad_x, quote_y, content_w, max_quote_h),
         TextStyle {
@@ -689,12 +735,14 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
         );
         draw_text(
             &mut canvas,
+            &mut text_ctx,
             "读时批注 · MARGINALIA",
             BoxRect::new(pad_x + 24, box_y + 16, content_w - 40, 26),
             TextStyle::fixed("Microsoft YaHei UI", 17, 600, accent),
         );
         draw_text_fitted(
             &mut canvas,
+            &mut text_ctx,
             &note_clean,
             BoxRect::new(pad_x + 24, box_y + 48, content_w - 44, note_box_h - 60),
             TextStyle {
@@ -717,6 +765,7 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
         .join(" ");
     draw_text_fitted(
         &mut canvas,
+        &mut text_ctx,
         &attr_single,
         BoxRect::new(pad_x + 48, attr_y, content_w - 48, 34),
         TextStyle {
@@ -742,21 +791,29 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
     canvas.fill_rounded_rect(BoxRect::new(pad_x, seal_y, 50, 50), 14.0, accent, 0.92);
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         "微",
         BoxRect::new(pad_x + 11, seal_y + 8, 36, 36),
         TextStyle::fixed("KaiTi", 30, 700, [255, 255, 255]),
     );
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         "微光阅读 · GLOW READING",
         BoxRect::new(pad_x + 68, seal_y + 4, 420, 28),
         TextStyle::fixed("Microsoft YaHei UI", 20, 600, ink),
     );
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         "一盏灯，一本书 · 把触动留给时间",
         BoxRect::new(pad_x + 68, seal_y + 30, 460, 24),
         TextStyle::fixed("Microsoft YaHei UI", 17, 400, muted),
+    );
+
+    ensure!(
+        text_ctx.requested_chars == 0 || text_ctx.drawn_pixels > 0,
+        "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白书摘卡。"
     );
 
     Ok(encode_png_rgb(WIDTH as u32, HEIGHT as u32, &canvas.rgb))
@@ -794,6 +851,21 @@ pub fn save_png(draft: &QuoteCardDraft, path: &Path) -> Result<()> {
 
 /// Renders a collectible vintage completion ticket stub PNG ("完读纪念票根").
 pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
+    let mut font_system = shared_font_system()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("字体渲染系统锁已损坏"))?;
+    render_ticket_png_with_font_system(draft, &mut font_system)
+}
+
+fn render_ticket_png_with_font_system(
+    draft: &CompletionTicketDraft,
+    font_system: &mut FontSystem,
+) -> Result<Vec<u8>> {
+    ensure!(
+        font_system.db().faces().next().is_some(),
+        "未找到可用系统字体，无法渲染完读票根文字，已中止导出以免生成空白图片。"
+    );
+    let mut text_ctx = TextCtx::new(font_system);
     let mut canvas = Canvas::new(WIDTH, HEIGHT);
     let (bg_top, bg_mid, bg_bot, ink, muted, accent, card_bg, card_border, seal_bg) =
         match draft.style {
@@ -907,6 +979,7 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
     canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 52, 236, 36), 18.0, accent, 0.14);
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         "GLOW · 完读纪念票根",
         BoxRect::new(pad_x + 20, cy + 58, 200, 26),
         TextStyle::fixed("Microsoft YaHei UI", 18, 600, accent),
@@ -914,6 +987,7 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
     let serial = format!("NO. {:04}", draft.ticket_no.max(1));
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         &serial,
         BoxRect::new(cx + cw - 208, cy + 56, 150, 30),
         TextStyle::fixed("Consolas", 24, 700, accent),
@@ -923,6 +997,7 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
     let title_clean = normalize_card_text(&format!("《{}》", draft.title.trim()), 46);
     draw_text_fitted(
         &mut canvas,
+        &mut text_ctx,
         &title_clean,
         BoxRect::new(pad_x, cy + 124, content_w, 108),
         TextStyle {
@@ -950,6 +1025,7 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
     };
     draw_text_fitted(
         &mut canvas,
+        &mut text_ctx,
         &meta,
         BoxRect::new(pad_x, cy + 236, content_w, 34),
         TextStyle {
@@ -980,6 +1056,7 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
         );
         draw_text_fitted(
             &mut canvas,
+            &mut text_ctx,
             &format!("「{}」", normalize_card_text(hl, 96)),
             BoxRect::new(pad_x + 22, letter_y + 20, content_w - 36, 92),
             TextStyle {
@@ -998,6 +1075,7 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
     let max_letter_h = (tear_y - letter_y - 26).max(160);
     draw_text_fitted(
         &mut canvas,
+        &mut text_ctx,
         &normalize_card_text(&draft.letter, 240),
         BoxRect::new(pad_x, letter_y, content_w, max_letter_h),
         TextStyle {
@@ -1014,12 +1092,14 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
     let stub_y = tear_y + 42;
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         "微光阅读 · GLOW READING",
         BoxRect::new(pad_x, stub_y + 12, 420, 30),
         TextStyle::fixed("Microsoft YaHei UI", 22, 700, ink),
     );
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         "合上书页，让余温慢下来 · 离线私密珍藏",
         BoxRect::new(pad_x, stub_y + 52, 480, 28),
         TextStyle::fixed("Microsoft YaHei UI", 18, 400, muted),
@@ -1036,9 +1116,15 @@ pub fn render_ticket_png(draft: &CompletionTicketDraft) -> Result<Vec<u8>> {
     );
     draw_text(
         &mut canvas,
+        &mut text_ctx,
         "完读",
         BoxRect::new(seal_x + 17, seal_y + 30, 72, 42),
         TextStyle::fixed("KaiTi", 34, 700, [255, 248, 242]),
+    );
+
+    ensure!(
+        text_ctx.requested_chars == 0 || text_ctx.drawn_pixels > 0,
+        "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白票根。"
     );
 
     Ok(encode_png_rgb(WIDTH as u32, HEIGHT as u32, &canvas.rgb))
@@ -1049,15 +1135,115 @@ pub fn save_ticket_png(draft: &CompletionTicketDraft, path: &Path) -> Result<()>
     glow_core::store::atomic_write(path, &bytes).context("无法保存完读纪念票根 PNG")
 }
 
-fn draw_text(canvas: &mut Canvas, text: &str, rect: BoxRect, style: TextStyle<'_>) -> i32 {
-    draw_text_fitted(canvas, text, rect, style)
+fn draw_text(
+    canvas: &mut Canvas,
+    text_ctx: &mut TextCtx<'_>,
+    text: &str,
+    rect: BoxRect,
+    style: TextStyle<'_>,
+) -> i32 {
+    draw_text_fitted(canvas, text_ctx, text, rect, style)
 }
 
-#[cfg(target_os = "windows")]
-fn draw_text_fitted(canvas: &mut Canvas, text: &str, rect: BoxRect, style: TextStyle<'_>) -> i32 {
-    use std::ffi::c_void;
-    use std::ptr::null_mut;
+fn resolve_font_family<'a>(db: &fontdb::Database, requested: &'a str) -> Family<'a> {
+    let candidates: &[&str] = match requested {
+        "KaiTi" => &[
+            "KaiTi",
+            "STKaiti",
+            "Kaiti SC",
+            "Songti SC",
+            "Noto Serif CJK SC",
+            "Noto Sans CJK SC",
+            "PingFang SC",
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "WenQuanYi Micro Hei",
+            "AR PL UKai CN",
+            "DejaVu Serif",
+        ],
+        "Microsoft YaHei UI" => &[
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "PingFang SC",
+            "Hiragino Sans GB",
+            "Noto Sans CJK SC",
+            "Noto Serif CJK SC",
+            "WenQuanYi Micro Hei",
+            "DejaVu Sans",
+        ],
+        "Consolas" => &[
+            "Consolas",
+            "SF Mono",
+            "Menlo",
+            "JetBrains Mono",
+            "DejaVu Sans Mono",
+            "Noto Sans Mono",
+            "Liberation Mono",
+        ],
+        _ => &[
+            requested,
+            "Noto Sans CJK SC",
+            "PingFang SC",
+            "Microsoft YaHei UI",
+            "DejaVu Sans",
+        ],
+    };
+    for &name in candidates {
+        let query = fontdb::Query {
+            families: &[fontdb::Family::Name(name)],
+            ..Default::default()
+        };
+        if db.query(&query).is_some() {
+            return Family::Name(name);
+        }
+    }
+    match requested {
+        "KaiTi" => Family::Serif,
+        "Consolas" => Family::Monospace,
+        _ => Family::SansSerif,
+    }
+}
 
+fn layout_buffer(
+    font_system: &mut FontSystem,
+    text: &str,
+    font_px: i32,
+    line_height_px: f32,
+    max_width: Option<f32>,
+    attrs: &Attrs<'_>,
+) -> Buffer {
+    let mut buffer = Buffer::new(font_system, Metrics::new(font_px as f32, line_height_px));
+    buffer.set_wrap(Wrap::WordOrGlyph);
+    buffer.set_size(max_width, None);
+    buffer.set_text(text, attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(font_system, false);
+    buffer
+}
+
+fn measure_buffer_height(buffer: &Buffer, line_height_px: f32) -> i32 {
+    let lines = buffer.layout_runs().count();
+    if lines == 0 {
+        0
+    } else {
+        (lines as f32 * line_height_px).ceil() as i32
+    }
+}
+
+fn measure_single_line_width(buffer: &Buffer) -> f32 {
+    buffer
+        .layout_runs()
+        .map(|run| run.line_w)
+        .fold(0.0f32, f32::max)
+}
+
+/// Unified cross-platform (Windows / macOS / Linux) text layout & rasterization via `cosmic-text`.
+fn draw_text_fitted(
+    canvas: &mut Canvas,
+    text_ctx: &mut TextCtx<'_>,
+    text: &str,
+    rect: BoxRect,
+    style: TextStyle<'_>,
+) -> i32 {
     let BoxRect { x, y, w, h } = rect;
     let TextStyle {
         font_family,
@@ -1072,205 +1258,43 @@ fn draw_text_fitted(canvas: &mut Canvas, text: &str, rect: BoxRect, style: TextS
         return 0;
     }
 
-    #[repr(C)]
-    struct BitmapInfoHeader {
-        bi_size: u32,
-        bi_width: i32,
-        bi_height: i32,
-        bi_planes: u16,
-        bi_bit_count: u16,
-        bi_compression: u32,
-        bi_size_image: u32,
-        bi_x_pels_per_meter: i32,
-        bi_y_pels_per_meter: i32,
-        bi_clr_used: u32,
-        bi_clr_important: u32,
-    }
-    #[repr(C)]
-    struct BitmapInfo {
-        bmi_header: BitmapInfoHeader,
-        bmi_colors: [u32; 1],
-    }
-    #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
+    let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
+    text_ctx.requested_chars += non_ws;
 
-    #[link(name = "gdi32")]
-    unsafe extern "system" {
-        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
-        fn DeleteDC(hdc: *mut c_void) -> i32;
-        fn CreateDIBSection(
-            hdc: *mut c_void,
-            pbmi: *const BitmapInfo,
-            usage: u32,
-            ppv_bits: *mut *mut c_void,
-            h_section: *mut c_void,
-            offset: u32,
-        ) -> *mut c_void;
-        fn CreateFontW(
-            c_height: i32,
-            c_width: i32,
-            c_escapement: i32,
-            c_orientation: i32,
-            c_weight: i32,
-            b_italic: u32,
-            b_underline: u32,
-            b_strike_out: u32,
-            i_char_set: u32,
-            i_out_precision: u32,
-            i_clip_precision: u32,
-            i_quality: u32,
-            i_pitch_and_family: u32,
-            psz_face_name: *const u16,
-        ) -> *mut c_void;
-        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
-        fn DeleteObject(ho: *mut c_void) -> i32;
-        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
-        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
-        fn GdiFlush() -> i32;
-    }
+    let family = resolve_font_family(text_ctx.font_system.db(), font_family);
+    let font_weight = Weight(weight.clamp(100, 900) as u16);
+    let attrs = Attrs::new().family(family).weight(font_weight);
 
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn DrawTextW(
-            hdc: *mut c_void,
-            lpch_text: *const u16,
-            cch_text: i32,
-            lprc: *mut Rect,
-            format: u32,
-        ) -> i32;
-    }
-
-    const BI_RGB: u32 = 0;
-    const DIB_RGB_COLORS: u32 = 0;
-    const TRANSPARENT: i32 = 1;
-    const DEFAULT_CHARSET: u32 = 1;
-    const ANTIALIASED_QUALITY: u32 = 4;
-    const DT_LEFT: u32 = 0x0000;
-    const DT_WORDBREAK: u32 = 0x0010;
-    const DT_SINGLELINE: u32 = 0x0020;
-    const DT_CALCRECT: u32 = 0x0400;
-    const DT_NOPREFIX: u32 = 0x0800;
-    const DT_EDITCONTROL: u32 = 0x2000;
-    const DT_END_ELLIPSIS: u32 = 0x8000;
-
-    let mut face: Vec<u16> = font_family.encode_utf16().collect();
-    face.push(0);
-
-    unsafe {
-        let hdc = CreateCompatibleDC(null_mut());
-        if hdc.is_null() {
-            return 0;
-        }
-        let bmi = BitmapInfo {
-            bmi_header: BitmapInfoHeader {
-                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                bi_width: w,
-                bi_height: -h, // top-down DIB
-                bi_planes: 1,
-                bi_bit_count: 32,
-                bi_compression: BI_RGB,
-                bi_size_image: 0,
-                bi_x_pels_per_meter: 0,
-                bi_y_pels_per_meter: 0,
-                bi_clr_used: 0,
-                bi_clr_important: 0,
-            },
-            bmi_colors: [0],
-        };
-        let mut bits: *mut c_void = null_mut();
-        let hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-        if hbm.is_null() || bits.is_null() {
-            if !hbm.is_null() {
-                DeleteObject(hbm);
-            }
-            DeleteDC(hdc);
-            return 0;
-        }
-        let old_bm = SelectObject(hdc, hbm);
-
-        let base_flags = if single_line {
-            DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS
+    let min_px = min_font_px.min(max_font_px).max(12);
+    let mut px_try = max_font_px.max(min_px);
+    let line_height_for = |px: i32| -> f32 {
+        if single_line {
+            (px as f32 * 1.18).ceil().max(px as f32 + 2.0)
         } else {
-            DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL
-        };
+            (px as f32 * 1.32).ceil().max(px as f32 + 4.0)
+        }
+    };
 
-        let measure_height = |hdc: *mut c_void, sample: &str| -> i32 {
-            let wide: Vec<u16> = sample.encode_utf16().collect();
-            let mut rc = Rect {
-                left: 0,
-                top: 0,
-                right: w,
-                bottom: h,
-            };
-            DrawTextW(
-                hdc,
-                wide.as_ptr(),
-                wide.len() as i32,
-                &mut rc,
-                base_flags | DT_CALCRECT,
-            );
-            rc.bottom
-        };
-
-        let min_px = min_font_px.min(max_font_px).max(12);
-        let mut px_try = max_font_px.max(min_px);
-        let (chosen_font, old_font, mut chosen_h) = loop {
-            let hfont = CreateFontW(
-                -px_try,
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                0,
-                0,
-                ANTIALIASED_QUALITY,
-                0,
-                face.as_ptr(),
-            );
-            let prev = if !hfont.is_null() {
-                SelectObject(hdc, hfont)
-            } else {
-                null_mut()
-            };
-            let mh = measure_height(hdc, text);
-            if single_line || mh <= h || px_try <= min_px {
-                break (hfont, prev, mh);
-            }
-            if !prev.is_null() {
-                SelectObject(hdc, prev);
-            }
-            if !hfont.is_null() {
-                DeleteObject(hfont);
-            }
-            px_try = (px_try - 2).max(min_px);
-        };
-
-        // If multi-line text still exceeds max height at min_font_px, binary-search a clean
-        // character-boundary truncation with "…" so glyphs are never sliced mid-line.
-        let fitted_text = if !single_line && chosen_h > h {
+    let (chosen_px, chosen_lh, mut buffer, mut chosen_h) = if single_line {
+        let lh = line_height_for(px_try);
+        let full_buf = layout_buffer(text_ctx.font_system, text, px_try, lh, None, &attrs);
+        let full_w = measure_single_line_width(&full_buf);
+        if full_w <= w as f32 {
+            let mh = measure_buffer_height(&full_buf, lh);
+            (px_try, lh, full_buf, mh)
+        } else {
             let chars: Vec<char> = text.chars().collect();
             let mut lo = 1usize;
             let mut hi = chars.len();
             let mut best = String::from("…");
-            let mut best_h = h;
             while lo <= hi {
                 let mid = (lo + hi) / 2;
                 let mut candidate: String = chars[..mid].iter().collect();
                 candidate = candidate.trim_end().to_owned();
                 candidate.push('…');
-                let mh = measure_height(hdc, &candidate);
-                if mh <= h {
+                let b = layout_buffer(text_ctx.font_system, &candidate, px_try, lh, None, &attrs);
+                if measure_single_line_width(&b) <= w as f32 {
                     best = candidate;
-                    best_h = mh;
                     lo = mid + 1;
                 } else {
                     if mid == 0 {
@@ -1279,69 +1303,105 @@ fn draw_text_fitted(canvas: &mut Canvas, text: &str, rect: BoxRect, style: TextS
                     hi = mid - 1;
                 }
             }
-            chosen_h = best_h;
-            best
-        } else {
-            text.to_owned()
-        };
+            let buf = layout_buffer(text_ctx.font_system, &best, px_try, lh, None, &attrs);
+            let mh = measure_buffer_height(&buf, lh);
+            (px_try, lh, buf, mh)
+        }
+    } else {
+        loop {
+            let lh = line_height_for(px_try);
+            let buf = layout_buffer(
+                text_ctx.font_system,
+                text,
+                px_try,
+                lh,
+                Some(w as f32),
+                &attrs,
+            );
+            let mh = measure_buffer_height(&buf, lh);
+            if mh <= h || px_try <= min_px {
+                break (px_try, lh, buf, mh);
+            }
+            px_try = (px_try - 2).max(min_px);
+        }
+    };
 
-        // Zero-fill DIB buffer cleanly to black
-        let byte_len = (w as usize) * (h as usize) * 4;
-        std::ptr::write_bytes(bits as *mut u8, 0, byte_len);
-
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, 0x00FF_FFFF);
-
-        let wide: Vec<u16> = fitted_text.encode_utf16().collect();
-        let mut draw_rect = Rect {
-            left: 0,
-            top: 0,
-            right: w,
-            bottom: h,
-        };
-        DrawTextW(
-            hdc,
-            wide.as_ptr(),
-            wide.len() as i32,
-            &mut draw_rect,
-            base_flags,
-        );
-        GdiFlush();
-
-        let pixels = std::slice::from_raw_parts(bits as *const u8, byte_len);
-        for py in 0..h {
-            let row_off = (py as usize) * (w as usize) * 4;
-            for px in 0..w {
-                let b = pixels[row_off + (px as usize) * 4];
-                let g = pixels[row_off + (px as usize) * 4 + 1];
-                let r = pixels[row_off + (px as usize) * 4 + 2];
-                let cov = ((r as u16 + g as u16 + b as u16) as f32) / (3.0 * 255.0);
-                if cov > 0.005 {
-                    canvas.blend_px(x + px, y + py, color, cov);
+    // If multi-line text still exceeds max height at min_font_px, binary-search a clean
+    // character-boundary truncation with "…" so glyphs are never sliced mid-line.
+    if !single_line && chosen_h > h {
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 1usize;
+        let mut hi = chars.len();
+        let mut best = String::from("…");
+        let mut best_h = h;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let mut candidate: String = chars[..mid].iter().collect();
+            candidate = candidate.trim_end().to_owned();
+            candidate.push('…');
+            let b = layout_buffer(
+                text_ctx.font_system,
+                &candidate,
+                chosen_px,
+                chosen_lh,
+                Some(w as f32),
+                &attrs,
+            );
+            let mh = measure_buffer_height(&b, chosen_lh);
+            if mh <= h {
+                best = candidate;
+                best_h = mh;
+                lo = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
                 }
+                hi = mid - 1;
             }
         }
-
-        if !old_font.is_null() {
-            SelectObject(hdc, old_font);
-        }
-        if !chosen_font.is_null() {
-            DeleteObject(chosen_font);
-        }
-        SelectObject(hdc, old_bm);
-        DeleteObject(hbm);
-        DeleteDC(hdc);
-
-        chosen_h.min(h)
+        buffer = layout_buffer(
+            text_ctx.font_system,
+            &best,
+            chosen_px,
+            chosen_lh,
+            Some(w as f32),
+            &attrs,
+        );
+        chosen_h = best_h;
     }
-}
 
-#[cfg(not(target_os = "windows"))]
-fn draw_text_fitted(_canvas: &mut Canvas, text: &str, rect: BoxRect, style: TextStyle<'_>) -> i32 {
-    if text.is_empty() || rect.w <= 2 || rect.h <= 2 {
-        return 0;
-    }
-    style.max_font_px.min(rect.h)
+    let white = Color::rgb(255, 255, 255);
+    let mut drawn = 0usize;
+    buffer.draw(
+        text_ctx.font_system,
+        &mut text_ctx.cache,
+        white,
+        |gx, gy, gw, gh, px_color| {
+            let cov = (px_color.a() as f32) / 255.0;
+            if cov <= 0.005 {
+                return;
+            }
+            for dy in 0..(gh as i32) {
+                let ly = gy + dy;
+                if ly < 0 || ly >= h {
+                    continue;
+                }
+                for dx in 0..(gw as i32) {
+                    let lx = gx + dx;
+                    if lx < 0 || lx >= w {
+                        continue;
+                    }
+                    canvas.blend_px(x + lx, y + ly, color, cov);
+                    if cov > 0.02 {
+                        drawn += 1;
+                    }
+                }
+            }
+        },
+    );
+    text_ctx.drawn_pixels += drawn;
+
+    chosen_h.min(h)
 }
 
 /// Pure-Rust RFC 2083 + RFC 1950/1951 PNG encoder (RGB8, PNG Sub filter + Fixed-Huffman RLE deflate).
@@ -1660,5 +1720,237 @@ mod tests {
             assert!(bytes.len() > 10_000);
             assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"IEND");
         }
+    }
+
+    fn decode_rgb(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let img = image::load_from_memory(bytes).expect("valid PNG").to_rgb8();
+        let (w, h) = img.dimensions();
+        (w, h, img.into_raw())
+    }
+
+    fn measure_edge_px_and_colors(w: u32, h: u32, rgb: &[u8]) -> (usize, usize) {
+        let w = w as usize;
+        let h = h as usize;
+        let mut edge_px = 0usize;
+        let mut colors = std::collections::HashSet::new();
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 3;
+                let (r, g, b) = (rgb[idx], rgb[idx + 1], rgb[idx + 2]);
+                if x % 4 == 0 && y % 4 == 0 {
+                    colors.insert(((r as u32) << 16) | ((g as u32) << 8) | (b as u32));
+                }
+                if x + 1 < w && y + 1 < h {
+                    let rx = (y * w + x + 1) * 3;
+                    let dy = ((y + 1) * w + x) * 3;
+                    let diff_x = (r as i32 - rgb[rx] as i32).abs()
+                        + (g as i32 - rgb[rx + 1] as i32).abs()
+                        + (b as i32 - rgb[rx + 2] as i32).abs();
+                    let diff_y = (r as i32 - rgb[dy] as i32).abs()
+                        + (g as i32 - rgb[dy + 1] as i32).abs()
+                        + (b as i32 - rgb[dy + 2] as i32).abs();
+                    if diff_x + diff_y > 48 {
+                        edge_px += 1;
+                    }
+                }
+            }
+        }
+        (edge_px, colors.len())
+    }
+
+    fn region_ink_bbox(w: u32, rgb: &[u8], rect: BoxRect) -> Option<(i32, i32)> {
+        let w = w as usize;
+        // Sample border median/corner background color of the region to detect glyph pixels
+        let corner = ((rect.y.max(0) as usize) * w + (rect.x.max(0) as usize)) * 3;
+        let bg = [rgb[corner], rgb[corner + 1], rgb[corner + 2]];
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        for py in rect.y.max(0)..(rect.y + rect.h).min(HEIGHT as i32) {
+            for px in rect.x.max(0)..(rect.x + rect.w).min(WIDTH as i32) {
+                let idx = (py as usize * w + px as usize) * 3;
+                let dist = (rgb[idx] as i32 - bg[0] as i32).abs()
+                    + (rgb[idx + 1] as i32 - bg[1] as i32).abs()
+                    + (rgb[idx + 2] as i32 - bg[2] as i32).abs();
+                if dist > 40 {
+                    min_x = min_x.min(px);
+                    max_x = max_x.max(px);
+                    min_y = min_y.min(py);
+                    max_y = max_y.max(py);
+                }
+            }
+        }
+        if min_x <= max_x && min_y <= max_y {
+            Some((max_x - min_x + 1, max_y - min_y + 1))
+        } else {
+            None
+        }
+    }
+
+    #[test]
+    fn quotecard_has_no_noop_non_windows_text_stub() {
+        let src = include_str!("quotecard.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod_src.contains("fn draw_text_fitted(_canvas: &mut Canvas"),
+            "non-Windows draw_text_fitted must render real text pixels, not be a no-op stub"
+        );
+        assert!(
+            !prod_src.contains("not(target_os = \"windows\")"),
+            "quotecard text rendering must be unified cross-platform without a non-Windows stub"
+        );
+    }
+
+    #[test]
+    fn quotecard_render_contains_text_pixels() {
+        for style in QuoteCardStyle::ALL {
+            let draft = QuoteCardDraft {
+                text: "傍晚的风从树梢滑下来，把白天的喧嚣留在林子外面。Every quiet page holds a lantern.".into(),
+                attribution: "《在林间，慢慢来》 · 微光阅读".into(),
+                note: Some("这一句读着很安静，值得留在书摘里。".into()),
+                style,
+            };
+            let bytes = render_png(&draft).expect("render quote card png");
+            let (w, h, rgb) = decode_rgb(&bytes);
+            assert_eq!((w, h), (WIDTH as u32, HEIGHT as u32));
+            let (edge_px, distinct_colors) = measure_edge_px_and_colors(w, h, &rgb);
+            assert!(
+                edge_px >= 15_000,
+                "style {style:?} edge_px={edge_px} below 15000 (blank text?)"
+            );
+            assert!(
+                distinct_colors >= 200,
+                "style {style:?} distinct_sampled_colors={distinct_colors} below 200"
+            );
+        }
+
+        let ticket = CompletionTicketDraft {
+            ticket_no: 42,
+            title: "瓦尔登湖 · 夜读全本".into(),
+            author: "梭罗".into(),
+            finished_date: "2026-12-07".into(),
+            reading_minutes: 95,
+            highlight: Some("我步入丛林，因为我希望生活得有意义。".into()),
+            letter: "你已经安静地走完这本书的最后一页，愿微光继续陪着你。".into(),
+            style: QuoteCardStyle::Lantern,
+        };
+        let t_bytes = render_ticket_png(&ticket).expect("render ticket png");
+        let (tw, th, trgb) = decode_rgb(&t_bytes);
+        assert_eq!((tw, th), (WIDTH as u32, HEIGHT as u32));
+        let (t_edge_px, t_colors) = measure_edge_px_and_colors(tw, th, &trgb);
+        assert!(
+            t_edge_px >= 15_000,
+            "ticket edge_px={t_edge_px} below 15000 (blank text?)"
+        );
+        assert!(
+            t_colors >= 200,
+            "ticket distinct_sampled_colors={t_colors} below 200"
+        );
+    }
+
+    #[test]
+    fn quotecard_render_golden_text_bbox() {
+        let draft = QuoteCardDraft {
+            text: "山中何所有，岭上多白云。只可自怡悦，不堪持赠君。".into(),
+            attribution: "《诏问山中何所有赋诗以答》 · 陶弘景".into(),
+            note: Some("云朵在纸页之间慢慢舒展。".into()),
+            style: QuoteCardStyle::Paper,
+        };
+        let bytes = render_png(&draft).unwrap();
+        let (w, _, rgb) = decode_rgb(&bytes);
+        // Header badge text, quote body, and attribution regions must have non-zero glyph bboxes
+        for (name, rect) in [
+            ("quote_header", BoxRect::new(150, 125, 250, 42)),
+            ("quote_body", BoxRect::new(124, 260, 710, 320)),
+            ("quote_attribution", BoxRect::new(124, 960, 710, 80)),
+        ] {
+            let bbox = region_ink_bbox(w, &rgb, rect)
+                .unwrap_or_else(|| panic!("expected rendered glyph bbox in {name}"));
+            assert!(
+                bbox.0 > 12 && bbox.1 > 8,
+                "glyph bbox too small in {name}: {bbox:?}"
+            );
+        }
+
+        let ticket = CompletionTicketDraft {
+            ticket_no: 8,
+            title: "赤壁赋".into(),
+            author: "苏轼".into(),
+            finished_date: "2026-12-07".into(),
+            reading_minutes: 45,
+            highlight: Some("惟江上之清风，与山间之明月。".into()),
+            letter: "合上最后一页，晚风正好。".into(),
+            style: QuoteCardStyle::Sky,
+        };
+        let t_bytes = render_ticket_png(&ticket).unwrap();
+        let (tw, _, trgb) = decode_rgb(&t_bytes);
+        for (name, rect) in [
+            ("ticket_header_and_no", BoxRect::new(120, 120, 720, 60)),
+            ("ticket_title", BoxRect::new(120, 210, 720, 140)),
+            ("ticket_date_meta", BoxRect::new(120, 360, 720, 70)),
+            ("ticket_seal", BoxRect::new(720, 1000, 140, 140)),
+        ] {
+            let bbox = region_ink_bbox(tw, &trgb, rect)
+                .unwrap_or_else(|| panic!("expected rendered glyph bbox in {name}"));
+            assert!(
+                bbox.0 > 10 && bbox.1 > 8,
+                "glyph bbox too small in {name}: {bbox:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quotecard_save_fails_on_unwritable_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let draft = QuoteCardDraft {
+            text: "测试写入失败路径".into(),
+            attribution: "微光阅读".into(),
+            note: None,
+            style: QuoteCardStyle::Sky,
+        };
+        // Writing to an existing directory path must fail cleanly without panicking
+        assert!(save_png(&draft, dir.path()).is_err());
+        let ticket = CompletionTicketDraft {
+            ticket_no: 1,
+            title: "测试书".into(),
+            author: "作者".into(),
+            finished_date: "2026-12-07".into(),
+            reading_minutes: 10,
+            highlight: None,
+            letter: "晚安".into(),
+            style: QuoteCardStyle::Sky,
+        };
+        assert!(save_ticket_png(&ticket, dir.path()).is_err());
+    }
+
+    #[test]
+    fn quotecard_render_fails_when_no_fonts_available() {
+        let mut empty_fs =
+            FontSystem::new_with_locale_and_db("zh-CN".to_owned(), fontdb::Database::new());
+        let draft = QuoteCardDraft {
+            text: "无字体时不得写出空白书摘卡".into(),
+            attribution: "微光阅读".into(),
+            note: None,
+            style: QuoteCardStyle::Sky,
+        };
+        assert!(
+            render_png_with_font_system(&draft, &mut empty_fs).is_err(),
+            "rendering quote card with zero fonts must return Err"
+        );
+        let ticket = CompletionTicketDraft {
+            ticket_no: 1,
+            title: "测试书".into(),
+            author: "作者".into(),
+            finished_date: "2026-12-07".into(),
+            reading_minutes: 10,
+            highlight: None,
+            letter: "晚安".into(),
+            style: QuoteCardStyle::Lantern,
+        };
+        assert!(
+            render_ticket_png_with_font_system(&ticket, &mut empty_fs).is_err(),
+            "rendering completion ticket with zero fonts must return Err"
+        );
     }
 }

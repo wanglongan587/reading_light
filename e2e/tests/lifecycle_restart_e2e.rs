@@ -384,3 +384,152 @@ fn encrypted_glowbackup_export_wipe_restore_and_reopen_roundtrip() {
     assert_eq!(reopened_b.search_memories("山居秋暝", 5).unwrap().len(), 1);
     assert_eq!(reopened_b.search_memories("清凉感", 5).unwrap().len(), 1);
 }
+
+#[test]
+fn radio_add_hit_restart_e2e() {
+    let setup = GlowTestSetup::new().unwrap();
+    let mut store = setup.open_store().unwrap();
+    let b1 = store.install_catalog_book("wangwei-autumn").unwrap();
+    let b2 = store.install_catalog_book("taohuayuan").unwrap();
+
+    // Inject the exact M5.3.10 bricked state into state.json, then launch the REAL
+    // glow-reading binary directly against the bricked directory (no pre-recovery!).
+    let mut bricked = store.state.clone();
+    bricked
+        .radio
+        .custom_stations
+        .push(glow_core::CustomRadioStation {
+            id: "lofi-rain".into(),
+            name: "雨夜书房声景".into(),
+            subtitle: "离线微光琴房 · 0 kbps".into(),
+            frequency_mhz: 88.6,
+            kind: "online".into(),
+            stream_url: String::new(),
+            tags: vec!["lofi".into(), "rain".into()],
+        });
+    fs::write(
+        setup.data_dir().join("state.json"),
+        serde_json::to_vec_pretty(&bricked).unwrap(),
+    )
+    .unwrap();
+    drop(store);
+
+    let bin = resolve_glow_reading_bin();
+    let mut child = Command::new(&bin)
+        .args(["--no-dialog"])
+        .env("GLOW_DATA_DIR", setup.data_dir())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn glow-reading on bricked data dir");
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut recovered_backup_found = false;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("poll glow-reading") {
+            let mut stderr = String::new();
+            if let Some(mut err) = child.stderr.take() {
+                let _ = err.read_to_string(&mut stderr);
+            }
+            panic!(
+                "glow-reading exited prematurely ({status}) instead of recovering bricked station; stderr={stderr}"
+            );
+        }
+        if fs::read_dir(setup.data_dir())
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.recovered-")
+            })
+        {
+            recovered_backup_found = true;
+            // Give the process a brief moment to verify it remains alive after Store::open
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(status) = child.try_wait().expect("poll glow-reading") {
+                let mut stderr = String::new();
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = err.read_to_string(&mut stderr);
+                }
+                panic!("glow-reading crashed right after recovery ({status}); stderr={stderr}");
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        recovered_backup_found,
+        "real glow-reading process must recover bricked state.json and write state.json.recovered-*"
+    );
+
+    // Verify repaired store has clean custom_stations and all seeded books intact across restart
+    let recovered = Store::open(setup.data_dir().to_path_buf()).unwrap();
+    assert!(recovered.state.radio.custom_stations.is_empty());
+    assert!(recovered.state.books.len() >= 2);
+    assert!(recovered.state.books.iter().any(|b| b.id == b1));
+    assert!(recovered.state.books.iter().any(|b| b.id == b2));
+}
+
+#[test]
+fn ffi_progress_boundary_then_desktop_open() {
+    use std::ffi::{CStr, CString};
+    let setup = GlowTestSetup::new().unwrap();
+    let c_dir = CString::new(setup.data_dir().to_string_lossy().as_ref()).unwrap();
+    let handle = glow_mobile_ffi::glow_mobile_open(c_dir.as_ptr());
+    assert!(!handle.is_null());
+
+    let take_json = |ptr: *mut std::os::raw::c_char| -> serde_json::Value {
+        assert!(!ptr.is_null());
+        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { glow_mobile_ffi::glow_mobile_free_string(ptr) };
+        serde_json::from_str(&s).unwrap()
+    };
+
+    let cid = CString::new("taohuayuan").unwrap();
+    let installed = take_json(glow_mobile_ffi::glow_mobile_install_catalog_book(
+        handle,
+        cid.as_ptr(),
+    ));
+    assert_eq!(installed["ok"], true);
+    let book_id = installed["data"]["book_id"].as_str().unwrap().to_owned();
+    let c_bid = CString::new(book_id.clone()).unwrap();
+    let c_cfi = CString::new("epubcfi(/6/2!/4/2,/1:0,/1:12)").unwrap();
+
+    // Valid progress update succeeds
+    let valid_ch = CString::new("第一章 桃花源").unwrap();
+    let ok_resp = take_json(glow_mobile_ffi::glow_mobile_update_progress(
+        handle,
+        c_bid.as_ptr(),
+        c_cfi.as_ptr(),
+        0.35,
+        valid_ch.as_ptr(),
+    ));
+    assert_eq!(ok_resp["ok"], true);
+
+    // Oversized 399-byte chapter MUST be rejected by FFI without bricking directory
+    let oversized_ch = CString::new("章".repeat(133)).unwrap();
+    let bad_resp = take_json(glow_mobile_ffi::glow_mobile_update_progress(
+        handle,
+        c_bid.as_ptr(),
+        c_cfi.as_ptr(),
+        0.42,
+        oversized_ch.as_ptr(),
+    ));
+    assert_eq!(bad_resp["ok"], false);
+
+    unsafe { glow_mobile_ffi::glow_mobile_close(handle) };
+
+    // Desktop Store::open must open cleanly with intact book & valid chapter
+    let store = Store::open(setup.data_dir().to_path_buf()).unwrap();
+    assert_eq!(store.state.books.len(), 1);
+    assert_eq!(store.state.books[0].id, book_id);
+    assert_eq!(
+        store.state.books[0].chapter.as_deref(),
+        Some("第一章 桃花源")
+    );
+}

@@ -736,16 +736,22 @@ impl ReadingApp {
             }
             Action::PickSyncFolder => {
                 self.hide(cx);
-                if let Some(dir) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("选择多端同步目录（坚果云 / OneDrive / iCloud 等）")
-                    .pick_folder()
-                {
-                    self.store.state.sync.folder_path = dir.to_string_lossy().into_owned();
-                    self.store.state.sync.mode = "folder".into();
-                    self.save();
-                    self.notice = Some("已设置本地同步文件夹。".into());
-                }
+                    .set_title("选择多端同步目录（坚果云 / OneDrive / iCloud 等）");
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.pick_folder().await {
+                        let dir = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            this.store.state.sync.folder_path = dir.to_string_lossy().into_owned();
+                            this.store.state.sync.mode = "folder".into();
+                            this.save();
+                            this.set_notice("已设置本地同步文件夹。");
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ToggleSyncBooks => {
                 self.store.state.sync.sync_books = !self.store.state.sync.sync_books;
@@ -1144,16 +1150,27 @@ impl ReadingApp {
                     style: QuoteCardStyle::from_theme_id(&self.theme().id),
                 };
                 self.hide(cx);
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("保存高清完读纪念票根 PNG")
                     .set_file_name(format!("完读票根-NO{:04}.png", draft.ticket_no))
-                    .add_filter("PNG 图片", &["png"])
-                    .save_file()
-                {
-                    quotecard::save_ticket_png(&draft, &path)?;
-                    self.set_notice("完读纪念票根已保存为高清 PNG。");
-                }
+                    .add_filter("PNG 图片", &["png"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let path = handle.path().to_owned();
+                        let res = quotecard::save_ticket_png(&draft, &path);
+                        let _ = this.update(cx, |this, cx| {
+                            match res {
+                                Ok(()) => {
+                                    this.set_notice("完读纪念票根已保存为高清 PNG。");
+                                }
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::SaveJournalTicketPng(entry_id) => {
                 anyhow::ensure!(
@@ -1192,16 +1209,27 @@ impl ReadingApp {
                     style: QuoteCardStyle::from_theme_id(&self.theme().id),
                 };
                 self.hide(cx);
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("保存高清完读纪念票根 PNG")
                     .set_file_name("完读纪念票根.png")
-                    .add_filter("PNG 图片", &["png"])
-                    .save_file()
-                {
-                    quotecard::save_ticket_png(&draft, &path)?;
-                    self.set_notice("完读纪念票根已保存为高清 PNG。");
-                }
+                    .add_filter("PNG 图片", &["png"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let path = handle.path().to_owned();
+                        let res = quotecard::save_ticket_png(&draft, &path);
+                        let _ = this.update(cx, |this, cx| {
+                            match res {
+                                Ok(()) => {
+                                    this.set_notice("完读纪念票根已保存为高清 PNG。");
+                                }
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::CloseCompletionModal => {
                 self.completion_letter_rx = None;
@@ -1472,34 +1500,54 @@ impl ReadingApp {
                     .to_owned()
                 );
                 self.hide(cx);
-                if let Some(dir) = rfd::FileDialog::new()
+                let state_snapshot = self.store.state.clone();
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("选择 Obsidian 笔记库导出目录")
-                    .pick_folder()
-                {
-                    let report = exporter::export_obsidian_vault(&self.store.state, &dir)?;
-                    self.set_notice(format!(
-                        "已导出至 Obsidian 笔记库：{} 本书、{} 篇月度手账、{} 条划线（共写入 {} 个 Markdown 文件）。",
-                        report.books_exported,
-                        report.journal_months_exported,
-                        report.total_highlights,
-                        report.files_written
-                    ));
-                }
+                    .set_title("选择 Obsidian 笔记库导出目录");
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.pick_folder().await {
+                        let dir = handle.path().to_owned();
+                        let res = exporter::export_obsidian_vault(&state_snapshot, &dir);
+                        let _ = this.update(cx, |this, cx| {
+                            match res {
+                                Ok(report) => this.set_notice(format!(
+                                    "已导出至 Obsidian 笔记库：{} 本书、{} 篇月度手账、{} 条划线（共写入 {} 个 Markdown 文件）。",
+                                    report.books_exported,
+                                    report.journal_months_exported,
+                                    report.total_highlights,
+                                    report.files_written
+                                )),
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ExportNotionCsv => {
                 let csv = exporter::render_notion_csv(&self.store.state.books)?;
                 self.hide(cx);
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("导出 Notion 书单数据库 CSV")
                     .set_file_name("微光书单-Notion.csv")
-                    .add_filter("CSV 文件", &["csv"])
-                    .save_file()
-                {
-                    glow_core::store::atomic_write(&path, csv.as_bytes())?;
-                    self.set_notice("已导出 Notion 兼容书单 CSV（UTF-8 BOM，可直接导入数据库）。");
-                }
+                    .add_filter("CSV 文件", &["csv"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let path = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            match glow_core::store::atomic_write(&path, csv.as_bytes()) {
+                                Ok(()) => this.set_notice(
+                                    "已导出 Notion 兼容书单 CSV（UTF-8 BOM，可直接导入数据库）。",
+                                ),
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ExportBookMarkdown(book_id) => {
                 let book = self
@@ -1515,33 +1563,52 @@ impl ReadingApp {
                     &self.store.state.journal
                 };
                 let md = exporter::render_book_markdown(book, journal_slice);
-                let filename = format!("{}-微光笔记.md", book.title);
+                let book_title = book.title.clone();
+                let filename = format!("{}-微光笔记.md", book_title);
                 self.hide(cx);
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("导出本书精排笔记 (Obsidian / Notion Markdown)")
                     .set_file_name(&filename)
-                    .add_filter("Markdown", &["md"])
-                    .save_file()
-                {
-                    glow_core::store::atomic_write(&path, md.as_bytes())?;
-                    self.notice = Some(format!(
-                        "已导出《{}》的划线与完读笔记 Markdown。",
-                        book.title
-                    ));
-                }
+                    .add_filter("Markdown", &["md"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let path = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            match glow_core::store::atomic_write(&path, md.as_bytes()) {
+                                Ok(()) => this.set_notice(format!(
+                                    "已导出《{}》的划线与完读笔记 Markdown。",
+                                    book_title
+                                )),
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ReplaceBookCover(book_id) => {
                 self.hide(cx);
-                if let Some(path) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title("选择新的书籍封面图片")
-                    .add_filter("图片", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file()
-                {
-                    self.store.set_book_cover(&book_id, &path)?;
-                    self.notice = Some("已更新这本书的本地封面图片。".into());
-                }
+                    .add_filter("图片", &["png", "jpg", "jpeg", "webp"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.pick_file().await {
+                        let path = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            match this.store.set_book_cover(&book_id, &path) {
+                                Ok(()) => {
+                                    this.set_notice("已更新这本书的本地封面图片。");
+                                }
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::SetLocale(code) => {
                 let locale = self.store.set_locale(&code)?;
@@ -1613,45 +1680,55 @@ impl ReadingApp {
                 };
                 self.hide(cx);
                 let filename = format!("glow-reading-backup-{}.glowbackup", today_ymd());
-                if let Some(dest) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title(self.tr(
                         "导出微光完整备份包 (.glowbackup)",
                         "Export Full Glow Reading Backup (.glowbackup)",
                     ))
                     .set_file_name(&filename)
-                    .add_filter("Glow Backup", &["glowbackup"])
-                    .save_file()
-                {
-                    let report = self.store.export_full_backup(&dest, pass.as_deref())?;
-                    let msg = if self.locale().is_english() {
-                        format!(
-                            "Full backup saved ({}, {}, {} books, {} journal entries).",
-                            diagnostics::format_bytes(report.archive_bytes),
-                            if report.encrypted {
-                                "E2EE AES-256-GCM"
-                            } else {
-                                "Plain Archive"
-                            },
-                            report.book_count,
-                            report.journal_count
-                        )
-                    } else {
-                        format!(
-                            "完整备份已导出（{} · {} · {} 本书 / {} 篇手账）。",
-                            diagnostics::format_bytes(report.archive_bytes),
-                            if report.encrypted {
-                                "E2EE AES-256-GCM 加密"
-                            } else {
-                                "未加密明文包"
-                            },
-                            report.book_count,
-                            report.journal_count
-                        )
-                    };
-                    self.last_diagnostics_note = Some(msg.clone());
-                    self.notice = Some(msg);
-                }
+                    .add_filter("Glow Backup", &["glowbackup"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let dest = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            match this.store.export_full_backup(&dest, pass.as_deref()) {
+                                Ok(report) => {
+                                    let msg = if this.locale().is_english() {
+                                        format!(
+                                            "Full backup saved ({}, {}, {} books, {} journal entries).",
+                                            diagnostics::format_bytes(report.archive_bytes),
+                                            if report.encrypted {
+                                                "E2EE AES-256-GCM"
+                                            } else {
+                                                "Plain Archive"
+                                            },
+                                            report.book_count,
+                                            report.journal_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "完整备份已导出（{} · {} · {} 本书 / {} 篇手账）。",
+                                            diagnostics::format_bytes(report.archive_bytes),
+                                            if report.encrypted {
+                                                "E2EE AES-256-GCM 加密"
+                                            } else {
+                                                "未加密明文包"
+                                            },
+                                            report.book_count,
+                                            report.journal_count
+                                        )
+                                    };
+                                    this.last_diagnostics_note = Some(msg.clone());
+                                    this.set_notice(msg);
+                                }
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ImportFullBackup => {
                 self.sync_remote_inputs_to_store(cx)?;
@@ -1659,70 +1736,90 @@ impl ReadingApp {
                 let pass = (!secrets.sync_passphrase.trim().is_empty())
                     .then(|| secrets.sync_passphrase.trim().to_owned());
                 self.hide(cx);
-                if let Some(src) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title(self.tr(
                         "选择微光完整备份包 (.glowbackup) 进行无损合并恢复",
                         "Choose a .glowbackup Archive for Lossless Restore",
                     ))
-                    .add_filter("Glow Backup", &["glowbackup", "zip"])
-                    .pick_file()
-                {
-                    let report = self.store.restore_backup(&src, pass.as_deref())?;
-                    self.health_report = self.store.health_report().ok();
-                    self.install_native_theme(cx);
-                    self.configure(cx);
-                    let msg = if self.locale().is_english() {
-                        format!(
-                            "Backup restored{}: +{} books, +{} journal entries, {} EPUB files restored.",
-                            if report.encrypted {
-                                " (E2EE decrypted)"
-                            } else {
-                                ""
-                            },
-                            report.books_added,
-                            report.journal_added,
-                            report.book_files_restored
-                        )
-                    } else {
-                        format!(
-                            "备份无损恢复完成{}：{}",
-                            if report.encrypted {
-                                "（已通过 E2EE 解密）"
-                            } else {
-                                ""
-                            },
-                            report.summary
-                        )
-                    };
-                    self.last_diagnostics_note = Some(msg.clone());
-                    self.notice = Some(msg);
-                }
+                    .add_filter("Glow Backup", &["glowbackup", "zip"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.pick_file().await {
+                        let src = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            match this.store.restore_backup(&src, pass.as_deref()) {
+                                Ok(report) => {
+                                    this.health_report = this.store.health_report().ok();
+                                    this.install_native_theme(cx);
+                                    this.configure(cx);
+                                    let msg = if this.locale().is_english() {
+                                        format!(
+                                            "Backup restored{}: +{} books, +{} journal entries, {} EPUB files restored.",
+                                            if report.encrypted {
+                                                " (E2EE decrypted)"
+                                            } else {
+                                                ""
+                                            },
+                                            report.books_added,
+                                            report.journal_added,
+                                            report.book_files_restored
+                                        )
+                                    } else {
+                                        format!(
+                                            "备份无损恢复完成{}：{}",
+                                            if report.encrypted {
+                                                "（已通过 E2EE 解密）"
+                                            } else {
+                                                ""
+                                            },
+                                            report.summary
+                                        )
+                                    };
+                                    this.last_diagnostics_note = Some(msg.clone());
+                                    this.set_notice(msg);
+                                }
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ExportDiagnosticsReport => {
                 let json = self.store.render_sanitized_diagnostics_json()?;
                 self.hide(cx);
                 let filename = format!("glow-diagnostics-{}.json", today_ymd());
-                if let Some(dest) = rfd::FileDialog::new()
+                let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
                     .set_title(self.tr(
                         "导出脱敏健康诊断报告 (.json，不含书名/手账/密钥)",
                         "Export Sanitized Diagnostics Report (.json, no titles/notes/secrets)",
                     ))
                     .set_file_name(&filename)
-                    .add_filter("JSON", &["json"])
-                    .save_file()
-                {
-                    glow_core::store::atomic_write(&dest, json.as_bytes())?;
-                    let msg = self
-                        .tr(
-                            "已导出脱敏诊断报告（仅含系统、数据库与计数信息，不含书名、手账与任何密钥）。",
-                            "Exported sanitized diagnostics report (contains only OS, DB, and aggregate counts — no titles, notes, or secrets).",
-                        )
-                        .to_owned();
-                    self.last_diagnostics_note = Some(msg.clone());
-                    self.notice = Some(msg);
-                }
+                    .add_filter("JSON", &["json"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    if let Some(handle) = dialog.save_file().await {
+                        let dest = handle.path().to_owned();
+                        let _ = this.update(cx, |this, cx| {
+                            match glow_core::store::atomic_write(&dest, json.as_bytes()) {
+                                Ok(()) => {
+                                    let msg = this
+                                        .tr(
+                                            "已导出脱敏诊断报告（仅含系统、数据库与计数信息，不含书名、手账与任何密钥）。",
+                                            "Exported sanitized diagnostics report (contains only OS, DB, and aggregate counts — no titles, notes, or secrets).",
+                                        )
+                                        .to_owned();
+                                    this.last_diagnostics_note = Some(msg.clone());
+                                    this.set_notice(msg);
+                                }
+                                Err(err) => this.set_error(err.to_string()),
+                            }
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             Action::ToggleShortcuts => {
                 if self.is_shortcuts_open() {

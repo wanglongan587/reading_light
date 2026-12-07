@@ -610,6 +610,8 @@ pub struct ReadingApp {
     sync_test_rx: Option<mpsc::Receiver<anyhow::Result<String>>>,
     #[cfg(any(test, feature = "smoke-test"))]
     custom_mood_worker_override: bool,
+    #[cfg(all(test, feature = "ui-test"))]
+    rendered_button_ids: std::cell::RefCell<Vec<String>>,
     // Glow FM Late-Night Radio state
     radio_player: Option<radio::RadioPlayer>,
     radio_status: radio::RadioStatus,
@@ -714,7 +716,7 @@ impl ReadingApp {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } if this.is_palette_open() => {
-                    this.execute_selected_palette_command(window, cx);
+                    this.defer_selected_palette_command(window, cx);
                 }
                 _ => {}
             },
@@ -732,7 +734,14 @@ impl ReadingApp {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } if this.is_timer_picker_open() => {
-                    this.act(Action::StartCustomFocusTimer, window, cx);
+                    let view = cx.weak_entity();
+                    window.defer(cx, move |window, cx| {
+                        if let Some(entity) = view.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this.act(Action::StartCustomFocusTimer, window, cx);
+                            });
+                        }
+                    });
                 }
                 _ => {}
             },
@@ -1161,6 +1170,8 @@ impl ReadingApp {
             sync_test_rx: None,
             #[cfg(any(test, feature = "smoke-test"))]
             custom_mood_worker_override: false,
+            #[cfg(all(test, feature = "ui-test"))]
+            rendered_button_ids: std::cell::RefCell::new(Vec::new()),
             radio_player: None,
             radio_status: radio::RadioStatus::default(),
             radio_audio_level: 0.0,
@@ -2009,6 +2020,8 @@ impl ReadingApp {
 
 impl Render for ReadingApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(all(test, feature = "ui-test"))]
+        self.rendered_button_ids.borrow_mut().clear();
         #[cfg(feature = "smoke-test")]
         {
             self.smoke_render_count = self.smoke_render_count.wrapping_add(1);

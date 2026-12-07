@@ -25,6 +25,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png"] }
+cosmic-text = "0.19"
 smallvec = "1"
 
 [dev-dependencies]

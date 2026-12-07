@@ -606,22 +606,102 @@ fn route_request(req: &RecordedRequest, state: &Arc<Mutex<StubState>>) -> (u16, 
                 body.to_string().into_bytes(),
             );
         }
+        if segments.len() >= 5
+            && segments[2] == "git"
+            && segments[3] == "blobs"
+            && req.method == "GET"
+        {
+            let blob_sha = segments[4];
+            let wants_raw = req
+                .header("accept")
+                .is_some_and(|a| a.contains("application/vnd.github.raw"));
+            return match st.github_files.values().find(|f| f.sha == blob_sha) {
+                Some(file) if wants_raw => {
+                    (200, "application/octet-stream".into(), file.bytes.clone())
+                }
+                Some(file) => {
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(&file.bytes);
+                    let body = json!({
+                        "sha": file.sha,
+                        "size": file.bytes.len(),
+                        "encoding": "base64",
+                        "content": encoded,
+                    });
+                    (
+                        200,
+                        "application/json".into(),
+                        body.to_string().into_bytes(),
+                    )
+                }
+                None => (
+                    404,
+                    "application/json".into(),
+                    br#"{"message":"Not Found"}"#.to_vec(),
+                ),
+            };
+        }
+        if segments.len() >= 5
+            && segments[2] == "git"
+            && segments[3] == "trees"
+            && req.method == "GET"
+        {
+            let tree: Vec<serde_json::Value> = st
+                .github_files
+                .iter()
+                .map(|(path, file)| {
+                    json!({
+                        "path": path,
+                        "type": "blob",
+                        "sha": file.sha,
+                        "size": file.bytes.len(),
+                    })
+                })
+                .collect();
+            let body = json!({ "tree": tree, "truncated": false });
+            return (
+                200,
+                "application/json".into(),
+                body.to_string().into_bytes(),
+            );
+        }
         if segments.len() >= 4 && segments[2] == "contents" {
             let file_path = segments[3..].join("/");
+            let wants_raw = req
+                .header("accept")
+                .is_some_and(|a| a.contains("application/vnd.github.raw"));
             if req.method == "GET" {
                 return match st.github_files.get(&file_path) {
                     Some(file) => {
-                        let encoded = base64::engine::general_purpose::STANDARD.encode(&file.bytes);
-                        let body = json!({
-                            "sha": file.sha,
-                            "content": encoded,
-                            "encoding": "base64",
-                        });
-                        (
-                            200,
-                            "application/json".into(),
-                            body.to_string().into_bytes(),
-                        )
+                        if wants_raw {
+                            (200, "application/octet-stream".into(), file.bytes.clone())
+                        } else if file.bytes.len() > 1_000_000 {
+                            // Real GitHub REST API semantics for 1..100 MB objects in JSON mode
+                            let body = json!({
+                                "sha": file.sha,
+                                "size": file.bytes.len(),
+                                "content": "",
+                                "encoding": "none",
+                            });
+                            (
+                                200,
+                                "application/json".into(),
+                                body.to_string().into_bytes(),
+                            )
+                        } else {
+                            let encoded =
+                                base64::engine::general_purpose::STANDARD.encode(&file.bytes);
+                            let body = json!({
+                                "sha": file.sha,
+                                "size": file.bytes.len(),
+                                "content": encoded,
+                                "encoding": "base64",
+                            });
+                            (
+                                200,
+                                "application/json".into(),
+                                body.to_string().into_bytes(),
+                            )
+                        }
                     }
                     None => (
                         404,

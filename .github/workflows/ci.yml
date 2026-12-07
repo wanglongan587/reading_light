@@ -157,6 +157,11 @@ jobs:
         run: |
           mkdir -p target
           cargo test -p glow-reading --features ui-test --locked 2>&1 | tee target/ui-test.log
+          cargo test -p glow-reading --locked -- quotecard::tests::quotecard_render_contains_text_pixels quotecard::tests::quotecard_render_golden_text_bbox 2>&1 | tee -a target/ui-test.log
+          if grep -E "RefCell already borrowed|Duplicate a11y node id" target/ui-test.log; then
+            echo "::error::Detected GPUI RefCell borrow or duplicate a11y node id in UI test logs"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

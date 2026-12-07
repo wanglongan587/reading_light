@@ -595,6 +595,59 @@ pub fn valid_cfi(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+pub const MAX_CHAPTER_CHARS: usize = 100;
+pub const MAX_CHAPTER_BYTES: usize = 300;
+
+pub fn valid_progress(value: f32) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
+}
+
+pub fn valid_chapter(chapter: &str) -> bool {
+    chapter.chars().count() <= MAX_CHAPTER_CHARS && chapter.len() <= MAX_CHAPTER_BYTES
+}
+
+pub fn truncate_chapter(chapter: &str) -> String {
+    let mut out = String::new();
+    for (idx, ch) in chapter.chars().enumerate() {
+        if idx >= MAX_CHAPTER_CHARS || out.len() + ch.len_utf8() > MAX_CHAPTER_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn valid_custom_radio_station(station: &CustomRadioStation) -> bool {
+    !station.id.trim().is_empty()
+        && station.id.len() <= 120
+        && !station.name.trim().is_empty()
+        && station.name.chars().count() <= 120
+        && (88.0..=108.0).contains(&station.frequency_mhz)
+        && (station.kind != "online" || valid_radio_stream_url(&station.stream_url))
+}
+
+pub fn validate_book_progress_fields(
+    progress: Option<f32>,
+    cfi: Option<&str>,
+    chapter: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(p) = progress {
+        anyhow::ensure!(valid_progress(p), "阅读进度损坏（需为 0.0..=1.0 有限数值）");
+    }
+    if let Some(c) = cfi {
+        anyhow::ensure!(valid_cfi(c), "阅读位置 CFI 损坏（需为合法 epubcfi(...)）");
+    }
+    if let Some(ch) = chapter {
+        anyhow::ensure!(
+            valid_chapter(ch),
+            "阅读章节损坏（超出上限：最多 {MAX_CHAPTER_CHARS} 字符且最多 {MAX_CHAPTER_BYTES} 字节，实际 {} 字符 / {} 字节）",
+            ch.chars().count(),
+            ch.len()
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Theme {
