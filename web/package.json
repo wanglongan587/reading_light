@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit && node build.mjs",
-    "test": "playwright test"
+    "test": "playwright test",
+    "prototype": "node prototype/serve.mjs",
+    "prototype:verify": "node prototype/verify.mjs"
   },
   "dependencies": {
     "epubjs": "0.3.93",

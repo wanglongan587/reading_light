@@ -1,8 +1,43 @@
+use crate::model::{RadioVisualParams, RadioVisualSlot};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 pub const BRIDGE_PROTOCOL_VERSION: u32 = 1;
+pub const RADIO_TELEMETRY_LEN: usize = 35;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RadioTelemetryIndex {
+    pub rms: usize,
+    pub bass: usize,
+    pub mid: usize,
+    pub treble: usize,
+    pub onset: usize,
+    pub voice: usize,
+    pub piano_pulse: usize,
+    pub crackle_pulse: usize,
+    pub bands_start: usize,
+    pub bands_count: usize,
+    pub breath_factor: usize,
+    pub dim_factor: usize,
+    pub playing_bit: usize,
+}
+
+pub const RADIO_TELEMETRY_INDEX: RadioTelemetryIndex = RadioTelemetryIndex {
+    rms: 0,
+    bass: 1,
+    mid: 2,
+    treble: 3,
+    onset: 4,
+    voice: 5,
+    piano_pulse: 6,
+    crackle_pulse: 7,
+    bands_start: 8,
+    bands_count: 24,
+    breath_factor: 32,
+    dim_factor: 33,
+    playing_bit: 34,
+};
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
 #[serde(rename_all = "snake_case")]
@@ -259,6 +294,200 @@ pub struct BridgeEventEnvelope {
 
 pub type ReaderEvent = BridgeEventEnvelope;
 
+pub fn sanitize_radio_font_family(raw: &str, _has_font_url: bool) -> String {
+    const BANNED: &[&str] = &[
+        "serif",
+        "inter",
+        "simsun",
+        "times new roman",
+        "georgia",
+        "garamond",
+        "palatino",
+    ];
+    let kept: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|face| {
+            if face.is_empty() {
+                return false;
+            }
+            let unquoted = face.trim_matches(|c| c == '"' || c == '\'').trim();
+            !unquoted.is_empty()
+                && !BANNED
+                    .iter()
+                    .any(|banned| unquoted.eq_ignore_ascii_case(banned))
+        })
+        .collect();
+    if kept.is_empty() {
+        "\"LXGW WenKai\", \"Source Han Serif SC\", \"Noto Serif SC\", \"Songti SC\", \"PingFang SC\", \"Microsoft YaHei\", sans-serif".into()
+    } else {
+        kept.join(", ")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RadioStationSummary {
+    pub id: String,
+    pub frequency_mhz: f32,
+    pub name: String,
+    pub subtitle: String,
+    pub mood_line: String,
+    pub kind: String,
+    pub badge_label: String,
+    pub scene_url: String,
+    pub suggested_lamp: String,
+    pub default_scene: String,
+    pub is_favorite: bool,
+    pub is_custom: bool,
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RadioBridgeState {
+    pub locale: String,
+    pub reduced_motion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub font_url: Option<String>,
+    pub font_family: String,
+    pub playing: bool,
+    pub paused: bool,
+    pub tuning: bool,
+    pub connecting: bool,
+    pub fallback_offline: bool,
+    pub host_speaking: bool,
+    pub station_id: String,
+    pub station_name: String,
+    pub frequency_mhz: f32,
+    pub now_playing_title: String,
+    pub current_line: String,
+    pub source_hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stream_meta: Option<String>,
+    pub lamp_color: String,
+    pub lamp_mode: String,
+    pub volume: f32,
+    pub pure_glow: bool,
+    pub sidebar_hidden: bool,
+    pub can_back_to_reader: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sleep_remaining_secs: Option<u32>,
+    pub dim_factor: f32,
+    pub visual: RadioVisualParams,
+    pub visual_slots: Vec<RadioVisualSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub custom_bg_url: Option<String>,
+    pub custom_bg_is_video: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
+pub enum RadioBridgeCommand {
+    SyncStations {
+        stations: Vec<RadioStationSummary>,
+    },
+    SyncState {
+        #[ts(type = "number")]
+        state_rev: u64,
+        state: RadioBridgeState,
+    },
+    SetActive {
+        active: bool,
+    },
+    Toast {
+        message: String,
+        is_error: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+pub struct RadioBridgeCommandEnvelope {
+    pub version: u32,
+    pub session: String,
+    #[ts(type = "number")]
+    pub request_id: u64,
+    #[serde(flatten)]
+    pub command: RadioBridgeCommand,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum RadioUiAction {
+    Ready,
+    TogglePlay,
+    PrevStation,
+    NextStation,
+    NextSegment,
+    CycleSleepTimer,
+    TogglePureGlow,
+    ToggleSidebar,
+    SaveLineToJournal,
+    OpenExploreDrawer,
+    BackToShelf,
+    BackToReader,
+    OpenPalette,
+    Escape,
+    PickCustomBackdrop,
+    ClearCustomBackdrop,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RadioBridgeEvent {
+    Action {
+        action: RadioUiAction,
+    },
+    TuneStation {
+        station_id: String,
+    },
+    TuneMhz {
+        mhz: f32,
+    },
+    ToggleFavorite {
+        station_id: String,
+    },
+    SetVolume {
+        volume: f32,
+    },
+    SetLamp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        color: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        mode: Option<String>,
+    },
+    UpdateVisual {
+        params: RadioVisualParams,
+    },
+    SaveVisualSlot {
+        index: u8,
+        name: String,
+    },
+    ApplyVisualSlot {
+        index: u8,
+    },
+    BackdropError {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+pub struct RadioBridgeEventEnvelope {
+    pub version: u32,
+    pub session: String,
+    #[ts(type = "number")]
+    pub request_id: u64,
+    #[serde(flatten)]
+    pub event: RadioBridgeEvent,
+}
+
 pub fn render_typescript_bindings() -> String {
     let cfg = ts_rs::Config::new().with_large_int("number");
     let declarations = [
@@ -273,6 +502,15 @@ pub fn render_typescript_bindings() -> String {
         BridgeCommandEnvelope::decl(&cfg),
         BridgeEvent::decl(&cfg),
         BridgeEventEnvelope::decl(&cfg),
+        RadioVisualParams::decl(&cfg),
+        RadioVisualSlot::decl(&cfg),
+        RadioStationSummary::decl(&cfg),
+        RadioBridgeState::decl(&cfg),
+        RadioBridgeCommand::decl(&cfg),
+        RadioBridgeCommandEnvelope::decl(&cfg),
+        RadioUiAction::decl(&cfg),
+        RadioBridgeEvent::decl(&cfg),
+        RadioBridgeEventEnvelope::decl(&cfg),
     ];
     let mut out =
         String::from("// GENERATED FILE — DO NOT EDIT\n// Source: crates/core/src/bridge.rs\n\n");
@@ -281,6 +519,26 @@ pub fn render_typescript_bindings() -> String {
         out.push_str(decl.trim());
         out.push_str("\n\n");
     }
+    out.push_str(&format!(
+        "export const RADIO_TELEMETRY_LEN = {} as const;\n\n",
+        RADIO_TELEMETRY_LEN
+    ));
+    out.push_str(&format!(
+        "export const RADIO_TELEMETRY_INDEX = {{ rms: {}, bass: {}, mid: {}, treble: {}, onset: {}, voice: {}, piano_pulse: {}, crackle_pulse: {}, bands_start: {}, bands_count: {}, breath_factor: {}, dim_factor: {}, playing_bit: {} }} as const;\n\n",
+        RADIO_TELEMETRY_INDEX.rms,
+        RADIO_TELEMETRY_INDEX.bass,
+        RADIO_TELEMETRY_INDEX.mid,
+        RADIO_TELEMETRY_INDEX.treble,
+        RADIO_TELEMETRY_INDEX.onset,
+        RADIO_TELEMETRY_INDEX.voice,
+        RADIO_TELEMETRY_INDEX.piano_pulse,
+        RADIO_TELEMETRY_INDEX.crackle_pulse,
+        RADIO_TELEMETRY_INDEX.bands_start,
+        RADIO_TELEMETRY_INDEX.bands_count,
+        RADIO_TELEMETRY_INDEX.breath_factor,
+        RADIO_TELEMETRY_INDEX.dim_factor,
+        RADIO_TELEMETRY_INDEX.playing_bit,
+    ));
     let normalized = out.replace("\r\n", "\n");
     format!("{}\n", normalized.trim_end())
 }
@@ -416,6 +674,138 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
     }
 
     Ok(BridgeEventEnvelope {
+        version,
+        session: event_session,
+        request_id,
+        event,
+    })
+}
+
+pub fn parse_radio_event(input: &str, session: &str) -> Result<RadioBridgeEventEnvelope> {
+    ensure!(input.len() <= 32 * 1024, "消息过长");
+    let mut map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(input)?;
+    let version_val = map
+        .remove("version")
+        .ok_or_else(|| anyhow::anyhow!("缺少协议版本"))?;
+    let session_val = map
+        .remove("session")
+        .ok_or_else(|| anyhow::anyhow!("缺少会话标识"))?;
+    let request_id_val = map
+        .remove("request_id")
+        .ok_or_else(|| anyhow::anyhow!("缺少请求编号"))?;
+    let version: u32 = serde_json::from_value(version_val)?;
+    let event_session: String = serde_json::from_value(session_val)?;
+    let request_id: u64 = serde_json::from_value(request_id_val)?;
+    ensure!(
+        version == BRIDGE_PROTOCOL_VERSION && event_session == session,
+        "过期的电台会话"
+    );
+
+    let kind = map
+        .get("kind")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| anyhow::anyhow!("未知电台消息类型"))?;
+    let allowed_keys: &[&str] = match kind {
+        "action" => &["kind", "action"],
+        "tune_station" | "toggle_favorite" => &["kind", "station_id"],
+        "tune_mhz" => &["kind", "mhz"],
+        "set_volume" => &["kind", "volume"],
+        "set_lamp" => &["kind", "color", "mode"],
+        "update_visual" => &["kind", "params"],
+        "save_visual_slot" => &["kind", "index", "name"],
+        "apply_visual_slot" => &["kind", "index"],
+        "backdrop_error" => &["kind", "reason"],
+        _ => anyhow::bail!("未知电台消息类型"),
+    };
+    for key in map.keys() {
+        ensure!(
+            allowed_keys.contains(&key.as_str()),
+            "未知电台消息字段：{key}"
+        );
+    }
+
+    if kind == "update_visual" {
+        const ALLOWED_PARAMS_KEYS: &[&str] = &[
+            "scene",
+            "backdrop_mode",
+            "mood_preset",
+            "intensity",
+            "mist",
+            "refraction",
+            "reactivity",
+            "camera_motion",
+            "glass_opacity",
+        ];
+        let params_obj = map
+            .get("params")
+            .and_then(|value| value.as_object())
+            .ok_or_else(|| anyhow::anyhow!("视觉参数格式无效"))?;
+        for key in params_obj.keys() {
+            ensure!(
+                ALLOWED_PARAMS_KEYS.contains(&key.as_str()),
+                "未知视觉参数字段：{key}"
+            );
+        }
+    }
+
+    let event: RadioBridgeEvent = serde_json::from_value(serde_json::Value::Object(map))?;
+    match &event {
+        RadioBridgeEvent::Action { .. } => {}
+        RadioBridgeEvent::TuneStation { station_id }
+        | RadioBridgeEvent::ToggleFavorite { station_id } => {
+            ensure!(
+                !station_id.trim().is_empty()
+                    && station_id.len() <= 120
+                    && !station_id.chars().any(char::is_control),
+                "无效电台标识"
+            );
+        }
+        RadioBridgeEvent::TuneMhz { mhz } => {
+            ensure!(
+                mhz.is_finite() && (88.0..=108.0).contains(mhz),
+                "无效调频频率"
+            );
+        }
+        RadioBridgeEvent::SetVolume { volume } => {
+            ensure!(
+                volume.is_finite() && (0.05..=1.0).contains(volume),
+                "无效音量"
+            );
+        }
+        RadioBridgeEvent::SetLamp { color, mode } => {
+            ensure!(
+                color
+                    .as_deref()
+                    .is_none_or(crate::model::valid_radio_lamp_color),
+                "无效灯色"
+            );
+            ensure!(
+                mode.as_deref()
+                    .is_none_or(crate::model::valid_radio_lamp_mode),
+                "无效灯效模式"
+            );
+        }
+        RadioBridgeEvent::UpdateVisual { params } => {
+            ensure!(params.is_valid(), "无效视觉舞台参数");
+        }
+        RadioBridgeEvent::SaveVisualSlot { index, name } => {
+            ensure!(*index < 3, "无效视觉槽位");
+            ensure!(
+                !name.trim().is_empty()
+                    && name.chars().count() <= 40
+                    && !name.chars().any(char::is_control),
+                "无效视觉槽位名称"
+            );
+        }
+        RadioBridgeEvent::ApplyVisualSlot { index } => {
+            ensure!(*index < 3, "无效视觉槽位");
+        }
+        RadioBridgeEvent::BackdropError { reason } => {
+            ensure!(reason.len() <= 512, "错误信息过长");
+        }
+    }
+
+    Ok(RadioBridgeEventEnvelope {
         version,
         session: event_session,
         request_id,
@@ -837,5 +1227,184 @@ mod tests {
             checked_in,
             "web/src/bridge.generated.ts is out of date; run: cargo run -p glow-core --example export_bridge -- web/src/bridge.generated.ts"
         );
+    }
+
+    #[test]
+    fn radio_bridge_commands_and_events_roundtrip_and_reject_unknown_fields() {
+        let sanitized_font = sanitize_radio_font_family("SimSun, \"LXGW WenKai\", serif", false);
+        assert!(!sanitized_font.to_ascii_lowercase().contains("simsun"));
+        assert!(!sanitized_font.split(',').any(|p| p.trim() == "serif"));
+        assert!(sanitized_font.contains("LXGW WenKai"));
+
+        let fallback_font = sanitize_radio_font_family("SimSun, serif, Inter", false);
+        assert!(!fallback_font.split(',').any(|p| p.trim() == "serif"));
+
+        let cmd_env = RadioBridgeCommandEnvelope {
+            version: BRIDGE_PROTOCOL_VERSION,
+            session: "radio-s1".into(),
+            request_id: 7,
+            command: RadioBridgeCommand::SyncState {
+                state_rev: 3,
+                state: RadioBridgeState {
+                    locale: "zh-CN".into(),
+                    reduced_motion: false,
+                    font_url: None,
+                    font_family: sanitized_font,
+                    playing: true,
+                    paused: false,
+                    tuning: false,
+                    connecting: false,
+                    fallback_offline: false,
+                    host_speaking: false,
+                    station_id: "lofi-rain".into(),
+                    station_name: "雨夜电台".into(),
+                    frequency_mhz: 91.2,
+                    now_playing_title: "Window Rain".into(),
+                    current_line: "雨滴落在窗棂上".into(),
+                    source_hint: "本地声景".into(),
+                    stream_meta: None,
+                    lamp_color: "amber".into(),
+                    lamp_mode: "audio".into(),
+                    volume: 0.72,
+                    pure_glow: false,
+                    sidebar_hidden: false,
+                    can_back_to_reader: true,
+                    sleep_remaining_secs: Some(900),
+                    dim_factor: 0.9,
+                    visual: RadioVisualParams::default(),
+                    visual_slots: vec![RadioVisualSlot {
+                        name: "雨夜窗台".into(),
+                        ..RadioVisualSlot::default()
+                    }],
+                    custom_bg_url: None,
+                    custom_bg_is_video: false,
+                },
+            },
+        };
+        let cmd_json = serde_json::to_string(&cmd_env).unwrap();
+        assert!(!cmd_json.contains("\"font_url\""));
+        let cmd_roundtrip: RadioBridgeCommandEnvelope = serde_json::from_str(&cmd_json).unwrap();
+        assert_eq!(cmd_roundtrip, cmd_env);
+
+        let stations_cmd = RadioBridgeCommandEnvelope {
+            version: BRIDGE_PROTOCOL_VERSION,
+            session: "radio-s1".into(),
+            request_id: 8,
+            command: RadioBridgeCommand::SyncStations {
+                stations: vec![RadioStationSummary {
+                    id: "lofi-rain".into(),
+                    frequency_mhz: 91.2,
+                    name: "雨夜电台".into(),
+                    subtitle: "Rain".into(),
+                    mood_line: "Calm".into(),
+                    kind: "builtin".into(),
+                    badge_label: "FM".into(),
+                    scene_url: "http://glowradio.localhost/assets/scene-rain.png".into(),
+                    suggested_lamp: "amber".into(),
+                    default_scene: "rain_glass".into(),
+                    is_favorite: true,
+                    is_custom: false,
+                    tags: vec!["rain".into()],
+                }],
+            },
+        };
+        let st_json = serde_json::to_string(&stations_cmd).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RadioBridgeCommandEnvelope>(&st_json).unwrap(),
+            stations_cmd
+        );
+
+        let events = [
+            RadioBridgeEvent::Action {
+                action: RadioUiAction::PickCustomBackdrop,
+            },
+            RadioBridgeEvent::TuneStation {
+                station_id: "lofi-rain".into(),
+            },
+            RadioBridgeEvent::TuneMhz { mhz: 96.4 },
+            RadioBridgeEvent::ToggleFavorite {
+                station_id: "lofi-rain".into(),
+            },
+            RadioBridgeEvent::SetVolume { volume: 0.8 },
+            RadioBridgeEvent::SetLamp {
+                color: Some("ember".into()),
+                mode: None,
+            },
+            RadioBridgeEvent::UpdateVisual {
+                params: RadioVisualParams {
+                    scene: "dust_particles".into(),
+                    ..RadioVisualParams::default()
+                },
+            },
+            RadioBridgeEvent::SaveVisualSlot {
+                index: 1,
+                name: "微光角落".into(),
+            },
+            RadioBridgeEvent::ApplyVisualSlot { index: 1 },
+            RadioBridgeEvent::BackdropError {
+                reason: "timeout".into(),
+            },
+        ];
+        for (idx, ev) in events.into_iter().enumerate() {
+            let env = RadioBridgeEventEnvelope {
+                version: BRIDGE_PROTOCOL_VERSION,
+                session: "radio-s1".into(),
+                request_id: idx as u64 + 1,
+                event: ev.clone(),
+            };
+            let raw = serde_json::to_string(&env).unwrap();
+            let parsed = parse_radio_event(&raw, "radio-s1").unwrap();
+            assert_eq!(parsed, env);
+        }
+
+        // Unknown outer field
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":1,"kind":"action","action":"ready","extra":123}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+        // Unknown nested params field in update_visual
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":2,"kind":"update_visual","params":{"scene":"rain_glass","evil":1}}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+        // Out of bounds mhz, volume, slot index, invalid scene
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":3,"kind":"tune_mhz","mhz":109.5}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":4,"kind":"set_volume","volume":0.01}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":5,"kind":"apply_visual_slot","index":3}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":6,"kind":"update_visual","params":{"scene":"liquid_vinyl"}}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+        assert!(parse_radio_event("x", "wrong").is_err());
+        let ts = render_typescript_bindings();
+        assert!(ts.contains("export const RADIO_TELEMETRY_LEN = 35 as const;"));
+        assert!(ts.contains("export const RADIO_TELEMETRY_INDEX ="));
     }
 }

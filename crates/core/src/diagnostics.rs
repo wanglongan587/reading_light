@@ -733,4 +733,48 @@ mod tests {
         let hits = store_b.search_memories("江上清风", 5).unwrap();
         assert!(!hits.is_empty());
     }
+
+    #[test]
+    fn backup_excludes_radio_bg_and_webview_radio() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let mut store = Store::open(root.clone()).unwrap();
+        store.state.radio.custom_bg_file = Some("secret-rain.png".into());
+        store.save().unwrap();
+
+        fs::create_dir_all(root.join("radio_bg")).unwrap();
+        fs::write(root.join("radio_bg").join("secret-rain.png"), b"PNGDATA").unwrap();
+        fs::create_dir_all(root.join("webview_radio").join("EBWebView")).unwrap();
+        fs::write(
+            root.join("webview_radio")
+                .join("EBWebView")
+                .join("cache.bin"),
+            b"CACHE",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("webview")).unwrap();
+        fs::write(root.join("webview").join("reader_cache.bin"), b"RCACHE").unwrap();
+
+        let backup_path = temp.path().join("export.glowbackup");
+        store.export_full_backup(&backup_path, None).unwrap();
+
+        let bytes = fs::read(&backup_path).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut names = Vec::new();
+        for idx in 0..archive.len() {
+            let mut file = archive.by_index(idx).unwrap();
+            let name = file.name().to_owned();
+            assert!(!name.contains("radio_bg"), "unexpected entry: {name}");
+            assert!(!name.contains("webview_radio"), "unexpected entry: {name}");
+            assert!(!name.contains("webview"), "unexpected entry: {name}");
+            if name == BACKUP_SNAPSHOT_PLAIN {
+                let mut snap = String::new();
+                file.read_to_string(&mut snap).unwrap();
+                assert!(!snap.contains("secret-rain.png"));
+            }
+            names.push(name);
+        }
+        assert!(names.contains(&BACKUP_MANIFEST_FILE.to_string()));
+        assert!(names.contains(&BACKUP_SNAPSHOT_PLAIN.to_string()));
+    }
 }

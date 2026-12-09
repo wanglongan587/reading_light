@@ -774,4 +774,27 @@ mod tests {
             Some("C:\\Users\\Me\\PrivateMusic")
         );
     }
+
+    #[test]
+    fn sync_snapshot_never_leaks_custom_bg_file() {
+        let mut local = State::default();
+        local.radio.custom_bg_file = Some("private-window-photo.png".into());
+        local.radio.local_audio_folder = Some("D:\\PrivateAudio".into());
+        local.radio.favorites = vec!["lofi-rain".into()];
+
+        let snapshot = SyncSnapshot::from_state(&local, "Desk".into());
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("private-window-photo.png"));
+        assert!(!json.contains("custom_bg_file"));
+        assert!(!json.contains("PrivateAudio"));
+
+        let mut remote = SyncSnapshot::default();
+        remote.radio_favorites.push("night-piano".into());
+        let (merged, _report) = merge_state_with_snapshot(&local, &remote);
+        assert_eq!(
+            merged.radio.custom_bg_file.as_deref(),
+            Some("private-window-photo.png")
+        );
+        assert!(merged.radio.favorites.iter().any(|f| f == "night-piano"));
+    }
 }

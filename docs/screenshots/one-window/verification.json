@@ -1,0 +1,192 @@
+{
+  "passed": true,
+  "checks": [
+    {
+      "name": "C 首屏唯一续读主按钮，雨窗绘制一帧且默认零 RAF，窗占比低于 34%",
+      "passed": true,
+      "evidence": "window=342 page=798"
+    },
+    {
+      "name": "霞鹜文楷本地 WOFF2 子集实际加载，无运行时字体 CDN",
+      "passed": true,
+      "evidence": "14 local responses"
+    },
+    {
+      "name": "关键文字对比度达到 AA/AAA 与本方案辅助文字门槛",
+      "passed": true,
+      "evidence": {
+        "mutedCanvas": 5.845683866737651,
+        "mutedPaper": 6.578008218023192,
+        "inkPaper": 12.086232268603501
+      }
+    },
+    {
+      "name": "雨势、雾气、折射在静帧上实时重绘，面板无裁切",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "本地 PNG 通过对象 URL 替换窗景",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "本地 H.264 MP4 可解码并作为窗景纹理",
+      "passed": true,
+      "evidence": "video"
+    },
+    {
+      "name": "复位恢复默认流体、参数与静帧",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "声音播放可唤醒窗景，关闭声音后静止；独立微动开关也可唤醒",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "静帧优先于微动开关，雨窗面板可由 Esc 关闭",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "书架筛选、心绪排序均有效，推荐书与打开书籍一致",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "续读进入第二章；阅读页使用静态窗光，不创建 WebGL 雨窗",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "排版只更新 CSS 变量，不重建正文 DOM；开关面板保留滚动位置与焦点",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "脚本建立桌面选区后，selectionchange 唤起工具；划线留页边色标且无 Toast",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "回响按共同语义片段匹配；无匹配显示第一次相遇；只预填原句，不写感受",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "手账 Markdown 下载内容包含刚保存的随笔",
+      "passed": true,
+      "evidence": "微光手账.md"
+    },
+    {
+      "name": "随笔主动保存、划线可见、手账筛选闭环",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "专注模式隐藏导航，Esc 可退出",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "页内合书仪式由读者选句，真实日期，PNG 下载后收进手账",
+      "passed": true,
+      "evidence": "微光完读纸签.png"
+    },
+    {
+      "name": "首次入座三步完成；选择后焦点留在所选项",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "月夜书房与阅读页使用现有 prism 语义，正文与辅助文字对比度达标",
+      "passed": true,
+      "evidence": {
+        "ink": "#e7edf5",
+        "paper": "#161f2b",
+        "muted": "#9ba9bc"
+      }
+    },
+    {
+      "name": "A/B/C 仅作为评审档案可切换，最终默认 C",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "1024×720 无横向溢出，声景与首次入座保持至少 20px 间距",
+      "passed": true,
+      "evidence": {
+        "gap": 112
+      }
+    },
+    {
+      "name": "阅读页：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "书房：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "推荐页：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "慢读箱：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "电台入口、全窗舞台、默认静帧、下一频道、播放与音量均可用",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "频段目录、调光、Esc、返回书房与后台声音状态形成闭环",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "阅读页：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "从书页进入电台后返回到书页，而不是固定跳回书房",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "移动端从更多进入电台并返回手账，无主导航膨胀",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "移动视口通过 selectionchange 唤起工具并可划线，边缘点击翻章；保存操作录像",
+      "passed": true,
+      "evidence": {
+        "touchSelection": "清晨的森林从不一起醒来。一片叶子先接住光，另一片还在背阴处，慢慢晾干昨夜的雨。",
+        "video": "mobile-touch-selection.webm",
+        "boundary": "Chromium 移动仿真；CDP 长按未产生选区，物理真机长按仍未验收"
+      }
+    },
+    {
+      "name": "禁用 WebGL 后显示静态 Canvas2D 雨窗，不启动 RAF",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "完整走查无 pageerror 或 console error",
+      "passed": true,
+      "evidence": true
+    }
+  ],
+  "errors": [],
+  "generatedAt": "2026-12-09T14:29:30.732Z",
+  "evidenceBoundary": "桌面为 Chromium 实际渲染与交互；移动端为 Chromium 移动仿真及录像，selectionchange 由选区 API 触发，边缘翻章使用 tap；CDP 长按未产生选区，不是物理真机验收；原型不连接真实数据库或 AI。"
+}

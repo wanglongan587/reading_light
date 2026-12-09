@@ -1,0 +1,1598 @@
+"use strict";(()=>{var Ye=Object.defineProperty;var Qe=(c,t,e)=>t in c?Ye(c,t,{enumerable:!0,configurable:!0,writable:!0,value:e}):c[t]=e;var s=(c,t,e)=>Qe(c,typeof t!="symbol"?t+"":t,e);var B={rms:0,bass:1,mid:2,treble:3,onset:4,voice:5,piano_pulse:6,crackle_pulse:7,bands_start:8,bands_count:24,breath_factor:32,dim_factor:33,playing_bit:34};var me=["dust_particles","cover_mosaic","star_river","eclipse_halo","neon_drizzle","prism_flock","abyssal_bloom","sonic_topography","vinyl_orbit","tunnel_drum","planet"],Re={amber:{primary:"#d9944e",primaryRgb:[217,148,78],coreRgb:[255,241,208],bgTop:"#16110e",bgBottom:"#1f1610",fluidA:"#102542",fluidB:"#bc7c44"},ember:{primary:"#e06d53",primaryRgb:[224,109,83],coreRgb:[255,210,157],bgTop:"#150f0d",bgBottom:"#211310",fluidA:"#1d1430",fluidB:"#c25a42"},starry:{primary:"#5a96bd",primaryRgb:[90,150,189],coreRgb:[216,243,255],bgTop:"#0f151e",bgBottom:"#161f2b",fluidA:"#0c1a34",fluidB:"#4a84ae"},rose:{primary:"#c97b84",primaryRgb:[201,123,132],coreRgb:[255,229,236],bgTop:"#161114",bgBottom:"#21171c",fluidA:"#201530",fluidB:"#be7682"}},Te=["rain_glass","dust_particles","star_river","eclipse_halo","vinyl_orbit","tunnel_drum","planet","hearth_ember","moonlit_caustics"];function je(c){let t=2166136261;for(let e=0;e<c.length;e++)t^=c.charCodeAt(e),t=Math.imul(t,16777619);return t>>>0}function se(c,t){return c==="rain_glass"||c==="dust_particles"||c==="cover_mosaic"||c==="star_river"||c==="eclipse_halo"||c==="neon_drizzle"||c==="prism_flock"||c==="abyssal_bloom"||c==="sonic_topography"||c==="vinyl_orbit"||c==="tunnel_drum"||c==="planet"||c==="pure_glass"||c==="hearth_ember"||c==="moonlit_caustics"?c:t==="lofi-rain"||t==="offline-piano-rain"?"rain_glass":t==="glow-night-talk"?"dust_particles":t==="deep-space-sleep"?"planet":t==="local-tape-fm"?"vinyl_orbit":t==="midnight-jazz"?"hearth_ember":t==="classical-nocturne"||t==="book-echo-fm"?"moonlit_caustics":Te[je(t)%Te.length]}var oe=class{constructor(t,e={},i=0){s(this,"kind","canvas2d");s(this,"canvas");s(this,"ctx");s(this,"options");s(this,"osReducedMotionQuery");s(this,"onReducedMotionChange");s(this,"width",1280);s(this,"height",720);s(this,"dpr",1);s(this,"active",!0);s(this,"frozen",!1);s(this,"stateRev",0);s(this,"state",null);s(this,"textRect",{x:0,y:0,w:0,h:0});s(this,"pointer",{px:.5,py:.5,down:!1,speed:0});s(this,"animTime",0);s(this,"lastStepTimeDelta",0);s(this,"lastRafAt",0);s(this,"rafId",null);s(this,"destroyed",!1);s(this,"lastTelemetryAt",0);s(this,"targetRms",0);s(this,"displayRms",0);s(this,"bass",0);s(this,"onset",0);s(this,"pianoPulse",0);s(this,"cracklePulse",0);s(this,"prevPiano",0);s(this,"prevOnset",0);s(this,"lastRippleTime",-1);s(this,"breathFactor",.35);s(this,"dimFactor",1);s(this,"bands",new Float32Array(24));s(this,"backdropKind","none");s(this,"bitmap",null);s(this,"fetchAbort",null);s(this,"videoEl",null);s(this,"videoReady",!1);s(this,"videoProbeTimer",null);s(this,"videoToken",0);s(this,"contextLostCount",0);s(this,"densityScale",1);s(this,"particles",[]);s(this,"rainDrops",[]);s(this,"mosaicCache",null);s(this,"ripples",Array.from({length:8},()=>({cx:.5,cy:.5,birthTime:0,strength:0})));s(this,"rippleCursor",0);s(this,"onRaf",t=>{if(this.rafId=null,this.destroyed||!this.active||this.frozen||this.isReducedMotion()){this.lastStepTimeDelta=0;return}let e=Math.min(.05,Math.max(.001,(t-this.lastRafAt)/1e3));this.lastRafAt=t,this.applyTelemetryWatchdog(t);let i=e*this.getTimeScale();this.animTime+=i,this.lastStepTimeDelta=i,this.drawFrame(e),this.rafId=requestAnimationFrame(this.onRaf)});this.canvas=t,this.options=e,this.contextLostCount=i,this.ctx=t.getContext("2d",{alpha:!1}),this.osReducedMotionQuery=typeof window<"u"&&typeof window.matchMedia=="function"?window.matchMedia("(prefers-reduced-motion: reduce)"):null,this.onReducedMotionChange=()=>{this.syncLoopState()},this.osReducedMotionQuery?.addEventListener("change",this.onReducedMotionChange),this.initParticles(),this.initRainDrops(),this.ripples[0]={cx:.42,cy:.55,birthTime:0,strength:.45},this.resize(t.clientWidth||1280,t.clientHeight||720,window.devicePixelRatio||1),this.drawFrame(0)}initParticles(){let t=Math.max(24,Math.round(96*this.densityScale));this.particles=[];for(let e=0;e<t;e++){let i=e*2654435761>>>0,a=(i&65535)/65536,o=(i>>>16&65535)/65536,r=((e+7)*1597334677>>>16)/65536;this.particles.push({x:a,y:o,vx:(r-.5)*.02,vy:.015+a*.04,size:1.5+r*4.5,alpha:.08+o*.22,phase:a*Math.PI*2})}}initRainDrops(){let i=[],a=49734321,o=()=>{a=a+1831565813>>>0;let r=a;return r=Math.imul(r^r>>>15,r|1),r^=r+Math.imul(r^r>>>7,r|61),((r^r>>>14)>>>0)/4294967296};for(let r=0;r<17;r++)for(let n=0;n<30;n++)i.push({x:(n+.15+o()*.7)/30,y:(r+.15+o()*.7)/17,r:2.6+Math.pow(o(),1.6)*6,phase:o(),rank:o(),slide:o()>.93?.6+o()*.8:0});this.rainDrops=i}pushRipple(t,e,i){this.ripples[this.rippleCursor]={cx:Math.max(.05,Math.min(.95,t)),cy:Math.max(.05,Math.min(.95,e)),birthTime:this.animTime,strength:Math.max(.15,Math.min(1,i))},this.rippleCursor=(this.rippleCursor+1)%8,this.lastRippleTime=this.animTime}isReducedMotion(){return!!(this.state?.reduced_motion||this.osReducedMotionQuery?.matches)}getResolvedScene(){return se(this.state?.visual.scene??"auto",this.state?.station_id??"lofi-rain")}getTimeScale(){if(this.isReducedMotion()||this.frozen||!this.active)return 0;let t=this.state?.visual.mood_preset??"balanced";return t==="calm"?.55:t==="expressive"?1.35:1}setState(t,e){this.state=t,this.stateRev=e,this.dimFactor=Math.max(.08,Math.min(1,t.dim_factor??1)),t.visual.backdrop_mode==="fluid"?this.backdropKind="fluid":this.videoEl&&this.videoReady?this.backdropKind="custom_video":this.bitmap||(this.backdropKind="none"),this.syncLoopState(),this.syncVideoPlayback(),(this.isReducedMotion()||this.frozen)&&(this.lastStepTimeDelta=0,this.drawFrame(0))}setTelemetry(t){if(t.length<35)return;this.lastTelemetryAt=performance.now(),this.targetRms=Math.max(0,Math.min(1,Number(t[B.rms])||0)),this.bass=Math.max(0,Math.min(1,Number(t[B.bass])||0)),this.onset=Math.max(0,Math.min(1,Number(t[B.onset])||0)),this.pianoPulse=Math.max(0,Math.min(1,Number(t[B.piano_pulse])||0)),this.cracklePulse=Math.max(0,Math.min(1,Number(t[B.crackle_pulse])||0)),this.breathFactor=Math.max(0,Math.min(1,Number(t[B.breath_factor])||0));let e=Number(t[B.dim_factor]);Number.isFinite(e)&&e>0&&(this.dimFactor=Math.max(.08,Math.min(1,e)));for(let o=0;o<24;o++)this.bands[o]=Math.max(0,Math.min(1,Number(t[B.bands_start+o])||0));let i=this.pianoPulse>.24&&this.prevPiano<=.24,a=this.onset>.36&&this.prevOnset<=.36;if((i||a)&&this.animTime-this.lastRippleTime>.18){let o=this.rippleCursor*1664525+Math.floor(this.animTime*100)>>>0,r=.2+(o&255)/255*.6,n=.22+(o>>>8&255)/255*.56;this.pushRipple(r,n,Math.max(this.pianoPulse,this.onset*.85))}this.prevPiano=this.pianoPulse,this.prevOnset=this.onset,!this.isReducedMotion()&&!this.frozen&&(this.displayRms=this.targetRms)}setActive(t){this.active=t,this.syncLoopState(),this.syncVideoPlayback()}setFrozen(t){this.frozen=t,t&&(this.lastStepTimeDelta=0),this.syncLoopState(),this.syncVideoPlayback()}getRenderScale(){return 1}setParticleDensity(t){this.densityScale=Math.max(.05,Math.min(1.5,t)),this.initParticles(),this.initRainDrops()}setTextRect(t){this.textRect={...t},(this.isReducedMotion()||this.frozen)&&this.drawFrame(0)}setPointer(t,e,i,a){let o=i&&!this.pointer.down;this.pointer={px:t,py:e,down:i,speed:a},(o||i&&a>.7&&this.animTime-this.lastRippleTime>.14)&&this.pushRipple(t,e,o?.85:.55)}triggerScatter(){for(let t of this.particles)t.x=(t.x+Math.cos(t.phase)*.12+1)%1,t.y=(t.y+Math.sin(t.phase)*.12+1)%1}async setBackdropImage(t,e){if(this.releaseVideoElement(),this.fetchAbort?.abort(),this.fetchAbort=null,!t){this.bitmap?.close(),this.bitmap=null,this.backdropKind=this.state?.visual.backdrop_mode==="fluid"?"fluid":"none",this.drawFrame(0);return}let i=new AbortController;this.fetchAbort=i;try{let a=await fetch(t,{mode:"cors",signal:i.signal});if(!a.ok)throw new Error(`HTTP ${a.status}`);let o=await a.blob(),r=await createImageBitmap(o);if(i.signal.aborted||this.destroyed){r.close();return}this.bitmap?.close(),this.bitmap=r,this.backdropKind=e?"custom_image":"station_image",this.drawFrame(0)}catch(a){if(a?.name==="AbortError")return;this.bitmap?.close(),this.bitmap=null,this.backdropKind="none",this.options.onBackdropError?.(a instanceof Error?a.message:String(a))}}async setBackdropVideo(t){if(this.releaseVideoElement(),this.fetchAbort?.abort(),this.fetchAbort=null,this.bitmap?.close(),this.bitmap=null,!t){this.backdropKind=this.state?.visual.backdrop_mode==="fluid"?"fluid":"none",this.drawFrame(0);return}let e=++this.videoToken,i=document.createElement("video");i.crossOrigin="anonymous",i.muted=!0,i.loop=!0,i.playsInline=!0,i.preload="auto",this.videoEl=i,this.videoReady=!1;let a=o=>{e!==this.videoToken||this.destroyed||(this.releaseVideoElement(),this.backdropKind="none",this.options.onBackdropError?.(o),this.drawFrame(0))};this.videoProbeTimer=window.setTimeout(()=>{!this.videoReady&&e===this.videoToken&&a("Video backdrop readiness probe timed out after 10s")},1e4),i.addEventListener("error",()=>{a("Video backdrop failed to load or decode")}),i.addEventListener("loadeddata",()=>{if(!(e!==this.videoToken||this.destroyed)){if(this.videoProbeTimer!==null&&(clearTimeout(this.videoProbeTimer),this.videoProbeTimer=null),i.videoWidth>1920||i.videoHeight>1080){a(`Video backdrop exceeds 1080p (${i.videoWidth}x${i.videoHeight})`);return}this.videoReady=!0,this.backdropKind=this.state?.visual.backdrop_mode==="fluid"?"fluid":"custom_video",this.syncVideoPlayback(),this.drawFrame(0)}}),i.src=t,i.load()}syncVideoPlayback(){let t=this.videoEl;!t||!this.videoReady||(this.active&&!this.frozen&&!this.isReducedMotion()?t.play().catch(()=>{}):t.pause())}releaseVideoElement(){this.videoToken+=1,this.videoProbeTimer!==null&&(clearTimeout(this.videoProbeTimer),this.videoProbeTimer=null);let t=this.videoEl;this.videoEl=null,this.videoReady=!1,t&&(t.pause(),t.removeAttribute("src"),t.load())}releaseMedia(){this.releaseVideoElement(),this.fetchAbort?.abort(),this.fetchAbort=null,this.bitmap?.close(),this.bitmap=null,this.backdropKind=this.state?.visual.backdrop_mode==="fluid"?"fluid":"none"}resize(t,e,i){this.width=Math.max(1,Math.round(t)),this.height=Math.max(1,Math.round(e)),this.dpr=Math.max(1,Math.min(2,i||1)),this.canvas.width=Math.max(1,Math.round(this.width*this.dpr)),this.canvas.height=Math.max(1,Math.round(this.height*this.dpr)),this.drawFrame(0)}getDebugSnapshot(){this.applyTelemetryWatchdog(performance.now());let t=this.isReducedMotion()||this.frozen||!this.active;return{renderer:"canvas2d",scene:this.getResolvedScene(),compileOk:!0,linkOk:!0,glError:0,timeDelta:t?0:this.lastStepTimeDelta,displayRms:this.displayRms,renderScale:1,contextLostCount:this.contextLostCount,active:this.active,reducedMotion:this.isReducedMotion(),frozen:this.frozen,backdropKind:this.backdropKind,stateRev:this.stateRev,softwareGl:!0}}destroy(){this.destroyed=!0,this.rafId!==null&&(cancelAnimationFrame(this.rafId),this.rafId=null),this.osReducedMotionQuery?.removeEventListener("change",this.onReducedMotionChange),this.releaseMedia()}syncLoopState(){if(this.destroyed)return;if(!(this.active&&!this.frozen&&!this.isReducedMotion())){this.lastStepTimeDelta=0,this.rafId!==null&&(cancelAnimationFrame(this.rafId),this.rafId=null),this.drawFrame(0);return}this.rafId===null&&(this.lastRafAt=performance.now(),this.rafId=requestAnimationFrame(this.onRaf))}applyTelemetryWatchdog(t){if(this.lastTelemetryAt===0){this.displayRms=0;return}let e=t-this.lastTelemetryAt;if(e>145)this.targetRms=0,this.displayRms=0,this.bass=0,this.onset=0,this.pianoPulse=0,this.cracklePulse=0,this.bands.fill(0);else if(e>120){let i=Math.max(0,1-(e-120)/25);this.displayRms=this.targetRms*i}else!this.isReducedMotion()&&!this.frozen&&(this.displayRms+=(this.targetRms-this.displayRms)*.25)}drawCoverMedia(t,e,i,a,o,r,n=1,l=0){let m=i/Math.max(1,a),u=o/Math.max(1,r),h=o,p=r,x=0,E=0;u>m?(p=o/m,E=(r-p)*.5):(h=r*m,x=(o-h)*.5),t.save(),t.globalAlpha=n,l>.5&&"filter"in t&&(t.filter=`blur(${l.toFixed(1)}px)`),t.drawImage(e,x,E,h,p),t.restore()}drawFluid(t,e,i,a){let o=this.animTime*.05,r=Math.max(e,i);t.fillStyle="#050609",t.fillRect(0,0,e,i);let n=(x,E,P,S,k)=>{let C=t.createRadialGradient(x,E,0,x,E,P);C.addColorStop(0,`rgba(${S}, ${k})`),C.addColorStop(.55,`rgba(${S}, ${(k*.42).toFixed(3)})`),C.addColorStop(1,`rgba(${S}, 0)`),t.fillStyle=C,t.fillRect(0,0,e,i)},l=a.fluidA.replace("#",""),m=a.fluidB.replace("#",""),u=x=>`${parseInt(x.slice(0,2),16)}, ${parseInt(x.slice(2,4),16)}, ${parseInt(x.slice(4,6),16)}`,h=u(l),p=u(m);n(e*(.24+.07*Math.sin(o)),i*(.3+.06*Math.cos(o*.8)),r*.7,p,.26),n(e*(.82+.06*Math.cos(o*.7)),i*(.76+.07*Math.sin(o*.9)),r*.62,p,.2),n(e*(.78+.06*Math.sin(o*.6)),i*(.22+.05*Math.cos(o)),r*.66,h,.4),n(e*(.18+.06*Math.cos(o*.5)),i*(.82+.05*Math.sin(o*.7)),r*.58,h,.34)}drawPureStage(t,e,i,a){t.fillStyle="#050609",t.fillRect(0,0,e,i);let o=Math.max(e,i),r=this.animTime*.045,n=e*.24,l=i*.3,m=t.createRadialGradient(n,l,0,n,l,o*.62);m.addColorStop(0,`rgba(${a.primaryRgb[0]}, ${a.primaryRgb[1]}, ${a.primaryRgb[2]}, 0.10)`),m.addColorStop(1,"rgba(0, 0, 0, 0)"),t.fillStyle=m,t.fillRect(0,0,e,i);let u=t.createLinearGradient(0,i,e*.9,0),h=.5+Math.sin(r)*.12;u.addColorStop(Math.max(0,h-.28),"rgba(220, 235, 255, 0)"),u.addColorStop(h,"rgba(220, 235, 255, 0.022)"),u.addColorStop(Math.min(1,h+.28),"rgba(220, 235, 255, 0)"),t.fillStyle=u,t.fillRect(0,0,e,i)}drawPointCloud(t,e,i,a,o,r){let n=this.animTime,l=e/Math.max(1,i),m=Math.max(240,Math.round(1500*this.densityScale)),[u,h,p]=o.coreRgb,[x,E,P]=o.primaryRgb,S=d=>{let g=Math.sin(d*12.9898)*43758.5453;return g-Math.floor(g)},k=(d,g)=>Math.pow(.5+.5*Math.sin(n*g+d*6.2831),6),C=Math.max(1.5,2*this.dpr),N=this.textRect.w>.002&&this.textRect.h>.002,R=N?(this.textRect.x-.5)*l:0,T=N?1-(this.textRect.y+this.textRect.h*.5):.52;if(t.save(),t.globalCompositeOperation="lighter",a==="cover_mosaic"){let f=`${this.bitmap?"b"+this.bitmap.width:this.videoEl?"v":"n"}`;if(!this.mosaicCache||this.mosaicCache.key!==f){let M=document.createElement("canvas");M.width=96,M.height=54;let w=M.getContext("2d");if(w){w.fillStyle="#050609",w.fillRect(0,0,96,54);try{this.videoEl&&this.videoReady?w.drawImage(this.videoEl,0,0,96,54):this.bitmap&&w.drawImage(this.bitmap,0,0,96,54)}catch{}this.mosaicCache={key:f,data:w?w.getImageData(0,0,96,54).data:null}}}let y=this.mosaicCache?.data,D=e/96,A=i/54;for(let M=0;M<5184;M++){let w=M%96,O=Math.floor(M/96),H=y?y[M*4]:8,v=y?y[M*4+1]:9,b=y?y[M*4+2]:12,_=(.2126*H+.7152*v+.0722*b)/255,L=.42+.5*_,F=Math.max(1.5,Math.min(D,A)*(.22+.16*_));t.fillStyle=`rgba(${H}, ${v}, ${b}, ${L.toFixed(3)})`,t.fillRect((w+.5)*D-F/2,(O+.5)*A-F/2,F,F)}t.restore();return}for(let d=0;d<m;d++){let g=S(d*1.13+.1),f=S(d*2.71+1.7),y=S(d*3.97+4.1),D=S(d*5.31+9.2),A=g,M=f,w=0,O=C,H=`${u}, ${h}, ${p}`;if(a==="dust_particles"){let v=(g+n*.011*(.55+.45*(1-y))+.5)%1-.5,b=f-.5,_=-.1+Math.sin(v*2.6+n*.07)*.085+Math.sin(v*5.3-n*.05)*.03,L=Math.exp(-Math.pow((b-_)/(.085+.05*y),2));if(D>.15+r*.22+L*.46)continue;A=.5+v*1.1+Math.sin(n*.05+D*20)*.01,M=.5-b*1.1+Math.cos(n*.04+D*17)*.01,w=.3+.7*k(D,.5+y*1.4),O=C*(.8+Math.pow(y,2.8)*.75)}else if(a==="star_river"){let v=Math.floor(f*6);if(v<5){let b=(S(d*7.7+3.3)+n*(.026+y*.05+v*.005))%1;A=.5+(b-.5)*1.08;let _=v*1.31+y*.42,L=Math.sin(b*6.2831*(.9+v*.07)+_+n*.22),F=Math.sin(b*12.566+_*1.7-n*.13)*.22;M=.63+(v-2)*.099+(L+F)*(.039+v*.0055)+(f*6-v-.5)*.027+(D-.5)*.009,w=Math.min(1,b/.18)*Math.min(1,(1-b)/.18)*(.34+.66*k(D,.9+y*.7))}else A=g,M=.08+f*.42,w=y<.3+.4*r?.22+.62*k(D,.4+y):0}else if(a==="eclipse_halo"){let v=Math.floor(f*8),b=(v+.5)/8,_=f*8-v,L=g*6.2831+v*.47+n*(.035+b*.026),F=(.92+b*3.18+(_-.5)*.24+this.bass*.2)*.112,I=Math.cos(L)*F*(1.18+b*.1),W=Math.sin(L)*F*(.49+b*.2);A=.5+I/l,M=.52-W,w=.22+Math.exp(-Math.pow((_-.5)/.2,2))*.78,H=b>.5?"238, 184, 97":"122, 209, 255"}else if(a==="neon_drizzle"){let v=Math.floor(g*52),b=f*29-Math.floor(f*29),_=S(Math.floor(f*29)*13.7+v*3.3),L=(_+n*(.2+S(v*7.31)*.38)*.42)%1;A=(v+.5)/52+Math.sin(L*9+v*1.7)*.004,M=.6-L*1.2+b*(.045+y*.075),w=(1-b)*(.26+.58*(1-b)+.2*k(D,1.2+_)),H=_>.84?"255, 184, 77":_>.4?"255, 66, 161":"51, 224, 255"}else if(a==="prism_flock"){let v=Math.floor(f*12),b=S(v*23.73+4),_=v%4-1.5,L=Math.floor(v/4)-1,F=n*(.018+b*.018),I=(_*2.42+Math.sin(F+b*8)*.48)*.2,W=(L*2.1+Math.cos(F*.83+b*9)*.36)*.2,$=g<.5?-1:1,q=Math.abs(g*2%1-.5)*2,X=f*12-v,z=Math.sin(n*(.72+b*.35)+v*1.7)*.34,Y=$*q*(.9+.1*X),j=q*(.28+z*.55)*(1-X*.85)-X*.1,J=-.2+(b-.5)*.7,de=Y*Math.cos(J)-j*Math.sin(J),Ke=Y*Math.sin(J)+j*Math.cos(J);A=.5+(I+de*.165)/l,M=.5-(W+Ke*.165),w=.3+.6*Math.min(1,q*3)*(1-X),H=$<0?"107, 240, 209":"245, 158, 235"}else if(a==="abyssal_bloom"){let v=Math.pow(f,.72),b=g*6.2831+v*.72+n*.018,_=.5+.5*Math.cos(b*9-v*3.8),L=v*(3.3+this.bass*.3)*(.78+_*.34)*.118;A=.5+Math.cos(b)*L/l,M=.52-Math.sin(b)*L*.82,w=(.3+_*.4)*Math.min(1,v/.1),H=v>.64?"219, 247, 242":v>.3?"107, 92, 235":"13, 51, 87"}else if(a==="sonic_topography"){let v=f,b=Math.min(23,Math.floor(g*24)),_=(this.bands[b]??0)*.6,L=1-v*.46;A=.5+(g-.5)*1.7*L/l,M=.86-v*.44-_*.34*(1-v*.55),w=.38+_*.62,H=_>.35?"255, 77, 36":"13, 122, 255"}else if(a==="vinyl_orbit"){let b=.7407407407407407,_=Math.max(R-.3*.8,-.5*l+.3+.02),L=T+.035;if(f<.045)A=.5+(_+.335+(.3*.86-.335)*g)/l,M=L-(.205+(.3*.13-.205)*g),w=.3+.34*Math.max(0,(g-.9)*10),O=C*(.9+.7*Math.max(0,(g-.9)*10));else{let F=g*6.2831+n*.26,I;if(f<.27){I=Math.sqrt(4e-4+.0152*((f-.045)/.225))*b;let z=.5+.5*Math.sin(I*520+Math.sin(F*3)*1.6);H=`${Math.round(x+(u-x)*(.25+.55*z))}, ${Math.round(E+(h-E)*(.25+.55*z))}, ${Math.round(P+(p-P)*(.25+.55*z))}`,w=.34+.44*z}else{I=(.142+(.405-.142)*(Math.floor((f-.27)/.705*46)+.5)/46)*b;let z=I/b;if(z>.214&&z<.226||z>.306&&z<.318)continue;let Y=Math.pow(Math.abs(Math.cos(F-.95)),4),j=Math.exp(-Math.pow((z-n*.42%1*.46)/.016,2))*this.bass;w=.22+.7*Y+j*.5,H=Y>.5?"236, 228, 214":"153, 168, 199"}let W=Math.cos(F)*I,$=Math.sin(F)*I*.42,q=Math.cos(-.24),X=Math.sin(-.24);A=.5+(_+W*q-$*X)/l,M=L-(W*X+$*q)}}else if(a==="tunnel_drum"){let v=Math.floor(f*20),b=((v+.5)/20+n*.05)%1,_=.055+(1.28-.055)*b,L=g*6.2831+v*.24+n*.05;A=.5+Math.cos(L)*_/l,M=.5-Math.sin(L)*_*.94;let F=Math.pow(.5+.5*Math.cos(L-v*.9-n*.42),2);w=Math.min(1,b/.14)*Math.min(1,(1-b)/.16)*(.34+.66*F),O=C*(.9+.8*b),H=b>.55?`${u}, ${h}, ${p}`:"150, 168, 205"}else if(a==="planet"){let b=Math.max(R-.168-.03,-.5*l+.168+.07),_=T-.05,L=Math.cos(.36),F=Math.sin(.36);if(f<.6){let I=Math.asin(Math.max(-.999,Math.min(.999,f/.6*2-1))),W=g*6.2831+n*.14,$=Math.cos(I)*Math.cos(W),q=Math.sin(I),X=Math.cos(I)*Math.sin(W),z=$*L-q*F,Y=$*F+q*L,j=z*-.74+Y*.44+X*.5,J=Math.max(0,Math.min(1,(j+.1)/.72)),de=.5+.5*Math.sin(I*13+Math.sin(W*2+n*.17)*.45);if(X<-.25)continue;A=.5+(b+z*.168)/l,M=_-Y*.168,w=(.05+.8*J)*(.55+.45*de),H=de>.5?"237, 204, 153":"102, 133, 184"}else{let I=(f-.6)/.4,W=g*6.2831+n*(.09-.035*I),$=(1.34+(2.22-1.34)*Math.pow(I,.85))*.168;if($>1.9*.168&&$<1.965*.168)continue;let q=Math.cos(W)*$,X=Math.sin(W)*$,z=-X*Math.sin(.4),Y=X*Math.cos(.4),j=q*L-z*F,J=q*F+z*L;if(Y<0&&Math.hypot(j,J)<.168)continue;A=.5+(b+j)/l,M=_-J,w=.2+.62*Math.pow(Math.abs(Math.cos(W-.55)),2),H="204, 230, 255"}}w<=.01||(t.fillStyle=`rgba(${H}, ${Math.min(1,w*(.55+.45*r)).toFixed(3)})`,t.fillRect(A*e-O/2,M*i-O/2,O,O))}t.restore()}drawBead(t,e,i,a,o){t.beginPath(),t.arc(e,i,a,0,Math.PI*2),t.fillStyle=`rgba(255, 255, 255, ${(.09*o).toFixed(3)})`,t.fill(),t.lineWidth=Math.max(.6,a*.13),t.strokeStyle=`rgba(6, 8, 12, ${(.3*o).toFixed(3)})`,t.stroke(),t.beginPath(),t.arc(e-a*.34,i-a*.34,Math.max(.5,a*.2),0,Math.PI*2),t.fillStyle=`rgba(255, 255, 255, ${(.45*o).toFixed(3)})`,t.fill()}drawRain(t,e,i,a,o){let r=this.animTime*.2,n=Math.min(e,i),l=.22+a*.78,[m,u,h]=o.coreRgb;for(let p of this.rainDrops){if(p.rank>l)continue;let x=(r+p.phase)%1,E=Math.min(1,x/.03)*Math.min(1,(1-x)/.03);if(E<=.02)continue;let P=p.r*this.dpr*(.65+.35*a),S=p.x*e,k=p.y*i;if(p.slide>0){let C=x<.85?x/.85:1-(x-.85)/.15,N=C*C*(3-2*C);k=(p.y+N*.14*p.slide)%1*i,S+=Math.sin(k/n*20+p.phase*6.2832)*3.5*this.dpr;let R=n*.05*p.slide,T=t.createLinearGradient(S,k-P,S,k-P-R);T.addColorStop(0,`rgba(${m}, ${u}, ${h}, ${(.09*E).toFixed(3)})`),T.addColorStop(1,`rgba(${m}, ${u}, ${h}, 0)`),t.strokeStyle=T,t.lineWidth=Math.max(1,P*.42),t.beginPath(),t.moveTo(S,k-P),t.lineTo(S,k-P-R),t.stroke()}this.drawBead(t,S,k,P,E)}}drawFrame(t){let e=this.ctx;if(!e)return;let i=this.canvas.width,a=this.canvas.height,o=Re[this.state?.lamp_color??"amber"]??Re.amber,r=this.getResolvedScene(),n=r==="rain_glass",l=Math.max(0,Math.min(1,this.state?.visual.intensity??.68)),m=Math.max(0,Math.min(1,this.state?.visual.mist??.42)),u=!!(this.videoEl&&this.videoReady||this.bitmap),h=this.state?.visual.backdrop_mode??"pure",p=me.includes(r),x=r==="cover_mosaic";if(h==="pure"||!u&&h!=="fluid")this.drawPureStage(e,i,a,o);else if(h==="fluid"||!u)this.drawFluid(e,i,a,o);else{let R=n?m*9*this.dpr:0,T=x?.07*this.dimFactor:Math.max(.08,Math.min(1,this.dimFactor));if(this.videoEl&&this.videoReady&&this.videoEl.readyState>=2)try{this.drawCoverMedia(e,this.videoEl,this.videoEl.videoWidth||i,this.videoEl.videoHeight||a,i,a,T,R)}catch(d){this.releaseVideoElement(),this.backdropKind="none",this.options.onBackdropError?.(d instanceof Error?d.message:String(d))}else this.bitmap&&this.drawCoverMedia(e,this.bitmap,this.bitmap.width,this.bitmap.height,i,a,T,R)}let[E,P,S]=o.primaryRgb,[k,C,N]=o.coreRgb;if(!n&&!p&&r!=="pure_glass"){let R=i*.28,T=a*.32,d=Math.max(i,a)*(.48+.05*this.breathFactor),g=e.createRadialGradient(R,T,0,R,T,d),f=(.2+this.displayRms*.08)*this.dimFactor;g.addColorStop(0,`rgba(${k}, ${C}, ${N}, ${(f*.65).toFixed(3)})`),g.addColorStop(.45,`rgba(${E}, ${P}, ${S}, ${f.toFixed(3)})`),g.addColorStop(1,`rgba(${E}, ${P}, ${S}, 0)`),e.fillStyle=g,e.fillRect(0,0,i,a)}if(e.save(),r==="hearth_ember"){let R=Math.max(i,a)*.44,T=e.createRadialGradient(i*.5,a*.98,0,i*.5,a*.98,R),g=(.24+Math.min(.2,this.cracklePulse*.14+this.onset*.08))*this.dimFactor;T.addColorStop(0,`rgba(${k}, ${C}, ${N}, ${(g*.7).toFixed(3)})`),T.addColorStop(.45,`rgba(224, 109, 83, ${g.toFixed(3)})`),T.addColorStop(1,"rgba(224, 109, 83, 0)"),e.fillStyle=T,e.fillRect(0,0,i,a);let f=1+this.cracklePulse*.8+this.onset*.4;for(let y of this.particles){t>0&&(y.x=(y.x+Math.sin(this.animTime*1.1+y.phase+y.y*5)*.025*t+1)%1,y.y=(y.y-y.vy*1.15*f*t+1)%1);let D=Math.sin(y.y*Math.PI),A=Math.max(.03,y.alpha*1.3*D);e.fillStyle=y.phase>3.1?`rgba(${k}, ${C}, ${N}, ${A.toFixed(3)})`:`rgba(224, 118, 72, ${A.toFixed(3)})`,e.beginPath(),e.arc(y.x*i,y.y*a,Math.max(1.2,y.size*.72)*this.dpr,0,Math.PI*2),e.fill()}}else if(r==="moonlit_caustics"){let R=this.state?.visual.mist??.42,T=Math.round(24+R*18),d=i/T;for(let f=0;f<T;f++)e.fillStyle=f%2===0?"rgba(130, 168, 206, 0.045)":"rgba(22, 17, 14, 0.05)",e.fillRect(f*d,0,d*.55,a);if(this.state?.lamp_mode==="breathe_478"){let f=Math.min(i,a)*(.16+.16*this.breathFactor);e.strokeStyle=`rgba(148, 184, 218, ${(.22+.12*this.breathFactor).toFixed(3)})`,e.lineWidth=2*this.dpr,e.beginPath(),e.arc(i*.5,a*.5,f,0,Math.PI*2),e.stroke()}else for(let f of this.ripples){if(f.strength<=.001)continue;let y=this.animTime-f.birthTime;if(y<0||y>5.5)continue;let D=(.03+y*.24)*Math.min(i,a),A=Math.max(0,Math.exp(-y*.6)*.24*f.strength);A>.005&&(e.strokeStyle=`rgba(148, 184, 218, ${A.toFixed(3)})`,e.lineWidth=1.4*this.dpr,e.beginPath(),e.arc(f.cx*i,(1-f.cy)*a,D,0,Math.PI*2),e.stroke())}}else if(n)this.drawRain(e,i,a,l,o);else if(p)this.drawPointCloud(e,i,a,r,o,l);else for(let R of this.particles){t>0&&(R.x=(R.x+(R.vx+Math.sin(this.animTime*.5+R.phase)*.01)*t+1)%1,R.y=(R.y-R.vy*.35*t+1)%1);let T=R.x*i,d=R.y*a;e.fillStyle=`rgba(${E}, ${P}, ${S}, ${R.alpha.toFixed(3)})`,e.beginPath(),e.arc(T,d,R.size*this.dpr,0,Math.PI*2),e.fill()}if(!n&&!p&&r!=="pure_glass"&&this.displayRms>.005){e.strokeStyle=`rgba(${E}, ${P}, ${S}, ${(.12+this.displayRms*.14).toFixed(3)})`,e.lineWidth=1.2*this.dpr;for(let R=0;R<3;R++){let T=Math.min(i,a)*(.16+R*.08+this.displayRms*.04);e.beginPath(),e.arc(i*.5,a*.5,T,-.35*Math.PI,.35*Math.PI),e.stroke()}}if(e.restore(),this.textRect.w>.002&&this.textRect.h>.002){let R=this.textRect.x*i,T=(1-this.textRect.y-this.textRect.h)*a,d=this.textRect.w*i,g=this.textRect.h*a,f=Math.min(18*this.dpr,d*.1,g*.1);e.save(),e.beginPath(),e.roundRect(R,T,d,g,f),e.fillStyle=`rgba(22, 17, 14, ${(.56+(this.state?.visual.glass_opacity??.52)*.24).toFixed(2)})`,e.fill(),e.strokeStyle=`rgba(${E}, ${P}, ${S}, 0.28)`,e.lineWidth=Math.max(1,this.dpr),e.stroke(),e.restore()}}};var V=`#version 300 es
+precision highp float;
+precision highp int;
+`,K=`
+layout(std140) uniform RadioUniforms {
+  vec4 uViewport;     // width, height, aspect, renderScale
+  vec4 uTiming;       // uTime, uTimeScale, uDt, uReducedMotion
+  vec4 uParamsA;      // uIntensity, uMist, uRefraction, uReactivity
+  vec4 uParamsB;      // uCameraMotion, uGlassOpacity, uScatter, uPlayingBit
+  vec4 uAudioA;       // uRms, uBass, uMid, uTreble
+  vec4 uAudioB;       // uOnset, uVoice, uPianoPulse, uCracklePulse
+  vec4 uBreathDim;    // uBreathFactor, uDimFactor, uHasBackdrop, uBackdropAspect
+  vec4 uLampPrimary;  // r, g, b, uFogHealSec
+  vec4 uLampCore;     // r, g, b, uWcagLumaMod
+  vec4 uStageBg;      // r, g, b, uBackdropMode (0=station, 1=fluid, 2=custom)
+  vec4 uTextRect;     // x, y, w, h (bottom-left UV [0..1], vec4(0) in pure glow)
+  vec4 uPointer;      // px, py, pDown, pSpeed (bottom-left UV [0..1])
+  vec4 uFluidA;       // r, g, b, unused (deep tone of the dual-colour gradient fluid)
+  vec4 uFluidB;       // r, g, b, unused (glow tone of the dual-colour gradient fluid)
+  vec4 uBands[6];     // b0..b23 packed into 6 vec4s
+};
+
+float getBand(int idx) {
+  int vIdx = idx >> 2;
+  int cIdx = idx & 3;
+  vec4 v = uBands[clamp(vIdx, 0, 5)];
+  if (cIdx == 0) return v.x;
+  if (cIdx == 1) return v.y;
+  if (cIdx == 2) return v.z;
+  return v.w;
+}
+
+// 1.0 when a real picture / video is the backdrop (station artwork or a custom upload).
+// On those stages the artwork is the hero: every scene thins out into a light veil instead
+// of painting a second picture (or a haze) on top of it.
+float mediaStage() {
+  bool hasTex = uBreathDim.z > 0.5;
+  bool mediaMode = uStageBg.w < 0.5 || abs(uStageBg.w - 2.0) < 0.5;
+  return (hasTex && mediaMode) ? 1.0 : 0.0;
+}
+`,te=`${V}
+out vec2 vUv;
+
+void main() {
+  // Fullscreen triangle covering [-1, 1] with zero vertex buffer needed
+  float x = float((gl_VertexID & 1) << 2) - 1.0;
+  float y = float((gl_VertexID & 2) << 1) - 1.0;
+  vUv = vec2(x * 0.5 + 0.5, y * 0.5 + 0.5);
+  gl_Position = vec4(x, y, 0.0, 1.0);
+}
+`,Q=`
+float hash12(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+vec2 hash22(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.xx + p3.yz) * p3.zy);
+}
+
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = hash12(i);
+  float b = hash12(i + vec2(1.0, 0.0));
+  float c = hash12(i + vec2(0.0, 1.0));
+  float d = hash12(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm3(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+  for (int i = 0; i < 3; i++) {
+    v += a * valueNoise(p);
+    p = rot * p * 2.02 + vec2(17.1, 31.7);
+    a *= 0.5;
+  }
+  return v;
+}
+
+// HSL saturation limiter (< 0.78) + soft-knee tone mapping c / (1.0 + 0.65 * c)
+// Never produces pure #000000 black; anchors to warm walnut night floor.
+vec3 limitSaturation(vec3 col, float maxSat) {
+  vec3 clamped = clamp(col, 0.0, 1.0);
+  float maxC = max(clamped.r, max(clamped.g, clamped.b));
+  float minC = min(clamped.r, min(clamped.g, clamped.b));
+  float diff = maxC - minC;
+  float denom = max(1.0 - abs(maxC + minC - 1.0), 1e-4);
+  float hslSat = (diff > 1e-4) ? (diff / denom) : 0.0;
+  if (hslSat > maxSat) {
+    float luma = dot(clamped, vec3(0.2126, 0.7152, 0.0722));
+    col = mix(vec3(luma), clamped, maxSat / hslSat);
+  }
+  return max(col, vec3(0.0));
+}
+
+vec3 softKneeToneMap(vec3 col) {
+  vec3 mapped = col / (1.0 + 0.65 * max(col, vec3(0.0)));
+  mapped = limitSaturation(mapped, 0.76);
+  // Warm walnut sanctuary floor (never #000000)
+  vec3 minFloor = max(uStageBg.rgb * 0.45, vec3(0.028, 0.022, 0.020));
+  return max(mapped, minFloor);
+}
+
+// Clean tone map for the pure stages: identity below the knee so blacks stay black and
+// gradients keep their contrast, soft shoulder above, no saturation crush.
+vec3 cleanToneMap(vec3 col) {
+  vec3 x = max(col, vec3(0.0));
+  vec3 over = max(x - 0.82, vec3(0.0));
+  vec3 mapped = min(x, vec3(0.82)) + over / (1.0 + over * 2.4);
+  vec3 minFloor = max(uStageBg.rgb * 0.40, vec3(0.020, 0.017, 0.016));
+  return max(mapped, minFloor);
+}
+
+// WCAG 2.3.1 luminance modulation limiter:
+// - global modulation clamped to +/- 12%
+// - local (< 25% viewport) onset transient boost clamped to +20%
+float wcagGlobalMod(float rawMod) {
+  return 1.0 + clamp(rawMod, -0.12, 0.12);
+}
+
+float wcagLocalOnsetBoost(float onset, float localMask) {
+  return 1.0 + clamp(onset, 0.0, 1.0) * clamp(localMask, 0.0, 1.0) * 0.20;
+}
+
+// Dual-tone light field: the same two tones as before, but as low, wide washes of light
+// moving behind smoked glass instead of two opaque fills. The floor is the pure stage's
+// near-black, the seam is a thin specular line, and nothing is grainy.
+vec3 dualToneFluid(vec2 uv, float t) {
+  float aspect = max(uViewport.z, 0.5);
+  vec2 p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+  float ft = t * 0.030;
+  vec2 warp = vec2(
+    fbm3(p * 0.80 + vec2(ft, ft * 0.55) + vec2(1.7, 9.2)),
+    fbm3(p * 0.80 + vec2(-ft * 0.6, ft * 0.8) + vec2(8.3, 2.8))
+  ) - 0.4375;
+  vec2 q = p + warp * 1.25;
+
+  // Slow ribbons: a warped sine keeps the two tones in balance
+  float n = fbm3(q * 0.95 + vec2(ft * 0.5, -ft * 0.4) + 4.1);
+  float ribbons = sin(q.x * 1.45 + q.y * 0.95 + (n - 0.4375) * 9.0 + ft * 0.6);
+  float m = smoothstep(-0.90, 0.90, ribbons);
+  float seam = exp(-pow(ribbons / 0.085, 2.0));
+
+  vec3 base = mix(vec3(0.010, 0.012, 0.018), uStageBg.rgb * 0.55, 0.45);
+  vec3 deep = base + uFluidA.rgb * 0.40;
+  vec3 glow = base + uFluidB.rgb * 0.27;
+  vec3 col = mix(deep, glow, m);
+
+  // Each tone breathes a little so the field reads as liquid light, not as two flat fills
+  float inner = fbm3(q * 2.1 + vec2(-ft * 0.9, ft * 0.6) + 11.3) - 0.4375;
+  col *= 1.0 + inner * 0.34;
+  col += mix(uFluidB.rgb, vec3(1.0), 0.55) * seam * 0.030;
+
+  float vig = smoothstep(1.50, 0.30, length(p));
+  col *= mix(0.82, 1.0, vig);
+  return col;
+}
+
+// Pure glass stage: a near-black pane with one soft lamp glow behind it, a slow diagonal
+// specular sweep (the glass reflection) and sub-pixel grain. Nothing else competes.
+vec3 pureGlassStage(vec2 uv, float t) {
+  float aspect = max(uViewport.z, 0.5);
+  vec2 p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5);
+
+  vec3 base = mix(vec3(0.010, 0.012, 0.018), uStageBg.rgb * 0.55, 0.45);
+
+  // Lamp glow behind the pane: wide and low-contrast
+  vec2 glowPos = vec2(-0.26 * aspect, 0.20);
+  float glow = exp(-dot(p - glowPos, p - glowPos) * 1.35);
+  vec3 col = base + uLampPrimary.rgb * glow * 0.085 + uLampCore.rgb * glow * glow * 0.022;
+
+  // Glass reflection: a broad diagonal sheen that drifts very slowly, plus a thin second line
+  float diag = p.x * 0.62 + p.y * 0.78;
+  float sweep = exp(-pow((diag - sin(t * 0.045) * 0.30) / 0.46, 2.0));
+  float line = exp(-pow((diag - 0.34 - sin(t * 0.045) * 0.30) / 0.035, 2.0));
+  col += vec3(0.88, 0.94, 1.0) * (sweep * 0.014 + line * 0.010);
+
+  // Pane edge light: a faint rim where the glass meets the frame
+  float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  col += vec3(0.80, 0.88, 1.0) * smoothstep(0.045, 0.0, edge) * 0.016;
+
+  float vig = smoothstep(1.50, 0.30, length(p));
+  col *= mix(0.86, 1.0, vig);
+  return col;
+}
+
+// Aspect-cover UV mapping for backdrop image texture
+vec2 coverUv(vec2 uv, float texAspect, float viewAspect) {
+  float ta = max(texAspect, 0.1);
+  float va = max(viewAspect, 0.1);
+  vec2 scale = vec2(1.0);
+  if (va > ta) {
+    scale.y = ta / va;
+  } else {
+    scale.x = va / ta;
+  }
+  return (uv - 0.5) * scale + 0.5;
+}
+
+// Signed distance to rounded rectangle centered at c with half-size hs and corner radius r
+float sdRoundBox(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+// In-shader optical frosted glass card behind central lyric/poetry stage (uTextRect)
+vec3 applyOpticalGlassCard(vec3 sceneCol, sampler2D backdropTex, vec2 uv) {
+  if (uTextRect.z <= 0.002 || uTextRect.w <= 0.002) {
+    return sceneCol;
+  }
+  float aspect = max(uViewport.z, 0.5);
+  vec2 rectCenter = uTextRect.xy + uTextRect.zw * 0.5;
+  vec2 halfSize = uTextRect.zw * 0.5;
+
+  // Compute SDF in aspect-corrected space for uniform corner radius & 1px rim
+  vec2 p = (uv - rectCenter) * vec2(aspect, 1.0);
+  vec2 b = halfSize * vec2(aspect, 1.0);
+  float radius = min(min(b.x, b.y) * 0.25, 0.024);
+  float d = sdRoundBox(p, b, radius);
+
+  float pxSize = 1.0 / max(uViewport.y, 360.0);
+  float inside = 1.0 - smoothstep(-pxSize * 1.5, pxSize * 1.5, d);
+  if (inside <= 0.001) {
+    // Subtle outer ambient drop shadow around card for depth separation
+    float shadow = exp(-max(d, 0.0) * 32.0) * 0.22 * uParamsB.y;
+    return sceneCol * (1.0 - shadow);
+  }
+
+  // Micro-refraction near rounded card bevel, with a touch of chromatic dispersion
+  vec2 gradDir = normalize(p / max(b, vec2(1e-4)) + vec2(1e-5));
+  float bevel = smoothstep(-0.022, 0.0, d);
+  float refrAmt = bevel * 0.012 * uParamsA.z;
+  vec2 refrUv = clamp(uv - gradDir * refrAmt, vec2(0.002), vec2(0.998));
+  vec2 dispUv = clamp(uv - gradDir * refrAmt * 1.9, vec2(0.002), vec2(0.998));
+
+  // High-LOD optical backdrop sample (lod = 4.2) + scene blend
+  vec3 blurredBackdrop = textureLod(backdropTex, refrUv, 4.2).rgb;
+  blurredBackdrop.r = mix(blurredBackdrop.r, textureLod(backdropTex, dispUv, 4.2).r, 0.55);
+  blurredBackdrop.b = mix(blurredBackdrop.b, textureLod(backdropTex, dispUv, 4.2).b, 0.35);
+  // Over a real picture the pane keeps a hint of the artwork but desaturated, so the card
+  // reads as smoked glass instead of a colour smear behind the text.
+  float media = mediaStage();
+  float bdLuma = dot(blurredBackdrop, vec3(0.2126, 0.7152, 0.0722));
+  blurredBackdrop = mix(blurredBackdrop, vec3(bdLuma) * vec3(1.02, 0.98, 0.94), 0.62 * media);
+  vec3 frosted = mix(sceneCol, blurredBackdrop, mix(0.58, 0.40, media));
+
+  // Warm-tinted glass substrate: light enough to stay glassy, dark enough for crisp type
+  float glassAlpha = clamp(0.14 + uParamsB.y * 0.34, 0.12, 0.60);
+  glassAlpha = mix(glassAlpha, clamp(0.44 + uParamsB.y * 0.26, 0.44, 0.72), media);
+  vec3 walnutTint = mix(vec3(0.086, 0.067, 0.055), uStageBg.rgb, 0.35);
+  vec3 cardFill = mix(frosted * 0.80, walnutTint, glassAlpha);
+  cardFill *= mix(1.0, 0.90, media);
+
+  // Interior lamp specular sheen near the top-left rim of the glass bevel
+  float rimBand = 1.0 - smoothstep(0.0, pxSize * 2.2, abs(d));
+  float topWarm = smoothstep(-0.5, 0.7, (uv.y - rectCenter.y) / max(halfSize.y, 0.05) - (uv.x - rectCenter.x) / max(halfSize.x, 0.05) * 0.35);
+  vec3 rimColor = mix(uLampPrimary.rgb, uLampCore.rgb, 0.45);
+  cardFill += rimColor * rimBand * (0.16 + 0.30 * topWarm);
+
+  // Soft inner highlight along the top edge, like a lit glass slab
+  float topEdge = smoothstep(-0.030, 0.0, d) * smoothstep(0.35, 1.0, (uv.y - rectCenter.y) / max(halfSize.y, 0.05));
+  cardFill += vec3(0.92, 0.96, 1.0) * topEdge * 0.035;
+
+  return mix(sceneCol, cardFill, inside);
+}
+`,Se=`${V}
+${K}
+${Q}
+
+uniform sampler2D uImageTex;
+in vec2 vUv;
+out vec4 fragColor;
+
+void main() {
+  float t = uTiming.x;
+  float hasTex = uBreathDim.z;
+  float texAspect = uBreathDim.w;
+  float mode = uStageBg.w; // 0=station, 1=fluid, 2=custom, 3=pure glass
+  float dimFactor = clamp(uBreathDim.y, 0.08, 1.0);
+  float wcagMod = wcagGlobalMod(uLampCore.w);
+
+  vec3 col;
+  float satLimit = 0.76;
+
+  if (hasTex > 0.5 && mode != 1.0 && mode != 3.0) {
+    // Subtle breathing camera drift scaled by uCameraMotion & (1 - uReducedMotion)
+    float motion = uParamsB.x * (1.0 - uTiming.w);
+    vec2 drift = vec2(sin(t * 0.13), cos(t * 0.11)) * 0.012 * motion;
+    float zoom = 1.0 - 0.015 * motion * (0.5 + 0.5 * sin(t * 0.09));
+    vec2 cuv = coverUv((vUv - 0.5) * zoom + 0.5 + drift, texAspect, uViewport.z);
+    cuv = clamp(cuv, vec2(0.002), vec2(0.998));
+
+    // Uploaded / station media is shown as authored: no colour cast, no dimming veil
+    col = texture(uImageTex, cuv).rgb * 0.96;
+    satLimit = 0.88;
+  } else if (mode == 3.0) {
+    col = pureGlassStage(vUv, t);
+  } else {
+    col = dualToneFluid(vUv, t);
+  }
+
+  // Sleep-timer dim & WCAG-safe gentle luminance modulation
+  col *= dimFactor * wcagMod;
+  col = limitSaturation(col, satLimit);
+  fragColor = vec4(max(col, vec3(0.025, 0.020, 0.018)), 1.0);
+}
+`;var ie=256,re=144,he=ie*re,Je=["star_dust","cover_mosaic","star_river","eclipse_halo","neon_drizzle","prism_flock","abyssal_bloom","sonic_topography","vinyl_orbit","tunnel_drum","planet"];function fe(c){let t=Je.indexOf(c);return t<0?0:t}function Ee(c=ie,t=re){let e=c*t,i=new Float32Array(e*4),a=49734321,o=()=>{a=a+1831565813|0;let l=Math.imul(a^a>>>15,1|a);return l=l+Math.imul(l^l>>>7,61|l)^l,((l^l>>>14)>>>0)/4294967296},r=.7548776662466927,n=.5698402909980532;for(let l=0;l<e;l++){let m=l*4,u=(.5+l*r+(o()-.5)*.02)%1,h=(.5+l*n+(o()-.5)*.02)%1;i[m]=u<0?u+1:u,i[m+1]=h<0?h+1:h,i[m+2]=o(),i[m+3]=o()}return i}var ke=`${V}
+${K}
+
+uniform sampler2D uParticleSeedTex;
+uniform sampler2D uBackdropTex;
+uniform int uSeedTexWidth;
+uniform int uStride; // draw every n-th seed (low-spec path keeps the cloud evenly spread)
+uniform int uPreset;
+uniform int uPrevPreset;
+uniform float uMorph; // 0 = settled on uPreset, >0 = morphing from uPrevPreset
+
+out vec2 vQuadUv;
+out vec4 vColor;
+
+const float PI = 3.14159265359;
+
+float hash11(float n) {
+  return fract(sin(n) * 43758.5453123);
+}
+
+float twinkle(float t, float seed, float rate) {
+  return pow(0.5 + 0.5 * sin(t * rate + seed * 6.2831853), 6.0);
+}
+
+struct Stage {
+  float aspect;
+  float t;
+  float intensity;
+  float mist;
+  float refraction;
+  float reactivity;
+  float bass;
+  float mid;
+  float treble;
+  float beat;
+  float breath;
+  vec2 pointer; // stage space, origin at centre
+  vec3 lampPrimary;
+  vec3 lampCore;
+};
+
+Stage gStage;
+
+vec2 rot2(vec2 p, float a) {
+  float c = cos(a);
+  float s = sin(a);
+  return vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+}
+
+// ---------------------------------------------------------------------------
+// Preset shapes. Output: pos (x in [-aspect/2, aspect/2], y in [-0.5, 0.5], z >= 0 depth)
+//
+// Side-placed shapes (vinyl, planet) park themselves left of the lyric card so the focal
+// part is never hidden behind it, and clamp to the frame so nothing is cut off.
+// ---------------------------------------------------------------------------
+
+float cardLeftEdge() {
+  return uTextRect.z > 0.002 ? (uTextRect.x - 0.5) * gStage.aspect : 0.0;
+}
+
+float cardCenterY() {
+  return uTextRect.z > 0.002 ? (uTextRect.y + uTextRect.w * 0.5 - 0.5) : -0.02;
+}
+
+void shapeStarDust(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float depth = seed.z;
+  float rnd = seed.w;
+  float rnd2 = hash11(rnd * 91.7 + 3.1);
+
+  // One slow dust current: a drifting band where the field is denser (the rest stays sparse)
+  float drift = gStage.t * 0.011;
+  float cx = fract(seed.x + drift * (0.55 + 0.45 * (1.0 - depth))) - 0.5;
+  float cy = seed.y - 0.5;
+  float bandY = -0.10 + sin(cx * 2.6 + gStage.t * 0.07) * 0.085 + sin(cx * 5.3 - gStage.t * 0.05) * 0.03;
+  float current = exp(-pow((cy - bandY) / (0.085 + 0.05 * depth), 2.0));
+  float lit = step(rnd2, 0.12 + gStage.intensity * 0.18 + current * 0.55);
+
+  pos = vec3(
+    cx * gStage.aspect * 1.12 + sin(gStage.t * 0.05 + rnd * 20.0) * 0.018 * (1.0 - depth),
+    cy * 1.12 + cos(gStage.t * 0.04 + rnd * 17.0) * 0.018 * (1.0 - depth),
+    depth * 0.9
+  );
+  float tw = twinkle(gStage.t, rnd, 0.5 + rnd2 * 1.4 + gStage.treble * 1.2 * gStage.reactivity);
+  alpha = lit * (0.30 + 0.70 * tw) * (0.75 + 0.25 * (1.0 - depth)) * (0.80 + 0.20 * current);
+  sizePx = mix(1.6, 3.0, pow(rnd2, 2.8)) * (1.0 + gStage.bass * 0.30 * gStage.reactivity);
+  col = mix(gStage.lampCore, vec3(1.0), 0.55 + 0.35 * rnd);
+  col = mix(col, gStage.lampPrimary, 0.18 * rnd2 + 0.12 * current);
+}
+
+void shapeCoverMosaic(vec4 seed, vec2 gridUv, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  vec3 src = textureLod(uBackdropTex, clamp(gridUv, 0.004, 0.996), 1.5).rgb;
+  float luma = dot(src, vec3(0.2126, 0.7152, 0.0722));
+  float rnd = seed.w;
+  float wave = 0.0035 * (1.0 + gStage.bass * 2.2 * gStage.reactivity);
+  pos = vec3(
+    (gridUv.x - 0.5) * gStage.aspect + sin(gStage.t * 0.30 + gridUv.y * 6.0) * wave,
+    (gridUv.y - 0.5) + cos(gStage.t * 0.25 + gridUv.x * 6.0) * wave,
+    (1.0 - luma) * 0.22
+  );
+  col = src * 1.18 + gStage.lampPrimary * 0.035;
+  alpha = (0.62 + 0.38 * luma) * (0.75 + 0.25 * gStage.intensity);
+  sizePx = 2.1 + luma * 1.2 + gStage.mist * 0.6;
+  col *= 0.92 + 0.08 * sin(gStage.t * 0.8 + rnd * 40.0);
+}
+
+void shapeStarRiver(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float lane = floor(seed.y * 6.0);
+  float laneLocal = fract(seed.y * 6.0);
+  float rnd = seed.w;
+  float h1 = hash11(rnd * 1.71 + 0.3);
+  float h2 = hash11(rnd * 2.13 + 1.7);
+  float h3 = hash11(rnd * 5.10 + 4.2);
+  float h4 = hash11(rnd * 9.00 + 7.9);
+  float W = gStage.aspect * 1.02;
+  float H = 0.46;
+
+  if (lane < 5.0) {
+    float speed = 0.026 + h1 * 0.050 + lane * 0.005;
+    float flow = fract(h2 + gStage.t * speed);
+    // One shared curve per lane keeps the five currents readable as ribbons, not haze
+    float lanePhase = lane * 1.31 + h3 * 0.42;
+    float curve = sin(flow * 6.2831853 * (0.90 + lane * 0.07) + lanePhase + gStage.t * 0.22);
+    float sway = sin(flow * 6.2831853 * 2.0 + lanePhase * 1.7 - gStage.t * 0.13) * 0.22;
+    float x = (flow - 0.5) * W * (1.08 + h1 * 0.18);
+    float y = (lane - 2.0) * H * 0.215
+            + (curve + sway) * H * (0.085 + lane * 0.012)
+            + (laneLocal - 0.5) * H * 0.058
+            + (h4 - 0.5) * H * 0.020
+            - 0.13;
+    float edge = smoothstep(0.0, 0.18, flow) * (1.0 - smoothstep(0.82, 1.0, flow));
+    float tw = twinkle(gStage.t, rnd, 0.9 + h4 * 0.7);
+    pos = vec3(x, y, 0.10 + h3 * 0.5);
+    alpha = edge * (0.34 + 0.66 * tw + gStage.treble * 0.10 * gStage.reactivity) * (0.60 + 0.40 * gStage.intensity);
+    sizePx = 1.6 + h4 * 1.3 + tw * 0.7 + gStage.bass * 0.5 * gStage.reactivity;
+    vec3 colA = mix(gStage.lampPrimary, vec3(0.62, 0.86, 1.0), 0.35);
+    vec3 colB = mix(gStage.lampCore, vec3(1.0), 0.5);
+    col = mix(colA, colB, clamp(lane * 0.11 + tw * 0.42 + 0.12, 0.0, 1.0));
+  } else {
+    // Sparse upper field
+    float tw = twinkle(gStage.t, rnd, 0.4 + h1 * 0.9);
+    float dust = step(h2, 0.30 + 0.40 * gStage.intensity);
+    pos = vec3(
+      (seed.x - 0.5) * gStage.aspect * 1.15 + sin(gStage.t * 0.03 + rnd * 9.0) * 0.02,
+      0.08 + seed.y * 0.46 + cos(gStage.t * 0.025 + rnd * 7.0) * 0.012,
+      0.35 + h3 * 0.55
+    );
+    alpha = dust * (0.22 + 0.62 * tw);
+    sizePx = 1.6 + h4 * 1.4;
+    col = mix(gStage.lampCore, vec3(0.90, 0.96, 1.0), 0.6);
+  }
+}
+
+void shapeEclipseHalo(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float ringIndex = floor(seed.y * 8.0);
+  float ringLocal = fract(seed.y * 8.0);
+  float ringN = (ringIndex + 0.5) / 8.0;
+  float ringSeed = hash11(ringIndex * 19.73 + 2.1);
+  float rnd = seed.w;
+  float theta = seed.x * 2.0 * PI + ringIndex * 0.47 + gStage.t * (0.035 + ringN * 0.026);
+  float drive = smoothstep(0.06, 0.76, gStage.bass) * 0.17 + gStage.beat * 0.08;
+  float ridge = exp(-pow((ringLocal - 0.5) / (0.17 + ringSeed * 0.045), 2.0));
+  float radius = (0.92 + ringN * 3.18 + (ringLocal - 0.5) * 0.24 + drive * (0.18 + ringN * 0.34)) * 0.112;
+  float eccentric = 0.49 + ringN * 0.20;
+  float xh = cos(theta) * radius * (1.18 + ringN * 0.10);
+  float yh = sin(theta) * radius * eccentric;
+  float zh = (ringN - 0.5) * 1.34 + sin(theta * 2.0 + ringSeed * 6.0) * (0.10 + ringN * 0.09);
+  float tilt = -0.34 + ringN * 0.72;
+  float ct = cos(tilt);
+  float st = sin(tilt);
+  vec3 p3 = vec3(xh, yh * ct - zh * st, yh * st + zh * ct);
+  pos = vec3(p3.x, p3.y + 0.02, 0.28 + p3.z * 0.16);
+
+  vec3 coldRim = vec3(0.48, 0.82, 1.0);
+  vec3 antiqueGold = vec3(0.93, 0.72, 0.38);
+  vec3 halo = mix(coldRim, antiqueGold, smoothstep(0.18, 0.84, ringN + sin(theta) * 0.08));
+  halo = mix(halo, vec3(0.98, 0.96, 0.88), ridge * (0.28 + gStage.treble * 0.18));
+  col = halo;
+  float corona = pow(0.5 + 0.5 * sin(theta * (13.0 + ringIndex) - gStage.t * 0.52 + ringSeed * 9.0), 8.0);
+  alpha = (0.22 + ridge * 0.78 + corona * (0.10 + gStage.treble * 0.18))
+        * smoothstep(0.02, 0.14, seed.y) * (1.0 - smoothstep(0.93, 1.0, seed.y))
+        * (0.55 + 0.45 * gStage.intensity);
+  sizePx = 1.7 + ridge * 0.9 + corona * 0.5 + gStage.bass * 0.4 * gStage.reactivity;
+  col *= 0.9 + 0.1 * sin(gStage.t * 1.3 + rnd * 30.0);
+}
+
+void shapeNeonDrizzle(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float column = floor(seed.x * 52.0);
+  float columnN = (column + 0.5) / 52.0;
+  float rnd = seed.w;
+  float columnSeed = hash11(column * 7.31 + 0.9);
+  float streakId = floor(seed.y * 29.0);
+  float streakLocal = fract(seed.y * 29.0);
+  float streakSeed = hash11(streakId * 13.7 + column * 3.3);
+  float speed = 0.20 + columnSeed * 0.38 + streakSeed * 0.12;
+  float fall = fract(streakSeed + gStage.t * speed * 0.42);
+  float streakLen = 0.045 + columnSeed * 0.075;
+  float sway = sin(fall * 9.0 + column * 1.7) * 0.006;
+
+  pos = vec3(
+    (columnN - 0.5) * gStage.aspect * 1.04 + sway,
+    0.60 - fall * 1.20 + streakLocal * streakLen,
+    0.12 + columnSeed * 0.6
+  );
+
+  vec3 neonA = vec3(0.20, 0.88, 1.0);
+  vec3 neonB = vec3(1.0, 0.26, 0.63);
+  vec3 neonC = vec3(1.0, 0.72, 0.30);
+  vec3 rainColor = mix(neonA, neonB, smoothstep(0.18, 0.78, streakSeed));
+  rainColor = mix(rainColor, neonC, smoothstep(0.84, 0.99, streakSeed));
+  col = rainColor;
+  float head = 1.0 - streakLocal; // head is the leading (lowest) end
+  float tailFade = smoothstep(1.0, 0.0, streakLocal);
+  float tw = twinkle(gStage.t, rnd, 1.2 + streakSeed * 1.6);
+  alpha = tailFade * (0.26 + 0.58 * head * head + 0.20 * tw + gStage.beat * 0.25 * gStage.reactivity)
+        * (0.55 + 0.45 * gStage.intensity);
+  sizePx = 1.6 + head * 1.4 + gStage.treble * 0.5 * gStage.reactivity;
+}
+
+void shapePrismFlock(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float flockIndex = floor(seed.y * 12.0);
+  float flockSeed = hash11(flockIndex * 23.73 + 4.0);
+  float rnd = seed.w;
+  float gx = mod(flockIndex, 4.0) - 1.5;
+  float gy = floor(flockIndex / 4.0) - 1.0;
+  float migrate = gStage.t * (0.018 + flockSeed * 0.018);
+  vec2 flockCenter = vec2(
+    gx * 2.42 + sin(migrate + flockSeed * 8.0) * 0.48,
+    gy * 2.10 + cos(migrate * 0.83 + flockSeed * 9.0) * 0.36
+  ) * 0.20;
+
+  float wingSide = seed.x < 0.5 ? -1.0 : 1.0;
+  float wingX = abs(fract(seed.x * 2.0) - 0.5) * 2.0; // 0 body -> 1 tip
+  float wingRow = fract(seed.y * 12.0);
+  float flap = sin(gStage.t * (0.72 + flockSeed * 0.35) + flockIndex * 1.7)
+             * (0.34 + gStage.mid * 0.42 * gStage.reactivity + gStage.beat * 0.16);
+  // Folded wing: a swept triangle whose dihedral angle follows the flap
+  vec2 wing = vec2(
+    wingSide * wingX * (0.90 + 0.10 * wingRow),
+    wingX * (0.28 + flap * 0.55) * (1.0 - wingRow * 0.85) - wingRow * 0.10
+  );
+  float heading = -0.20 + (flockSeed - 0.5) * 0.70;
+  vec2 folded = rot2(wing, heading) * 0.165;
+  pos = vec3(flockCenter + folded, 0.20 + flockSeed * 0.35 + (rnd - 0.5) * 0.05);
+
+  vec3 prismLeft = vec3(0.42, 0.94, 0.82);
+  vec3 prismRight = vec3(0.96, 0.62, 0.92);
+  vec3 prism = mix(prismLeft, prismRight, smoothstep(-0.8, 0.8, wing.x / 0.115));
+  prism = mix(prism, vec3(1.0, 0.91, 0.64), smoothstep(0.72, 1.0, wingX));
+  col = prism;
+  float wingMask = smoothstep(0.05, 0.35, wingX) * (1.0 - smoothstep(0.75, 1.0, wingRow));
+  float tw = twinkle(gStage.t, rnd, 0.8 + flockSeed);
+  alpha = (0.30 + 0.62 * wingMask + 0.18 * tw) * (0.60 + 0.40 * gStage.intensity);
+  sizePx = 1.6 + wingMask * 0.9 + gStage.treble * 0.5 * gStage.reactivity;
+}
+
+void shapeAbyssalBloom(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float r = pow(seed.y, 0.72);
+  float rnd = seed.w;
+  float theta = seed.x * 2.0 * PI + r * 0.72 + gStage.t * 0.018;
+  float petalWave = 0.5 + 0.5 * cos(theta * 9.0 - r * 3.8);
+  float drive = smoothstep(0.06, 0.74, gStage.bass) * 0.26 + gStage.beat * 0.10;
+  float radius = r * (3.30 + drive) * (0.78 + petalWave * 0.34) * 0.118;
+  float petalFold = sin(theta * 9.0 - r * 5.4 + gStage.t * 0.13);
+  float bowl = (1.0 - r) * 1.12 - r * r * 0.52;
+  float z = bowl + petalFold * (0.13 + r * 0.47) + sin(theta * 3.0 + gStage.t * 0.07) * 0.08;
+  float tilt = -0.30;
+  float cb = cos(tilt);
+  float sb = sin(tilt);
+  float px = cos(theta) * radius;
+  float py = sin(theta) * radius * 0.82;
+  pos = vec3(px, py * cb - z * sb * 0.085 - 0.02, 0.25 + (py * sb + z * cb) * 0.14);
+
+  vec3 abyss = vec3(0.05, 0.20, 0.34);
+  vec3 violet = vec3(0.42, 0.36, 0.92);
+  vec3 pearl = vec3(0.86, 0.97, 0.95);
+  vec3 bloomColor = mix(abyss, violet, smoothstep(0.18, 0.88, r + petalWave * 0.10));
+  float luminousEdge = smoothstep(0.64, 0.98, r) * (0.55 + petalWave * 0.45);
+  bloomColor = mix(bloomColor, pearl, luminousEdge * (0.55 + gStage.treble * 0.25));
+  col = bloomColor;
+  float filament = pow(0.5 + 0.5 * sin(theta * 18.0 + r * 19.0 - gStage.t * 0.26), 7.0);
+  alpha = (0.30 + petalWave * 0.40 + filament * 0.34 + luminousEdge * 0.42)
+        * smoothstep(0.01, 0.10, r)
+        * (0.55 + 0.45 * gStage.intensity);
+  sizePx = 1.6 + luminousEdge * 0.9 + filament * 0.5 + gStage.bass * 0.4 * gStage.reactivity;
+  col *= 0.9 + 0.1 * sin(gStage.t * 1.1 + rnd * 30.0);
+}
+
+void shapeSonicTopography(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float row = seed.y;           // 0 near -> 1 far
+  float rnd = seed.w;
+  int bandIdx = clamp(int(seed.x * 23.99), 0, 23);
+  float energy = getBand(bandIdx) * gStage.reactivity;
+  float ripple = sin(seed.x * 46.0 + gStage.t * 1.4 + row * 7.0) * 0.004;
+  float height = (energy * 0.34 + ripple) * (1.0 - row * 0.55);
+  float persp = 1.0 - row * 0.46;
+  pos = vec3(
+    (seed.x - 0.5) * gStage.aspect * 1.70 * persp,
+    -0.36 + row * 0.44 + height,
+    row * 0.85
+  );
+  vec3 base = vec3(0.05, 0.08, 0.14);
+  vec3 cool = vec3(0.05, 0.48, 1.0);
+  vec3 warm = vec3(1.0, 0.30, 0.14);
+  col = mix(base, cool, smoothstep(0.0, 0.35, energy));
+  col = mix(col, warm, smoothstep(0.35, 0.95, energy));
+  float tw = twinkle(gStage.t, rnd, 0.7 + rnd);
+  alpha = (0.38 + energy * 0.62 + tw * 0.10) * (0.55 + 0.45 * gStage.intensity);
+  sizePx = 1.6 + energy * 1.8 + gStage.beat * 0.4;
+}
+
+// Turntable: fine concentric grooves with the classic bow-tie sheen, a warm label and a
+// tonearm line. The bass sends one thin ring outward through the grooves.
+void shapeVinylOrbit(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float rnd = seed.w;
+  float h1 = hash11(rnd * 3.31 + 0.7);
+  float h2 = hash11(rnd * 7.77 + 2.9);
+  float spin = gStage.t * (0.26 + 0.12 * gStage.bass * gStage.reactivity);
+  float tilt = -0.22;
+  float squash = 0.44;
+  float R = 0.30;
+  float k = R / 0.405;
+  vec2 center = vec2(
+    max(cardLeftEdge() - R * 0.80, -0.5 * gStage.aspect + R + 0.02),
+    cardCenterY() - 0.035
+  );
+
+  if (seed.y < 0.045) {
+    // Tonearm: pivot (upper right of the platter) -> head resting on the outer groove
+    float s = seed.x;
+    vec2 pivot = center + vec2(0.335, 0.205);
+    vec2 head = center + vec2(R * 0.86, R * 0.13);
+    vec2 arm = mix(pivot, head, s) + (vec2(h1, h2) - 0.5) * 0.0028;
+    float headGlow = smoothstep(0.90, 1.0, s);
+    pos = vec3(arm.x, arm.y, 0.05);
+    col = mix(vec3(0.94, 0.96, 1.0), gStage.lampCore.rgb, 0.40);
+    alpha = (0.34 + 0.34 * headGlow + gStage.treble * 0.22 * gStage.reactivity * headGlow) * (0.60 + 0.40 * gStage.intensity);
+    sizePx = 1.7 + headGlow * 1.4;
+    return;
+  }
+
+  float theta = seed.x * 2.0 * PI + spin;
+  float radius;
+  float sheen = pow(abs(cos(theta - 0.95)), 4.0);
+  float pulseR = fract(gStage.t * 0.42) * 0.46;
+  if (seed.y < 0.27) {
+    // Label: area-uniform disc around the spindle, printed rings make the spin readable
+    float u = (seed.y - 0.045) / 0.225;
+    radius = sqrt(mix(0.0004, 0.0156, u)) * k;
+    float print = 0.5 + 0.5 * sin(radius * 620.0 + sin(theta * 3.0) * 1.6);
+    col = mix(gStage.lampPrimary, gStage.lampCore, 0.25 + 0.55 * print);
+    alpha = (0.38 + 0.46 * print) * (0.60 + 0.40 * gStage.intensity);
+    sizePx = 1.7 + print * 0.6;
+  } else if (seed.y < 0.975) {
+    // Grooves: 46 rings split into three tracks by two silent bands
+    float g = floor((seed.y - 0.27) / 0.705 * 46.0);
+    radius = (mix(0.142, 0.405, (g + 0.5) / 46.0) + (h1 - 0.5) * 0.0016) * k;
+    float gr = radius / k;
+    float gap = step(0.214, gr) * step(gr, 0.226) + step(0.306, gr) * step(gr, 0.318);
+    float pulse = exp(-pow((gr - pulseR) / 0.016, 2.0)) * gStage.bass * gStage.reactivity;
+    float dust = 0.80 + 0.20 * sin(theta * 7.0 + g * 1.7 + rnd * 0.6);
+    col = mix(vec3(0.60, 0.66, 0.78), gStage.lampCore.rgb, 0.30 + 0.50 * sheen);
+    col = mix(col, vec3(1.0), pulse * 0.55);
+    alpha = (0.22 + 0.70 * sheen + pulse * 0.50) * dust * (1.0 - gap)
+          * (0.55 + 0.45 * gStage.intensity);
+    sizePx = 1.6 + sheen * 0.9 + pulse * 0.7;
+  } else {
+    // Outer rim
+    radius = (0.409 + h2 * 0.004) * k;
+    col = mix(vec3(0.74, 0.80, 0.90), vec3(1.0), 0.35 * sheen);
+    alpha = (0.34 + 0.50 * sheen) * (0.55 + 0.45 * gStage.intensity);
+    sizePx = 1.8 + sheen * 0.6;
+  }
+
+  vec2 disc = vec2(cos(theta), sin(theta)) * radius;
+  vec2 squashed = vec2(disc.x, disc.y * squash);
+  vec2 placed = rot2(squashed, tilt) + center;
+  pos = vec3(placed.x, placed.y, 0.10 + (squashed.y + 0.2) * 0.30);
+}
+
+// Drum / tunnel: discrete rings fly past the listener; each ring carries one bright arc
+// that turns with the drum, so the depth reads as rotation rather than as haze.
+void shapeTunnelDrum(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float ringIdx = floor(seed.y * 20.0);
+  float ringN = (ringIdx + 0.5) / 20.0;
+  float rnd = seed.w;
+  float h1 = hash11(rnd * 4.13 + 0.9);
+  float speed = 0.050 + 0.030 * gStage.bass * gStage.reactivity;
+  float travel = fract(ringN + gStage.t * speed); // 0 far -> 1 passing the frame
+  float s = mix(0.055, 1.28, travel);            // on-screen scale of the ring
+  float z = (1.0 / s - 1.0) / 0.55;              // depth that projects to that scale
+  float theta = seed.x * 2.0 * PI + ringIdx * 0.24 + z * 0.16 + gStage.t * 0.05;
+  float radius = 1.0 + (h1 - 0.5) * 0.05;
+  pos = vec3(cos(theta) * radius, sin(theta) * radius * 0.94, z);
+
+  float arc = pow(0.5 + 0.5 * cos(theta - ringIdx * 0.9 - gStage.t * 0.42), 2.0);
+  float fade = smoothstep(0.0, 0.14, travel) * (1.0 - smoothstep(0.84, 1.0, travel));
+  float flash = gStage.beat * exp(-pow((travel - fract(gStage.t * 0.75)) / 0.09, 2.0)) * gStage.reactivity;
+  float tw = twinkle(gStage.t, rnd, 0.6 + h1);
+  vec3 cool = vec3(0.46, 0.70, 1.0);
+  col = mix(mix(cool, gStage.lampPrimary, 0.55), mix(gStage.lampCore, vec3(1.0), 0.6), travel);
+  col = mix(col, vec3(1.0), flash * 0.5);
+  alpha = fade * (0.34 + 0.66 * arc + 0.10 * tw + flash * 0.5) * (0.55 + 0.45 * gStage.intensity);
+  sizePx = 1.8 + 1.6 * travel + flash * 0.8;
+}
+
+// Planet: a lamp-lit gas giant with latitude bands and a gapped ring; the far side and the
+// planet's own shadow on the ring stay dark, so the form reads as a sculpture.
+void shapePlanet(vec4 seed, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  float rnd = seed.w;
+  float h1 = hash11(rnd * 6.17 + 1.3);
+  float R = 0.168 * (1.0 + gStage.bass * 0.05 * gStage.reactivity);
+  vec3 center = vec3(
+    max(cardLeftEdge() - R - 0.03, -0.5 * gStage.aspect + R + 0.07),
+    cardCenterY() + 0.05,
+    0.10
+  );
+  vec3 lightDir = normalize(vec3(-0.74, 0.44, 0.50));
+  float tilt = 0.36;
+  float inc = 0.40;
+  float ci = cos(inc);
+  float si = sin(inc);
+
+  if (seed.y < 0.60) {
+    float v = (seed.y / 0.60) * 2.0 - 1.0;
+    float lat = asin(clamp(v, -0.999, 0.999));
+    float lon = seed.x * 2.0 * PI + gStage.t * 0.14;
+    vec3 n = vec3(cos(lat) * cos(lon), sin(lat), cos(lat) * sin(lon));
+    n.xy = rot2(n.xy, tilt);
+    vec3 p = n * R;
+    float lambert = dot(n, lightDir);
+    float lit = smoothstep(-0.10, 0.62, lambert);
+    float facing = smoothstep(-0.30, 0.12, n.z);
+    float band = 0.5 + 0.5 * sin(lat * 13.0 + sin(lon * 2.0 + gStage.t * 0.17) * 0.45);
+    vec3 slate = vec3(0.40, 0.52, 0.72);
+    vec3 sand = vec3(0.93, 0.80, 0.60);
+    col = mix(slate, sand, band);
+    col = mix(col, gStage.lampPrimary, 0.22);
+    col = mix(col, vec3(1.0), 0.30 * pow(lit, 3.0));
+    float tw = twinkle(gStage.t, rnd, 0.5 + h1);
+    alpha = (0.05 + 0.80 * lit) * facing * (0.55 + 0.45 * band) * (0.90 + 0.10 * tw)
+          * (0.60 + 0.40 * gStage.intensity);
+    sizePx = 1.6 + lit * 0.9 + band * 0.3;
+    pos = center + vec3(p.xy, p.z * 0.35);
+    return;
+  }
+
+  // Ring plane (y = 0), inclined toward the viewer, then tilted with the planet's axis
+  // Five ringlets with dark gaps (a Cassini-style division) so the ring reads as structure
+  float u = (seed.y - 0.60) / 0.40;
+  float ringlet = floor(u * 5.0);
+  float ringletLocal = fract(u * 5.0);
+  float ringletSeed = hash11(ringlet * 17.3 + 1.1);
+  float theta = seed.x * 2.0 * PI + gStage.t * (0.09 - 0.035 * u);
+  float rho = mix(1.32, 2.10, (ringlet + 0.10 + 0.74 * ringletLocal) / 5.0) * R + (h1 - 0.5) * 0.0012;
+  vec3 q = vec3(cos(theta) * rho, 0.0, sin(theta) * rho);
+  vec3 p = vec3(q.x, -q.z * si, q.z * ci);
+  p.xy = rot2(p.xy, tilt);
+
+  float division = step(0.76, ringletLocal);
+  float inner = (0.55 + 0.45 * ringletSeed) * (1.0 - 0.45 * (1.0 - smoothstep(1.32 * R, 1.50 * R, rho)));
+  float along = dot(p, lightDir);
+  float shadow = along < 0.0 ? smoothstep(R * 0.82, R * 1.04, length(p - lightDir * along)) : 1.0;
+  // Ring points behind the globe are hidden by it
+  float behind = p.z < 0.0 ? smoothstep(R * 0.92, R * 1.04, length(p.xy)) : 1.0;
+  float scatter = 0.30 + 0.70 * pow(abs(cos(theta - 0.55)), 2.0);
+  float tw = twinkle(gStage.t, rnd, 0.7 + h1);
+  vec3 ice = vec3(0.80, 0.90, 1.0);
+  col = mix(ice, gStage.lampCore.rgb, 0.35);
+  alpha = (0.20 + 0.62 * scatter + 0.10 * tw) * inner * (1.0 - division)
+        * mix(0.22, 1.0, shadow) * behind * (0.55 + 0.45 * gStage.intensity);
+  sizePx = 1.6 + scatter * 0.7 + gStage.treble * 0.5 * gStage.reactivity;
+  pos = center + vec3(p.xy, p.z * 0.35);
+}
+
+void evaluate(int preset, vec4 seed, vec2 gridUv, out vec3 pos, out vec3 col, out float alpha, out float sizePx) {
+  pos = vec3(0.0);
+  col = vec3(1.0);
+  alpha = 0.0;
+  sizePx = 1.0;
+  if (preset == 1) {
+    shapeCoverMosaic(seed, gridUv, pos, col, alpha, sizePx);
+  } else if (preset == 2) {
+    shapeStarRiver(seed, pos, col, alpha, sizePx);
+  } else if (preset == 3) {
+    shapeEclipseHalo(seed, pos, col, alpha, sizePx);
+  } else if (preset == 4) {
+    shapeNeonDrizzle(seed, pos, col, alpha, sizePx);
+  } else if (preset == 5) {
+    shapePrismFlock(seed, pos, col, alpha, sizePx);
+  } else if (preset == 6) {
+    shapeAbyssalBloom(seed, pos, col, alpha, sizePx);
+  } else if (preset == 7) {
+    shapeSonicTopography(seed, pos, col, alpha, sizePx);
+  } else if (preset == 8) {
+    shapeVinylOrbit(seed, pos, col, alpha, sizePx);
+  } else if (preset == 9) {
+    shapeTunnelDrum(seed, pos, col, alpha, sizePx);
+  } else if (preset == 10) {
+    shapePlanet(seed, pos, col, alpha, sizePx);
+  } else {
+    shapeStarDust(seed, pos, col, alpha, sizePx);
+  }
+}
+
+void main() {
+  int inst = gl_InstanceID * max(uStride, 1);
+  int texW = max(uSeedTexWidth, 1);
+  ivec2 texCoord = ivec2(inst % texW, inst / texW);
+  vec4 seed = texelFetch(uParticleSeedTex, texCoord, 0);
+  vec2 gridUv = (vec2(texCoord) + 0.5) / vec2(float(texW), float(textureSize(uParticleSeedTex, 0).y));
+
+  vec2 corner;
+  int vid = gl_VertexID % 6;
+  if (vid == 0) corner = vec2(-1.0, -1.0);
+  else if (vid == 1) corner = vec2(1.0, -1.0);
+  else if (vid == 2) corner = vec2(1.0, 1.0);
+  else if (vid == 3) corner = vec2(-1.0, -1.0);
+  else if (vid == 4) corner = vec2(1.0, 1.0);
+  else corner = vec2(-1.0, 1.0);
+  vQuadUv = corner;
+
+  // Media-first doctrine: when a real picture / video is the backdrop, the cloud thins into
+  // a sparse veil (the artwork stays the hero) instead of painting a second dense picture.
+  // The mosaic preset is exempt: rebuilding the artwork from points is its whole purpose.
+  float media = mediaStage();
+  bool mosaicMorph = (uPreset == 1) || (uMorph > 0.001 && uPrevPreset == 1);
+  if (media > 0.5 && !mosaicMorph) {
+    float keep = fract(seed.w * 57.31 + seed.x * 19.73);
+    if (keep > 0.24) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      vColor = vec4(0.0);
+      return;
+    }
+  }
+
+  float aspect = max(uViewport.z, 0.5);
+  gStage.aspect = aspect;
+  gStage.t = uTiming.x;
+  gStage.intensity = clamp(uParamsA.x, 0.0, 1.0);
+  gStage.mist = clamp(uParamsA.y, 0.0, 1.0);
+  gStage.refraction = clamp(uParamsA.z, 0.0, 1.0);
+  gStage.reactivity = clamp(uParamsA.w, 0.0, 1.0);
+  gStage.bass = uAudioA.y;
+  gStage.mid = uAudioA.z;
+  gStage.treble = uAudioA.w;
+  gStage.beat = uAudioB.x;
+  gStage.breath = clamp(uBreathDim.x, 0.0, 1.0);
+  gStage.pointer = (uPointer.xy - 0.5) * vec2(aspect, 1.0);
+  gStage.lampPrimary = uLampPrimary.rgb;
+  gStage.lampCore = uLampCore.rgb;
+
+  vec3 pos;
+  vec3 col;
+  float alpha;
+  float sizePx;
+  evaluate(uPreset, seed, gridUv, pos, col, alpha, sizePx);
+
+  if (uMorph > 0.001) {
+    vec3 posB;
+    vec3 colB;
+    float alphaB;
+    float sizeB;
+    evaluate(uPrevPreset, seed, gridUv, posB, colB, alphaB, sizeB);
+    float m = smoothstep(0.0, 1.0, uMorph);
+    // Burst through a loose radial cloud on the way, like a particle swarm re-forming
+    vec2 burstDir = normalize(pos.xy + vec2(1e-4));
+    float burst = sin(m * PI);
+    pos = mix(posB, pos, m) + vec3(burstDir * burst * 0.045 * (0.4 + seed.w), 0.0);
+    col = mix(colB, col, m);
+    alpha = mix(alphaB, alpha, m) * (1.0 + 0.25 * burst);
+    sizePx = mix(sizeB, sizePx, m) * (1.0 + 0.35 * burst);
+  }
+
+  // Station-change scatter / gather
+  float scatter = clamp(uParamsB.z, 0.0, 1.0);
+  if (scatter > 0.001) {
+    vec2 dir = normalize(pos.xy + vec2(1e-4));
+    pos.xy += dir * scatter * 0.10 * (0.3 + seed.w);
+    alpha *= 1.0 - scatter * 0.35;
+  }
+
+  // Pointer: depth parallax + soft repulsion ripple
+  float depthK = 1.0 - clamp(pos.z, 0.0, 1.0);
+  pos.xy += (gStage.pointer) * -0.020 * depthK * (1.0 - uTiming.w);
+  vec2 toPoint = pos.xy - gStage.pointer;
+  float pd = length(toPoint);
+  float push = exp(-pd * pd * 42.0) * (0.35 + 0.65 * gStage.intensity);
+  pos.xy += normalize(toPoint + vec2(1e-5)) * push * 0.022;
+  alpha *= 1.0 + push * 0.55;
+
+  // Perspective: farther points shrink toward the centre
+  float persp = 1.0 / (1.0 + max(pos.z, 0.0) * 0.55);
+  vec2 screen = pos.xy * persp;
+  sizePx *= mix(0.72, 1.0, persp) * (uViewport.y / 900.0);
+  // Mist widens and softens the points (kept tight on a real picture: wide soft points read
+  // as dirt on the artwork)
+  float mistK = gStage.mist * mix(0.9, 0.22, media);
+  sizePx *= 1.0 + mistK;
+  alpha /= (1.0 + mistK) * (1.0 + mistK) * 0.65 + 0.35;
+  alpha *= mix(1.0, 0.78, media);
+
+  vec2 center = vec2(screen.x / aspect, screen.y) * 2.0;
+  // Never smaller than a 1.6px quad: the core must land on at least one full pixel
+  vec2 halfPx = vec2(max(sizePx, 1.6)) * 0.5;
+  vec2 halfClip = halfPx * 2.0 / uViewport.xy;
+  gl_Position = vec4(center + corner * halfClip, 0.0, 1.0);
+
+  vColor = vec4(col, clamp(alpha, 0.0, 1.0));
+}
+`,we=`${V}
+precision highp float;
+
+in vec2 vQuadUv;
+in vec4 vColor;
+out vec4 fragColor;
+
+void main() {
+  float d = length(vQuadUv);
+  if (d > 1.0) discard;
+  // Crisp core + faint halo: reads as a star point, never as a bokeh disc
+  float core = smoothstep(0.55, 0.0, d);
+  float halo = smoothstep(1.0, 0.0, d);
+  float a = core * core * 0.92 + halo * halo * 0.20;
+  fragColor = vec4(vColor.rgb * a * vColor.a, 0.0);
+}
+`,Me=`${V}
+${K}
+${Q}
+
+uniform sampler2D uBackdropTex;
+uniform sampler2D uPointTex;
+uniform vec4 uPointParams; // x = stage dim, y = point gain, z = dispersion px, w = unused
+
+in vec2 vUv;
+out vec4 fragColor;
+
+void main() {
+  vec3 stage = textureLod(uBackdropTex, vUv, 0.0).rgb * uPointParams.x;
+
+  // Chromatic split of the point layer (glass refraction slider)
+  vec2 offs = vec2(uPointParams.z, 0.0) / max(uViewport.xy, vec2(1.0));
+  vec3 pts;
+  if (uPointParams.z < 0.01) {
+    pts = texture(uPointTex, vUv).rgb;
+  } else {
+    pts.r = texture(uPointTex, vUv + offs).r;
+    pts.g = texture(uPointTex, vUv).g;
+    pts.b = texture(uPointTex, vUv - offs).b;
+  }
+
+  vec3 col = stage + pts * uPointParams.y;
+
+  // Sub-pixel grain keeps the dark stage free of banding
+  col += (hash12(gl_FragCoord.xy) - 0.5) * 0.004;
+
+  col = applyOpticalGlassCard(col, uBackdropTex, vUv);
+  fragColor = vec4(cleanToneMap(col), 1.0);
+}
+`;var ae=64,ne=50,pe=ae*ne;function _e(c=ae,t=ne){let e=c*t,i=new Float32Array(e*4),a=2654435769,o=()=>{a=a+1831565813|0;let l=Math.imul(a^a>>>15,1|a);return l=l+Math.imul(l^l>>>7,61|l)^l,((l^l>>>14)>>>0)/4294967296},r=.7548776662466927,n=.5698402909980532;for(let l=0;l<e;l++){let m=l*4,u=(.5+l*r+(o()-.5)*.06)%1,p=.5+((u<0?u+1:u)-.5)*(.68+.32*o()),x=(.5+l*n+(o()-.5)*.05)%1;i[m]=Math.max(.02,Math.min(.98,p)),i[m+1]=x<0?x+1:x,i[m+2]=Math.pow(o(),.72),i[m+3]=o()}return i}var Pe=`${V}
+${K}
+
+uniform sampler2D uParticleSeedTex;
+uniform int uSeedTexWidth;
+
+out vec2 vQuadUv;
+out vec4 vColor;
+out float vSoftness;
+
+void main() {
+  int inst = gl_InstanceID;
+  int texW = max(uSeedTexWidth, 1);
+  ivec2 texCoord = ivec2(inst % texW, inst / texW);
+  vec4 seedData = texelFetch(uParticleSeedTex, texCoord, 0);
+
+  float homeX = seedData.x;
+  float phaseY = seedData.y;
+  float depth = seedData.z; // 0 = near bokeh ember, 1 = far spark
+  float rnd = seedData.w;
+
+  vec2 corner;
+  int vid = gl_VertexID % 6;
+  if (vid == 0) corner = vec2(-1.0, -1.0);
+  else if (vid == 1) corner = vec2(1.0, -1.0);
+  else if (vid == 2) corner = vec2(1.0, 1.0);
+  else if (vid == 3) corner = vec2(-1.0, -1.0);
+  else if (vid == 4) corner = vec2(1.0, 1.0);
+  else corner = vec2(-1.0, 1.0);
+  vQuadUv = corner;
+
+  // Media-first: over a real picture only a sparse, low plume of embers survives, so the
+  // artwork (and its sky) stays clean instead of being peppered with sparks.
+  float media = mediaStage();
+  if (media > 0.5 && fract(rnd * 71.3 + homeX * 13.7) > 0.30) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    vColor = vec4(0.0);
+    vSoftness = 0.20;
+    return;
+  }
+
+  float t = uTiming.x;
+  float intensity = clamp(uParamsA.x, 0.0, 1.0);
+  float mist = clamp(uParamsA.y, 0.0, 1.0);
+  float refraction = clamp(uParamsA.z, 0.0, 1.0);
+  float reactivity = clamp(uParamsA.w, 0.0, 1.0);
+  float camMotion = clamp(uParamsB.x, 0.0, 1.0) * (1.0 - uTiming.w);
+  float scatter = clamp(uParamsB.z, 0.0, 1.0);
+
+  float bass = uAudioA.y;
+  float onset = uAudioB.x;
+  float crackle = uAudioB.w;
+  float thermalDrive = clamp(crackle * 1.2 + onset * 0.65 + bass * 0.25, 0.0, 1.5) * reactivity;
+
+  // Upward convective rise: faster near center plume & during crackle bursts
+  float centerWeight = exp(-pow((homeX - 0.5) * 2.1, 2.0));
+  float riseSpeed = (0.042 + 0.055 * intensity + 0.035 * (1.0 - depth)) * (0.75 + 0.5 * centerWeight);
+  float y = fract(phaseY + t * riseSpeed + thermalDrive * 0.035 * (0.4 + rnd));
+
+  // Convective thermal curl swirl widening gently as embers rise
+  float swirlFreq = 1.6 + rnd * 1.9;
+  float swirlPhase = t * (0.55 + 0.35 * intensity) + rnd * 6.28318 + phaseY * 4.3;
+  float swirlAmp = (0.018 + 0.045 * y) * (0.65 + 0.55 * intensity + 0.30 * thermalDrive);
+  float swayX = sin(y * (3.6 + swirlFreq) + swirlPhase) * swirlAmp
+              + cos(y * (7.2 + swirlFreq * 1.4) - swirlPhase * 0.7) * swirlAmp * 0.38;
+
+  // Subtle camera parallax & station-change scatter
+  vec2 parallax = vec2(sin(t * 0.17), cos(t * 0.13)) * camMotion * 0.028 * (1.1 - depth * 0.75);
+  float x = homeX + swayX + parallax.x + (rnd - 0.5) * scatter * 0.35;
+  x = fract(x + 1.0);
+  float yPos = fract(y + parallax.y * 0.4 + 1.0);
+  vec2 uv = vec2(x, yPos);
+
+  // uTextRect + 24px feather depth retreat
+  float textRetreat = 0.0;
+  if (uTextRect.z > 0.002 && uTextRect.w > 0.002) {
+    vec2 feather = vec2(24.0) / max(uViewport.xy, vec2(320.0));
+    vec2 rMin = uTextRect.xy - feather;
+    vec2 rMax = uTextRect.xy + uTextRect.zw + feather;
+    vec2 dMin = smoothstep(rMin - feather, rMin + feather * 0.5, uv);
+    vec2 dMax = 1.0 - smoothstep(rMax - feather * 0.5, rMax + feather, uv);
+    textRetreat = clamp(dMin.x * dMin.y * dMax.x * dMax.y, 0.0, 1.0);
+  }
+
+  // Fine sparks only: no translucent bokeh discs (they read as dirt on a pure stage)
+  float baseRadius = mix(0.0016, 0.0050, pow(1.0 - depth, 1.6)) * (0.85 + 0.35 * intensity);
+  baseRadius *= (1.0 + thermalDrive * 0.25 * step(0.45, rnd));
+  baseRadius *= mix(1.0, 0.56, textRetreat);
+
+  vSoftness = 0.20;
+
+  // Life envelope: embers ignite gently near the hearth bottom and cool/fade toward top
+  float topFade = mix(0.58, 0.30, media);
+  float topEnd = mix(0.98, 0.60, media);
+  float lifeFade = smoothstep(0.0, 0.12, yPos) * (1.0 - smoothstep(topFade, topEnd, yPos));
+  float shimmer = 0.72 + 0.28 * sin(t * 2.1 + rnd * 43.0);
+  float crackleSpark = clamp(crackle * 1.2 + onset * 0.5, 0.0, 1.0) * reactivity * step(0.58, rnd);
+
+  // Calibrated low-saturation warm hearth colors (anchor to uLampPrimary / uLampCore, sat < 0.78)
+  vec3 hotCore = mix(uLampCore.rgb, vec3(0.95, 0.68, 0.38), 0.45);
+  vec3 warmEmber = mix(uLampPrimary.rgb, vec3(0.84, 0.42, 0.24), 0.54);
+  vec3 coolAsh = mix(uLampPrimary.rgb * 0.65, vec3(0.55, 0.26, 0.18), 0.5);
+  vec3 col = mix(hotCore, warmEmber, smoothstep(0.08, 0.52, yPos + depth * 0.2));
+  col = mix(col, coolAsh, smoothstep(0.55, 0.92, yPos));
+  col = mix(col, hotCore, crackleSpark * 0.45);
+
+  float alpha = mix(0.34, 0.86, 1.0 - depth) * shimmer;
+  alpha *= lifeFade;
+  alpha *= mix(0.50, 1.05, intensity);
+  alpha *= mix(1.0, 0.22, textRetreat);
+  alpha *= (1.0 - scatter * 0.45);
+  alpha *= mix(1.0, 0.58, media);
+  alpha *= clamp(uBreathDim.y, 0.08, 1.0);
+  alpha = clamp(alpha + crackleSpark * 0.20 * lifeFade, 0.0, 1.0);
+
+  vColor = vec4(col * alpha, 0.0);
+
+  float aspect = max(uViewport.z, 0.5);
+  vec2 ndcCenter = uv * 2.0 - 1.0;
+  // Slightly elongate rising sparks vertically for a motion-blur ember feel
+  float stretchY = 1.0 + 0.35 * (1.0 - depth);
+  vec2 quadScale = vec2(baseRadius / aspect, baseRadius * stretchY);
+  gl_Position = vec4(ndcCenter + corner * quadScale, 0.0, 1.0);
+}
+`,Ae=`${V}
+in vec2 vQuadUv;
+in vec4 vColor;
+in float vSoftness;
+out vec4 fragColor;
+
+void main() {
+  float r2 = dot(vQuadUv, vQuadUv);
+  if (r2 > 1.0) discard;
+
+  float r = sqrt(r2);
+  float bokehDisc = (1.0 - smoothstep(vSoftness, 1.0, r))
+                  * (1.0 + 0.22 * smoothstep(0.45, 0.85, r) * (1.0 - smoothstep(0.85, 1.0, r)));
+  float emberCore = exp(-r2 * 3.4) * (1.0 - smoothstep(0.72, 1.0, r));
+
+  fragColor = vec4(vColor.rgb * emberCore, 0.0);
+}
+`,Le=`${V}
+${K}
+${Q}
+
+uniform sampler2D uBackdropTex;
+uniform sampler2D uParticleTex;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+void main() {
+  float aspect = max(uViewport.z, 0.5);
+  vec2 p = vec2((vUv.x - 0.5) * aspect, vUv.y - 0.5);
+
+  float t = uTiming.x;
+  float intensity = clamp(uParamsA.x, 0.0, 1.0);
+  float mist = clamp(uParamsA.y, 0.0, 1.0);
+  float refraction = clamp(uParamsA.z, 0.0, 1.0);
+  float reactivity = clamp(uParamsA.w, 0.0, 1.0);
+  float breath = clamp(uBreathDim.x, 0.0, 1.0);
+  float dimFactor = clamp(uBreathDim.y, 0.08, 1.0);
+
+  float onset = uAudioB.x;
+  float crackle = uAudioB.w;
+  float pulse = clamp(crackle * 1.15 + onset * 0.65, 0.0, 1.2) * reactivity;
+  float media = mediaStage();
+
+  // Convective rising-air UV heat distortion (stronger above the lower hearth plume)
+  float heatZone = smoothstep(0.95, 0.08, vUv.y) * (0.45 + 0.55 * exp(-pow((vUv.x - 0.5) * 1.5, 2.0)));
+  vec2 heatCoord = vec2(vUv.x * aspect * 3.4, vUv.y * 4.2 - t * 0.55);
+  float h1 = fbm3(heatCoord);
+  float h2 = fbm3(heatCoord * 1.7 + vec2(3.1, -t * 0.42));
+  vec2 heatGrad = vec2(h1 - 0.5, (h2 - 0.5) * 0.7);
+  // A real picture is refracted only faintly: heavy shimmer smears the artwork
+  float shimmerAmp = (0.004 + 0.016 * refraction) * heatZone * (0.75 + 0.45 * pulse) * mix(1.0, 0.30, media);
+  vec2 heatUv = clamp(vUv + heatGrad * shimmerAmp, vec2(0.002), vec2(0.998));
+
+  // Refracted exterior backdrop via WebGL2 native mipmaps (shown as authored, no tint veil)
+  float bgLod = mix(0.0, 2.2, mist);
+  vec3 bg = textureLod(uBackdropTex, heatUv, bgLod).rgb;
+  vec3 hearthWash = mix(uLampPrimary.rgb, vec3(0.84, 0.46, 0.25), 0.42);
+
+  // "Same Window, Same Lamp" \u2014 lower hearth ember glow + interior desk lamp rim
+  vec2 hearthPos = vec2(0.0, -0.56);
+  float hearthDist2 = dot((p - hearthPos) * vec2(0.75, 1.15), (p - hearthPos) * vec2(0.75, 1.15));
+  // Confined to the lower quarter so the pane above stays pure
+  float hearthGlow = exp(-hearthDist2 * (5.2 - 0.9 * intensity));
+
+  // Localized (<25% viewport) crackle/onset hearth flicker strictly clamped by WCAG 2.3.1 (<= +20%)
+  float localHearthSpot = exp(-dot(p - vec2(0.0, -0.40), p - vec2(0.0, -0.40)) * 10.5);
+  float localBoost = wcagLocalOnsetBoost(pulse, localHearthSpot);
+
+  float breathHearth = 0.88 + 0.12 * breath;
+  vec3 hearthCore = mix(uLampCore.rgb, vec3(0.96, 0.68, 0.38), 0.42);
+  // The hearth wash belongs to the procedural stage only: on a real picture it is a brown
+  // haze that makes the artwork look dirty.
+  float wash = 1.0 - media;
+  bg += hearthWash * hearthGlow * (0.22 + 0.14 * intensity) * breathHearth * localBoost * wash;
+  bg += hearthCore * hearthGlow * hearthGlow * 0.12 * localBoost * wash;
+
+  // Interactive pointer warm thermal stir (local, small)
+  if (uPointer.z > 0.5 || uPointer.w > 0.02) {
+    vec2 ptrP = vec2((uPointer.x - 0.5) * aspect, uPointer.y - 0.5);
+    float ptrGlow = exp(-dot(p - ptrP, p - ptrP) * 26.0);
+    bg += hearthCore * ptrGlow * 0.10 * clamp(uPointer.z + uPointer.w, 0.0, 1.0);
+  }
+
+  // Additive fine embers over the clean stage
+  vec4 embers = texture(uParticleTex, vUv);
+  vec3 col = (bg + embers.rgb * 1.5) * dimFactor;
+  col += (hash12(gl_FragCoord.xy) - 0.5) * 0.004;
+
+  // Central optical frosted glass lyric card (uTextRect)
+  col = applyOpticalGlassCard(col, uBackdropTex, vUv);
+
+  fragColor = vec4(cleanToneMap(col), 1.0);
+}
+`;var Ce=`${V}
+${K}
+${Q}
+
+uniform sampler2D uBackdropTex;
+uniform vec4 uRipples[8]; // (cx, cy, birthTime, strength)
+uniform float uBreathe478; // 1.0 when lamp_mode === 'breathe_478', else 0.0
+
+in vec2 vUv;
+out vec4 fragColor;
+
+float causticNetwork(vec2 p, float t) {
+  vec2 uv = p;
+  float total = 0.0;
+  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+
+  for (int i = 0; i < 2; i++) {
+    float fi = float(i + 1);
+    vec2 q = uv * (2.5 * fi) + vec2(t * 0.11 * fi, -t * 0.08 * fi);
+    vec2 w1 = vec2(sin(q.y * 1.65 + t * 0.34), cos(q.x * 1.55 - t * 0.28));
+    vec2 w2 = vec2(cos((q.x + q.y) * 1.32 - t * 0.23), sin((q.x - q.y) * 1.42 + t * 0.31));
+    float ridge = abs(sin(q.x + w1.x * 1.12) + cos(q.y + w2.y * 1.12));
+    float filament = pow(clamp(1.0 - ridge * 0.56, 0.0, 1.0), 3.3);
+    total += filament * (i == 0 ? 0.66 : 0.40);
+    uv = rot * uv + vec2(3.7, 1.9);
+  }
+  return clamp(total, 0.0, 1.3);
+}
+
+void main() {
+  float aspect = max(uViewport.z, 0.5);
+  vec2 p = vec2(vUv.x * aspect, vUv.y);
+
+  float t = uTiming.x;
+  float intensity = clamp(uParamsA.x, 0.0, 1.0);
+  float mist = clamp(uParamsA.y, 0.0, 1.0);
+  float refraction = clamp(uParamsA.z, 0.0, 1.0);
+  float reactivity = clamp(uParamsA.w, 0.0, 1.0);
+
+  float bass = uAudioA.y;
+  float mid = uAudioA.z;
+  float onset = uAudioB.x;
+  float piano = uAudioB.z;
+  float breath = clamp(uBreathDim.x, 0.0, 1.0);
+  float dimFactor = clamp(uBreathDim.y, 0.08, 1.0);
+
+  // 1. Evaluate 8-slot ring-buffer concentric water interference ripples
+  vec2 rippleNormal = vec2(0.0);
+  float rippleCrest = 0.0;
+  float rippleSuppression = mix(1.0, 0.35, clamp(uBreathe478, 0.0, 1.0));
+
+  for (int i = 0; i < 8; i++) {
+    vec4 rp = uRipples[i];
+    if (rp.w > 0.001) {
+      float age = t - rp.z;
+      if (age >= 0.0 && age < 6.5) {
+        vec2 origin = vec2(rp.x * aspect, rp.y);
+        vec2 dVec = p - origin;
+        float dist = length(dVec);
+        vec2 dir = (dist > 1e-4) ? (dVec / dist) : vec2(0.0);
+
+        float ringRadius = 0.02 + age * (0.24 + 0.08 * intensity);
+        float bandEnv = exp(-abs(dist - ringRadius) * 11.0);
+        float decayEnv = exp(-age * 0.55) * exp(-dist * 1.05);
+        float env = bandEnv * decayEnv * rp.w * rippleSuppression;
+
+        float wavePhase = (dist - ringRadius) * 36.0;
+        rippleNormal += dir * cos(wavePhase) * env;
+        rippleCrest += (0.5 + 0.5 * sin(wavePhase)) * env;
+      }
+    }
+  }
+
+  // Calm tidal ring in 4-7-8 breathing mode
+  float tidalGlow = 0.0;
+  if (uBreathe478 > 0.5) {
+    vec2 tidalCenter = vec2(0.5 * aspect, 0.5);
+    vec2 tdVec = p - tidalCenter;
+    float tDist = length(tdVec);
+    vec2 tDir = (tDist > 1e-4) ? (tdVec / tDist) : vec2(0.0);
+    float tidalR = mix(0.15, 0.34, breath);
+    float tidalRing = exp(-pow((tDist - tidalR) * 11.5, 2.0));
+    float innerWash = exp(-pow((tDist - tidalR * 0.72) * 7.5, 2.0)) * 0.35;
+    rippleNormal += tDir * sin((tDist - tidalR) * 18.0) * tidalRing * 0.45;
+    tidalGlow = (tidalRing + innerWash) * (0.65 + 0.35 * breath);
+  }
+
+  // 2. Adjustable vertical fluted / reeded glass (\u957F\u8679\u73BB\u7483) refraction via uMist & uRefraction.
+  // Only when a real image / video sits behind the pane: on the pure glass stage there is
+  // nothing to refract, and fluting the lamp glow alone reads as dirty vertical bands.
+  // On a real picture the flutes stay whisper-thin: a full-strength flute displaces the
+  // artwork by tens of pixels through a low mip, which turns into blocky vertical bands.
+  float media = mediaStage();
+  float hasMedia = step(0.5, uBreathDim.z);
+  float fluteCount = mix(24.0, 44.0, mist);
+  float flutePhase = fract(vUv.x * fluteCount) - 0.5;
+  float fluteWeight = smoothstep(0.03, 0.95, mist) * (0.40 + 0.60 * refraction) * hasMedia * mix(1.0, 0.07, media);
+  float fluteNormalX = -sin(flutePhase * 3.14159265) * fluteWeight;
+  float fluteEdge = pow(clamp(abs(flutePhase) * 2.0, 0.0, 1.0), 2.8) * fluteWeight;
+
+  // Combine vertical fluted glass refraction + concentric water ripple refraction
+  vec2 totalRefr = vec2(fluteNormalX * (0.014 + 0.022 * refraction), 0.0)
+                 + rippleNormal * (0.018 + 0.036 * refraction);
+  vec2 sampleUv = clamp(vUv + totalRefr, vec2(0.002), vec2(0.998));
+
+  // Exterior moonlit backdrop sampled via native WebGL2 Mipmap LOD (softened vertically by flutes)
+  float bgLod = mix(1.4, 3.2, mist * 0.85);
+  bgLod = mix(bgLod, mix(0.4, 1.5, mist * 0.6), media);
+  vec3 exterior = textureLod(uBackdropTex, sampleUv, bgLod).rgb;
+
+  // Backdrop shown as authored; only a whisper of cool tint from the moonlit lamp
+  vec3 moonTint = mix(vec3(0.42, 0.58, 0.76), uLampCore.rgb, 0.26);
+  vec3 bg = exterior * mix(vec3(1.0), 0.90 + 0.14 * moonTint, 0.35);
+
+  // 3. Dual-octave flowing water caustics light network warped by ripples
+  vec2 causticPos = p + rippleNormal * 0.14 + vec2(fluteNormalX * 0.06, 0.0);
+  float caustics = causticNetwork(causticPos, t * (0.75 + 0.45 * intensity));
+  float audioCaustic = 1.0 + (bass * 0.18 + mid * 0.14) * reactivity;
+  vec3 causticCol = mix(vec3(0.46, 0.65, 0.84), uLampCore.rgb, 0.28);
+  bg += causticCol * pow(caustics, 2.4) * (0.10 + 0.12 * intensity) * audioCaustic * mix(1.0, 0.35, media);
+
+  // Thin highlight along ripple crests & a whisper on the fluted glass ridges
+  bg += mix(causticCol, uLampCore.rgb, 0.35) * pow(rippleCrest, 1.5) * (0.14 + 0.12 * reactivity) * mix(1.0, 0.55, media);
+  bg += mix(moonTint, uLampPrimary.rgb, 0.38) * fluteEdge * 0.016;
+
+  // Calm 4-7-8 tidal ring illumination
+  if (tidalGlow > 0.001) {
+    vec3 tidalColor = mix(causticCol, uLampCore.rgb, 0.42);
+    bg += tidalColor * tidalGlow * 0.24;
+  }
+
+  // 4. "Same Window, Same Lamp" \u2014 interior warm desk lamp rim balance & WCAG local pulse
+  vec2 lampSpot = vec2(0.22 * aspect, 0.68);
+  float localLampMask = exp(-dot(p - lampSpot, p - lampSpot) * 9.5);
+  float pianoOrOnset = max(piano, onset * 0.85) * reactivity;
+  float localBoost = wcagLocalOnsetBoost(pianoOrOnset, localLampMask);
+
+  // A single soft lamp glint (no diagonal haze band, no frame bars)
+  vec2 lampPos = vec2(0.22 * aspect, 0.68);
+  float lampGlint = exp(-dot(p - lampPos, p - lampPos) * 7.0);
+  bg += (uLampPrimary.rgb * 0.10 + uLampCore.rgb * 0.05) * lampGlint * (0.88 + 0.12 * breath) * localBoost * mix(1.0, 0.45, media);
+  bg *= dimFactor;
+  bg += (hash12(gl_FragCoord.xy) - 0.5) * 0.004;
+
+  // Central optical frosted glass lyric card (uTextRect)
+  vec3 col = applyOpticalGlassCard(bg, uBackdropTex, vUv);
+
+  fragColor = vec4(cleanToneMap(col), 1.0);
+}
+`;var Be=`${V}
+${K}
+${Q}
+
+uniform sampler2D uPrevMaskTex;
+uniform vec4 uPrevPointer; // prevPx, prevPy, hasPrev, seedOffset
+in vec2 vUv;
+out vec4 fragColor;
+
+// Distance from point p to segment [a, b] in aspect-corrected space
+float sdSegment(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a;
+  vec2 ba = b - a;
+  float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+  return length(pa - ba * h);
+}
+
+void main() {
+  float aspect = max(uViewport.z, 0.5);
+  vec2 prev = texture(uPrevMaskTex, vUv).rg;
+
+  float dt = (uTiming.w > 0.5) ? 0.0 : clamp(uTiming.z, 0.0, 0.1);
+  float healSec = clamp(uLampPrimary.w, 6.0, 14.0);
+  vec2 decayed = prev * vec2(exp(-dt / healSec), exp(-dt / (healSec * 0.6)));
+
+  float curWipe = 0.0;
+  float curWet = 0.0;
+
+  // Pointer wipe stroke (aspect-corrected capsule brush)
+  if (uPointer.z > 0.5) {
+    vec2 p = vec2(vUv.x * aspect, vUv.y);
+    vec2 cur = vec2(uPointer.x * aspect, uPointer.y);
+    vec2 prv = (uPrevPointer.z > 0.5)
+      ? vec2(uPrevPointer.x * aspect, uPrevPointer.y)
+      : cur;
+
+    float d = sdSegment(p, prv, cur);
+    float speedBoost = clamp(uPointer.w * 0.012, 0.0, 0.022);
+    float brushR = 0.060 + speedBoost;
+    curWipe = smoothstep(brushR, brushR * 0.30, d);
+    // Wet rim pushed aside by the finger
+    float rim = smoothstep(brushR * 1.30, brushR * 0.92, d) * (1.0 - smoothstep(brushR * 0.80, brushR * 0.40, d));
+    curWet = rim * 0.85;
+  }
+
+  fragColor = vec4(clamp(max(decayed, vec2(curWipe, curWet)), 0.0, 1.0), 0.0, 1.0);
+}
+`,Fe=`${V}
+${K}
+${Q}
+
+uniform sampler2D uBackdropTex;
+uniform sampler2D uMaskTex;
+
+in vec2 vUv;
+out vec4 fragColor;
+
+#define HFS(a, b, t) smoothstep(a, b, t)
+
+// --- Heartfelt hash helpers -------------------------------------------------
+
+vec3 hfN13(float p) {
+  vec3 p3 = fract(vec3(p) * vec3(0.1031, 0.11369, 0.13787));
+  p3 += dot(p3, p3.yzx + 19.19);
+  return fract(vec3((p3.x + p3.y) * p3.z, (p3.x + p3.z) * p3.y, (p3.y + p3.z) * p3.x));
+}
+
+float hfN(float t) {
+  return fract(sin(t * 12345.564) * 7658.76);
+}
+
+// Window that is ~1 for t in [b, 1-b] with soft edges (drop linger / slide timing)
+float hfSaw(float b, float t) {
+  return HFS(0.0, b, t) * HFS(1.0, b, t);
+}
+
+// --- Heartfelt drop fields --------------------------------------------------
+
+// One layer of sliding drops. Returns vec2(dropHeight, wipedTrail).
+vec2 hfDropLayer(vec2 uv, float t) {
+  vec2 UV = uv;
+
+  uv.y += t * 0.75;
+  vec2 a = vec2(6.0, 3.0);
+  vec2 grid = a * 2.0;
+  vec2 id = floor(uv * grid);
+
+  float colShift = hfN(id.x);
+  uv.y += colShift;
+
+  id = floor(uv * grid);
+  vec3 n = hfN13(id.x * 35.2 + id.y * 2376.1);
+  vec2 st = fract(uv * grid) - vec2(0.5, 0.0);
+
+  float x = n.x - 0.5;
+
+  // Sinuous column path
+  float y = UV.y * 20.0;
+  float wiggle = sin(y + sin(y));
+  x += wiggle * (0.5 - abs(x)) * (n.z - 0.5);
+  x *= 0.7;
+
+  // Linger, then slide
+  float ti = fract(t + n.z);
+  y = (hfSaw(0.85, ti) - 0.5) * 0.9 + 0.5;
+  vec2 p = vec2(x, y);
+
+  float d = length((st - p) * a.yx);
+  float mainDrop = HFS(0.4, 0.0, d);
+
+  // Tapered trail above the drop
+  float r = sqrt(HFS(1.0, y, st.y));
+  float cd = abs(st.x - x);
+  float trail = HFS(0.23 * r, 0.15 * r * r, cd);
+  float trailFront = HFS(-0.02, 0.02, st.y - y);
+  trail *= trailFront * r * r;
+
+  // Beads left behind inside the trail
+  y = fract(UV.y * 10.0) + (st.y - 0.5);
+  float dd = length(st - vec2(x, y));
+  float droplets = HFS(0.3, 0.0, dd);
+  float m = mainDrop + droplets * r * trailFront;
+
+  return vec2(m, trail);
+}
+
+// Lingering beads: fade in, hold, fade out
+float hfStaticDrops(vec2 uv, float t) {
+  uv *= 40.0;
+
+  vec2 id = floor(uv);
+  uv = fract(uv) - 0.5;
+  vec3 n = hfN13(id.x * 107.45 + id.y * 3543.654);
+  vec2 p = (n.xy - 0.5) * 0.7;
+  float d = length(uv - p);
+
+  float fade = hfSaw(0.025, fract(t + n.z));
+  float c = HFS(0.3, 0.0, d) * fract(n.z * 10.0) * fade;
+  return c;
+}
+
+// Returns vec2(dropHeight, wipedTrail)
+vec2 hfDrops(vec2 uv, float t, float l0, float l1, float l2) {
+  float s = hfStaticDrops(uv, t) * l0;
+  vec2 m1 = hfDropLayer(uv, t) * l1;
+  vec2 m2 = hfDropLayer(uv * 1.85, t) * l2;
+
+  float c = HFS(0.3, 1.0, s + m1.x + m2.x);
+  float trail = max(m1.y * l1, m2.y * l2);
+  return vec2(c, trail);
+}
+
+// Mip blur of the exterior. A 4-tap rotated grid hides the boxy look of a single trilinear
+// tap; near-sharp glass (lod < 0.35) only needs one tap.
+vec3 fogSample(vec2 uv, float lod) {
+  if (lod < 0.35) {
+    return textureLod(uBackdropTex, uv, lod).rgb;
+  }
+  vec2 texel = exp2(lod) / vec2(textureSize(uBackdropTex, 0));
+  vec3 c = textureLod(uBackdropTex, uv + texel * vec2(0.62, 0.22), lod).rgb;
+  c += textureLod(uBackdropTex, uv + texel * vec2(-0.22, 0.62), lod).rgb;
+  c += textureLod(uBackdropTex, uv + texel * vec2(-0.62, -0.22), lod).rgb;
+  c += textureLod(uBackdropTex, uv + texel * vec2(0.22, -0.62), lod).rgb;
+  return c * 0.25;
+}
+
+void main() {
+  float aspect = max(uViewport.z, 0.5);
+  float minDim = min(aspect, 1.0);
+  // Aspect-corrected coordinates in screen-height units (drops keep their size on any pane)
+  vec2 p = (vUv - 0.5) * vec2(aspect, 1.0) / minDim;
+
+  float intensity = clamp(uParamsA.x, 0.0, 1.0);
+  float mist = clamp(uParamsA.y, 0.0, 1.0);
+  float refraction = clamp(uParamsA.z, 0.0, 1.0);
+  float reactivity = clamp(uParamsA.w, 0.0, 1.0);
+  float bass = uAudioA.y;
+  float onset = uAudioB.x;
+  float breath = clamp(uBreathDim.x, 0.0, 1.0);
+
+  // Persistent RG8 wipe mask (R = clarity, G = wet rim)
+  vec2 mask = texture(uMaskTex, vUv).rg;
+  float wipe = clamp(mask.r, 0.0, 1.0);
+  float wet = clamp(mask.g, 0.0, 1.0);
+
+  // Heartfelt runs its clock at 0.2x so drops linger, gather, then slide
+  float t = uTiming.x * 0.2;
+
+  // Rain amount: slider first, audio only nudges it (WCAG 2.3.1: no flashing)
+  float media = mediaStage();
+  float rainAmount = clamp(intensity + (bass * 0.05 + onset * 0.04) * reactivity, 0.0, 1.0);
+  // Media-first: a real picture keeps its clarity, so the pane carries fewer drops and
+  // almost no steam (dense drops + fog turn the artwork into a muddy slab).
+  rainAmount *= mix(1.0, 0.40, media);
+  float l0 = HFS(-0.5, 1.0, rainAmount) * 2.0;
+  float l1 = HFS(0.25, 0.75, rainAmount);
+  float l2 = HFS(0.0, 0.5, rainAmount);
+
+  vec2 c = hfDrops(p, t, l0, l1, l2);
+  // The gradient only exists on water: bare glass skips the two extra field evaluations
+  vec2 g = vec2(0.0);
+  if (c.x > 0.0005) {
+    // 2px step keeps the normal smooth at the drop rim (normalised to the classic 0.001 units)
+    const float e = 0.002;
+    float cx = hfDrops(p + vec2(e, 0.0), t, l0, l1, l2).x;
+    float cy = hfDrops(p + vec2(0.0, e), t, l0, l1, l2).x;
+    g = vec2(cx - c.x, cy - c.x) * (0.001 / e);
+  }
+
+  // Wiping the pane flattens the water film
+  float dropFade = 1.0 - wipe * 0.92;
+  float h = c.x * dropFade;
+  float trail = c.y * (1.0 - wipe * 0.55);
+  g *= dropFade;
+
+  // --- Refraction: cheap finite-difference normal of the height field ---
+  float distortion = mix(0.06, 0.62, refraction);
+  vec2 offs = g * distortion * minDim / vec2(aspect, 1.0);
+  vec2 uvR = clamp(vUv + offs, vec2(0.002), vec2(0.998));
+
+  // --- Fog: mip-LOD blur of the exterior, cut clean by drops, trails and wipes ---
+  float fogBase = clamp(mist * (1.0 - 0.16 * breath), 0.0, 1.0) * mix(1.0, 0.30, media);
+  float trailClear = trail * trail * 0.72;
+  float clear = clamp(max(max(h, trailClear), wipe), 0.0, 1.0);
+  float fog = fogBase * (1.0 - clear);
+
+  // A drop minifies the scene ~10-100x at its rim: sample it through the mip chain so the
+  // refracted image stays smooth instead of aliasing into a sawtooth outline
+  float band = 4.0 * h * (1.0 - h);
+  float inDrop = HFS(0.0, 0.06, h);
+  float lod = mix(fog * 5.6, 0.7 + 2.3 * band, inDrop);
+  vec3 col = fogSample(uvR, lod);
+
+  // Condensation scatters a little of the exterior light; wiping the pane removes it.
+  // Quadratic in the fog amount so the default pane stays clean and heavy steam reads clearly.
+  col = mix(col, col * 1.10 + 0.022, fog * fog * mix(1.0, 0.35, media));
+
+  // --- Water-drop relief: thin dark meniscus, caustic crescent, pinpoint lamp glint ---
+  // Low-amplitude film (faint trail beads) gets almost no relief, so the pane stays clean
+  float strength = HFS(0.0, 0.55, h);
+  float rim = HFS(0.0, 0.32, h) * HFS(0.78, 0.32, h) * strength;
+  vec2 gdir = g / max(length(g), 1e-5);
+  float towardLight = -dot(gdir, vec2(-0.55, 0.835));
+  col *= 1.0 - rim * (0.22 + 0.16 * max(towardLight, 0.0)) * mix(1.0, 0.45, media);
+  col *= 1.0 + 0.06 * h;
+  vec3 glint = mix(uLampCore.rgb, vec3(1.0), 0.30);
+  col += glint * rim * pow(max(-towardLight, 0.0), 2.0) * 0.15;
+  col += glint * pow(max(towardLight, 0.0), 10.0) * HFS(0.45, 0.80, h) * strength * 0.30;
+  col += glint * wet * 0.045;
+
+  // Soft optical vignette (no frame bars, no flat veil)
+  col *= mix(0.84, 1.0, smoothstep(1.35, 0.40, length(p)));
+
+  // Central optical frosted glass lyric card (uTextRect)
+  col = applyOpticalGlassCard(col, uBackdropTex, vUv);
+
+  fragColor = vec4(cleanToneMap(col), 1.0);
+}
+`;var Ie={amber:{primary:[217/255,148/255,78/255],core:[255/255,241/255,208/255],stageBg:[22/255,17/255,14/255],fluidA:[16/255,37/255,66/255],fluidB:[188/255,124/255,68/255]},ember:{primary:[224/255,109/255,83/255],core:[255/255,210/255,157/255],stageBg:[21/255,15/255,13/255],fluidA:[29/255,20/255,48/255],fluidB:[194/255,90/255,66/255]},starry:{primary:[90/255,150/255,189/255],core:[216/255,243/255,255/255],stageBg:[15/255,21/255,30/255],fluidA:[12/255,26/255,52/255],fluidB:[74/255,132/255,174/255]},rose:{primary:[229/255,152/255,155/255],core:[255/255,229/255,236/255],stageBg:[22/255,17/255,20/255],fluidA:[32/255,21/255,48/255],fluidB:[190/255,118/255,130/255]}},ge=[1,.85,.72,.58,.5],ze=2/21;async function tt(c){try{return await createImageBitmap(c,{imageOrientation:"flipY"})}catch{let t=await createImageBitmap(c);try{let e=document.createElement("canvas");e.width=t.width,e.height=t.height;let i=e.getContext("2d");return i?(i.translate(0,e.height),i.scale(1,-1),i.drawImage(t,0,0),t.close(),await createImageBitmap(e)):t}catch{return t}}}var ve=class{constructor(t,e,i={}){s(this,"canvas");s(this,"gl");s(this,"options");s(this,"osReducedMotionQuery");s(this,"onReducedMotionChange");s(this,"fallback",null);s(this,"destroyed",!1);s(this,"logicalWidth",1280);s(this,"logicalHeight",720);s(this,"dpr",1);s(this,"renderScale",1);s(this,"backingWidth",1280);s(this,"backingHeight",720);s(this,"resizeDebounceId",null);s(this,"fbosInitialized",!1);s(this,"hasExplicitResize",!1);s(this,"ewmaFrameMs",16);s(this,"governorSamples",0);s(this,"fastStreak",0);s(this,"active",!0);s(this,"frozen",!1);s(this,"stateRev",0);s(this,"state",null);s(this,"textRect",{x:0,y:0,w:0,h:0});s(this,"pointer",{px:.5,py:.5,down:!1,speed:0});s(this,"prevPointer",{px:.5,py:.5,hasPrev:!1});s(this,"animTime",0);s(this,"lastStepTimeDelta",0);s(this,"lastRafAt",0);s(this,"rafId",null);s(this,"scatterAmount",0);s(this,"lastTelemetryAt",0);s(this,"targetAudio",{rms:0,bass:0,mid:0,treble:0,onset:0,voice:0,piano:0,crackle:0,breath:.35,dim:1,playingBit:0});s(this,"smoothAudio",{rms:0,bass:0,mid:0,treble:0,onset:0,voice:0,piano:0,crackle:0,breath:.35,dim:1});s(this,"targetBands",new Float32Array(24));s(this,"smoothBands",new Float32Array(24));s(this,"wcagLumaMod",0);s(this,"ripples",new Float32Array(32));s(this,"rippleCursor",0);s(this,"prevPiano",0);s(this,"prevOnset",0);s(this,"lastRippleTime",-1);s(this,"backdropUrl",null);s(this,"backdropIsCustom",!1);s(this,"backdropIsVideo",!1);s(this,"backdropKind","none");s(this,"hasBackdropTex",!1);s(this,"backdropAspect",16/9);s(this,"currentBitmap",null);s(this,"fetchAbort",null);s(this,"videoEl",null);s(this,"videoRvfcId",null);s(this,"videoProbeTimer",null);s(this,"videoReady",!1);s(this,"videoHasRvfc",!1);s(this,"videoHasNewFrame",!1);s(this,"videoLastTime",-1);s(this,"videoToken",0);s(this,"contextLost",!1);s(this,"contextLostCount",0);s(this,"lossTimestamps",[]);s(this,"compileOk",!0);s(this,"linkOk",!0);s(this,"lastGlError",0);s(this,"softwareGl",!1);s(this,"uboData",new Float32Array(80));s(this,"ubo",null);s(this,"emptyVao",null);s(this,"progBackdrop",null);s(this,"progRainMask",null);s(this,"progRainGlass",null);s(this,"progPointCloud",null);s(this,"progPointComposite",null);s(this,"progHearthEmber",null);s(this,"progHearthComposite",null);s(this,"progMoonlitCaustics",null);s(this,"imageTex",null);s(this,"backdropFbo",null);s(this,"backdropTex",null);s(this,"rainMaskFbos",[null,null]);s(this,"rainMaskTexs",[null,null]);s(this,"rainMaskPing",0);s(this,"maskWidth",0);s(this,"maskHeight",0);s(this,"pointSeedTex",null);s(this,"pointCount",he);s(this,"hearthSeedTex",null);s(this,"hearthEmberCount",pe);s(this,"particleFbo",null);s(this,"particleTex",null);s(this,"particleWidth",0);s(this,"particleHeight",0);s(this,"pointFbo",null);s(this,"pointTex",null);s(this,"pointPreset",0);s(this,"pointPrevPreset",0);s(this,"pointMorph",0);s(this,"pointMorphStartAt",0);s(this,"handleContextLost",t=>{t.preventDefault(),this.contextLost=!0,this.contextLostCount+=1,this.rafId!==null&&(cancelAnimationFrame(this.rafId),this.rafId=null),this.resetGpuHandles();let e=Date.now();this.lossTimestamps.push(e),this.lossTimestamps=this.lossTimestamps.filter(i=>e-i<=6e4),this.lossTimestamps.length>=3&&this.switchToPermanentFallback2d()});s(this,"handleContextRestored",()=>{this.destroyed||this.fallback||(this.contextLost=!1,this.fbosInitialized=!1,this.initGpuResources(),this.applyImmediateResize(this.logicalWidth,this.logicalHeight,this.dpr),this.videoEl&&this.videoReady?this.uploadVideoToTexture(this.videoEl):this.currentBitmap&&this.uploadBitmapToTexture(this.currentBitmap),this.renderFrame(0),this.syncLoopState())});s(this,"onRaf",t=>{if(this.rafId=null,this.destroyed||this.contextLost||this.fallback)return;if(!this.active||this.frozen||this.isReducedMotion()){this.lastStepTimeDelta=0;return}let e=Math.min(.05,Math.max(.001,(t-this.lastRafAt)/1e3));this.lastRafAt=t;let i=this.getTimeScale(),a=e*i;this.animTime+=a,this.lastStepTimeDelta=a,this.scatterAmount>.001&&(this.scatterAmount*=Math.exp(-e*3.8),this.scatterAmount<.002&&(this.scatterAmount=0)),this.applyTelemetryWatchdog(t,e);let o=performance.now();this.renderFrame(e);let r=performance.now()-o;this.stepPerformanceGovernor(r),this.rafId=requestAnimationFrame(this.onRaf)});this.canvas=t,this.gl=e,this.options=i;let a=Math.max(.05,Math.min(1.5,i.particleDensityScale??1));this.pointCount=Math.max(1,Math.round(he*a)),this.hearthEmberCount=Math.max(1,Math.round(pe*a)),i.renderScaleLock!==void 0&&(this.renderScale=Math.max(.25,Math.min(1,i.renderScaleLock))),this.ripples[0]=.42,this.ripples[1]=.56,this.ripples[2]=0,this.ripples[3]=.45,this.rippleCursor=1,this.osReducedMotionQuery=typeof window<"u"&&typeof window.matchMedia=="function"?window.matchMedia("(prefers-reduced-motion: reduce)"):null,this.onReducedMotionChange=()=>{this.syncLoopState(),this.syncVideoPlayback()},this.osReducedMotionQuery?.addEventListener("change",this.onReducedMotionChange),this.canvas.addEventListener("webglcontextlost",this.handleContextLost,!1),this.canvas.addEventListener("webglcontextrestored",this.handleContextRestored,!1),this.logicalWidth=Math.max(1,Math.round(t.clientWidth||1280)),this.logicalHeight=Math.max(1,Math.round(t.clientHeight||720)),this.dpr=Math.max(1,Math.min(2,window.devicePixelRatio||1)),this.detectSoftwareGl(),this.initGpuResources(),this.applyImmediateResize(this.logicalWidth,this.logicalHeight,this.dpr),this.renderFrame(0),this.syncLoopState()}detectSoftwareGl(){try{let t=this.gl.getExtension("WEBGL_debug_renderer_info"),e=String(t?this.gl.getParameter(t.UNMASKED_RENDERER_WEBGL):this.gl.getParameter(this.gl.RENDERER));this.softwareGl=/swiftshader|llvmpipe|software|basic render/i.test(e)}catch{this.softwareGl=!1}}get kind(){return this.fallback?"canvas2d":"webgl2"}proceduralBackdrop(){let t=this.state?.visual.backdrop_mode;return t==="fluid"||t==="pure"?t:null}isReducedMotion(){return!!(this.state?.reduced_motion||this.osReducedMotionQuery?.matches)}getResolvedScene(){return se(this.state?.visual.scene??"auto",this.state?.station_id??"lofi-rain")}getTimeScale(){if(this.isReducedMotion()||this.frozen||!this.active)return 0;let t=this.state?.visual.mood_preset??"balanced";return t==="calm"?.55:t==="expressive"?1.35:1}pushRipple(t,e,i){let a=this.rippleCursor*4;this.ripples[a]=Math.max(.04,Math.min(.96,t)),this.ripples[a+1]=Math.max(.04,Math.min(.96,e)),this.ripples[a+2]=this.animTime,this.ripples[a+3]=Math.max(.15,Math.min(1,i)),this.rippleCursor=(this.rippleCursor+1)%8,this.lastRippleTime=this.animTime}setState(t,e){if(this.fallback){this.fallback.setState(t,e);return}let i=this.state?.station_id;this.state=t,this.stateRev=e,i&&i!==t.station_id&&!this.isReducedMotion()&&this.triggerScatter();let a=Number(t.dim_factor);Number.isFinite(a)&&a>0&&(this.targetAudio.dim=Math.max(.08,Math.min(1,a)),this.smoothAudio.dim=this.targetAudio.dim),t.visual.backdrop_mode==="fluid"||t.visual.backdrop_mode==="pure"?this.backdropKind=t.visual.backdrop_mode:this.hasBackdropTex?this.backdropKind=this.backdropIsVideo?"custom_video":this.backdropIsCustom?"custom_image":"station_image":this.backdropKind="none",this.syncLoopState(),this.syncVideoPlayback(),(this.isReducedMotion()||this.frozen)&&(this.lastStepTimeDelta=0,this.renderFrame(0))}setTelemetry(t){if(this.fallback){this.fallback.setTelemetry(t);return}if(t.length<35)return;this.lastTelemetryAt=performance.now();let e=l=>Number.isFinite(l)?Math.max(0,Math.min(1,l)):0;this.targetAudio.rms=e(Number(t[B.rms])),this.targetAudio.bass=e(Number(t[B.bass])),this.targetAudio.mid=e(Number(t[B.mid])),this.targetAudio.treble=e(Number(t[B.treble])),this.targetAudio.onset=e(Number(t[B.onset])),this.targetAudio.voice=e(Number(t[B.voice])),this.targetAudio.piano=e(Number(t[B.piano_pulse])),this.targetAudio.crackle=e(Number(t[B.crackle_pulse])),this.targetAudio.breath=e(Number(t[B.breath_factor]));let i=Number(t[B.dim_factor]);Number.isFinite(i)&&i>0&&(this.targetAudio.dim=Math.max(.08,Math.min(1,i))),this.targetAudio.playingBit=Number(t[B.playing_bit])>.5?1:0;for(let l=0;l<24;l++)this.targetBands[l]=e(Number(t[B.bands_start+l]));let a=this.targetAudio.piano,o=this.targetAudio.onset,r=a>.24&&this.prevPiano<=.24||a-this.prevPiano>.16,n=o>.36&&this.prevOnset<=.36||o-this.prevOnset>.22;if((r||n)&&this.animTime-this.lastRippleTime>.18){let l=this.rippleCursor*1664525+Math.floor(this.animTime*120)>>>0,m=.18+(l&255)/255*.64,u=.2+(l>>>8&255)/255*.6;this.pushRipple(m,u,Math.max(a,o*.85))}this.prevPiano=a,this.prevOnset=o}setActive(t){if(this.fallback){this.fallback.setActive(t);return}this.active=t,t||(this.lastStepTimeDelta=0),this.syncLoopState(),this.syncVideoPlayback()}setFrozen(t){if(this.fallback){this.fallback.setFrozen(t);return}this.frozen=t,t&&(this.lastStepTimeDelta=0),this.syncLoopState(),this.syncVideoPlayback()}getRenderScale(){return this.renderScale}setParticleDensity(t){let e=Math.max(.05,Math.min(1.5,t));this.pointCount=Math.max(1,Math.round(he*e)),this.hearthEmberCount=Math.max(1,Math.round(pe*e)),(this.isReducedMotion()||this.frozen)&&this.renderFrame(0)}setTextRect(t){if(this.fallback){this.fallback.setTextRect(t);return}this.textRect={x:Number.isFinite(t.x)?t.x:0,y:Number.isFinite(t.y)?t.y:0,w:Number.isFinite(t.w)?t.w:0,h:Number.isFinite(t.h)?t.h:0},(this.isReducedMotion()||this.frozen)&&this.renderFrame(0)}setPointer(t,e,i,a){if(this.fallback){this.fallback.setPointer(t,e,i,a);return}let o=Math.max(0,Math.min(1,t)),r=Math.max(0,Math.min(1,e)),n=i&&!this.pointer.down;i?this.pointer.down?this.prevPointer={px:this.pointer.px,py:this.pointer.py,hasPrev:!0}:this.prevPointer={px:o,py:r,hasPrev:!0}:this.prevPointer.hasPrev=!1,this.pointer={px:o,py:r,down:i,speed:Math.max(0,a)},(n||i&&a>.7&&this.animTime-this.lastRippleTime>.14)&&this.pushRipple(o,r,n?.9:.58)}triggerScatter(){if(this.fallback){this.fallback.triggerScatter();return}this.isReducedMotion()||(this.scatterAmount=1)}async setBackdropImage(t,e){if(this.backdropUrl=t,this.backdropIsCustom=e,this.backdropIsVideo=!1,this.fallback){await this.fallback.setBackdropImage(t,e);return}if(this.releaseVideoElement(),this.fetchAbort?.abort(),this.fetchAbort=null,!t){this.currentBitmap?.close(),this.currentBitmap=null,this.hasBackdropTex=!1,this.backdropKind=this.proceduralBackdrop()??"none",this.uploadFallbackImagePixel(),this.renderFrame(0);return}let i=new AbortController;this.fetchAbort=i;try{let a=await fetch(t,{mode:"cors",signal:i.signal});if(!a.ok)throw new Error(`HTTP ${a.status}`);let o=await a.blob(),r=await tt(o);if(i.signal.aborted||this.destroyed){r.close();return}this.currentBitmap?.close(),this.currentBitmap=r,this.backdropAspect=r.width/Math.max(1,r.height),this.hasBackdropTex=!0,this.backdropKind=this.proceduralBackdrop()??(e?"custom_image":"station_image"),!this.contextLost&&!this.fallback&&(this.uploadBitmapToTexture(r),this.renderFrame(0))}catch(a){if(a?.name==="AbortError")return;this.currentBitmap?.close(),this.currentBitmap=null,this.hasBackdropTex=!1,this.backdropKind="none",this.uploadFallbackImagePixel(),this.options.onBackdropError?.(a instanceof Error?a.message:String(a)),this.renderFrame(0)}}async setBackdropVideo(t){if(this.backdropUrl=t,this.backdropIsCustom=!!t,this.backdropIsVideo=!!t,this.fallback){await this.fallback.setBackdropVideo(t);return}if(this.releaseVideoElement(),this.fetchAbort?.abort(),this.fetchAbort=null,this.currentBitmap?.close(),this.currentBitmap=null,!t){this.hasBackdropTex=!1,this.backdropKind=this.proceduralBackdrop()??"none",this.uploadFallbackImagePixel(),this.renderFrame(0);return}let e=++this.videoToken,i=document.createElement("video");i.crossOrigin="anonymous",i.muted=!0,i.loop=!0,i.playsInline=!0,i.preload="auto",this.videoEl=i,this.videoReady=!1,this.videoHasNewFrame=!1,this.videoLastTime=-1,this.videoHasRvfc=typeof i.requestVideoFrameCallback=="function";let a=r=>{e!==this.videoToken||this.destroyed||(this.releaseVideoElement(),this.backdropIsVideo=!1,this.backdropIsCustom=!1,this.hasBackdropTex=!1,this.backdropKind="none",this.uploadFallbackImagePixel(),this.options.onBackdropError?.(r),this.renderFrame(0))};this.videoProbeTimer=window.setTimeout(()=>{!this.videoReady&&e===this.videoToken&&a("Video backdrop readiness probe timed out after 10s")},1e4);let o=()=>{e!==this.videoToken||this.destroyed||!this.videoEl||typeof this.videoEl.requestVideoFrameCallback!="function"||(this.videoRvfcId=this.videoEl.requestVideoFrameCallback(()=>{this.videoRvfcId=null,!(e!==this.videoToken||this.destroyed||!this.videoEl)&&(this.videoHasNewFrame=!0,!this.contextLost&&!this.fallback&&this.rafId===null&&this.videoReady&&this.uploadVideoToTexture(this.videoEl)&&this.renderFrame(0),this.active&&!this.frozen&&!this.isReducedMotion()&&o())}))};i.addEventListener("error",()=>{a("Video backdrop failed to load or decode")}),i.addEventListener("loadeddata",()=>{if(e!==this.videoToken||this.destroyed)return;this.videoProbeTimer!==null&&(clearTimeout(this.videoProbeTimer),this.videoProbeTimer=null);let r=i.videoWidth||0,n=i.videoHeight||0;if(r<=0||n<=0||Math.max(r,n)>1920||Math.min(r,n)>1080){a(`Video backdrop resolution exceeds 1080p guard (${r}x${n})`);return}this.videoReady=!0,this.backdropAspect=r/Math.max(1,n),this.hasBackdropTex=!0,this.backdropKind=this.proceduralBackdrop()??"custom_video",this.uploadVideoToTexture(i)&&(this.videoLastTime=i.currentTime,this.videoHasNewFrame=!1,this.renderFrame(0),this.syncVideoPlayback(),this.videoHasRvfc&&this.active&&!this.frozen&&!this.isReducedMotion()&&o())}),i.src=t,i.load()}syncVideoPlayback(){let t=this.videoEl;if(!(!t||!this.videoReady))if(this.active&&!this.frozen&&!this.isReducedMotion()){if(t.play().catch(()=>{}),this.videoHasRvfc&&this.videoRvfcId===null&&typeof t.requestVideoFrameCallback=="function"){let e=this.videoToken,i=()=>{this.videoRvfcId=null,!(e!==this.videoToken||this.destroyed||!this.videoEl)&&(this.videoHasNewFrame=!0,this.active&&!this.frozen&&!this.isReducedMotion()&&(this.videoRvfcId=this.videoEl.requestVideoFrameCallback(i)))};this.videoRvfcId=t.requestVideoFrameCallback(i)}}else t.pause(),this.videoRvfcId!==null&&typeof t.cancelVideoFrameCallback=="function"&&(t.cancelVideoFrameCallback(this.videoRvfcId),this.videoRvfcId=null)}releaseVideoElement(){this.videoToken+=1,this.videoProbeTimer!==null&&(clearTimeout(this.videoProbeTimer),this.videoProbeTimer=null);let t=this.videoEl;this.videoEl=null,this.videoReady=!1,this.videoHasNewFrame=!1,this.videoLastTime=-1,t&&(this.videoRvfcId!==null&&typeof t.cancelVideoFrameCallback=="function"&&t.cancelVideoFrameCallback(this.videoRvfcId),this.videoRvfcId=null,t.pause(),t.removeAttribute("src"),t.load())}releaseMedia(){this.releaseVideoElement(),this.fetchAbort?.abort(),this.fetchAbort=null,this.currentBitmap?.close(),this.currentBitmap=null,this.backdropIsVideo=!1,this.hasBackdropTex=!1,this.backdropKind=this.proceduralBackdrop()??"none",this.fallback?this.fallback.releaseMedia():this.contextLost||this.uploadFallbackImagePixel()}resize(t,e,i){if(this.fallback){this.fallback.resize(t,e,i);return}let a=Math.max(1,Math.round(t)),o=Math.max(1,Math.round(e)),r=Math.max(1,Math.min(2,i||1));if(!this.fbosInitialized||!this.hasExplicitResize){this.hasExplicitResize=!0,this.applyImmediateResize(a,o,r),this.renderFrame(0);return}a===this.logicalWidth&&o===this.logicalHeight&&r===this.dpr||(this.logicalWidth=a,this.logicalHeight=o,this.dpr=r,this.resizeDebounceId!==null&&window.clearTimeout(this.resizeDebounceId),this.resizeDebounceId=window.setTimeout(()=>{this.resizeDebounceId=null,!this.destroyed&&!this.contextLost&&!this.fallback&&(this.applyImmediateResize(this.logicalWidth,this.logicalHeight,this.dpr),this.renderFrame(0))},100))}getDebugSnapshot(){if(this.fallback)return this.fallback.getDebugSnapshot();if(this.applyTelemetryWatchdog(performance.now(),0),!this.contextLost){let e=this.gl.getError();e!==this.gl.NO_ERROR&&(this.lastGlError=e)}let t=this.isReducedMotion()||this.frozen||!this.active;return{renderer:"webgl2",scene:this.getResolvedScene(),compileOk:this.compileOk,linkOk:this.linkOk,glError:this.lastGlError,timeDelta:t?0:this.lastStepTimeDelta,displayRms:this.smoothAudio.rms,renderScale:this.renderScale,contextLostCount:this.contextLostCount,active:this.active,reducedMotion:this.isReducedMotion(),frozen:this.frozen,backdropKind:this.backdropKind,stateRev:this.stateRev,softwareGl:this.softwareGl}}destroy(){this.destroyed=!0,this.rafId!==null&&(cancelAnimationFrame(this.rafId),this.rafId=null),this.resizeDebounceId!==null&&(window.clearTimeout(this.resizeDebounceId),this.resizeDebounceId=null),this.osReducedMotionQuery?.removeEventListener("change",this.onReducedMotionChange),this.canvas.removeEventListener("webglcontextlost",this.handleContextLost),this.canvas.removeEventListener("webglcontextrestored",this.handleContextRestored),this.releaseMedia(),this.fallback?(this.fallback.destroy(),this.fallback=null):this.disposeGpuResources()}resetGpuHandles(){this.fbosInitialized=!1,this.maskWidth=0,this.maskHeight=0,this.particleWidth=0,this.particleHeight=0,this.ubo=null,this.emptyVao=null,this.progBackdrop=null,this.progRainMask=null,this.progRainGlass=null,this.progPointCloud=null,this.progPointComposite=null,this.progHearthEmber=null,this.progHearthComposite=null,this.progMoonlitCaustics=null,this.imageTex=null,this.backdropTex=null,this.backdropFbo=null,this.rainMaskTexs=[null,null],this.rainMaskFbos=[null,null],this.pointSeedTex=null,this.hearthSeedTex=null,this.particleTex=null,this.particleFbo=null,this.pointTex=null,this.pointFbo=null}switchToPermanentFallback2d(){if(this.fallback)return;this.resizeDebounceId!==null&&(window.clearTimeout(this.resizeDebounceId),this.resizeDebounceId=null),this.canvas.removeEventListener("webglcontextlost",this.handleContextLost),this.canvas.removeEventListener("webglcontextrestored",this.handleContextRestored),this.releaseVideoElement(),this.fetchAbort?.abort(),this.fetchAbort=null,this.currentBitmap?.close(),this.currentBitmap=null,this.resetGpuHandles();let t=this.canvas.cloneNode(!1);this.canvas.replaceWith(t),this.canvas=t;let e=new oe(t,this.options,this.contextLostCount);this.fallback=e,this.state&&e.setState(this.state,this.stateRev),e.setTextRect(this.textRect),e.setActive(this.active),e.setFrozen(this.frozen),e.resize(this.logicalWidth,this.logicalHeight,this.dpr),this.backdropUrl&&(this.backdropIsVideo?e.setBackdropVideo(this.backdropUrl):e.setBackdropImage(this.backdropUrl,this.backdropIsCustom)),this.options.onRendererKindChange?.("canvas2d")}compileShader(t,e,i){let a=this.gl,o=a.createShader(t);if(!o)return this.compileOk=!1,null;if(a.shaderSource(o,e),a.compileShader(o),!a.getShaderParameter(o,a.COMPILE_STATUS)){let r=a.getShaderInfoLog(o)||"unknown shader error";return console.error(`[RadioWebGL2] Shader compile failed (${i}): ${r}`),this.compileOk=!1,a.deleteShader(o),null}return o}buildProgram(t,e,i,a){let o=this.gl,r=this.compileShader(o.VERTEX_SHADER,t,`${a}.vert`),n=this.compileShader(o.FRAGMENT_SHADER,e,`${a}.frag`);if(!r||!n)return r&&o.deleteShader(r),n&&o.deleteShader(n),this.linkOk=!1,null;let l=o.createProgram();if(!l)return o.deleteShader(r),o.deleteShader(n),this.linkOk=!1,null;if(o.attachShader(l,r),o.attachShader(l,n),o.linkProgram(l),o.deleteShader(r),o.deleteShader(n),!o.getProgramParameter(l,o.LINK_STATUS)){let h=o.getProgramInfoLog(l)||"unknown link error";return console.error(`[RadioWebGL2] Program link failed (${a}): ${h}`),this.linkOk=!1,o.deleteProgram(l),null}let m=o.getUniformBlockIndex(l,"RadioUniforms");m!==o.INVALID_INDEX&&o.uniformBlockBinding(l,m,0);let u={};for(let h of i)u[h]=o.getUniformLocation(l,h);return{program:l,uniforms:u}}initGpuResources(){let t=this.gl;for(this.compileOk=!0,this.linkOk=!0;t.getError()!==t.NO_ERROR;);this.emptyVao=t.createVertexArray(),t.bindVertexArray(this.emptyVao),this.ubo=t.createBuffer(),t.bindBuffer(t.UNIFORM_BUFFER,this.ubo),t.bufferData(t.UNIFORM_BUFFER,320,t.DYNAMIC_DRAW),t.bindBufferBase(t.UNIFORM_BUFFER,0,this.ubo),t.bindBuffer(t.UNIFORM_BUFFER,null),this.progBackdrop=this.buildProgram(te,Se,["uImageTex"],"backdrop"),this.progRainMask=this.buildProgram(te,Be,["uPrevMaskTex","uPrevPointer"],"rainMask"),this.progRainGlass=this.buildProgram(te,Fe,["uBackdropTex","uMaskTex"],"rainGlass"),this.progPointCloud=this.buildProgram(ke,we,["uParticleSeedTex","uBackdropTex","uSeedTexWidth","uStride","uPreset","uPrevPreset","uMorph"],"pointCloud"),this.progPointComposite=this.buildProgram(te,Me,["uBackdropTex","uPointTex","uPointParams"],"pointComposite"),this.progHearthEmber=this.buildProgram(Pe,Ae,["uParticleSeedTex","uSeedTexWidth"],"hearthEmber"),this.progHearthComposite=this.buildProgram(te,Le,["uBackdropTex","uParticleTex"],"hearthComposite"),this.progMoonlitCaustics=this.buildProgram(te,Ce,["uBackdropTex","uRipples[0]","uRipples","uBreathe478"],"moonlitCaustics"),this.imageTex=t.createTexture(),this.uploadFallbackImagePixel(),this.pointSeedTex=t.createTexture(),t.bindTexture(t.TEXTURE_2D,this.pointSeedTex),t.pixelStorei(t.UNPACK_FLIP_Y_WEBGL,!1),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_MIN_FILTER,t.NEAREST),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_MAG_FILTER,t.NEAREST),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_WRAP_S,t.CLAMP_TO_EDGE),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_WRAP_T,t.CLAMP_TO_EDGE),t.texImage2D(t.TEXTURE_2D,0,t.RGBA32F,ie,re,0,t.RGBA,t.FLOAT,Ee(ie,re)),this.hearthSeedTex=t.createTexture(),t.bindTexture(t.TEXTURE_2D,this.hearthSeedTex),t.pixelStorei(t.UNPACK_FLIP_Y_WEBGL,!1),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_MIN_FILTER,t.NEAREST),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_MAG_FILTER,t.NEAREST),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_WRAP_S,t.CLAMP_TO_EDGE),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_WRAP_T,t.CLAMP_TO_EDGE),t.texImage2D(t.TEXTURE_2D,0,t.RGBA32F,ae,ne,0,t.RGBA,t.FLOAT,_e(ae,ne)),t.bindTexture(t.TEXTURE_2D,null)}uploadFallbackImagePixel(){if(!this.imageTex||this.contextLost)return;let t=this.gl;t.bindTexture(t.TEXTURE_2D,this.imageTex),t.pixelStorei(t.UNPACK_FLIP_Y_WEBGL,!1),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_MIN_FILTER,t.LINEAR),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_MAG_FILTER,t.LINEAR),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_WRAP_S,t.CLAMP_TO_EDGE),t.texParameteri(t.TEXTURE_2D,t.TEXTURE_WRAP_T,t.CLAMP_TO_EDGE),t.texImage2D(t.TEXTURE_2D,0,t.RGBA8,1,1,0,t.RGBA,t.UNSIGNED_BYTE,new Uint8Array([22,17,14,255])),t.bindTexture(t.TEXTURE_2D,null)}uploadBitmapToTexture(t){if(!this.imageTex||this.contextLost)return;let e=this.gl;e.bindTexture(e.TEXTURE_2D,this.imageTex),e.pixelStorei(e.UNPACK_FLIP_Y_WEBGL,!1),e.texParameteri(e.TEXTURE_2D,e.TEXTURE_MIN_FILTER,e.LINEAR),e.texParameteri(e.TEXTURE_2D,e.TEXTURE_MAG_FILTER,e.LINEAR),e.texParameteri(e.TEXTURE_2D,e.TEXTURE_WRAP_S,e.CLAMP_TO_EDGE),e.texParameteri(e.TEXTURE_2D,e.TEXTURE_WRAP_T,e.CLAMP_TO_EDGE),e.texImage2D(e.TEXTURE_2D,0,e.RGBA8,e.RGBA,e.UNSIGNED_BYTE,t),e.pixelStorei(e.UNPACK_FLIP_Y_WEBGL,!1),e.bindTexture(e.TEXTURE_2D,null)}uploadVideoToTexture(t){if(!this.imageTex||this.contextLost||t.readyState<2||t.videoWidth<=0||t.videoHeight<=0)return!1;let e=this.gl;try{return e.bindTexture(e.TEXTURE_2D,this.imageTex),e.pixelStorei(e.UNPACK_FLIP_Y_WEBGL,!0),e.texParameteri(e.TEXTURE_2D,e.TEXTURE_MIN_FILTER,e.LINEAR),e.texParameteri(e.TEXTURE_2D,e.TEXTURE_MAG_FILTER,e.LINEAR),e.texParameteri(e.TEXTURE_2D,e.TEXTURE_WRAP_S,e.CLAMP_TO_EDGE),e.texParameteri(e.TEXTURE_2D,e.TEXTURE_WRAP_T,e.CLAMP_TO_EDGE),e.texImage2D(e.TEXTURE_2D,0,e.RGBA8,e.RGBA,e.UNSIGNED_BYTE,t),e.pixelStorei(e.UNPACK_FLIP_Y_WEBGL,!1),e.bindTexture(e.TEXTURE_2D,null),!0}catch(i){return e.pixelStorei(e.UNPACK_FLIP_Y_WEBGL,!1),e.bindTexture(e.TEXTURE_2D,null),this.releaseVideoElement(),this.backdropIsVideo=!1,this.backdropIsCustom=!1,this.hasBackdropTex=!1,this.backdropKind="none",this.uploadFallbackImagePixel(),this.options.onBackdropError?.(i instanceof Error?i.message:String(i)),!1}}createColorFbo(t,e,i,a,o){let r=this.gl,n=r.createTexture();r.bindTexture(r.TEXTURE_2D,n),r.texParameteri(r.TEXTURE_2D,r.TEXTURE_MIN_FILTER,o),r.texParameteri(r.TEXTURE_2D,r.TEXTURE_MAG_FILTER,r.LINEAR),r.texParameteri(r.TEXTURE_2D,r.TEXTURE_WRAP_S,r.CLAMP_TO_EDGE),r.texParameteri(r.TEXTURE_2D,r.TEXTURE_WRAP_T,r.CLAMP_TO_EDGE),r.texImage2D(r.TEXTURE_2D,0,i,t,e,0,a,r.UNSIGNED_BYTE,null),o===r.LINEAR_MIPMAP_LINEAR&&r.generateMipmap(r.TEXTURE_2D);let l=r.createFramebuffer();return r.bindFramebuffer(r.FRAMEBUFFER,l),r.framebufferTexture2D(r.FRAMEBUFFER,r.COLOR_ATTACHMENT0,r.TEXTURE_2D,n,0),r.clearColor(0,0,0,0),r.clear(r.COLOR_BUFFER_BIT),r.bindFramebuffer(r.FRAMEBUFFER,null),r.bindTexture(r.TEXTURE_2D,null),{fbo:l,tex:n}}applyImmediateResize(t,e,i){this.logicalWidth=Math.max(1,t),this.logicalHeight=Math.max(1,e),this.dpr=Math.max(1,Math.min(2,i));let a=Math.max(1,Math.round(this.logicalWidth*this.dpr*this.renderScale)),o=Math.max(1,Math.round(this.logicalHeight*this.dpr*this.renderScale));this.backingWidth=a,this.backingHeight=o,this.canvas.width=a,this.canvas.height=o,this.rebuildFramebuffers(a,o),this.fbosInitialized=!0}rebuildFramebuffers(t,e){if(this.contextLost)return;let i=this.gl;this.backdropFbo&&i.deleteFramebuffer(this.backdropFbo),this.backdropTex&&i.deleteTexture(this.backdropTex);let a=this.createColorFbo(t,e,i.RGBA8,i.RGBA,i.LINEAR_MIPMAP_LINEAR);this.backdropFbo=a.fbo,this.backdropTex=a.tex;let o=Math.max(1,Math.floor(t*.5)),r=Math.max(1,Math.floor(e*.5));this.particleFbo&&i.deleteFramebuffer(this.particleFbo),this.particleTex&&i.deleteTexture(this.particleTex);let n=this.createColorFbo(o,r,i.RGBA8,i.RGBA,i.LINEAR);this.particleFbo=n.fbo,this.particleTex=n.tex,this.particleWidth=o,this.particleHeight=r,this.pointFbo&&i.deleteFramebuffer(this.pointFbo),this.pointTex&&i.deleteTexture(this.pointTex);let l=this.createColorFbo(t,e,i.RGBA8,i.RGBA,i.LINEAR);this.pointFbo=l.fbo,this.pointTex=l.tex;let m=this.rainMaskFbos[this.rainMaskPing],u=this.maskWidth,h=this.maskHeight,p=1-this.rainMaskPing;this.rainMaskFbos[p]&&i.deleteFramebuffer(this.rainMaskFbos[p]),this.rainMaskTexs[p]&&i.deleteTexture(this.rainMaskTexs[p]);let x=this.createColorFbo(o,r,i.RG8,i.RG,i.LINEAR),E=this.createColorFbo(o,r,i.RG8,i.RG,i.LINEAR);m&&u>0&&h>0&&x.fbo&&(i.bindFramebuffer(i.READ_FRAMEBUFFER,m),i.bindFramebuffer(i.DRAW_FRAMEBUFFER,x.fbo),i.blitFramebuffer(0,0,u,h,0,0,o,r,i.COLOR_BUFFER_BIT,i.LINEAR),i.bindFramebuffer(i.READ_FRAMEBUFFER,null),i.bindFramebuffer(i.DRAW_FRAMEBUFFER,null)),this.rainMaskFbos[this.rainMaskPing]&&i.deleteFramebuffer(this.rainMaskFbos[this.rainMaskPing]),this.rainMaskTexs[this.rainMaskPing]&&i.deleteTexture(this.rainMaskTexs[this.rainMaskPing]),this.rainMaskFbos=[x.fbo,E.fbo],this.rainMaskTexs=[x.tex,E.tex],this.rainMaskPing=0,this.maskWidth=o,this.maskHeight=r}disposeGpuResources(){let t=this.gl;this.ubo&&t.deleteBuffer(this.ubo),this.emptyVao&&t.deleteVertexArray(this.emptyVao);for(let e of[this.progBackdrop,this.progRainMask,this.progRainGlass,this.progPointCloud,this.progPointComposite,this.progHearthEmber,this.progHearthComposite,this.progMoonlitCaustics])e?.program&&t.deleteProgram(e.program);for(let e of[this.imageTex,this.backdropTex,this.rainMaskTexs[0],this.rainMaskTexs[1],this.pointSeedTex,this.hearthSeedTex,this.particleTex,this.pointTex])e&&t.deleteTexture(e);for(let e of[this.backdropFbo,this.rainMaskFbos[0],this.rainMaskFbos[1],this.particleFbo,this.pointFbo])e&&t.deleteFramebuffer(e);this.ubo=null,this.emptyVao=null,this.progBackdrop=null,this.progRainMask=null,this.progRainGlass=null,this.progPointCloud=null,this.progPointComposite=null,this.progHearthEmber=null,this.progHearthComposite=null,this.progMoonlitCaustics=null,this.imageTex=null,this.backdropTex=null,this.backdropFbo=null,this.rainMaskTexs=[null,null],this.rainMaskFbos=[null,null],this.pointSeedTex=null,this.hearthSeedTex=null,this.particleTex=null,this.particleFbo=null,this.pointTex=null,this.pointFbo=null}syncLoopState(){if(this.destroyed||this.contextLost||this.fallback)return;if(!(this.active&&!this.frozen&&!this.isReducedMotion())){this.lastStepTimeDelta=0,this.rafId!==null&&(cancelAnimationFrame(this.rafId),this.rafId=null),this.renderFrame(0);return}this.rafId===null&&(this.lastRafAt=performance.now(),this.rafId=requestAnimationFrame(this.onRaf))}stepPerformanceGovernor(t){if(this.options.renderScaleLock===void 0){if(this.governorSamples+=1,this.ewmaFrameMs=this.ewmaFrameMs*(1-ze)+t*ze,this.governorSamples>=20&&this.ewmaFrameMs>22){let e=this.ewmaFrameMs>80,i=e?3:this.ewmaFrameMs>40?8:20;if(this.governorSamples<i)return;let a=e?2:1,o=ge.findIndex(r=>r<this.renderScale-.01);o!==-1&&(o=Math.min(ge.length-1,o+a-1),this.renderScale=ge[o],this.ewmaFrameMs=16,this.governorSamples=0,this.fastStreak=0,this.applyImmediateResize(this.logicalWidth,this.logicalHeight,this.dpr),this.renderFrame(0));return}t<13?(this.fastStreak+=1,this.fastStreak>=90&&this.renderScale<1&&(this.renderScale=Math.min(1,Math.round((this.renderScale+.1)*100)/100),this.fastStreak=0,this.ewmaFrameMs=12,this.applyImmediateResize(this.logicalWidth,this.logicalHeight,this.dpr),this.renderFrame(0))):this.fastStreak=0}}applyTelemetryWatchdog(t,e){if(this.lastTelemetryAt===0){this.zeroAllAudio();return}let i=t-this.lastTelemetryAt;if(i>145)this.zeroAllAudio();else if(i>120){let r=Math.max(0,1-(i-120)/25);this.smoothAudio.rms=this.targetAudio.rms*r,this.smoothAudio.bass=this.targetAudio.bass*r,this.smoothAudio.mid=this.targetAudio.mid*r,this.smoothAudio.treble=this.targetAudio.treble*r,this.smoothAudio.onset=this.targetAudio.onset*r,this.smoothAudio.voice=this.targetAudio.voice*r,this.smoothAudio.piano=this.targetAudio.piano*r,this.smoothAudio.crackle=this.targetAudio.crackle*r;for(let n=0;n<24;n++)this.smoothBands[n]=this.targetBands[n]*r}else{let r=e>0?1-Math.exp(-e*18):1,n=(l,m)=>l+(m-l)*r;this.smoothAudio.rms=n(this.smoothAudio.rms,this.targetAudio.rms),this.smoothAudio.bass=n(this.smoothAudio.bass,this.targetAudio.bass),this.smoothAudio.mid=n(this.smoothAudio.mid,this.targetAudio.mid),this.smoothAudio.treble=n(this.smoothAudio.treble,this.targetAudio.treble),this.smoothAudio.onset=n(this.smoothAudio.onset,this.targetAudio.onset),this.smoothAudio.voice=n(this.smoothAudio.voice,this.targetAudio.voice),this.smoothAudio.piano=n(this.smoothAudio.piano,this.targetAudio.piano),this.smoothAudio.crackle=n(this.smoothAudio.crackle,this.targetAudio.crackle),this.smoothAudio.breath=n(this.smoothAudio.breath,this.targetAudio.breath),this.smoothAudio.dim=n(this.smoothAudio.dim,this.targetAudio.dim);for(let l=0;l<24;l++)this.smoothBands[l]=n(this.smoothBands[l],this.targetBands[l])}let a=(this.smoothAudio.rms*.08+(this.smoothAudio.breath-.5)*.08)*(this.state?.visual.reactivity??.55),o=e>0?1-Math.exp(-2*Math.PI*.7*e):0;this.wcagLumaMod+=(a-this.wcagLumaMod)*o,this.wcagLumaMod=Math.max(-.12,Math.min(.12,this.wcagLumaMod))}zeroAllAudio(){this.targetAudio.rms=0,this.targetAudio.bass=0,this.targetAudio.mid=0,this.targetAudio.treble=0,this.targetAudio.onset=0,this.targetAudio.voice=0,this.targetAudio.piano=0,this.targetAudio.crackle=0,this.targetAudio.playingBit=0,this.targetBands.fill(0),this.smoothAudio.rms=0,this.smoothAudio.bass=0,this.smoothAudio.mid=0,this.smoothAudio.treble=0,this.smoothAudio.onset=0,this.smoothAudio.voice=0,this.smoothAudio.piano=0,this.smoothAudio.crackle=0,this.smoothBands.fill(0),this.wcagLumaMod=0}updateUbo(t){let e=this.gl,i=this.uboData,a=this.state?.visual,o=Ie[this.state?.lamp_color??"amber"]??Ie.amber,r=this.isReducedMotion()?1:0,n=this.getTimeScale(),l=a?.intensity??.68,m=a?.mist??.42,u=a?.refraction??.58,h=a?.reactivity??.55,p=a?.camera_motion??.45,x=a?.glass_opacity??.52,E=a?.backdrop_mode??"pure",P=E==="fluid"?1:E==="custom"?2:E==="pure"?3:0,S=Math.max(6,Math.min(14,14-m*8));i[0]=this.backingWidth,i[1]=this.backingHeight,i[2]=this.backingWidth/Math.max(1,this.backingHeight),i[3]=this.renderScale,i[4]=this.animTime,i[5]=n,i[6]=t,i[7]=r,i[8]=l,i[9]=m,i[10]=u,i[11]=h,i[12]=p,i[13]=x,i[14]=this.scatterAmount,i[15]=this.targetAudio.playingBit,i[16]=this.smoothAudio.rms,i[17]=this.smoothAudio.bass,i[18]=this.smoothAudio.mid,i[19]=this.smoothAudio.treble,i[20]=this.smoothAudio.onset,i[21]=this.smoothAudio.voice,i[22]=this.smoothAudio.piano,i[23]=this.smoothAudio.crackle,i[24]=this.smoothAudio.breath,i[25]=this.smoothAudio.dim,i[26]=this.hasBackdropTex?1:0,i[27]=this.backdropAspect,i[28]=o.primary[0],i[29]=o.primary[1],i[30]=o.primary[2],i[31]=S,i[32]=o.core[0],i[33]=o.core[1],i[34]=o.core[2],i[35]=this.wcagLumaMod,i[36]=o.stageBg[0],i[37]=o.stageBg[1],i[38]=o.stageBg[2],i[39]=P,i[40]=this.textRect.x,i[41]=this.textRect.y,i[42]=this.textRect.w,i[43]=this.textRect.h,i[44]=this.pointer.px,i[45]=this.pointer.py,i[46]=this.pointer.down?1:0,i[47]=this.pointer.speed,i[48]=o.fluidA[0],i[49]=o.fluidA[1],i[50]=o.fluidA[2],i[51]=0,i[52]=o.fluidB[0],i[53]=o.fluidB[1],i[54]=o.fluidB[2],i[55]=0;for(let k=0;k<24;k++)i[56+k]=this.smoothBands[k];e.bindBuffer(e.UNIFORM_BUFFER,this.ubo),e.bufferSubData(e.UNIFORM_BUFFER,0,i),e.bindBuffer(e.UNIFORM_BUFFER,null)}renderFrame(t){if(this.contextLost||this.fallback||!this.fbosInitialized||!this.compileOk||!this.linkOk)return;let e=this.gl;this.videoEl&&this.videoReady&&!this.proceduralBackdrop()&&(this.videoHasRvfc?this.videoHasNewFrame:this.videoEl.readyState>=2&&this.videoEl.currentTime!==this.videoLastTime)&&(this.videoHasNewFrame=!1,this.videoLastTime=this.videoEl.currentTime,this.uploadVideoToTexture(this.videoEl)),this.updateUbo(t);let i=this.getResolvedScene();if(i!=="rain_glass"&&i!=="hearth_ember"&&i!=="moonlit_caustics"){let o=i==="pure_glass"?this.pointPreset:fe(i);o!==this.pointPreset&&(this.pointPrevPreset=this.pointPreset,this.pointPreset=o,this.pointMorph=this.isReducedMotion()?0:1,this.pointMorphStartAt=performance.now())}if(this.pointMorph>0&&(this.pointMorph=Math.max(0,1-(performance.now()-this.pointMorphStartAt)/900)),e.bindVertexArray(this.emptyVao),e.disable(e.DEPTH_TEST),e.disable(e.CULL_FACE),e.disable(e.BLEND),this.progBackdrop&&this.backdropFbo&&this.backdropTex&&this.imageTex&&(e.bindFramebuffer(e.FRAMEBUFFER,this.backdropFbo),e.viewport(0,0,this.backingWidth,this.backingHeight),e.useProgram(this.progBackdrop.program),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,this.imageTex),e.uniform1i(this.progBackdrop.uniforms.uImageTex,0),e.drawArrays(e.TRIANGLES,0,3),e.bindFramebuffer(e.FRAMEBUFFER,null),e.bindTexture(e.TEXTURE_2D,this.backdropTex),e.generateMipmap(e.TEXTURE_2D),e.bindTexture(e.TEXTURE_2D,null)),i==="rain_glass"){let o=this.rainMaskPing,r=1-o,n=this.rainMaskTexs[o],l=this.rainMaskFbos[r];this.progRainMask&&n&&l&&(e.bindFramebuffer(e.FRAMEBUFFER,l),e.viewport(0,0,this.maskWidth,this.maskHeight),e.useProgram(this.progRainMask.program),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,n),e.uniform1i(this.progRainMask.uniforms.uPrevMaskTex,0),e.uniform4f(this.progRainMask.uniforms.uPrevPointer,this.prevPointer.px,this.prevPointer.py,this.prevPointer.hasPrev?1:0,0),e.drawArrays(e.TRIANGLES,0,3),this.rainMaskPing=r,e.bindFramebuffer(e.FRAMEBUFFER,null),e.bindTexture(e.TEXTURE_2D,null));let m=this.rainMaskTexs[this.rainMaskPing];this.progRainGlass&&this.backdropTex&&m&&(e.bindFramebuffer(e.FRAMEBUFFER,null),e.viewport(0,0,this.backingWidth,this.backingHeight),e.useProgram(this.progRainGlass.program),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,this.backdropTex),e.uniform1i(this.progRainGlass.uniforms.uBackdropTex,0),e.activeTexture(e.TEXTURE1),e.bindTexture(e.TEXTURE_2D,m),e.uniform1i(this.progRainGlass.uniforms.uMaskTex,1),e.drawArrays(e.TRIANGLES,0,3),e.activeTexture(e.TEXTURE1),e.bindTexture(e.TEXTURE_2D,null),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,null))}else if(i==="hearth_ember")this.progHearthEmber&&this.particleFbo&&this.hearthSeedTex&&(e.bindFramebuffer(e.FRAMEBUFFER,this.particleFbo),e.viewport(0,0,this.particleWidth,this.particleHeight),e.clearColor(0,0,0,0),e.clear(e.COLOR_BUFFER_BIT),e.enable(e.BLEND),e.blendFunc(e.ONE,e.ONE_MINUS_SRC_ALPHA),e.useProgram(this.progHearthEmber.program),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,this.hearthSeedTex),e.uniform1i(this.progHearthEmber.uniforms.uParticleSeedTex,0),e.uniform1i(this.progHearthEmber.uniforms.uSeedTexWidth,ae),e.drawArraysInstanced(e.TRIANGLES,0,6,this.hearthEmberCount),e.disable(e.BLEND),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,null),e.bindFramebuffer(e.FRAMEBUFFER,null)),this.progHearthComposite&&this.backdropTex&&this.particleTex&&(e.bindFramebuffer(e.FRAMEBUFFER,null),e.viewport(0,0,this.backingWidth,this.backingHeight),e.useProgram(this.progHearthComposite.program),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,this.backdropTex),e.uniform1i(this.progHearthComposite.uniforms.uBackdropTex,0),e.activeTexture(e.TEXTURE1),e.bindTexture(e.TEXTURE_2D,this.particleTex),e.uniform1i(this.progHearthComposite.uniforms.uParticleTex,1),e.drawArrays(e.TRIANGLES,0,3),e.activeTexture(e.TEXTURE1),e.bindTexture(e.TEXTURE_2D,null),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,null));else if(i==="moonlit_caustics"){if(this.progMoonlitCaustics&&this.backdropTex){e.bindFramebuffer(e.FRAMEBUFFER,null),e.viewport(0,0,this.backingWidth,this.backingHeight),e.useProgram(this.progMoonlitCaustics.program),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,this.backdropTex),e.uniform1i(this.progMoonlitCaustics.uniforms.uBackdropTex,0);let o=this.progMoonlitCaustics.uniforms["uRipples[0]"]??this.progMoonlitCaustics.uniforms.uRipples;o&&e.uniform4fv(o,this.ripples);let r=this.progMoonlitCaustics.uniforms.uBreathe478;r&&e.uniform1f(r,this.state?.lamp_mode==="breathe_478"?1:0),e.drawArrays(e.TRIANGLES,0,3),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,null)}}else{let o=i==="pure_glass"?-1:fe(i),r=o===1,n=this.softwareGl&&!this.options.fullDensity,l=n?6:this.renderScale<.75?2:1;if(this.progPointCloud&&this.pointFbo&&this.pointSeedTex&&this.backdropTex&&o>=0&&(e.bindFramebuffer(e.FRAMEBUFFER,this.pointFbo),e.viewport(0,0,this.backingWidth,this.backingHeight),e.clearColor(0,0,0,0),e.clear(e.COLOR_BUFFER_BIT),e.enable(e.BLEND),e.blendFunc(e.ONE,e.ONE),e.useProgram(this.progPointCloud.program),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,this.pointSeedTex),e.uniform1i(this.progPointCloud.uniforms.uParticleSeedTex,0),e.activeTexture(e.TEXTURE1),e.bindTexture(e.TEXTURE_2D,this.backdropTex),e.uniform1i(this.progPointCloud.uniforms.uBackdropTex,1),e.uniform1i(this.progPointCloud.uniforms.uSeedTexWidth,ie),e.uniform1i(this.progPointCloud.uniforms.uStride,l),e.uniform1i(this.progPointCloud.uniforms.uPreset,this.pointPreset),e.uniform1i(this.progPointCloud.uniforms.uPrevPreset,this.pointPrevPreset),e.uniform1f(this.progPointCloud.uniforms.uMorph,this.pointMorph),e.drawArraysInstanced(e.TRIANGLES,0,6,Math.max(1,Math.floor(this.pointCount/l))),e.disable(e.BLEND),e.activeTexture(e.TEXTURE1),e.bindTexture(e.TEXTURE_2D,null),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,null),e.bindFramebuffer(e.FRAMEBUFFER,null)),this.progPointComposite&&this.backdropTex&&this.pointTex){e.bindFramebuffer(e.FRAMEBUFFER,null),e.viewport(0,0,this.backingWidth,this.backingHeight),e.useProgram(this.progPointComposite.program),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,this.backdropTex),e.uniform1i(this.progPointComposite.uniforms.uBackdropTex,0),e.activeTexture(e.TEXTURE1),e.bindTexture(e.TEXTURE_2D,this.pointTex),e.uniform1i(this.progPointComposite.uniforms.uPointTex,1);let m=this.state?.visual.refraction??.58,u=x=>x===1?.07:1,h=this.pointMorph,p=o<0?1:h>0?u(this.pointPrevPreset)*h+u(this.pointPreset)*(1-h):u(this.pointPreset);e.uniform4f(this.progPointComposite.uniforms.uPointParams,p,o<0?0:1.5,n?0:m*.9,0),e.drawArrays(e.TRIANGLES,0,3),e.activeTexture(e.TEXTURE1),e.bindTexture(e.TEXTURE_2D,null),e.activeTexture(e.TEXTURE0),e.bindTexture(e.TEXTURE_2D,null)}}let a=e.getError();this.lastGlError=a===e.NO_ERROR?0:a}};function Ge(c,t={}){let e=c.getContext("webgl2",{alpha:!1,antialias:!1,depth:!1,stencil:!1,powerPreference:"high-performance"});return e?(t.onRendererKindChange?.("webgl2"),new ve(c,e,t)):(t.onRendererKindChange?.("canvas2d"),new oe(c,t,0))}function be(c){return c&&c.toLowerCase().startsWith("en")?"en-US":"zh-CN"}var it={pageTitle:"\u5FAE\u5149\u6DF1\u591C\u7535\u53F0",backToShelf:"\u56DE\u5230\u4E66\u623F",backToReader:"\u8FD4\u56DE\u9605\u8BFB",toggleSidebar:"\u5207\u6362\u4FA7\u8FB9\u680F",showSidebar:"\u5C55\u5F00\u4FA7\u8FB9\u680F",hideSidebar:"\u6536\u8D77\u4FA7\u8FB9\u680F",sleepTimer:"\u7761\u7720\u5B9A\u65F6",sleepRemaining:c=>`${c} \u5206\u949F\u540E\u9759\u9ED8`,sleepOff:"\u5B9A\u65F6\u5173\u95ED",freezeFrame:"\u9759\u5E27\u62A4\u773C",unfreezeFrame:"\u6062\u590D\u52A8\u6001",pureGlowEnter:"\u7EAF\u4EAB\u5FAE\u5149",pureGlowExit:"\u9000\u51FA\u7EAF\u4EAB",play:"\u64AD\u653E\u7535\u53F0",pause:"\u6682\u505C\u7535\u53F0",prevStation:"\u4E0A\u4E00\u7535\u53F0",nextStation:"\u4E0B\u4E00\u7535\u53F0",nextSegment:"\u5207\u6362\u591C\u8BDD\u6BB5\u843D",saveToJournal:"\u6458\u5F55\u5230\u624B\u8D26",favoriteAdd:"\u6536\u85CF\u7535\u53F0",favoriteRemove:"\u53D6\u6D88\u6536\u85CF",fxConsole:"\u5149\u5F71\u63A7\u5236\u53F0",stationSwitcher:"\u7535\u53F0\u9891\u6BB5\u76EE\u5F55",exploreDrawer:"\u53D1\u73B0\u66F4\u591A\u7535\u53F0",commandPalette:"\u5FEB\u6377\u547D\u4EE4",closePanel:"\u5173\u95ED\u9762\u677F",topBarLabel:"\u7535\u53F0\u9876\u90E8\u63A7\u5236\u680F",toolbarLabel:"\u7535\u53F0\u821E\u53F0\u5DE5\u5177\u680F",toolbarGroupPlayback:"\u64AD\u653E\u63A7\u5236",toolbarGroupAtmosphere:"\u5149\u5F71\u4E0E\u9891\u9053",stageLabel:"\u6DF1\u591C\u7535\u53F0\u591C\u8BDD\u821E\u53F0",fmRibbonLabel:"\u8C03\u9891\u6807\u5C3A\u4E0E\u97F3\u91CF",fmSliderLabel:"\u8C03\u9891\u9891\u7387",volumeLabel:"\u7535\u53F0\u97F3\u91CF",statusTuning:"\u6B63\u5728\u8C03\u9891\u5BFB\u53F0",statusConnecting:"\u6B63\u5728\u63A5\u5165\u7535\u53F0\u4FE1\u53F7",statusOffline:"\u79BB\u7EBF\u6E29\u67D4\u7EED\u64AD\u4E2D",statusHostSpeaking:"\u591C\u8BDD\u64AD\u8BB2\u4E2D",statusPaused:"\u5DF2\u6682\u505C",statusFrozen:"\u753B\u9762\u5DF2\u5B9A\u683C",noStationSelected:"\u6DF1\u591C\u5FAE\u5149\u9891\u9053",defaultLyricLine:"\u7A97\u5916\u591C\u8272\u6B63\u6D53\uFF0C\u684C\u706F\u7559\u4E00\u76CF\u7ED9\u4F60\u3002",fxTitle:"\u7A97\u666F\u5149\u5F71\u8C03\u8282",sceneLabel:"\u610F\u5883\u7A97\u666F",sceneAuto:"\u968F\u53F0\u81EA\u52A8",sceneAutoDesc:"\u8DDF\u968F\u7535\u53F0\u5207\u6362\u610F\u5883",sceneRainGlass:"\u96E8\u591C\u73BB\u7483\u7A97",sceneRainGlassDesc:"\u96E8\u6EF4\u505C\u7559 \xB7 \u6C47\u805A \xB7 \u6ED1\u843D",sceneDustParticles:"\u661F\u5C18",sceneDustParticlesDesc:"\u6781\u7EC6\u661F\u70B9 \xB7 \u547C\u5438\u95EA\u70C1",sceneCoverMosaic:"\u5C01\u9762\u7C92\u5B50",sceneCoverMosaicDesc:"\u5E95\u666F\u5316\u4E3A\u70B9\u9635",sceneStarRiver:"\u661F\u6CB3",sceneStarRiverDesc:"\u4E94\u9053\u661F\u6D41 \xB7 \u968F\u58F0\u5FAE\u4EAE",sceneEclipseHalo:"\u6708\u8680\u5723\u73AF",sceneEclipseHaloDesc:"\u9ED1\u66DC\u8F68\u9053 \xB7 \u51B7\u91D1\u65E5\u5195",sceneNeonDrizzle:"\u96E8\u5E55\u9713\u8679",sceneNeonDrizzleDesc:"\u57CE\u5E02\u96E8\u4E1D \xB7 \u8272\u8C31\u6B8B\u5149",scenePrismFlock:"\u6298\u5149\u8776\u7FA4",scenePrismFlockDesc:"\u6298\u7EB8\u7FFC\u9635 \xB7 \u5149\u8C31\u8FC1\u5F99",sceneAbyssalBloom:"\u6DF1\u6D77\u7EFD\u653E",sceneAbyssalBloomDesc:"\u751F\u7269\u8367\u5149 \xB7 \u6F6E\u6C50\u82B1\u51A0",sceneSonicTopography:"\u97F3\u57DF\u56DE\u54CD",sceneSonicTopographyDesc:"\u4E8C\u5341\u56DB\u9891\u6BB5\u5730\u5F62",sceneVinylOrbit:"\u5531\u7247",sceneVinylOrbitDesc:"\u540C\u5FC3\u7EB9\u8DEF \xB7 \u8776\u5F62\u53CD\u5149",sceneTunnelDrum:"\u6EDA\u7B52",sceneTunnelDrumDesc:"\u73AF\u5F62\u96A7\u9053 \xB7 \u8FCE\u9762\u800C\u6765",scenePlanet:"\u661F\u7403",scenePlanetDesc:"\u706F\u7167\u6C14\u6001\u661F \xB7 \u65AD\u7EED\u661F\u73AF",scenePureGlass:"\u865A\u7A7A",scenePureGlassDesc:"\u65E0\u7C92\u5B50 \xB7 \u7EAF\u51C0\u73BB\u7483",sceneHearthEmber:"\u58C1\u7089\u4F59\u70EC",sceneHearthEmberDesc:"\u6696\u7089\u706B\u661F \xB7 \u70ED\u6D6A\u5FAE\u6F3E",sceneMoonlitCaustics:"\u6708\u5149\u7126\u6563",sceneMoonlitCausticsDesc:"\u957F\u8679\u73BB\u7483 \xB7 \u6D9F\u6F2A\u5E72\u6D89",moodLabel:"\u65F6\u95F4\u5F20\u529B",moodCalm:"\u5FAE\u6F9C",moodBalanced:"\u5300\u606F",moodExpressive:"\u6F6E\u6C50",moodCustom:"\u81EA\u5B9A\u4E49",paramIntensity:"\u5149\u5F71\u6D53\u5EA6",paramMist:"\u7A97\u96FE\u5F25\u6563",paramRefraction:"\u73BB\u7483\u6298\u5C04",paramIntensityRain:"\u96E8\u52BF",paramMistRain:"\u96FE\u6C14",paramRefractionRain:"\u6298\u5C04\u7387",paramIntensityCloud:"\u661F\u70B9\u4EAE\u5EA6",paramMistCloud:"\u5149\u6655",paramRefractionCloud:"\u8272\u6563",paramReactivity:"\u58F0\u5149\u5F8B\u52A8",paramCameraMotion:"\u955C\u5934\u547C\u5438",paramGlassOpacity:"\u8BCD\u5361\u900F\u5149",lampColorLabel:"\u706F\u8272\u6C14\u6C1B",lampAmber:"\u6696\u7425\u73C0",lampEmber:"\u58C1\u7089\u70AD",lampStarry:"\u661F\u7802\u84DD",lampRose:"\u66AE\u73AB\u7470",lampModeLabel:"\u706F\u5149\u5F8B\u52A8",lampModeAudio:"\u968F\u58F0\u5FAE\u6F3E",lampModeBreathe:"\u56DB\u4E03\u516B\u547C\u5438",lampModeSteady:"\u6052\u6E29\u957F\u4EAE",backdropLabel:"\u7A97\u5916\u5E95\u666F",backdropPure:"\u7EAF\u51C0\u73BB\u7483",backdropStation:"\u7535\u53F0\u539F\u753B",backdropFluid:"\u6E10\u53D8\u6D41\u4F53",backdropCustom:"\u81EA\u9009\u5E95\u666F",textureLabel:"\u73BB\u7483\u4E0E\u7C92\u5B50",glassDispersion:"\u8272\u6563\u73BB\u7483",glassSoft:"\u8F7B\u91CF\u6BDB\u73BB\u7483",densityFine:"\u7EC6\u817B",densityBalanced:"\u5747\u8861",densityEco:"\u8282\u80FD",hotkeyHint:"[ ] \u5207\u6362\u610F\u5883 \xB7 G \u5207\u6362\u73BB\u7483\u8272\u6563",pickCustomBackdrop:"\u4E0A\u4F20\u56FE\u7247\u6216\u89C6\u9891",clearCustomBackdrop:"\u6E05\u9664\u81EA\u9009\u5E95\u666F",visualSlotsLabel:"\u89C6\u89C9\u914D\u65B9\u69FD\u4F4D",visualSlotNameLabel:"\u914D\u65B9\u540D\u79F0",visualSlotNamePlaceholder:"\u7559\u7A7A\u81EA\u52A8\u547D\u540D\uFF08\u6700\u591A 40 \u5B57\uFF09",visualSlotEmpty:"\u7A7A\u914D\u65B9\u4F4D",visualSlotSave:c=>`\u4FDD\u5B58\u81F3\u69FD\u4F4D ${c+1}`,visualSlotApply:c=>`\u5E94\u7528\u914D\u65B9\uFF1A${c}`,visualSlotDefaultName:(c,t)=>`${t} ${c+1}`,visualSlotSavedNotice:c=>`\u5DF2\u4FDD\u5B58\u914D\u65B9\u300C${c}\u300D`,firstEntryHint:"\u62D6\u52A8\u4E0B\u65B9\u6807\u5C3A\u8C03\u9891\uFF0C\u70B9\u51FB\u53F3\u4FA7\u8C03\u97F3\u53F0\u8C03\u8282\u7A97\u666F\u4E0E\u706F\u8272",dismissHint:"\u5173\u95ED\u63D0\u793A",stationsTitle:"\u5DF2\u8C03\u8C10\u9891\u9053",stationsEmpty:"\u6682\u65E0\u53EF\u7528\u7535\u53F0\u9891\u9053",openExplore:"\u6D4F\u89C8\u5168\u90E8\u7535\u53F0\u4E0E\u81EA\u5B9A\u4E49",dismissToast:"\u5173\u95ED\u63D0\u793A",pureGlowHint:"\u6309 P \u6216\u53CC\u51FB\u753B\u9762\u9000\u51FA\u7EAF\u4EAB",announcedFrozen:"\u5DF2\u5B9A\u683C\u5F53\u524D\u753B\u9762",announcedUnfrozen:"\u5DF2\u6062\u590D\u610F\u5883\u753B\u9762",announcedPureGlowOn:"\u5DF2\u8FDB\u5165\u7EAF\u4EAB\u5FAE\u5149\u6A21\u5F0F",announcedPureGlowOff:"\u5DF2\u9000\u51FA\u7EAF\u4EAB\u5FAE\u5149\u6A21\u5F0F",announcedPanelOpened:c=>`\u5DF2\u6253\u5F00${c}`,announcedPanelClosed:c=>`\u5DF2\u5173\u95ED${c}`},at={pageTitle:"Glow Late-Night Radio",backToShelf:"Back to Study",backToReader:"Back to Reader",toggleSidebar:"Toggle sidebar",showSidebar:"Show sidebar",hideSidebar:"Hide sidebar",sleepTimer:"Sleep timer",sleepRemaining:c=>`${c} min left`,sleepOff:"Timer off",freezeFrame:"Freeze frame",unfreezeFrame:"Resume motion",pureGlowEnter:"Pure glow",pureGlowExit:"Exit pure glow",play:"Play radio",pause:"Pause radio",prevStation:"Previous station",nextStation:"Next station",nextSegment:"Next voice segment",saveToJournal:"Save line to journal",favoriteAdd:"Favorite station",favoriteRemove:"Remove favorite",fxConsole:"Atmosphere console",stationSwitcher:"Station dial directory",exploreDrawer:"Explore stations",commandPalette:"Command palette",closePanel:"Close panel",topBarLabel:"Radio top controls",toolbarLabel:"Radio stage toolbar",toolbarGroupPlayback:"Playback controls",toolbarGroupAtmosphere:"Atmosphere and stations",stageLabel:"Late-night radio lyric stage",fmRibbonLabel:"FM tuning scale and volume",fmSliderLabel:"FM frequency",volumeLabel:"Radio volume",statusTuning:"Tuning frequency",statusConnecting:"Connecting stream",statusOffline:"Offline ambient fallback",statusHostSpeaking:"Host speaking",statusPaused:"Paused",statusFrozen:"Frame frozen",noStationSelected:"Midnight Sanctuary",defaultLyricLine:"Night settles outside the pane while one warm lamp stays lit.",fxTitle:"Window Atmosphere",sceneLabel:"Scene",sceneAuto:"Auto by station",sceneAutoDesc:"Follows the tuned station",sceneRainGlass:"Rain Glass",sceneRainGlassDesc:"Drops linger, gather, slide",sceneDustParticles:"Star Dust",sceneDustParticlesDesc:"Fine points, slow twinkle",sceneCoverMosaic:"Cover Mosaic",sceneCoverMosaicDesc:"Backdrop rebuilt from points",sceneStarRiver:"Star River",sceneStarRiverDesc:"Five streams, audio glow",sceneEclipseHalo:"Eclipse Halo",sceneEclipseHaloDesc:"Obsidian orbits, cold gold corona",sceneNeonDrizzle:"Neon Drizzle",sceneNeonDrizzleDesc:"City rain, spectral afterglow",scenePrismFlock:"Prism Flock",scenePrismFlockDesc:"Folded wings, spectral migration",sceneAbyssalBloom:"Abyssal Bloom",sceneAbyssalBloomDesc:"Bioluminescent petal crown",sceneSonicTopography:"Sonic Topography",sceneSonicTopographyDesc:"24-band audio terrain",sceneVinylOrbit:"Vinyl",sceneVinylOrbitDesc:"Fine grooves, bow-tie sheen",sceneTunnelDrum:"Drum Tunnel",sceneTunnelDrumDesc:"Rings flying past you",scenePlanet:"Planet",scenePlanetDesc:"Lamp-lit giant, gapped ring",scenePureGlass:"Void",scenePureGlassDesc:"No particles, pure glass",sceneHearthEmber:"Hearth Ember",sceneHearthEmberDesc:"Warm sparks, gentle heat",sceneMoonlitCaustics:"Moonlit Caustics",sceneMoonlitCausticsDesc:"Fluted glass, ripple interference",moodLabel:"Motion cadence",moodCalm:"Calm",moodBalanced:"Balanced",moodExpressive:"Expressive",moodCustom:"Custom",paramIntensity:"Light intensity",paramMist:"Window mist",paramRefraction:"Glass refraction",paramIntensityRain:"Rain amount",paramMistRain:"Mist",paramRefractionRain:"Refraction",paramIntensityCloud:"Point brightness",paramMistCloud:"Halo",paramRefractionCloud:"Dispersion",paramReactivity:"Audio response",paramCameraMotion:"Camera drift",paramGlassOpacity:"Card translucency",lampColorLabel:"Lamp hue",lampAmber:"Warm Amber",lampEmber:"Hearth Ember",lampStarry:"Starry Slate",lampRose:"Dusk Rose",lampModeLabel:"Lamp rhythm",lampModeAudio:"Audio sync",lampModeBreathe:"4-7-8 breath",lampModeSteady:"Steady glow",backdropLabel:"Backdrop source",backdropPure:"Pure glass",backdropStation:"Station art",backdropFluid:"Gradient fluid",backdropCustom:"Custom media",textureLabel:"Glass and particles",glassDispersion:"Dispersion glass",glassSoft:"Light frosted",densityFine:"Fine",densityBalanced:"Balanced",densityEco:"Eco",hotkeyHint:"[ ] cycle scenes \xB7 G toggle glass dispersion",pickCustomBackdrop:"Upload image or video",clearCustomBackdrop:"Clear custom media",visualSlotsLabel:"Visual preset slots",visualSlotNameLabel:"Preset name",visualSlotNamePlaceholder:"Optional name (max 40 chars)",visualSlotEmpty:"Empty slot",visualSlotSave:c=>`Save to slot ${c+1}`,visualSlotApply:c=>`Apply preset: ${c}`,visualSlotDefaultName:(c,t)=>`${t} ${c+1}`,visualSlotSavedNotice:c=>`Saved preset "${c}"`,firstEntryHint:"Drag the FM dial to tune, or open the console on the right to shape light and window mood",dismissHint:"Dismiss hint",stationsTitle:"Tuned Channels",stationsEmpty:"No radio stations available",openExplore:"Browse all stations and custom",dismissToast:"Dismiss notice",pureGlowHint:"Press P or double-click canvas to exit",announcedFrozen:"Frame frozen",announcedUnfrozen:"Frame resumed",announcedPureGlowOn:"Pure glow mode enabled",announcedPureGlowOff:"Pure glow mode exited",announcedPanelOpened:c=>`Opened ${c}`,announcedPanelClosed:c=>`Closed ${c}`};function G(c){return c==="en-US"?at:it}function Ue(c,t){let e=be(t);c.lang=e;let i=G(e);return document.title=i.pageTitle,e}var He="http://www.w3.org/2000/svg",xe="--glass-filter",ot=[{key:"card",selector:"#lyric-card"},{key:"dock",selector:"#right-toolbar",bevel:10},{key:"ribbon",selector:"#fm-ribbon",bevel:12},{key:"pill",selector:".top-btn",bevel:8},{key:"clock",selector:".top-clock",bevel:8},{key:"popover",selector:".glass-popover",bevel:14},{key:"hint",selector:"#entry-ritual-hint",bevel:8},{key:"glowpill",selector:"#pure-glow-pill",bevel:8}];function st(){try{return typeof CSS<"u"&&(CSS.supports("backdrop-filter","url(#glow-glass-probe)")||CSS.supports("-webkit-backdrop-filter","url(#glow-glass-probe)"))}catch{return!1}}function rt(c,t,e,i){let a=Math.max(16,Math.round(c)),o=Math.max(16,Math.round(t)),r=Math.min(a,o),n=Math.max(4,Math.min(Math.round(e),Math.round(r/2))),l=Math.max(3,Math.min(Math.round(i),Math.round(r*.4))),m=(l/a).toFixed(4),u=(l/o).toFixed(4),h=`<svg xmlns="${He}" width="${a}" height="${o}" viewBox="0 0 ${a} ${o}"><defs><linearGradient id="gx" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="rgb(255,0,0)"/><stop offset="${m}" stop-color="rgb(128,0,0)"/><stop offset="${(1-Number(m)).toFixed(4)}" stop-color="rgb(128,0,0)"/><stop offset="1" stop-color="rgb(0,0,0)"/></linearGradient><linearGradient id="gy" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="rgb(0,255,0)"/><stop offset="${u}" stop-color="rgb(0,128,0)"/><stop offset="${(1-Number(u)).toFixed(4)}" stop-color="rgb(0,128,0)"/><stop offset="1" stop-color="rgb(0,0,0)"/></linearGradient><clipPath id="c"><rect width="${a}" height="${o}" rx="${n}"/></clipPath></defs><g clip-path="url(#c)"><rect width="${a}" height="${o}" fill="url(#gx)"/><rect width="${a}" height="${o}" fill="url(#gy)" style="mix-blend-mode:screen"/></g></svg>`;return`data:image/svg+xml;utf8,${encodeURIComponent(h)}`}function Z(c,t,e){let i=c.createElementNS(He,t);for(let[a,o]of Object.entries(e))i.setAttribute(a,o);return i}function Ne(c=document.documentElement){let t=c.ownerDocument??document,e=st(),i="soft",a=null,o=null,r=[],n=null,l=null,m=p=>{let x=p.element.getBoundingClientRect(),E=Math.round(x.width),P=Math.round(x.height);if(E<12||P<12||E===p.lastW&&P===p.lastH)return;p.lastW=E,p.lastH=P;let S=t.defaultView?.getComputedStyle(p.element),k=S&&parseFloat(S.borderTopLeftRadius)||0,C=p.bevel>0?p.bevel:Math.max(6,Math.min(E,P)*.09);p.image.setAttribute("href",rt(E,P,k,C)),p.image.setAttribute("width",String(E)),p.image.setAttribute("height",String(P));let N=Math.max(6,C*1.6);p.filter.querySelectorAll("feDisplacementMap").forEach((T,d)=>{T.setAttribute("scale",(N*(1-d*.07)).toFixed(2))})},u=()=>{c.classList.toggle("glass-dispersion",i==="dispersion"&&e);for(let p of r)i==="dispersion"&&e?(m(p),p.element.style.setProperty(xe,`url(#${p.id}) saturate(1)`)):p.element.style.removeProperty(xe)},h=()=>{l!==null&&window.clearTimeout(l),l=window.setTimeout(()=>{if(l=null,!(i!=="dispersion"||!e))for(let p of r)p.lastW=0,p.lastH=0,m(p)},120)};if(e){a=Z(t,"svg",{width:"0",height:"0","aria-hidden":"true",focusable:"false"}),a.style.position="absolute",o=Z(t,"defs",{}),a.appendChild(o),t.body.appendChild(a);let p=0;for(let x of ot){let E=Array.from(t.querySelectorAll(x.selector));for(let P of E){let S=`glow-glass-${x.key}-${p++}`,k=Z(t,"filter",{id:S,x:"0",y:"0",width:"100%",height:"100%",filterUnits:"objectBoundingBox",primitiveUnits:"userSpaceOnUse","color-interpolation-filters":"sRGB"}),C=Z(t,"feImage",{x:"0",y:"0",width:"16",height:"16",preserveAspectRatio:"none",result:"map"});k.appendChild(C);let N=[];["R","G","B"].forEach((T,d)=>{let g=Z(t,"feDisplacementMap",{in:"SourceGraphic",in2:"map",scale:String(18-d*1.3),xChannelSelector:"R",yChannelSelector:"G",result:`d${T}`});k.appendChild(g),N.push(`d${T}`)});let R={R:"1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0",G:"0 0 0 0 0  0 1 0 0 0  0 0 0 0 0  0 0 0 1 0",B:"0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0"};for(let T of["R","G","B"])k.appendChild(Z(t,"feColorMatrix",{in:`d${T}`,type:"matrix",values:R[T],result:`c${T}`}));k.appendChild(Z(t,"feBlend",{in:"cR",in2:"cG",mode:"screen",result:"cRG"})),k.appendChild(Z(t,"feBlend",{in:"cRG",in2:"cB",mode:"screen"})),o.appendChild(k),r.push({element:P,id:S,filter:k,image:C,bevel:x.bevel??0,lastW:0,lastH:0})}}if(typeof ResizeObserver=="function"){n=new ResizeObserver(()=>h());for(let x of r)n.observe(x.element)}window.addEventListener("resize",h)}return{supported:e,setMode(p){if(!e){i="soft",u();return}i=p,u()},getMode(){return i},refresh(){h()},destroy(){l!==null&&window.clearTimeout(l),n?.disconnect(),window.removeEventListener("resize",h),a?.remove();for(let p of r)p.element.style.removeProperty(xe);r.length=0}}}var nt=new Set(["serif","inter","simsun","times new roman","georgia","garamond","palatino"]),lt={scene:"auto",backdrop_mode:"pure",mood_preset:"balanced",intensity:.68,mist:.42,refraction:.58,reactivity:.55,camera_motion:.45,glass_opacity:.52},Oe={calm:{reactivity:.25,camera_motion:.18},balanced:{reactivity:.55,camera_motion:.45},expressive:{reactivity:.9,camera_motion:.8}},ee=88,ce=108,Ve={fine:1,balanced:.6,eco:.32},We="glowRadioFxPrefs";function U(c,t,e){return Number.isFinite(c)?Math.min(e,Math.max(t,c)):t}function le(c){return Math.round(U(c,ee,ce)*10)/10}function ct(c,t){let e=(c||"").split(",").map(i=>i.trim()).filter(i=>{let a=i.replace(/^['"]|['"]$/g,"").trim().toLowerCase();return a.length>0&&!nt.has(a)});if(t){let i=`"${t.replace(/["\\]/g,"")}"`;e.some(a=>a.replace(/^['"]|['"]$/g,"").toLowerCase()===t.toLowerCase())||e.unshift(i)}return e.length===0?'"LXGW WenKai", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "Noto Serif CJK SC", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif':(e.some(i=>i.toLowerCase()==="sans-serif")||e.push("sans-serif"),e.join(", "))}var ue=class{constructor(t){s(this,"callbacks");s(this,"locale","zh-CN");s(this,"state",null);s(this,"stations",[]);s(this,"visual",{...lt});s(this,"lampColor","amber");s(this,"lampMode","audio");s(this,"frozen",!1);s(this,"localPureGlow",!1);s(this,"loadedFontUrl",null);s(this,"loadedFontFamily",null);s(this,"fontLoadGen",0);s(this,"visualSlots",[]);s(this,"entryRitualDone",!1);s(this,"entryRitualTimers",[]);s(this,"topIdleTimer");s(this,"visualThrottleTimer");s(this,"pendingVisualEmit",!1);s(this,"activeDialPointerId",null);s(this,"dialDragging",!1);s(this,"previewMhz",98.6);s(this,"lastDialKeyChanged",!1);s(this,"clockTimer");s(this,"root",document.documentElement);s(this,"topBar",document.getElementById("top-bar"));s(this,"lyricCard",document.getElementById("lyric-card"));s(this,"stationFreq",document.getElementById("station-freq"));s(this,"stationName",document.getElementById("station-name"));s(this,"statusBadge",document.getElementById("status-badge"));s(this,"lyricLine",document.getElementById("lyric-line"));s(this,"nowPlayingTitle",document.getElementById("now-playing-title"));s(this,"sourceHint",document.getElementById("source-hint"));s(this,"streamMeta",document.getElementById("stream-meta"));s(this,"pureGlowPill",document.getElementById("pure-glow-pill"));s(this,"sleepLabel",document.getElementById("sleep-label"));s(this,"topClock",document.getElementById("top-clock"));s(this,"rightToolbar",document.getElementById("right-toolbar"));s(this,"fxPopover",document.getElementById("fx-popover"));s(this,"stationPopover",document.getElementById("station-popover"));s(this,"stationList",document.getElementById("station-list"));s(this,"fmDial",document.getElementById("fm-dial"));s(this,"fmStationDots",document.getElementById("fm-station-dots"));s(this,"fmNeedle",document.getElementById("fm-needle"));s(this,"fmReadout",document.getElementById("fm-readout"));s(this,"volumeSlider",document.getElementById("volume-slider"));s(this,"volumeReadout",document.getElementById("volume-readout"));s(this,"toastRegion",document.getElementById("toast-region"));s(this,"srLive",document.getElementById("sr-live"));s(this,"btnBackShelf",document.getElementById("btn-back-shelf"));s(this,"btnBackReader",document.getElementById("btn-back-reader"));s(this,"btnToggleSidebar",document.getElementById("btn-toggle-sidebar"));s(this,"btnSleepTimer",document.getElementById("btn-sleep-timer"));s(this,"btnFreeze",document.getElementById("btn-freeze"));s(this,"btnPureGlow",document.getElementById("btn-pure-glow"));s(this,"btnExitPureGlow",document.getElementById("btn-exit-pure-glow"));s(this,"btnFavorite",document.getElementById("btn-favorite"));s(this,"btnPlayPause",document.getElementById("btn-play-pause"));s(this,"btnPrevStation",document.getElementById("btn-prev-station"));s(this,"btnNextStation",document.getElementById("btn-next-station"));s(this,"btnNextSegment",document.getElementById("btn-next-segment"));s(this,"btnSaveJournal",document.getElementById("btn-save-journal"));s(this,"btnFxConsole",document.getElementById("btn-fx-console"));s(this,"btnStationList",document.getElementById("btn-station-list"));s(this,"btnExploreDrawer",document.getElementById("btn-explore-drawer"));s(this,"btnPalette",document.getElementById("btn-palette"));s(this,"btnCloseFx",document.getElementById("btn-close-fx"));s(this,"btnCloseStations",document.getElementById("btn-close-stations"));s(this,"btnPickBackdrop",document.getElementById("btn-pick-backdrop"));s(this,"btnClearBackdrop",document.getElementById("btn-clear-backdrop"));s(this,"btnOpenExploreFromList",document.getElementById("btn-open-explore-from-list"));s(this,"slotNameInput",document.getElementById("slot-name-input"));s(this,"entryRitualHint",document.getElementById("entry-ritual-hint"));s(this,"btnDismissEntryHint",document.getElementById("btn-dismiss-entry-hint"));s(this,"sceneButtons",Array.from(document.querySelectorAll("[data-scene]")));s(this,"moodButtons",Array.from(document.querySelectorAll("[data-mood]")));s(this,"lampColorButtons",Array.from(document.querySelectorAll("[data-lamp-color]")));s(this,"lampModeButtons",Array.from(document.querySelectorAll("[data-lamp-mode]")));s(this,"backdropButtons",Array.from(document.querySelectorAll("[data-backdrop-mode]")));s(this,"glassButtons",Array.from(document.querySelectorAll("[data-glass]")));s(this,"densityButtons",Array.from(document.querySelectorAll("[data-density]")));s(this,"paramSliders",Array.from(document.querySelectorAll("input[data-param]")));s(this,"slotApplyButtons",Array.from(document.querySelectorAll("[data-slot-apply]")));s(this,"slotSaveButtons",Array.from(document.querySelectorAll("[data-slot-save]")));s(this,"glass",null);s(this,"glassMode","dispersion");s(this,"densityMode","fine");s(this,"autoSoftGlass",!1);s(this,"glassForced",!1);this.callbacks=t,this.loadFxPrefs(),this.applyLanguage("zh-CN"),this.bindActions(),this.bindToolbarFocusgroupFallback(),this.bindPopovers(),this.bindSliders(),this.bindFmDial(),this.bindTopIdle(),this.bindTextRectObserver(),this.bindGlobalShortcuts(),this.initStaggerFallback(),this.initGlass(),this.updateClock(),this.clockTimer=window.setInterval(()=>this.updateClock(),15e3),this.syncRangeVisuals()}loadFxPrefs(){try{let t=window.localStorage.getItem(We);if(!t)return;let e=JSON.parse(t);(e.glass==="soft"||e.glass==="dispersion")&&(this.glassMode=e.glass),(e.density==="fine"||e.density==="balanced"||e.density==="eco")&&(this.densityMode=e.density)}catch{}}saveFxPrefs(){try{window.localStorage.setItem(We,JSON.stringify({glass:this.glassMode,density:this.densityMode}))}catch{}}initGlass(){let t=typeof window.matchMedia=="function"&&window.matchMedia("(prefers-reduced-motion: reduce)").matches;this.glass=Ne(this.root);let e=this.callbacks.getDebugSnapshot?.().softwareGl??!1;(t||!this.glass.supported||e)&&(this.glassMode="soft",this.autoSoftGlass=e),this.glass.supported&&new URLSearchParams(window.location.search).get("glass")==="dispersion"&&(this.glassMode="dispersion",this.autoSoftGlass=!1,this.glassForced=!0),this.applyGlassMode(),this.applyDensityMode()}applyGlassMode(){let t=this.autoSoftGlass?"soft":this.glassMode;this.glass?.setMode(t);for(let e of this.glassButtons){e.setAttribute("aria-pressed",String(e.dataset.glass===t));let i=e.dataset.glass==="dispersion"&&(!this.glass?.supported||this.autoSoftGlass);e.disabled=i,e.title=i?G(this.locale).glassSoft:""}}applyDensityMode(){for(let t of this.densityButtons)t.setAttribute("aria-pressed",String(t.dataset.density===this.densityMode));this.callbacks.onQualityChange?.(Ve[this.densityMode])}setPerformancePressure(t){this.glassForced||this.autoSoftGlass===t||(this.autoSoftGlass=t,this.applyGlassMode())}setRendererKind(t){this.root.dataset.renderer=t}setActive(t){this.root.dataset.active=t?"true":"false"}syncStations(t){this.stations=t,this.renderStationDots(),this.renderStationList()}syncState(t){let e=this.state,i=e?.station_id;this.state=t,this.localPureGlow=t.pure_glow,this.visual={...t.visual},this.visualSlots=(t.visual_slots??[]).slice(0,3),this.lampColor=t.lamp_color||"amber",this.lampMode=t.lamp_mode||"audio";let a=be(t.locale);(a!==this.locale||!e)&&this.applyLanguage(a),this.root.dataset.reducedMotion=t.reduced_motion?"true":"false",this.root.dataset.pureGlow=t.pure_glow?"true":"false",this.root.dataset.lampColor=t.lamp_color||"amber",this.root.dataset.scene=t.visual.scene||"auto",this.root.style.setProperty("--card-glass-alpha",String(U(t.visual.glass_opacity,0,1))),this.pureGlowPill.hidden=!t.pure_glow,this.btnBackReader.hidden=!t.can_back_to_reader,this.btnToggleSidebar.setAttribute("aria-pressed",String(t.sidebar_hidden)),this.btnPureGlow.setAttribute("aria-pressed",String(t.pure_glow)),this.btnPlayPause.setAttribute("aria-pressed",String(t.playing&&!t.paused));let o=G(this.locale),r=t.playing&&!t.paused;if(this.btnPlayPause.setAttribute("aria-label",r?o.pause:o.play),this.btnPlayPause.title=r?o.pause:o.play,this.btnToggleSidebar.setAttribute("aria-label",t.sidebar_hidden?o.showSidebar:o.hideSidebar),this.btnToggleSidebar.title=t.sidebar_hidden?o.showSidebar:o.hideSidebar,typeof t.sleep_remaining_secs=="number"&&t.sleep_remaining_secs>0){let h=Math.max(1,Math.ceil(t.sleep_remaining_secs/60));this.sleepLabel.textContent=o.sleepRemaining(h),this.btnSleepTimer.setAttribute("aria-pressed","true")}else this.sleepLabel.textContent=o.sleepOff,this.btnSleepTimer.setAttribute("aria-pressed","false");let l=!!this.stations.find(h=>h.id===t.station_id)?.is_favorite;this.btnFavorite.setAttribute("aria-pressed",String(l)),this.btnFavorite.setAttribute("aria-label",l?o.favoriteRemove:o.favoriteAdd),this.btnFavorite.title=l?o.favoriteRemove:o.favoriteAdd,this.stationFreq.textContent=`${t.frequency_mhz.toFixed(1)} MHz`,this.stationName.textContent=t.station_name||o.noStationSelected,this.lyricLine.textContent=t.current_line||o.defaultLyricLine,this.nowPlayingTitle.textContent=t.now_playing_title||"",this.sourceHint.textContent=t.source_hint||"",this.streamMeta.textContent=t.stream_meta||"",this.streamMeta.hidden=!t.stream_meta;let m=this.resolveStatusBadge(t);this.statusBadge.textContent=m,this.statusBadge.hidden=m.length===0,this.dialDragging||(this.previewMhz=le(t.frequency_mhz),this.renderFmDial(this.previewMhz));let u=U(t.volume,.05,1);this.volumeSlider.value=u.toFixed(2),this.volumeReadout.textContent=`${Math.round(u*100)}%`,this.syncVisualControls(t.visual,this.lampColor,this.lampMode,!!t.custom_bg_url),this.syncParamLabels(),this.renderVisualSlots(),this.syncRangeVisuals(),this.renderStationDots(),this.renderStationList(),this.syncFont(t.font_url,t.font_family),this.entryRitualDone||this.maybeRunFirstEntryRitual(t),i&&i!==t.station_id&&this.callbacks.onScatter(),requestAnimationFrame(()=>this.reportTextRect())}showToast(t,e){let i=document.createElement("div");i.className="radio-toast",i.dataset.error=e?"true":"false",i.setAttribute("role",e?"alert":"status"),i.textContent=t,this.toastRegion.appendChild(i),window.setTimeout(()=>{i.remove()},e?4800:3200)}isFrozen(){return this.frozen}destroy(){this.topIdleTimer!==void 0&&clearTimeout(this.topIdleTimer),this.visualThrottleTimer!==void 0&&clearTimeout(this.visualThrottleTimer),this.clockTimer!==void 0&&clearInterval(this.clockTimer);for(let t of this.entryRitualTimers)clearTimeout(t);this.entryRitualTimers=[],this.glass?.destroy(),this.glass=null}resolveStatusBadge(t){let e=G(this.locale);return this.frozen?e.statusFrozen:t.tuning?e.statusTuning:t.connecting?e.statusConnecting:t.fallback_offline?e.statusOffline:t.host_speaking?e.statusHostSpeaking:t.paused||!t.playing?e.statusPaused:""}applyLanguage(t){this.locale=Ue(this.root,t);let e=G(this.locale);this.topBar.setAttribute("aria-label",e.topBarLabel),this.rightToolbar.setAttribute("aria-label",e.toolbarLabel),document.getElementById("lyric-stage")?.setAttribute("aria-label",e.stageLabel),document.getElementById("fm-ribbon")?.setAttribute("aria-label",e.fmRibbonLabel),this.fmDial.setAttribute("aria-label",e.fmSliderLabel),this.volumeSlider.setAttribute("aria-label",e.volumeLabel);for(let i of Array.from(document.querySelectorAll("[data-i18n-text]"))){let a=i.dataset.i18nText;if(!a)continue;let o=e[a];if(typeof o=="string"){let r=i.querySelector(".btn-text");r?r.textContent=o:i.textContent=o}}for(let i of Array.from(document.querySelectorAll("[data-i18n-aria]"))){let a=i.dataset.i18nAria;if(!a)continue;let o=e[a];typeof o=="string"&&i.setAttribute("aria-label",o)}for(let i of Array.from(document.querySelectorAll("[data-i18n-title]"))){let a=i.dataset.i18nTitle;if(!a)continue;let o=e[a];typeof o=="string"&&i.setAttribute("title",o)}this.slotNameInput.placeholder=e.visualSlotNamePlaceholder,this.updateFreezeButtonLabel(),this.syncParamLabels(),this.renderVisualSlots()}resolvedScene(){return se(this.visual.scene||"auto",this.state?.station_id??"lofi-rain")}syncParamLabels(){let t=G(this.locale),e=this.resolvedScene(),i=e==="rain_glass"?"rain":me.includes(e)?"cloud":"base";for(let a of Array.from(document.querySelectorAll("[data-i18n-rain]"))){let o=i==="rain"?a.dataset.i18nRain:i==="cloud"?a.dataset.i18nCloud:a.dataset.i18nText;if(!o)continue;let r=t[o];typeof r=="string"&&(a.textContent=r)}}updateFreezeButtonLabel(){let t=G(this.locale),e=this.frozen?t.unfreezeFrame:t.freezeFrame,i=this.btnFreeze.querySelector(".btn-text");i&&(i.textContent=e),this.btnFreeze.title=e,this.btnFreeze.setAttribute("aria-pressed",String(this.frozen))}async syncFont(t,e){let i=++this.fontLoadGen;if(t&&t!==this.loadedFontUrl)try{let o="GlowRadioEditorial",r=new FontFace(o,`url("${t}")`);if(await r.load(),i!==this.fontLoadGen)return;document.fonts.add(r),this.loadedFontUrl=t,this.loadedFontFamily=o}catch{if(i!==this.fontLoadGen)return;this.loadedFontFamily=null}else t||(this.loadedFontUrl=null,this.loadedFontFamily=null);if(i!==this.fontLoadGen)return;let a=ct(e,this.loadedFontFamily??void 0);this.root.style.setProperty("--font-editorial",a)}syncVisualControls(t,e,i,a){for(let o of this.sceneButtons)o.setAttribute("aria-pressed",String(o.dataset.scene===t.scene));for(let o of this.moodButtons)o.setAttribute("aria-pressed",String(o.dataset.mood===t.mood_preset));for(let o of this.lampColorButtons)o.setAttribute("aria-pressed",String(o.dataset.lampColor===e));for(let o of this.lampModeButtons)o.setAttribute("aria-pressed",String(o.dataset.lampMode===i));for(let o of this.backdropButtons)o.setAttribute("aria-pressed",String(o.dataset.backdropMode===t.backdrop_mode));this.btnClearBackdrop.hidden=!a;for(let o of this.paramSliders){let r=o.dataset.param;if(!r)continue;let n=Number(t[r]);if(Number.isFinite(n)){o.value=n.toFixed(2);let l=document.querySelector(`output[for="${o.id}"]`);l&&(l.textContent=`${Math.round(n*100)}%`)}}}syncRangeVisuals(){for(let t of Array.from(document.querySelectorAll('input[type="range"]'))){let e=Number(t.min||0),i=Number(t.max||1),a=Number(t.value||0),o=i>e?U((a-e)/(i-e)*100,0,100):0;t.style.setProperty("--slider-progress",`${o.toFixed(1)}%`)}}emitAction(t){this.callbacks.onEmit({kind:"action",action:t})}bindActions(){this.btnBackShelf.addEventListener("click",()=>this.emitAction("back_to_shelf")),this.btnBackReader.addEventListener("click",()=>this.emitAction("back_to_reader")),this.btnToggleSidebar.addEventListener("click",()=>this.emitAction("toggle_sidebar")),this.btnSleepTimer.addEventListener("click",()=>this.emitAction("cycle_sleep_timer")),this.btnFreeze.addEventListener("click",()=>{if(this.frozen=!this.frozen,this.updateFreezeButtonLabel(),this.callbacks.onLocalFreezeChange(this.frozen),this.state){let i=this.resolveStatusBadge(this.state);this.statusBadge.textContent=i,this.statusBadge.hidden=i.length===0}let e=G(this.locale);this.announce(this.frozen?e.announcedFrozen:e.announcedUnfrozen)});let t=()=>{this.localPureGlow=!this.localPureGlow,this.root.dataset.pureGlow=this.localPureGlow?"true":"false",this.pureGlowPill.hidden=!this.localPureGlow,this.btnPureGlow.setAttribute("aria-pressed",String(this.localPureGlow)),this.reportTextRect(),this.emitAction("toggle_pure_glow");let e=G(this.locale);this.announce(this.localPureGlow?e.announcedPureGlowOn:e.announcedPureGlowOff)};this.btnPureGlow.addEventListener("click",t),this.btnExitPureGlow.addEventListener("click",t),this.btnFavorite.addEventListener("click",()=>{let e=this.state?.station_id;e&&this.callbacks.onEmit({kind:"toggle_favorite",station_id:e})}),this.btnPlayPause.addEventListener("click",()=>this.emitAction("toggle_play")),this.btnPrevStation.addEventListener("click",()=>this.emitAction("prev_station")),this.btnNextStation.addEventListener("click",()=>this.emitAction("next_station")),this.btnNextSegment.addEventListener("click",()=>this.emitAction("next_segment")),this.btnSaveJournal.addEventListener("click",()=>this.emitAction("save_line_to_journal")),this.btnExploreDrawer.addEventListener("click",()=>this.emitAction("open_explore_drawer")),this.btnOpenExploreFromList.addEventListener("click",()=>{this.closePopover(this.stationPopover),this.emitAction("open_explore_drawer")}),this.btnPalette.addEventListener("click",()=>this.emitAction("open_palette")),this.btnPickBackdrop.addEventListener("click",()=>this.emitAction("pick_custom_backdrop")),this.btnClearBackdrop.addEventListener("click",()=>this.emitAction("clear_custom_backdrop"));for(let e of this.sceneButtons)e.addEventListener("click",()=>{let i=e.dataset.scene;i&&(this.visual={...this.visual,scene:i},this.root.dataset.scene=i,this.syncParamLabels(),this.applyVisualUpdate(!0))});for(let e of this.moodButtons)e.addEventListener("click",()=>{let i=e.dataset.mood;if(!i||!(i in Oe))return;let a=Oe[i];this.visual={...this.visual,mood_preset:i,reactivity:a.reactivity,camera_motion:a.camera_motion},this.applyVisualUpdate(!0)});for(let e of this.lampColorButtons)e.addEventListener("click",()=>{let i=e.dataset.lampColor;if(i){this.lampColor=i,this.root.dataset.lampColor=i;for(let a of this.lampColorButtons)a.setAttribute("aria-pressed",String(a===e));this.callbacks.onLocalLampChange(i,void 0),this.callbacks.onEmit({kind:"set_lamp",color:i})}});for(let e of this.lampModeButtons)e.addEventListener("click",()=>{let i=e.dataset.lampMode;if(i){this.lampMode=i;for(let a of this.lampModeButtons)a.setAttribute("aria-pressed",String(a===e));this.callbacks.onLocalLampChange(void 0,i),this.callbacks.onEmit({kind:"set_lamp",mode:i})}});for(let e of this.backdropButtons)e.addEventListener("click",()=>{let i=e.dataset.backdropMode;i&&(this.visual={...this.visual,backdrop_mode:i},this.applyVisualUpdate(!0))});for(let e of this.glassButtons)e.addEventListener("click",()=>{let i=e.dataset.glass;!i||i==="dispersion"&&(!this.glass?.supported||this.autoSoftGlass)||(this.glassMode=i,this.saveFxPrefs(),this.applyGlassMode())});for(let e of this.densityButtons)e.addEventListener("click",()=>{let i=e.dataset.density;!i||!(i in Ve)||(this.densityMode=i,this.saveFxPrefs(),this.applyDensityMode())});for(let e of this.slotApplyButtons)e.addEventListener("click",()=>{let i=Number(e.dataset.slotApply),a=Number.isInteger(i)?this.visualSlots[i]:void 0;a&&(this.lampColor=a.lamp_color,this.lampMode=a.lamp_mode,this.visual={...a.params},this.root.dataset.lampColor=this.lampColor,this.root.dataset.scene=this.visual.scene||"auto",this.root.style.setProperty("--card-glass-alpha",String(U(this.visual.glass_opacity,0,1))),this.syncVisualControls(this.visual,this.lampColor,this.lampMode,!!this.state?.custom_bg_url),this.syncParamLabels(),this.syncRangeVisuals(),this.renderVisualSlots(),this.callbacks.onLocalLampChange(this.lampColor,this.lampMode),this.callbacks.onLocalVisualChange({...this.visual}),this.callbacks.onEmit({kind:"apply_visual_slot",index:i}),this.announce(G(this.locale).visualSlotApply(a.name)))});for(let e of this.slotSaveButtons)e.addEventListener("click",()=>{let i=Number(e.dataset.slotSave);if(!Number.isInteger(i)||i<0||i>2)return;let a=Math.min(i,this.visualSlots.length),o=G(this.locale),r=this.slotNameInput.value.replace(/[\u0000-\u001f\u007f]/g,"").trim(),n=o.visualSlotDefaultName(a,this.sceneLabelFor(this.visual.scene)),l=Array.from(r||n).slice(0,40).join("");this.slotNameInput.value="";let m={name:l,lamp_color:this.lampColor,lamp_mode:this.lampMode,params:{...this.visual}},u=[...this.visualSlots];a<u.length?u[a]=m:u.push(m),this.visualSlots=u.slice(0,3),this.renderVisualSlots(),this.callbacks.onEmit({kind:"save_visual_slot",index:a,name:l}),this.announce(o.visualSlotSavedNotice(l))});this.btnDismissEntryHint.addEventListener("click",()=>this.dismissEntryHint())}sceneLabelFor(t){let e=G(this.locale);switch(t){case"rain_glass":return e.sceneRainGlass;case"dust_particles":return e.sceneDustParticles;case"cover_mosaic":return e.sceneCoverMosaic;case"star_river":return e.sceneStarRiver;case"eclipse_halo":return e.sceneEclipseHalo;case"neon_drizzle":return e.sceneNeonDrizzle;case"prism_flock":return e.scenePrismFlock;case"abyssal_bloom":return e.sceneAbyssalBloom;case"sonic_topography":return e.sceneSonicTopography;case"vinyl_orbit":return e.sceneVinylOrbit;case"tunnel_drum":return e.sceneTunnelDrum;case"planet":return e.scenePlanet;case"pure_glass":return e.scenePureGlass;case"hearth_ember":return e.sceneHearthEmber;case"moonlit_caustics":return e.sceneMoonlitCaustics;default:return e.sceneAuto}}lampLabelFor(t){let e=G(this.locale);switch(t){case"ember":return e.lampEmber;case"starry":return e.lampStarry;case"rose":return e.lampRose;default:return e.lampAmber}}matchesVisualSlot(t){return t.lamp_color===this.lampColor&&t.lamp_mode===this.lampMode&&t.params.scene===this.visual.scene&&t.params.backdrop_mode===this.visual.backdrop_mode&&Math.abs(t.params.intensity-this.visual.intensity)<.015&&Math.abs(t.params.mist-this.visual.mist)<.015&&Math.abs(t.params.refraction-this.visual.refraction)<.015&&Math.abs(t.params.reactivity-this.visual.reactivity)<.015&&Math.abs(t.params.camera_motion-this.visual.camera_motion)<.015&&Math.abs(t.params.glass_opacity-this.visual.glass_opacity)<.015}renderVisualSlots(){let t=G(this.locale);for(let e=0;e<3;e++){let i=this.slotApplyButtons[e],a=this.slotSaveButtons[e],o=this.visualSlots[e];if(i){let r=i.querySelector(".slot-title"),n=i.querySelector(".slot-sub");if(o){i.disabled=!1,r&&(r.textContent=o.name),n&&(n.textContent=`${this.sceneLabelFor(o.params.scene)}, ${this.lampLabelFor(o.lamp_color)}`),i.setAttribute("aria-pressed",String(this.matchesVisualSlot(o)));let l=t.visualSlotApply(o.name);i.setAttribute("aria-label",l),i.title=l}else i.disabled=!0,r&&(r.textContent=t.visualSlotEmpty),n&&(n.textContent=""),i.setAttribute("aria-pressed","false"),i.removeAttribute("aria-label"),i.removeAttribute("title")}if(a){let r=Math.min(e,this.visualSlots.length),n=t.visualSlotSave(r);a.setAttribute("aria-label",n),a.title=n}}}initStaggerFallback(){if(window.CSS?.supports?.("animation-delay: calc(sibling-index() * 0.1s)"))return;Array.from(this.rightToolbar.querySelectorAll(".tool-btn")).forEach((e,i)=>{e.style.setProperty("--sibling-index",String(i))})}maybeRunFirstEntryRitual(t){this.entryRitualDone=!0;let e=typeof window.matchMedia=="function"&&window.matchMedia("(prefers-reduced-motion: reduce)").matches;if(t.reduced_motion||e)return;try{if(window.sessionStorage.getItem("glowRadioEntryDone")==="1")return;window.sessionStorage.setItem("glowRadioEntryDone","1")}catch{}let i=le(t.frequency_mhz);this.fmNeedle.classList.remove("fm-needle-sweep"),this.fmNeedle.style.setProperty("--needle-ratio","0"),this.fmNeedle.offsetWidth,this.fmNeedle.classList.add("fm-needle-sweep"),requestAnimationFrame(()=>{this.renderFmDial(i)}),this.entryRitualTimers.push(window.setTimeout(()=>{this.fmNeedle.classList.remove("fm-needle-sweep")},1260)),this.root.dataset.entryRitual="true",this.entryRitualTimers.push(window.setTimeout(()=>{delete this.root.dataset.entryRitual},680)),this.entryRitualHint.hidden=!1,requestAnimationFrame(()=>{this.entryRitualHint.dataset.visible="true",this.entryRitualTimers.push(window.setTimeout(()=>{this.dismissEntryHint()},5e3))})}dismissEntryHint(){this.entryRitualHint.hidden||(this.entryRitualHint.dataset.visible="false",this.entryRitualTimers.push(window.setTimeout(()=>{this.entryRitualHint.hidden=!0},200)))}applyVisualUpdate(t){if(this.syncVisualControls(this.visual,this.lampColor,this.lampMode,!!this.state?.custom_bg_url),this.renderVisualSlots(),this.syncRangeVisuals(),this.root.style.setProperty("--card-glass-alpha",String(U(this.visual.glass_opacity,0,1))),this.callbacks.onLocalVisualChange({...this.visual}),t){this.visualThrottleTimer!==void 0&&(clearTimeout(this.visualThrottleTimer),this.visualThrottleTimer=void 0),this.pendingVisualEmit=!1,this.callbacks.onEmit({kind:"update_visual",params:{...this.visual}});return}this.pendingVisualEmit=!0,this.visualThrottleTimer===void 0&&(this.visualThrottleTimer=window.setTimeout(()=>{this.visualThrottleTimer=void 0,this.pendingVisualEmit&&(this.pendingVisualEmit=!1,this.callbacks.onEmit({kind:"update_visual",params:{...this.visual}}))},60))}bindSliders(){for(let t of this.paramSliders){let e=t.dataset.param;e&&(t.addEventListener("input",()=>{let i=U(Number(t.value),0,1),a={...this.visual,[e]:i};(e==="reactivity"||e==="camera_motion")&&(a.mood_preset="custom"),this.visual=a,this.applyVisualUpdate(!1)}),t.addEventListener("change",()=>{let i=U(Number(t.value),0,1),a={...this.visual,[e]:i};(e==="reactivity"||e==="camera_motion")&&(a.mood_preset="custom"),this.visual=a,this.applyVisualUpdate(!0)}))}this.volumeSlider.addEventListener("input",()=>{let t=U(Number(this.volumeSlider.value),.05,1);this.volumeReadout.textContent=`${Math.round(t*100)}%`,this.syncRangeVisuals()}),this.volumeSlider.addEventListener("change",()=>{let t=U(Number(this.volumeSlider.value),.05,1);this.callbacks.onEmit({kind:"set_volume",volume:t})})}bindToolbarFocusgroupFallback(){if("focusGroup"in HTMLElement.prototype)return;let t=()=>Array.from(this.rightToolbar.querySelectorAll("button")).filter(i=>!i.hidden&&!i.disabled);t().forEach((i,a)=>{i.tabIndex=a===0?0:-1}),this.rightToolbar.addEventListener("focusin",i=>{let a=i.target;if(!(a instanceof HTMLButtonElement))return;let o=t();if(o.includes(a))for(let r of o)r.tabIndex=r===a?0:-1}),this.rightToolbar.addEventListener("keydown",i=>{let a=t();if(a.length===0)return;let o=document.activeElement instanceof HTMLButtonElement?document.activeElement:a[0],r=a.indexOf(o);if(r<0)return;let n=null;if(i.key==="ArrowDown"?n=(r+1)%a.length:i.key==="ArrowUp"?n=(r-1+a.length)%a.length:i.key==="Home"?n=0:i.key==="End"&&(n=a.length-1),n!==null){i.preventDefault();let l=a[n];for(let m of a)m.tabIndex=m===l?0:-1;l.focus()}})}supportsTopLayerExit(){return!!(window.CSS?.supports?.("overlay","auto")&&window.CSS?.supports?.("transition-behavior","allow-discrete"))}async closePopover(t){if(t.matches(":popover-open")){if(!this.supportsTopLayerExit()){t.setAttribute("data-closing","");let e=t.getAnimations({subtree:!0});e.length>0&&await Promise.race([Promise.allSettled(e.map(i=>i.finished)),new Promise(i=>window.setTimeout(i,400))]),t.removeAttribute("data-closing")}try{t.matches(":popover-open")&&t.hidePopover()}catch{}}}bindPopovers(){this.btnCloseFx.addEventListener("click",()=>{this.closePopover(this.fxPopover)}),this.btnCloseStations.addEventListener("click",()=>{this.closePopover(this.stationPopover)});let t=(e,i,a)=>{e.addEventListener("toggle",o=>{let r=o.newState==="open";i.setAttribute("aria-expanded",String(r));let n=G(this.locale),l=n[a];this.announce(r?n.announcedPanelOpened(l):n.announcedPanelClosed(l))})};t(this.fxPopover,this.btnFxConsole,"fxConsole"),t(this.stationPopover,this.btnStationList,"stationSwitcher")}renderStationDots(){this.fmStationDots.replaceChildren();let t=this.state?.station_id;for(let e of this.stations){let i=document.createElement("span");i.className="fm-station-dot",i.dataset.active=String(e.id===t);let a=U((e.frequency_mhz-ee)/(ce-ee),0,1);i.style.setProperty("inset-inline-start",`${(a*100).toFixed(2)}%`),this.fmStationDots.appendChild(i)}}renderStationList(){this.stationList.replaceChildren();let t=G(this.locale);if(this.stations.length===0){let i=document.createElement("div");i.className="station-empty",i.textContent=t.stationsEmpty,this.stationList.appendChild(i);return}let e=this.state?.station_id;for(let i of this.stations){let a=document.createElement("button");a.type="button",a.className="station-item",a.setAttribute("role","option"),a.setAttribute("aria-selected",String(i.id===e));let o=document.createElement("span");o.className="station-item-main";let r=document.createElement("span");r.className="station-item-title",r.textContent=i.name;let n=document.createElement("span");n.className="station-item-sub",n.textContent=i.subtitle||i.mood_line,o.append(r,n);let l=document.createElement("span");l.className="station-item-freq",l.textContent=`${i.frequency_mhz.toFixed(1)} MHz`,a.append(o,l),a.addEventListener("click",()=>{this.callbacks.onEmit({kind:"tune_station",station_id:i.id}),this.closePopover(this.stationPopover)}),this.stationList.appendChild(a)}}renderFmDial(t){let e=U((t-ee)/(ce-ee),0,1);this.fmNeedle.style.setProperty("--needle-ratio",e.toFixed(4));let i=`${t.toFixed(1)} MHz`;this.fmReadout.textContent=i,this.fmDial.setAttribute("aria-valuenow",t.toFixed(1)),this.fmDial.setAttribute("aria-valuetext",i)}mhzFromClientX(t){let e=this.fmDial.getBoundingClientRect();if(e.width<=1)return this.previewMhz;let i=U((t-e.left)/e.width,0,1);return le(ee+i*(ce-ee))}bindFmDial(){this.fmDial.addEventListener("pointerdown",e=>{e.button===0&&(this.activeDialPointerId=e.pointerId,this.dialDragging=!0,this.fmDial.setPointerCapture(e.pointerId),this.previewMhz=this.mhzFromClientX(e.clientX),this.renderFmDial(this.previewMhz))}),this.fmDial.addEventListener("pointermove",e=>{!this.dialDragging||e.pointerId!==this.activeDialPointerId||(this.previewMhz=this.mhzFromClientX(e.clientX),this.renderFmDial(this.previewMhz))});let t=(e,i)=>{!this.dialDragging||e.pointerId!==this.activeDialPointerId||(this.dialDragging=!1,this.activeDialPointerId=null,this.fmDial.hasPointerCapture(e.pointerId)&&this.fmDial.releasePointerCapture(e.pointerId),i&&(this.previewMhz=this.mhzFromClientX(e.clientX),this.renderFmDial(this.previewMhz),this.callbacks.onEmit({kind:"tune_mhz",mhz:this.previewMhz})))};this.fmDial.addEventListener("pointerup",e=>t(e,!0)),this.fmDial.addEventListener("pointercancel",e=>t(e,!1)),this.fmDial.addEventListener("keydown",e=>{let i=0,a=null;switch(e.key){case"ArrowLeft":case"ArrowDown":i=-.1;break;case"ArrowRight":case"ArrowUp":i=.1;break;case"PageDown":i=-1;break;case"PageUp":i=1;break;case"Home":a=ee;break;case"End":a=ce;break;default:return}e.preventDefault(),this.previewMhz=a!==null?a:le(this.previewMhz+i),this.renderFmDial(this.previewMhz),this.lastDialKeyChanged=!0}),this.fmDial.addEventListener("keyup",()=>{this.lastDialKeyChanged&&(this.lastDialKeyChanged=!1,this.callbacks.onEmit({kind:"tune_mhz",mhz:this.previewMhz}))}),this.fmDial.addEventListener("wheel",e=>{e.preventDefault();let i=e.deltaY>0||e.deltaX>0?.2:-.2;this.previewMhz=le(this.previewMhz+i),this.renderFmDial(this.previewMhz),this.callbacks.onEmit({kind:"tune_mhz",mhz:this.previewMhz})},{passive:!1})}bindTopIdle(){let t=()=>{this.root.dataset.topIdle="false",this.topIdleTimer!==void 0&&clearTimeout(this.topIdleTimer),this.topIdleTimer=window.setTimeout(()=>{let e=this.fxPopover.matches(":popover-open")||this.stationPopover.matches(":popover-open"),i=this.topBar.contains(document.activeElement);!e&&!i&&(this.root.dataset.topIdle="true")},4e3)};window.addEventListener("pointermove",t,{passive:!0}),window.addEventListener("pointerdown",t,{passive:!0}),window.addEventListener("keydown",t,{passive:!0}),this.topBar.addEventListener("focusin",t),t()}bindTextRectObserver(){new ResizeObserver(()=>this.reportTextRect()).observe(this.lyricCard),window.addEventListener("resize",()=>this.reportTextRect())}reportTextRect(){if(this.localPureGlow){this.callbacks.onTextRectChange({x:0,y:0,w:0,h:0});return}let t=this.lyricCard.getBoundingClientRect(),e=Math.max(1,window.innerWidth),i=Math.max(1,window.innerHeight);if(t.width<=0||t.height<=0){this.callbacks.onTextRectChange({x:0,y:0,w:0,h:0});return}let a=U(t.left/e,0,1),o=U(1-t.bottom/i,0,1),r=U(t.width/e,0,1-a),n=U(t.height/i,0,1-o);this.callbacks.onTextRectChange({x:a,y:o,w:r,h:n})}bindGlobalShortcuts(){window.addEventListener("keydown",e=>{let i=e.target,a=i instanceof HTMLInputElement||i instanceof HTMLTextAreaElement||!!i?.isContentEditable;if(e.key==="Escape"){if(this.entryRitualHint.hidden||this.dismissEntryHint(),this.fxPopover.matches(":popover-open")){e.preventDefault(),this.closePopover(this.fxPopover);return}if(this.stationPopover.matches(":popover-open")){e.preventDefault(),this.closePopover(this.stationPopover);return}if(this.localPureGlow){e.preventDefault(),this.btnExitPureGlow.click();return}this.emitAction("escape");return}if(!a){if((e.key==="p"||e.key==="P")&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault(),this.btnPureGlow.click();return}if(!e.ctrlKey&&!e.metaKey&&!e.altKey&&(e.key==="["||e.key==="]")){e.preventDefault(),this.cycleScene(e.key==="]"?1:-1);return}if((e.key==="g"||e.key==="G")&&!e.ctrlKey&&!e.metaKey&&!e.altKey){if(!this.glass?.supported||this.autoSoftGlass&&!this.glassForced)return;e.preventDefault(),this.glassMode=this.glassMode==="dispersion"?"soft":"dispersion",this.saveFxPrefs(),this.applyGlassMode(),this.announce(G(this.locale)[this.glassMode==="dispersion"?"glassDispersion":"glassSoft"]);return}e.key===" "&&!(i instanceof HTMLButtonElement)&&i!==this.fmDial&&(e.preventDefault(),this.emitAction("toggle_play"))}});let t=document.getElementById("stage-shell");t?.addEventListener("dblclick",e=>{e.target===t&&this.btnPureGlow.click()})}cycleScene(t){let e=this.sceneButtons.map(o=>o.dataset.scene).filter(o=>!!o);if(e.length===0)return;let i=e.indexOf(this.visual.scene||"auto"),a=e[(i+t+e.length)%e.length];this.visual={...this.visual,scene:a},this.root.dataset.scene=a,this.syncParamLabels(),this.applyVisualUpdate(!0),this.announce(this.sceneLabelFor(a))}updateClock(){let t=new Date,e=String(t.getHours()).padStart(2,"0"),i=String(t.getMinutes()).padStart(2,"0");this.topClock.textContent=`${e}:${i}`}announce(t){this.srLive.textContent="",this.srLive.offsetWidth,this.srLive.textContent=t}};var ye=new Float32Array(35);ye[B.breath_factor]=.35;ye[B.dim_factor]=1;function dt(){if(typeof window.__GLOW_RADIO_SESSION__=="string"&&window.__GLOW_RADIO_SESSION__.length>0)return window.__GLOW_RADIO_SESSION__;let c=new URLSearchParams(window.location.search).get("session");if(c&&c.length>0)return c;let t=document.querySelector('meta[name="glow-session"]')?.content;return t&&t.length>0?t:"test"}function $e(){let c=new URLSearchParams(window.location.search).get("particleDensity");if(!c)return;let t=Number(c);return Number.isFinite(t)&&t>0&&t<=1?t:void 0}function ht(){let c=new URLSearchParams(window.location.search).get("renderScale");if(!c)return;let t=Number(c);return Number.isFinite(t)&&t>=.25&&t<=1?t:void 0}function pt(){return new URLSearchParams(window.location.search).get("fullDensity")==="1"}function Xe(){let c=document.getElementById("radio-canvas");if(!c)return;let t=dt(),e=0,i=0,a=0,o=[],r=null,n="",l,m=d=>{d.kind==="action"&&(d.action==="pick_custom_backdrop"||d.action==="clear_custom_backdrop")?(h.releaseMedia(),n=""):d.kind==="backdrop_error"&&(n="");let g={version:1,session:t,request_id:++e,...d};if(window.ipc&&typeof window.ipc.postMessage=="function")window.ipc.postMessage(JSON.stringify(g));else{let f=window.__glowRadioEvents??(window.__glowRadioEvents=[]);f.push(g),f.length>200&&f.splice(0,f.length-200)}},u,h=Ge(c,{particleDensityScale:$e(),renderScaleLock:ht(),fullDensity:pt(),onRendererKindChange:d=>{u?.setRendererKind(d)},onBackdropError:d=>{m({kind:"backdrop_error",reason:d.slice(0,512)})}});u=new ue({onEmit:m,onLocalVisualChange:d=>{r&&(r={...r,visual:d},h.setState(r,a),E(r))},onLocalLampChange:(d,g)=>{r&&(r={...r,lamp_color:d??r.lamp_color,lamp_mode:g??r.lamp_mode},h.setState(r,a))},onLocalFreezeChange:d=>{h.setFrozen(d)},onTextRectChange:d=>{h.setTextRect(d)},onScatter:()=>{h.triggerScatter()},onQualityChange:d=>{h.setParticleDensity(d)},getDebugSnapshot:()=>h.getDebugSnapshot()});let p=$e();p!==void 0&&h.setParticleDensity(p);let x=window.setInterval(()=>{h.kind==="webgl2"&&u.setPerformancePressure(h.getRenderScale()<.8)},2e3);u.setRendererKind(h.kind);let E=d=>{let g=d.visual.backdrop_mode,f=null,y=!1,D=!1;g==="fluid"||g==="pure"?(f=null,y=!1,D=!1):g==="custom"&&d.custom_bg_url?(f=d.custom_bg_url,y=!0,D=!!d.custom_bg_is_video||f.toLowerCase().endsWith(".mp4")):(f=o.find(O=>O.id===d.station_id)?.scene_url||null,y=!1,D=!1);let A=`${D?"v":y?"1":"0"}:${f??""}`;if(A===n)return;n=A;let M=w=>{let O=w instanceof Error?w.message:String(w);m({kind:"backdrop_error",reason:O.slice(0,512)})};D&&h.setBackdropVideo?h.setBackdropVideo(f).catch(M):h.setBackdropImage(f,y).catch(M)},P=()=>{h.resize(window.innerWidth,window.innerHeight,window.devicePixelRatio||1)};P(),window.addEventListener("resize",P);let S=!1,k=.5,C=.5,N=performance.now(),R=(d,g,f)=>{let y=Math.max(1,window.innerWidth),D=Math.max(1,window.innerHeight),A=Math.min(1,Math.max(0,d/y)),M=Math.min(1,Math.max(0,1-g/D)),w=performance.now(),O=Math.max(1,w-N)/1e3,H=Math.hypot(A-k,M-C),v=Math.min(10,H/O);k=A,C=M,N=w,h.setPointer(A,M,f,v)},T=document.getElementById("stage-shell")??c;T.addEventListener("pointerdown",d=>{(d.target===T||d.target===c)&&(S=!0,R(d.clientX,d.clientY,!0))},{passive:!0}),T.addEventListener("pointermove",d=>{R(d.clientX,d.clientY,S)},{passive:!0}),T.addEventListener("pointerup",d=>{S&&(S=!1,R(d.clientX,d.clientY,!1))},{passive:!0}),T.addEventListener("pointercancel",d=>{S&&(S=!1,R(d.clientX,d.clientY,!1))},{passive:!0}),window.glowRadioReceive=d=>{if(!(!d||typeof d!="object"||d.version!==1)){if(typeof d.session=="string"&&d.session.length>0){if(t==="test")t=d.session;else if(d.session!==t)return}if(typeof d.request_id=="number"){if(d.request_id<=i)return;i=d.request_id}switch(d.kind){case"sync_stations":{o=d.stations,u.syncStations(o),r&&E(r);break}case"sync_state":{a=d.state_rev,r=d.state,h.setState(d.state,d.state_rev),u.syncState(d.state),E(d.state);break}case"set_active":{h.setActive(d.active),u.setActive(d.active);break}case"toast":{u.showToast(d.message,d.is_error);break}}}},window.glowRadioTelemetry=d=>{!d||d.length<35||(l!==void 0&&clearTimeout(l),h.setTelemetry(d),l=window.setTimeout(()=>{l=void 0,h.setTelemetry(ye)},120))},window.__glowRadioDebug=()=>h.getDebugSnapshot(),window.addEventListener("pagehide",()=>{l!==void 0&&clearTimeout(l),window.clearInterval(x),u.destroy(),h.destroy()}),m({kind:"action",action:"ready"})}document.readyState==="loading"?document.addEventListener("DOMContentLoaded",Xe,{once:!0}):Xe();})();

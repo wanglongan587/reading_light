@@ -199,6 +199,55 @@ pub fn mixer_recipe_text(
     }
 }
 
+/// Native procedural audio event pulses emitted directly from synthesis triggers
+/// (piano arpeggio note triggers and fireplace crackle bursts).
+#[derive(Debug)]
+pub struct SoundscapeEventSignals {
+    pub piano_pulse: AtomicU32,
+    pub crackle_pulse: AtomicU32,
+}
+
+impl Default for SoundscapeEventSignals {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SoundscapeEventSignals {
+    pub fn new() -> Self {
+        Self {
+            piano_pulse: AtomicU32::new(0.0_f32.to_bits()),
+            crackle_pulse: AtomicU32::new(0.0_f32.to_bits()),
+        }
+    }
+
+    #[inline]
+    pub fn trigger_piano(&self, strength: f32) {
+        self.piano_pulse
+            .store(strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn trigger_crackle(&self, strength: f32) {
+        self.crackle_pulse
+            .store(strength.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn take_piano(&self) -> f32 {
+        f32::from_bits(self.piano_pulse.swap(0.0_f32.to_bits(), Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn take_crackle(&self) -> f32 {
+        f32::from_bits(
+            self.crackle_pulse
+                .swap(0.0_f32.to_bits(), Ordering::Relaxed),
+        )
+        .clamp(0.0, 1.0)
+    }
+}
+
 /// Thread-safe handle allowing live per-track gain adjustments, TTS ducking,
 /// and smooth click-free cosine fade-out on a running multi-track soundscape.
 #[derive(Clone)]
@@ -442,7 +491,13 @@ impl TrackEngine {
         (bed_l + dl, bed_r + dr)
     }
 
-    fn step_fireplace(&mut self, frame: u64, t: f64) -> (f32, f32) {
+    fn step_fireplace(
+        &mut self,
+        frame: u64,
+        t: f64,
+        gain: f32,
+        signals: Option<&SoundscapeEventSignals>,
+    ) -> (f32, f32) {
         let w_l = self.rng.signed();
         let w_r = self.rng.signed();
         let p_l = self.pink_l.process(w_l);
@@ -462,6 +517,9 @@ impl TrackEngine {
             self.crackle_env = 0.42 + self.rng.unit() * 0.46;
             self.crackle_pan = 0.16 + self.rng.unit() * 0.68;
             self.crackle_freq = 1400.0 + self.rng.unit() * 1400.0;
+            if let Some(sig) = signals {
+                sig.trigger_crackle(((self.crackle_env / 0.88) * gain).clamp(0.0, 1.0));
+            }
         }
         let crackle = if self.crackle_env > 0.001 {
             let pop = self
@@ -568,7 +626,13 @@ impl TrackEngine {
     }
 
     /// Warm Hisaishi-inspired pentatonic / maj7 soft Rhodes piano & celesta gentle arpeggio.
-    fn step_piano(&mut self, frame: u64, t: f64) -> (f32, f32) {
+    fn step_piano(
+        &mut self,
+        frame: u64,
+        t: f64,
+        gain: f32,
+        signals: Option<&SoundscapeEventSignals>,
+    ) -> (f32, f32) {
         // Gentle Fmaj7 -> G6 -> Em7 -> Am7 progression frequencies (Hz)
         const CHORDS: &[[f32; 4]] = &[
             [174.61, 220.00, 261.63, 329.63], // Fmaj7
@@ -601,6 +665,9 @@ impl TrackEngine {
             slot.decay = 0.999935;
             slot.pan = pan;
             slot.age = 0;
+            if let Some(sig) = signals {
+                sig.trigger_piano(((amp / 0.20) * gain).clamp(0.0, 1.0));
+            }
         }
 
         // Subtle warm felt-piano air pad underneath so loudness stays cozy and continuous
@@ -631,6 +698,7 @@ pub struct SoundscapeSource {
     duck_target: Arc<AtomicU32>,
     smoothed_duck: f32,
     engines: [TrackEngine; 6],
+    event_signals: Option<Arc<SoundscapeEventSignals>>,
 }
 
 impl SoundscapeSource {
@@ -655,6 +723,13 @@ impl SoundscapeSource {
     }
 
     pub fn with_mix_handle(mix: &SoundscapeMix) -> (Self, SoundscapeHandle) {
+        Self::with_mix_handle_and_signals(mix, None)
+    }
+
+    pub fn with_mix_handle_and_signals(
+        mix: &SoundscapeMix,
+        event_signals: Option<Arc<SoundscapeEventSignals>>,
+    ) -> (Self, SoundscapeHandle) {
         let m = mix.clamped();
         let initial = [m.rain, m.fireplace, m.breeze, m.cosmos, m.train, m.piano];
         let track_gains = Arc::new([
@@ -691,6 +766,7 @@ impl SoundscapeSource {
             duck_target,
             smoothed_duck: 1.0,
             engines,
+            event_signals,
         };
         (source, handle)
     }
@@ -736,11 +812,13 @@ impl SoundscapeSource {
             }
             let (tl, tr) = match i {
                 0 => self.engines[0].step_rain(self.frame, t),
-                1 => self.engines[1].step_fireplace(self.frame, t),
+                1 => {
+                    self.engines[1].step_fireplace(self.frame, t, g, self.event_signals.as_deref())
+                }
                 2 => self.engines[2].step_breeze(t),
                 3 => self.engines[3].step_cosmos(self.frame, t),
                 4 => self.engines[4].step_train(t),
-                _ => self.engines[5].step_piano(self.frame, t),
+                _ => self.engines[5].step_piano(self.frame, t, g, self.event_signals.as_deref()),
             };
             mix_l += tl * g;
             mix_r += tr * g;

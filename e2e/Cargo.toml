@@ -22,6 +22,10 @@ path = "tests/tts_opds_rss_e2e.rs"
 name = "lifecycle_restart_e2e"
 path = "tests/lifecycle_restart_e2e.rs"
 
+[[test]]
+name = "radio_bridge_e2e"
+path = "tests/radio_bridge_e2e.rs"
+
 [dev-dependencies]
 anyhow = "1"
 base64 = "0.22"

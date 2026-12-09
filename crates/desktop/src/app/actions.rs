@@ -122,7 +122,7 @@ impl ReadingApp {
             cx.notify();
         }
         self.tick_features(window, cx);
-        self.tick_radio(cx);
+        self.tick_radio(window, cx);
         let messages = self
             .rx
             .as_ref()
@@ -637,9 +637,22 @@ impl ReadingApp {
                 {
                     self.notice_set_at = Some(Instant::now());
                 }
+                if self.radio_webview_ready {
+                    self.sync_radio_state_if_changed(cx);
+                }
             }
             Err(e) => {
-                self.set_error(e.to_string());
+                let msg = e.to_string();
+                self.set_error(msg.clone());
+                if self.is_radio_webview_ready_visible() {
+                    self.send_radio(
+                        RadioBridgeCommand::Toast {
+                            message: msg,
+                            is_error: true,
+                        },
+                        cx,
+                    );
+                }
             }
         }
         cx.notify();
@@ -670,9 +683,17 @@ impl ReadingApp {
                     return Ok(());
                 }
                 let was_previewing = self.preview.is_some();
+                let leaving_radio = self.page == Page::Radio && page != Page::Radio;
                 let entering_radio = page == Page::Radio && self.page != Page::Radio;
                 let changed_page = self.page != page;
                 self.page = page.clone();
+                if leaving_radio {
+                    self.park_radio_webview(cx);
+                    self.radio_webview_was_visible = false;
+                    if self.radio_webview_ready {
+                        self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
+                    }
+                }
                 self.preview = None;
                 self.draft = None;
                 self.theme_draft_baseline = None;
@@ -701,6 +722,7 @@ impl ReadingApp {
                     if entering_radio {
                         self.radio_hide_sidebar = true;
                     }
+                    self.ensure_radio_webview(window, cx);
                     self.radio_dial_display_mhz =
                         if self.radio_status.playing && self.radio_status.frequency_mhz > 0.0 {
                             self.radio_status.frequency_mhz
@@ -708,8 +730,9 @@ impl ReadingApp {
                             self.current_radio_station().frequency_mhz
                         };
                     self.radio_last_motion_at = Instant::now();
-                    if (self.radio_status.playing && !self.radio_status.paused)
-                        || self.store.state.radio.lamp_mode != "steady"
+                    if !self.is_radio_webview_ready_visible()
+                        && ((self.radio_status.playing && !self.radio_status.paused)
+                            || self.store.state.radio.lamp_mode != "steady")
                     {
                         self.schedule_motion_frame(window, cx);
                     }
@@ -821,6 +844,9 @@ impl ReadingApp {
                                     "glow-night-talk".into();
                             }
                             self.save();
+                            if self.radio_webview_ready {
+                                self.send_radio_stations(cx);
+                            }
                             self.set_notice(
                                 self.tr("已移除该自定义电台。", "Custom station removed."),
                             );
@@ -1973,7 +1999,9 @@ impl ReadingApp {
             | Action::RadioRemoveCustomStation(_)
             | Action::RadioPickLocalFolder
             | Action::RadioSetHostVoice(_)
-            | Action::RadioSaveLineToJournal) => self.perform_radio(action, window, cx)?,
+            | Action::RadioSaveLineToJournal
+            | Action::RadioPickCustomBackdrop
+            | Action::RadioClearCustomBackdrop) => self.perform_radio(action, window, cx)?,
             Action::ToggleThemePopover => {
                 if self.is_theme_popover_open() {
                     self.close_modal(window, cx);
@@ -2012,7 +2040,13 @@ impl ReadingApp {
                     .into(),
                 );
             }
-            other => self.perform_feature(other, window, cx)?,
+            other => {
+                let is_locale = matches!(other, Action::SetLocale(_));
+                self.perform_feature(other, window, cx)?;
+                if is_locale && self.radio_webview_ready {
+                    self.send_radio_stations(cx);
+                }
+            }
         }
         Ok(())
     }
@@ -2121,6 +2155,7 @@ impl ReadingApp {
         if let Some(view) = &self.webview {
             view.update(cx, |v, _| v.hide());
         }
+        self.park_radio_webview(cx);
     }
     pub(super) fn begin_import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() {

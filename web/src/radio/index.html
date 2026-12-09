@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' blob: data:; connect-src 'self' blob:; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <title>微光深夜电台</title>
+  <link rel="stylesheet" href="radio.css">
+</head>
+<body>
+  <canvas id="radio-canvas" aria-hidden="true"></canvas>
+
+  <div id="stage-shell">
+    <header id="top-bar" aria-label="电台顶部控制栏">
+      <div class="top-group">
+        <button id="btn-back-shelf" class="top-btn" type="button" data-i18n-text="backToShelf" data-i18n-title="backToShelf">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+          <span class="btn-text">回到书房</span>
+        </button>
+        <button id="btn-back-reader" class="top-btn" type="button" hidden data-i18n-text="backToReader" data-i18n-title="backToReader">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+          <span class="btn-text">返回阅读</span>
+        </button>
+        <button id="btn-toggle-sidebar" class="top-btn top-btn-icon" type="button" aria-pressed="false" data-i18n-aria="toggleSidebar" data-i18n-title="toggleSidebar">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+        </button>
+      </div>
+
+      <div class="top-group">
+        <button id="btn-sleep-timer" class="top-btn" type="button" data-i18n-title="sleepTimer">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          <span id="sleep-label" class="btn-text">定时关闭</span>
+        </button>
+        <span id="top-clock" class="top-clock" aria-hidden="true">00:00</span>
+        <button id="btn-freeze" class="top-btn" type="button" aria-pressed="false" data-i18n-text="freezeFrame" data-i18n-title="freezeFrame">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4v16"/><path d="M14 4v16"/></svg>
+          <span class="btn-text">静帧护眼</span>
+        </button>
+        <button id="btn-pure-glow" class="top-btn" type="button" aria-pressed="false" data-i18n-text="pureGlowEnter" data-i18n-title="pureGlowEnter">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
+          <span class="btn-text">纯享微光</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="lyric-stage" aria-label="深夜电台夜话舞台">
+      <div id="lyric-card">
+        <div id="station-meta">
+          <span id="station-freq" class="tabular">98.6 MHz</span>
+          <span id="station-name">深夜微光频道</span>
+          <button id="btn-favorite" class="meta-icon-btn" type="button" aria-pressed="false" data-i18n-aria="favoriteAdd" data-i18n-title="favoriteAdd">
+            <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
+          </button>
+          <span id="status-badge" hidden></span>
+        </div>
+        <p id="lyric-line">窗外夜色正浓，桌灯留一盏给你。</p>
+        <div id="lyric-sub">
+          <span id="now-playing-title"></span>
+          <span id="source-hint"></span>
+          <span id="stream-meta" hidden></span>
+        </div>
+      </div>
+    </main>
+
+    <div id="pure-glow-pill" hidden>
+      <button id="btn-exit-pure-glow" class="top-btn" type="button" data-i18n-text="pureGlowExit">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/></svg>
+        <span class="btn-text">退出纯享</span>
+      </button>
+      <span id="pure-glow-hint" data-i18n-text="pureGlowHint">按 P 或双击画面退出纯享</span>
+    </div>
+
+    <aside id="right-toolbar" role="toolbar" aria-orientation="vertical" focusgroup="toolbar wrap block" aria-label="电台舞台工具栏" aria-controls="radio-canvas">
+      <div class="tool-group" role="group" aria-label="播放控制" data-i18n-aria="toolbarGroupPlayback">
+        <button id="btn-play-pause" class="tool-btn tool-btn-primary" type="button" aria-pressed="false" data-i18n-aria="play" data-i18n-title="play">
+          <svg class="icon-play" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>
+          <svg class="icon-pause" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>
+        </button>
+        <button id="btn-prev-station" class="tool-btn" type="button" data-i18n-aria="prevStation" data-i18n-title="prevStation">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" x2="5" y1="19" y2="5"/></svg>
+        </button>
+        <button id="btn-next-station" class="tool-btn" type="button" data-i18n-aria="nextStation" data-i18n-title="nextStation">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" x2="19" y1="5" y2="19"/></svg>
+        </button>
+        <button id="btn-next-segment" class="tool-btn" type="button" data-i18n-aria="nextSegment" data-i18n-title="nextSegment">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 9h8"/><path d="M8 13h5"/></svg>
+        </button>
+        <button id="btn-save-journal" class="tool-btn" type="button" data-i18n-aria="saveToJournal" data-i18n-title="saveToJournal">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        </button>
+      </div>
+
+      <span class="tool-sep" role="separator" aria-orientation="horizontal"></span>
+
+      <div class="tool-group" role="group" aria-label="光影与频道" data-i18n-aria="toolbarGroupAtmosphere">
+        <button id="btn-fx-console" class="tool-btn" type="button" popovertarget="fx-popover" aria-haspopup="dialog" aria-expanded="false" data-i18n-aria="fxConsole" data-i18n-title="fxConsole">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="21" x2="14" y1="4" y2="4"/><line x1="10" x2="3" y1="4" y2="4"/><line x1="21" x2="12" y1="12" y2="12"/><line x1="8" x2="3" y1="12" y2="12"/><line x1="21" x2="16" y1="20" y2="20"/><line x1="12" x2="3" y1="20" y2="20"/><line x1="14" x2="14" y1="2" y2="6"/><line x1="8" x2="8" y1="10" y2="14"/><line x1="16" x2="16" y1="18" y2="22"/></svg>
+        </button>
+        <button id="btn-station-list" class="tool-btn" type="button" popovertarget="station-popover" aria-haspopup="dialog" aria-expanded="false" data-i18n-aria="stationSwitcher" data-i18n-title="stationSwitcher">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
+        </button>
+        <button id="btn-explore-drawer" class="tool-btn" type="button" data-i18n-aria="exploreDrawer" data-i18n-title="exploreDrawer">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+        </button>
+        <button id="btn-palette" class="tool-btn" type="button" data-i18n-aria="commandPalette" data-i18n-title="commandPalette">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <footer id="fm-ribbon" aria-label="调频标尺与音量">
+      <div id="fm-dial" role="slider" tabindex="0" aria-label="调频频率" aria-valuemin="88.0" aria-valuemax="108.0" aria-valuenow="98.6" aria-valuetext="98.6 MHz">
+        <div id="fm-ticks" aria-hidden="true"></div>
+        <div id="fm-station-dots" aria-hidden="true"></div>
+        <div id="fm-needle" aria-hidden="true"></div>
+      </div>
+      <div id="fm-readout" class="tabular" aria-live="off">98.6 MHz</div>
+      <div id="volume-wrap">
+        <label for="volume-slider" class="vol-icon-label" data-i18n-aria="volumeLabel">
+          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+        </label>
+        <input id="volume-slider" type="range" min="0.05" max="1" step="0.01" value="0.7" aria-label="电台音量">
+        <output id="volume-readout" for="volume-slider" class="tabular">70%</output>
+      </div>
+    </footer>
+  </div>
+
+  <section id="fx-popover" class="glass-popover" popover="auto" role="dialog" aria-labelledby="fx-title">
+    <div class="popover-head">
+      <h2 id="fx-title" class="popover-title" data-i18n-text="fxTitle">窗景光影调节</h2>
+      <button id="btn-close-fx" class="popover-close" type="button" data-i18n-aria="closePanel" data-i18n-title="closePanel">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+
+    <div class="popover-body">
+      <div class="control-block">
+        <span class="control-label" data-i18n-text="sceneLabel">意境窗景</span>
+        <div id="scene-group" class="preset-grid" role="group">
+          <button type="button" class="preset-card preset-card-wide" data-scene="auto" aria-pressed="true">
+            <span class="pc-name" data-i18n-text="sceneAuto">随台自动</span>
+            <span class="pc-desc" data-i18n-text="sceneAutoDesc">跟随电台切换意境</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="rain_glass" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneRainGlass">雨夜玻璃窗</span>
+            <span class="pc-desc" data-i18n-text="sceneRainGlassDesc">雨滴停留 · 汇聚 · 滑落</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="dust_particles" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneDustParticles">星尘</span>
+            <span class="pc-desc" data-i18n-text="sceneDustParticlesDesc">极细星点 · 呼吸闪烁</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="cover_mosaic" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneCoverMosaic">封面粒子</span>
+            <span class="pc-desc" data-i18n-text="sceneCoverMosaicDesc">底景化为点阵</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="star_river" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneStarRiver">星河</span>
+            <span class="pc-desc" data-i18n-text="sceneStarRiverDesc">五道星流 · 随声微亮</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="eclipse_halo" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneEclipseHalo">月蚀圣环</span>
+            <span class="pc-desc" data-i18n-text="sceneEclipseHaloDesc">黑曜轨道 · 冷金日冕</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="neon_drizzle" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneNeonDrizzle">雨幕霓虹</span>
+            <span class="pc-desc" data-i18n-text="sceneNeonDrizzleDesc">城市雨丝 · 色谱残光</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="prism_flock" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="scenePrismFlock">折光蝶群</span>
+            <span class="pc-desc" data-i18n-text="scenePrismFlockDesc">折纸翼阵 · 光谱迁徙</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="abyssal_bloom" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneAbyssalBloom">深海绽放</span>
+            <span class="pc-desc" data-i18n-text="sceneAbyssalBloomDesc">生物荧光 · 潮汐花冠</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="sonic_topography" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneSonicTopography">音域回响</span>
+            <span class="pc-desc" data-i18n-text="sceneSonicTopographyDesc">二十四频段地形</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="vinyl_orbit" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneVinylOrbit">唱片</span>
+            <span class="pc-desc" data-i18n-text="sceneVinylOrbitDesc">同心纹路 · 蝶形反光</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="tunnel_drum" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneTunnelDrum">滚筒</span>
+            <span class="pc-desc" data-i18n-text="sceneTunnelDrumDesc">环形隧道 · 迎面而来</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="planet" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="scenePlanet">星球</span>
+            <span class="pc-desc" data-i18n-text="scenePlanetDesc">灯照气态星 · 断续星环</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="hearth_ember" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneHearthEmber">壁炉余烬</span>
+            <span class="pc-desc" data-i18n-text="sceneHearthEmberDesc">暖炉火星 · 热浪微漾</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="moonlit_caustics" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneMoonlitCaustics">月光焦散</span>
+            <span class="pc-desc" data-i18n-text="sceneMoonlitCausticsDesc">长虹玻璃 · 涟漪干涉</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="pure_glass" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="scenePureGlass">虚空</span>
+            <span class="pc-desc" data-i18n-text="scenePureGlassDesc">无粒子 · 纯净玻璃</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sliders-grid">
+        <div class="slider-field">
+          <div class="slider-head">
+            <label for="slider-intensity" class="control-label" data-i18n-text="paramIntensity" data-i18n-rain="paramIntensityRain" data-i18n-cloud="paramIntensityCloud">光影浓度</label>
+            <output id="out-intensity" for="slider-intensity" class="slider-val tabular">68%</output>
+          </div>
+          <input id="slider-intensity" data-param="intensity" type="range" min="0" max="1" step="0.01" value="0.68">
+        </div>
+
+        <div class="slider-field">
+          <div class="slider-head">
+            <label for="slider-mist" class="control-label" data-i18n-text="paramMist" data-i18n-rain="paramMistRain" data-i18n-cloud="paramMistCloud">窗雾弥散</label>
+            <output id="out-mist" for="slider-mist" class="slider-val tabular">42%</output>
+          </div>
+          <input id="slider-mist" data-param="mist" type="range" min="0" max="1" step="0.01" value="0.42">
+        </div>
+
+        <div class="slider-field">
+          <div class="slider-head">
+            <label for="slider-refraction" class="control-label" data-i18n-text="paramRefraction" data-i18n-rain="paramRefractionRain" data-i18n-cloud="paramRefractionCloud">玻璃折射</label>
+            <output id="out-refraction" for="slider-refraction" class="slider-val tabular">58%</output>
+          </div>
+          <input id="slider-refraction" data-param="refraction" type="range" min="0" max="1" step="0.01" value="0.58">
+        </div>
+
+        <div class="slider-field">
+          <div class="slider-head">
+            <label for="slider-reactivity" class="control-label" data-i18n-text="paramReactivity">声光律动</label>
+            <output id="out-reactivity" for="slider-reactivity" class="slider-val tabular">55%</output>
+          </div>
+          <input id="slider-reactivity" data-param="reactivity" type="range" min="0" max="1" step="0.01" value="0.55">
+        </div>
+
+        <div class="slider-field">
+          <div class="slider-head">
+            <label for="slider-camera-motion" class="control-label" data-i18n-text="paramCameraMotion">镜头呼吸</label>
+            <output id="out-camera-motion" for="slider-camera-motion" class="slider-val tabular">45%</output>
+          </div>
+          <input id="slider-camera-motion" data-param="camera_motion" type="range" min="0" max="1" step="0.01" value="0.45">
+        </div>
+
+        <div class="slider-field">
+          <div class="slider-head">
+            <label for="slider-glass-opacity" class="control-label" data-i18n-text="paramGlassOpacity">词卡透光</label>
+            <output id="out-glass-opacity" for="slider-glass-opacity" class="slider-val tabular">52%</output>
+          </div>
+          <input id="slider-glass-opacity" data-param="glass_opacity" type="range" min="0" max="1" step="0.01" value="0.52">
+        </div>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label" data-i18n-text="backdropLabel">窗外底景</span>
+        <div id="backdrop-group" class="segmented-group" role="group">
+          <button type="button" class="seg-btn" data-backdrop-mode="pure" aria-pressed="true" data-i18n-text="backdropPure">纯净玻璃</button>
+          <button type="button" class="seg-btn" data-backdrop-mode="fluid" aria-pressed="false" data-i18n-text="backdropFluid">渐变流体</button>
+          <button type="button" class="seg-btn" data-backdrop-mode="station" aria-pressed="false" data-i18n-text="backdropStation">电台原画</button>
+          <button type="button" class="seg-btn" data-backdrop-mode="custom" aria-pressed="false" data-i18n-text="backdropCustom">自选底景</button>
+        </div>
+        <div class="backdrop-actions">
+          <button id="btn-pick-backdrop" class="sub-action-btn" type="button" data-i18n-text="pickCustomBackdrop" data-i18n-title="pickCustomBackdrop">上传图片或视频</button>
+          <button id="btn-clear-backdrop" class="sub-action-btn" type="button" hidden data-i18n-text="clearCustomBackdrop" data-i18n-title="clearCustomBackdrop">清除自选底景</button>
+        </div>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label" data-i18n-text="textureLabel">玻璃与粒子</span>
+        <div id="glass-group" class="segmented-group" role="group">
+          <button type="button" class="seg-btn" data-glass="dispersion" aria-pressed="true" data-i18n-text="glassDispersion">色散玻璃</button>
+          <button type="button" class="seg-btn" data-glass="soft" aria-pressed="false" data-i18n-text="glassSoft">轻量毛玻璃</button>
+        </div>
+        <div id="density-group" class="segmented-group" role="group">
+          <button type="button" class="seg-btn" data-density="fine" aria-pressed="true" data-i18n-text="densityFine">细腻</button>
+          <button type="button" class="seg-btn" data-density="balanced" aria-pressed="false" data-i18n-text="densityBalanced">均衡</button>
+          <button type="button" class="seg-btn" data-density="eco" aria-pressed="false" data-i18n-text="densityEco">节能</button>
+        </div>
+        <span class="hotkey-hint" data-i18n-text="hotkeyHint">[ ] 切换意境 · G 切换玻璃色散</span>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label" data-i18n-text="moodLabel">时间张力</span>
+        <div id="mood-group" class="segmented-group" role="group">
+          <button type="button" class="seg-btn" data-mood="calm" aria-pressed="false" data-i18n-text="moodCalm">微澜</button>
+          <button type="button" class="seg-btn" data-mood="balanced" aria-pressed="true" data-i18n-text="moodBalanced">匀息</button>
+          <button type="button" class="seg-btn" data-mood="expressive" aria-pressed="false" data-i18n-text="moodExpressive">潮汐</button>
+        </div>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label" data-i18n-text="lampColorLabel">灯色气氛</span>
+        <div id="lamp-color-group" class="swatch-group" role="group">
+          <button type="button" class="swatch-btn" data-lamp-color="amber" aria-pressed="true" data-i18n-aria="lampAmber" data-i18n-title="lampAmber"></button>
+          <button type="button" class="swatch-btn" data-lamp-color="ember" aria-pressed="false" data-i18n-aria="lampEmber" data-i18n-title="lampEmber"></button>
+          <button type="button" class="swatch-btn" data-lamp-color="starry" aria-pressed="false" data-i18n-aria="lampStarry" data-i18n-title="lampStarry"></button>
+          <button type="button" class="swatch-btn" data-lamp-color="rose" aria-pressed="false" data-i18n-aria="lampRose" data-i18n-title="lampRose"></button>
+        </div>
+      </div>
+
+      <div class="control-block">
+        <span class="control-label" data-i18n-text="lampModeLabel">灯光律动</span>
+        <div id="lamp-mode-group" class="segmented-group" role="group">
+          <button type="button" class="seg-btn" data-lamp-mode="audio" aria-pressed="true" data-i18n-text="lampModeAudio">随声微漾</button>
+          <button type="button" class="seg-btn" data-lamp-mode="breathe_478" aria-pressed="false" data-i18n-text="lampModeBreathe">四七八呼吸</button>
+          <button type="button" class="seg-btn" data-lamp-mode="steady" aria-pressed="false" data-i18n-text="lampModeSteady">恒温长亮</button>
+        </div>
+      </div>
+
+      <div class="control-block slots-section">
+        <label for="slot-name-input" class="control-label" data-i18n-text="visualSlotNameLabel">配方名称</label>
+        <input id="slot-name-input" class="slot-name-input" type="text" maxlength="40" autocomplete="off">
+        <span class="control-label slots-heading" data-i18n-text="visualSlotsLabel">视觉配方槽位</span>
+        <div id="visual-slots-list" class="visual-slots-list" role="group" data-i18n-aria="visualSlotsLabel">
+          <div class="visual-slot-row" data-slot-row="0">
+            <button type="button" class="slot-apply-btn" data-slot-apply="0" disabled>
+              <span class="slot-index tabular">1</span>
+              <span class="slot-meta">
+                <span class="slot-title" data-i18n-text="visualSlotEmpty">空配方位</span>
+                <span class="slot-sub"></span>
+              </span>
+            </button>
+            <button type="button" class="slot-save-btn" data-slot-save="0">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+            </button>
+          </div>
+          <div class="visual-slot-row" data-slot-row="1">
+            <button type="button" class="slot-apply-btn" data-slot-apply="1" disabled>
+              <span class="slot-index tabular">2</span>
+              <span class="slot-meta">
+                <span class="slot-title" data-i18n-text="visualSlotEmpty">空配方位</span>
+                <span class="slot-sub"></span>
+              </span>
+            </button>
+            <button type="button" class="slot-save-btn" data-slot-save="1">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+            </button>
+          </div>
+          <div class="visual-slot-row" data-slot-row="2">
+            <button type="button" class="slot-apply-btn" data-slot-apply="2" disabled>
+              <span class="slot-index tabular">3</span>
+              <span class="slot-meta">
+                <span class="slot-title" data-i18n-text="visualSlotEmpty">空配方位</span>
+                <span class="slot-sub"></span>
+              </span>
+            </button>
+            <button type="button" class="slot-save-btn" data-slot-save="2">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="station-popover" class="glass-popover" popover="auto" role="dialog" aria-labelledby="stations-title">
+    <div class="popover-head">
+      <h2 id="stations-title" class="popover-title" data-i18n-text="stationsTitle">已调谐频道</h2>
+      <button id="btn-close-stations" class="popover-close" type="button" data-i18n-aria="closePanel" data-i18n-title="closePanel">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div id="station-list" class="station-list" role="listbox"></div>
+    <div class="popover-foot">
+      <button id="btn-open-explore-from-list" class="sub-action-btn" type="button" data-i18n-text="openExplore">浏览全部电台与自定义</button>
+    </div>
+  </section>
+
+  <div id="entry-ritual-hint" role="status" aria-live="polite" hidden>
+    <span id="entry-ritual-text" data-i18n-text="firstEntryHint">拖动下方标尺调频，点击右侧调音台调节窗景与灯色</span>
+    <button id="btn-dismiss-entry-hint" class="entry-hint-close" type="button" data-i18n-aria="dismissHint" data-i18n-title="dismissHint">
+      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+    </button>
+  </div>
+  <div id="toast-region" aria-live="polite"></div>
+  <div id="sr-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="radio.js"></script>
+</body>
+</html>

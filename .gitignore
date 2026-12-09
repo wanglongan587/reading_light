@@ -10,3 +10,5 @@
 .env.local
 .env.*.local
 
+
+/web/shots/

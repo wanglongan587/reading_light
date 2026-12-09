@@ -3,7 +3,11 @@ use crate::{
     prism::{RadioLampColor, RadioLampMode},
     radio::{self, NightSegment, RadioStation, RadioStationKind},
 };
-use glow_core::{CustomRadioStation, valid_radio_stream_url};
+use glow_core::{
+    CustomRadioStation, RadioVisualSlot, sniff_radio_bg_media, valid_radio_bg_file,
+    valid_radio_stream_url,
+};
+use std::io::Read as _;
 
 const GENRE_SEARCH_TAGS: &[(&str, &str, &str)] = &[
     ("lofi", "Lofi 书房", "Lo-fi Study"),
@@ -135,12 +139,491 @@ impl ReadingApp {
         (Some(remaining.ceil() as u32), dim)
     }
 
-    fn set_radio_toast(&mut self, msg: impl Into<String>) {
+    fn set_radio_toast(&mut self, msg: impl Into<String>, cx: &App) {
+        let msg = msg.into();
+        if self.is_radio_webview_ready_visible() {
+            self.send_radio(
+                RadioBridgeCommand::Toast {
+                    message: msg.clone(),
+                    is_error: false,
+                },
+                cx,
+            );
+        }
         self.set_notice(msg);
         self.radio_toast_at = Some(Instant::now());
     }
 
+    pub(super) fn gc_radio_bg(root: &std::path::Path, keep_file: Option<&str>) {
+        let dir = root.join("radio_bg");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str());
+            if keep_file.is_some() && name == keep_file {
+                continue;
+            }
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    fn retain_recent_radio_bg(root: &std::path::Path, keep_count: usize) {
+        let dir = root.join("radio_bg");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if !path.is_file() {
+                    return None;
+                }
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                Some((modified, path))
+            })
+            .collect();
+        files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for (_, path) in files.into_iter().skip(keep_count) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    pub(super) fn is_radio_webview_visible(&self) -> bool {
+        self.page == Page::Radio
+            && !self.busy
+            && self.active_modal.is_none()
+            && self.store.state.privacy_seen
+            && self.radio_webview.is_some()
+    }
+
+    pub(super) fn is_radio_webview_ready_visible(&self) -> bool {
+        self.page == Page::Radio
+            && !self.busy
+            && self.active_modal.is_none()
+            && self.store.state.privacy_seen
+            && self.radio_webview_ready
+            && (self.radio_webview.is_some() || cfg!(test))
+    }
+
+    /// Park the radio WebView with zero bounds instead of hiding it.
+    ///
+    /// A hidden WebView2 suspends composition, so the first time it is shown again it paints
+    /// a black frame for a moment (the "black flash" on the first click on 电台). Keeping it
+    /// visible with zero bounds keeps the stage warm and composited: entering the Radio page
+    /// then shows the real stage immediately.
+    pub(super) fn park_radio_webview<C: AppContext>(&self, cx: &mut C) {
+        if let Some(view) = &self.radio_webview {
+            view.update(cx, |v, _| {
+                v.show();
+                // Real size, parked far outside the client area: WebView2 keeps compositing
+                // (and the page keeps its layout) so revealing the stage is a plain move.
+                let _ = v.set_bounds(wry::Rect {
+                    position: wry::dpi::LogicalPosition::new(-8192.0, -8192.0).into(),
+                    size: wry::dpi::LogicalSize::new(1280.0, 800.0).into(),
+                });
+            });
+        }
+    }
+
+    pub(super) fn ensure_radio_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(test)
+            || self.is_smoke()
+            || self.radio_webview.is_some()
+            || self.radio_webview_creating
+        {
+            return;
+        }
+        let stamp = glow_core::model::now().replace([':', '.'], "-");
+        let session = format!("radio-{stamp}");
+        self.radio_session = session.clone();
+        self.radio_webview_ready = false;
+        self.radio_webview_failed = false;
+        self.radio_webview_was_visible = false;
+        self.radio_request = 0;
+        self.radio_last_event = 0;
+        self.last_sent_radio_state = None;
+        let (tx, rx) = mpsc::sync_channel(128);
+        self.radio_rx = Some(rx);
+
+        #[cfg(target_os = "windows")]
+        {
+            let raw_handle = match wry::raw_window_handle::HasWindowHandle::window_handle(window) {
+                Ok(h) => h.as_raw(),
+                Err(err) => {
+                    self.radio_rx = None;
+                    self.radio_webview_creating = false;
+                    self.radio_webview_failed = true;
+                    self.set_error(format!("深夜电台动态舞台启动失败：{err}"));
+                    return;
+                }
+            };
+            self.radio_webview_creating = true;
+            let root = self.store.root.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                futures_timer::Delay::new(Duration::ZERO).await;
+                let should_build = this
+                    .read_with(cx, |app, _| {
+                        app.radio_session == session && app.radio_webview.is_none()
+                    })
+                    .unwrap_or(false);
+                if !should_build {
+                    let _ = this.update(cx, |app, _| {
+                        if app.radio_session == session {
+                            app.radio_webview_creating = false;
+                        }
+                    });
+                    return;
+                }
+                let built = platform::build_radio_stage_raw(raw_handle, session.clone(), root, tx);
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.radio_session != session {
+                        return;
+                    }
+                    app.radio_webview_creating = false;
+                    match built {
+                        Ok(raw_webview) => {
+                            let view = cx.new(|cx| WebView::new(raw_webview, window, cx));
+                            app.radio_webview = Some(view);
+                            // Stay parked (zero bounds) until the page is ready, so the boot
+                            // stage - never a blank WebView - is what the user sees first.
+                            if !app.is_radio_webview_ready_visible() {
+                                app.park_radio_webview(cx);
+                            }
+                            app.ensure_radio_telemetry_loop(window, cx);
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            app.radio_webview = None;
+                            app.radio_rx = None;
+                            app.radio_webview_ready = false;
+                            app.radio_webview_failed = true;
+                            app.set_error(err.to_string());
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            match platform::create_radio_stage(window, cx, session, self.store.root.clone(), tx) {
+                Ok(view) => {
+                    self.radio_webview = Some(view);
+                    self.ensure_radio_telemetry_loop(window, cx);
+                }
+                Err(err) => {
+                    self.radio_webview = None;
+                    self.radio_rx = None;
+                    self.radio_webview_ready = false;
+                    self.radio_webview_failed = true;
+                    self.set_error(err.to_string());
+                }
+            }
+        }
+    }
+
+    fn ensure_radio_telemetry_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(test) || self.radio_telemetry_loop_started {
+            return;
+        }
+        self.radio_telemetry_loop_started = true;
+        let window_handle = window.window_handle();
+        let view = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            loop {
+                futures_timer::Delay::new(Duration::from_millis(33)).await;
+                let Some(view) = view.upgrade() else {
+                    break;
+                };
+                let _ = window_handle.update(cx, |_, _, cx| {
+                    view.update(cx, |app, cx| app.push_radio_telemetry(cx));
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn push_radio_telemetry(&self, cx: &App) {
+        if !self.is_radio_webview_ready_visible() {
+            return;
+        }
+        let Some(view) = &self.radio_webview else {
+            return;
+        };
+        let playing_active = self.radio_status.playing && !self.radio_status.paused;
+        let breathe_478 = self.store.state.radio.lamp_mode == "breathe_478";
+        let scatter_active = self
+            .radio_scatter_until
+            .is_some_and(|until| Instant::now() < until);
+        if !(playing_active || breathe_478 || scatter_active) {
+            return;
+        }
+        let now_ms = self.radio_telemetry_epoch.elapsed().as_millis() as u64;
+        if self.radio_telemetry_in_flight.load(Ordering::Acquire) {
+            let sent_ms = self.radio_telemetry_sent_at_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(sent_ms) < 250 {
+                return;
+            }
+            self.radio_telemetry_in_flight
+                .store(false, Ordering::Release);
+        }
+        if self.radio_telemetry_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.radio_telemetry_sent_at_ms
+            .store(now_ms, Ordering::Release);
+
+        let (raw32, _) = if let Some(player) = &self.radio_player {
+            player.telemetry_handle().snapshot()
+        } else {
+            ([0.0; 32], 0)
+        };
+        let mut packet = [0.0_f32; RADIO_TELEMETRY_LEN];
+        if playing_active {
+            for (dst, &src) in packet[..32].iter_mut().zip(raw32.iter()) {
+                *dst = if src.is_finite() {
+                    src.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+        let reduced = self.theme().reduced_motion;
+        let level = packet[0];
+        let breathe_elapsed = self.radio_breathe_started.elapsed().as_secs_f32();
+        let phase = self.radio_telemetry_epoch.elapsed().as_secs_f32();
+        packet[32] = if reduced {
+            0.78 + level * 0.06
+        } else {
+            match self.store.state.radio.lamp_mode.as_str() {
+                "breathe_478" => {
+                    let bp = prism::breathing_phase(breathe_elapsed);
+                    (bp.radius_factor + level * 0.05).clamp(0.42, 1.08)
+                }
+                "steady" => 0.82 + 0.025 * (phase * 0.42).sin(),
+                _ => (0.72 + 0.11 * (phase * 0.68).sin() + level * 0.22).clamp(0.54, 1.08),
+            }
+        };
+        packet[33] = self.radio_sleep_remaining_and_dim().1;
+        packet[34] = if playing_active { 1.0 } else { 0.0 };
+
+        let mut js = String::with_capacity(280);
+        js.push_str("window.glowRadioTelemetry&&window.glowRadioTelemetry([");
+        for (idx, &val) in packet.iter().enumerate() {
+            if idx > 0 {
+                js.push(',');
+            }
+            use std::fmt::Write as _;
+            let _ = write!(js, "{val:.3}");
+        }
+        js.push_str("]);");
+
+        let flag = Arc::clone(&self.radio_telemetry_in_flight);
+        if view
+            .read(cx)
+            .raw()
+            .evaluate_script_with_callback(&js, move |_| {
+                flag.store(false, Ordering::Release);
+            })
+            .is_err()
+        {
+            self.radio_telemetry_in_flight
+                .store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) fn send_radio(&mut self, command: RadioBridgeCommand, cx: &App) {
+        #[cfg(all(test, feature = "ui-test"))]
+        self.sent_radio_commands.push(command.clone());
+        self.radio_request += 1;
+        let envelope = RadioBridgeCommandEnvelope {
+            version: BRIDGE_PROTOCOL_VERSION,
+            session: self.radio_session.clone(),
+            request_id: self.radio_request,
+            command,
+        };
+        let Ok(payload) = serde_json::to_string(&envelope) else {
+            return;
+        };
+        if let Some(view) = &self.radio_webview {
+            let script = format!("window.glowRadioReceive&&window.glowRadioReceive({payload});");
+            let _ = view.read(cx).raw().evaluate_script(&script);
+        }
+    }
+
+    fn build_radio_station_summaries(&self) -> Vec<RadioStationSummary> {
+        let en = self.locale().is_english();
+        let origin = platform::radio_origin();
+        self.all_radio_stations()
+            .into_iter()
+            .map(|st| {
+                let asset = radio::station_scene_asset(&st.id);
+                let kind = match st.kind {
+                    RadioStationKind::OnlineStream => "online",
+                    RadioStationKind::NightHost => "night_host",
+                    RadioStationKind::BookEchoHost => "book_echo",
+                    RadioStationKind::AmbientSynth => "ambient_synth",
+                    RadioStationKind::LocalFolder => "local_folder",
+                };
+                let is_favorite = self.store.state.radio.favorites.iter().any(|f| f == &st.id);
+                RadioStationSummary {
+                    id: st.id.clone(),
+                    frequency_mhz: st.frequency_mhz,
+                    name: st.display_name(en),
+                    subtitle: st.display_subtitle(en),
+                    mood_line: st.display_mood_line(en),
+                    kind: kind.into(),
+                    badge_label: st.kind.badge_label_for(en).into(),
+                    scene_url: format!("{origin}/assets/{asset}"),
+                    suggested_lamp: st.suggested_lamp.into(),
+                    default_scene: radio::station_default_scene(&st.id).into(),
+                    is_favorite,
+                    is_custom: st.is_custom,
+                    tags: st.tags,
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn send_radio_stations(&mut self, cx: &App) {
+        let stations = self.build_radio_station_summaries();
+        self.send_radio(RadioBridgeCommand::SyncStations { stations }, cx);
+    }
+
+    fn build_radio_bridge_state(&self) -> RadioBridgeState {
+        let en = self.locale().is_english();
+        let t = self.theme();
+        let origin = platform::radio_origin();
+        let font_url = t
+            .font_asset
+            .as_ref()
+            .map(|font| format!("{origin}/theme/{}/{font}", t.id));
+        let font_family =
+            glow_core::bridge::sanitize_radio_font_family(&t.font, font_url.is_some());
+        let current = self.current_radio_station();
+        let station_mhz = if self.radio_status.playing && self.radio_status.frequency_mhz > 0.0 {
+            self.radio_status.frequency_mhz
+        } else {
+            current.frequency_mhz
+        };
+        let station_name =
+            if !en && self.radio_status.playing && !self.radio_status.station_name.is_empty() {
+                self.radio_status.station_name.clone()
+            } else {
+                current.display_name(en)
+            };
+        let (fallback_title, fallback_line, fallback_hint) =
+            radio::initial_copy_for_station_for(&current, &[], en);
+        let now_playing_title = if (!en || current.is_custom)
+            && !self.radio_status.now_playing_title.is_empty()
+            && self.radio_status.station_id == current.id
+        {
+            self.radio_status.now_playing_title.clone()
+        } else {
+            fallback_title
+        };
+        let current_line = if !en
+            && !self.radio_status.current_line.is_empty()
+            && self.radio_status.station_id == current.id
+        {
+            self.radio_status.current_line.clone()
+        } else {
+            fallback_line
+        };
+        let source_hint = if !en
+            && !self.radio_status.source_hint.is_empty()
+            && self.radio_status.station_id == current.id
+        {
+            self.radio_status.source_hint.clone()
+        } else {
+            fallback_hint
+        };
+        let (sleep_remaining_secs, dim_factor) = self.radio_sleep_remaining_and_dim();
+        let custom_bg_file = self
+            .store
+            .state
+            .radio
+            .custom_bg_file
+            .as_deref()
+            .filter(|f| valid_radio_bg_file(f));
+        let custom_bg_url = custom_bg_file.map(|f| format!("{origin}/custom-bg/{f}"));
+        let custom_bg_is_video = custom_bg_file.is_some_and(|f| {
+            f.rsplit('.')
+                .next()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
+        });
+
+        RadioBridgeState {
+            locale: self.locale().code().into(),
+            reduced_motion: t.reduced_motion,
+            font_url,
+            font_family,
+            playing: self.radio_status.playing,
+            paused: self.radio_status.paused,
+            tuning: self.radio_status.tuning,
+            connecting: self.radio_status.connecting,
+            fallback_offline: self.radio_status.fallback_offline,
+            host_speaking: self.radio_status.host_speaking,
+            station_id: current.id,
+            station_name,
+            frequency_mhz: station_mhz,
+            now_playing_title,
+            current_line,
+            source_hint,
+            stream_meta: self.radio_status.stream_meta.clone(),
+            lamp_color: self.store.state.radio.lamp_color.clone(),
+            lamp_mode: self.store.state.radio.lamp_mode.clone(),
+            volume: self.store.state.radio.volume.clamp(0.05, 1.0),
+            pure_glow: self.radio_pure_glow,
+            sidebar_hidden: self.radio_hide_sidebar,
+            can_back_to_reader: self.active_book.is_some(),
+            sleep_remaining_secs,
+            dim_factor,
+            visual: self.store.state.radio.visual.sanitized(),
+            visual_slots: self
+                .store
+                .state
+                .radio
+                .visual_slots
+                .iter()
+                .take(3)
+                .map(|slot| slot.sanitized())
+                .collect(),
+            custom_bg_url,
+            custom_bg_is_video,
+        }
+    }
+
+    pub(super) fn sync_radio_state_if_changed(&mut self, cx: &App) {
+        let next = self.build_radio_bridge_state();
+        if self.last_sent_radio_state.as_ref() == Some(&next) {
+            return;
+        }
+        self.radio_state_rev += 1;
+        self.last_sent_radio_state = Some(next.clone());
+        self.send_radio(
+            RadioBridgeCommand::SyncState {
+                state_rev: self.radio_state_rev,
+                state: next,
+            },
+            cx,
+        );
+    }
+
     pub(super) fn step_radio_motion(&mut self, reduced_motion: bool) -> bool {
+        if self.is_radio_webview_ready_visible() {
+            return false;
+        }
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.radio_last_motion_at)
@@ -250,7 +733,9 @@ impl ReadingApp {
         self.radio_dial_dragging = true;
         self.radio_drag_mhz = Some(mhz);
         self.radio_dial_display_mhz = mhz;
-        self.schedule_motion_frame(window, cx);
+        if !self.is_radio_webview_ready_visible() {
+            self.schedule_motion_frame(window, cx);
+        }
         cx.notify();
     }
 
@@ -266,7 +751,9 @@ impl ReadingApp {
         if let Some(mhz) = self.mhz_from_dial_x(pos.x) {
             self.radio_drag_mhz = Some(mhz);
             self.radio_dial_display_mhz = mhz;
-            self.schedule_motion_frame(window, cx);
+            if !self.is_radio_webview_ready_visible() {
+                self.schedule_motion_frame(window, cx);
+            }
         }
     }
 
@@ -286,7 +773,9 @@ impl ReadingApp {
                 if cfg!(test) || self.theme().reduced_motion {
                     self.radio_dial_display_mhz = st.frequency_mhz;
                 }
-                self.schedule_motion_frame(window, cx);
+                if !self.is_radio_webview_ready_visible() {
+                    self.schedule_motion_frame(window, cx);
+                }
                 cx.notify();
             } else {
                 self.act(Action::RadioTuneMhz(mhz), window, cx);
@@ -451,10 +940,45 @@ impl ReadingApp {
             self.radio_status.error = None;
             self.radio_audio_level = 0.42;
         }
-        self.schedule_motion_frame(window, cx);
+        self.radio_scatter_until = Some(Instant::now() + Duration::from_millis(1200));
+        if !self.is_radio_webview_ready_visible() {
+            self.schedule_motion_frame(window, cx);
+        }
     }
 
-    pub(super) fn tick_radio(&mut self, cx: &mut Context<Self>) {
+    fn execute_tune_mhz(&mut self, mhz: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let en = self.locale().is_english();
+        let stations = self.all_radio_stations();
+        if let Some(st) = radio::nearest_station_for_mhz(&stations, mhz) {
+            let title = st.display_name(en);
+            let actual = st.frequency_mhz;
+            self.tune_to_station(st, true, window, cx);
+            self.set_radio_toast(
+                if en {
+                    format!("Locked onto FM {actual:.1} · {title}")
+                } else {
+                    format!("已吸附至 FM {actual:.1} · {title}")
+                },
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn tick_radio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 0. Flush debounced TuneMhz requests (B5)
+        if let Some(until) = self.radio_tune_debounce_until
+            && Instant::now() >= until
+        {
+            self.radio_tune_debounce_until = None;
+            if let Some(mhz) = self.radio_pending_tune_mhz.take() {
+                self.execute_tune_mhz(mhz, window, cx);
+                if self.radio_webview_ready {
+                    self.sync_radio_state_if_changed(cx);
+                }
+                cx.notify();
+            }
+        }
+
         // 1. Poll curated station search results
         if let Some(res) = self.radio_search_rx.as_ref().map(|rx| rx.try_recv()) {
             match res {
@@ -462,17 +986,20 @@ impl ReadingApp {
                     self.radio_search_rx = None;
                     let count = hits.len();
                     self.radio_search_results = hits;
-                    self.set_radio_toast(if count == 0 {
-                        self.tr(
-                            "暂未搜到匹配的 MP3 电台，换个关键词或点选治愈标签试试。",
-                            "No matching stations found. Try another keyword or mood tag.",
-                        )
-                        .to_owned()
-                    } else if self.locale().is_english() {
-                        format!("Found {count} stations. Click Preview or Pin to dial.")
-                    } else {
-                        format!("已为你找到 {count} 个深夜电台，点击即可试听或收藏到刻度尺。")
-                    });
+                    self.set_radio_toast(
+                        if count == 0 {
+                            self.tr(
+                                "暂未搜到匹配的 MP3 电台，换个关键词或点选治愈标签试试。",
+                                "No matching stations found. Try another keyword or mood tag.",
+                            )
+                            .to_owned()
+                        } else if self.locale().is_english() {
+                            format!("Found {count} stations. Click Preview or Pin to dial.")
+                        } else {
+                            format!("已为你找到 {count} 个深夜电台，点击即可试听或收藏到刻度尺。")
+                        },
+                        cx,
+                    );
                     cx.notify();
                 }
                 Ok(Err(err)) => {
@@ -498,20 +1025,35 @@ impl ReadingApp {
                 || next_status.connecting != self.radio_status.connecting
                 || next_status.fallback_offline != self.radio_status.fallback_offline
                 || next_status.station_id != self.radio_status.station_id
+                || next_status.now_playing_title != self.radio_status.now_playing_title
                 || next_status.current_line != self.radio_status.current_line
                 || next_status.source_hint != self.radio_status.source_hint
+                || next_status.stream_meta != self.radio_status.stream_meta
                 || next_status.host_speaking != self.radio_status.host_speaking
                 || next_status.error != self.radio_status.error;
             let level_changed = (next_level - self.radio_audio_level).abs() > 0.015;
+            let radio_wv_ready_visible = self.is_radio_webview_ready_visible();
             if let Some(err) = next_status.error.clone()
                 && self.radio_status.error.as_deref() != Some(err.as_str())
             {
-                self.error = Some(err);
+                self.error = Some(err.clone());
+                if radio_wv_ready_visible {
+                    self.send_radio(
+                        RadioBridgeCommand::Toast {
+                            message: err,
+                            is_error: true,
+                        },
+                        cx,
+                    );
+                }
             }
             self.radio_status = next_status;
             self.radio_audio_level = next_level;
-            if status_changed || level_changed {
+            if status_changed || (!radio_wv_ready_visible && level_changed) {
                 cx.notify();
+            }
+            if self.radio_webview_ready {
+                self.sync_radio_state_if_changed(cx);
             }
         }
 
@@ -523,10 +1065,16 @@ impl ReadingApp {
                 self.radio_sleep_started = None;
                 self.last_radio_sleep_sec = None;
                 self.stop_radio_if_playing();
-                self.set_radio_toast(self.tr(
-                    "深夜电台伴眠定时已结束，呼吸灯已熄灭，晚安。",
-                    "Radio sleep timer finished. Lamp dimmed out, good night.",
-                ));
+                self.set_radio_toast(
+                    self.tr(
+                        "深夜电台伴眠定时已结束，呼吸灯已熄灭，晚安。",
+                        "Radio sleep timer finished. Lamp dimmed out, good night.",
+                    ),
+                    cx,
+                );
+                if self.radio_webview_ready {
+                    self.sync_radio_state_if_changed(cx);
+                }
                 cx.notify();
             } else {
                 let (_, dim) = self.radio_sleep_remaining_and_dim();
@@ -536,6 +1084,186 @@ impl ReadingApp {
                 let rem_secs = (total - elapsed).max(0.0).ceil() as u32;
                 if self.last_radio_sleep_sec != Some(rem_secs) {
                     self.last_radio_sleep_sec = Some(rem_secs);
+                    if !self.is_radio_webview_ready_visible() || !self.radio_hide_sidebar {
+                        cx.notify();
+                    }
+                    if self.radio_webview_ready {
+                        self.sync_radio_state_if_changed(cx);
+                    }
+                }
+            }
+        }
+
+        // 4. Poll isolated Radio WebView IPC events
+        let messages = self
+            .radio_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().take(64).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for message in messages {
+            let Ok(envelope) = glow_core::bridge::parse_radio_event(&message, &self.radio_session)
+            else {
+                continue;
+            };
+            if envelope.request_id <= self.radio_last_event {
+                continue;
+            }
+            self.radio_last_event = envelope.request_id;
+            match envelope.event {
+                RadioBridgeEvent::Action { action } => match action {
+                    RadioUiAction::Ready => {
+                        self.radio_webview_ready = true;
+                        self.last_sent_radio_state = None;
+                        self.send_radio_stations(cx);
+                        self.sync_radio_state_if_changed(cx);
+                        let visible = self.is_radio_webview_visible();
+                        self.radio_webview_was_visible = visible;
+                        self.send_radio(RadioBridgeCommand::SetActive { active: visible }, cx);
+                        if visible && let Some(view) = &self.radio_webview {
+                            view.update(cx, |v, _| v.show());
+                            let _ = view.read(cx).raw().focus();
+                        }
+                        cx.notify();
+                    }
+                    RadioUiAction::TogglePlay => self.act(Action::RadioTogglePlay, window, cx),
+                    RadioUiAction::PrevStation => self.act(Action::RadioPrevStation, window, cx),
+                    RadioUiAction::NextStation => self.act(Action::RadioNextStation, window, cx),
+                    RadioUiAction::NextSegment => self.act(Action::RadioNextSegment, window, cx),
+                    RadioUiAction::CycleSleepTimer => {
+                        self.act(Action::RadioCycleSleepTimer, window, cx);
+                    }
+                    RadioUiAction::TogglePureGlow => {
+                        self.act(Action::RadioTogglePureGlow, window, cx);
+                    }
+                    RadioUiAction::ToggleSidebar => {
+                        self.act(Action::RadioToggleImmersive, window, cx);
+                    }
+                    RadioUiAction::SaveLineToJournal => {
+                        self.act(Action::RadioSaveLineToJournal, window, cx);
+                    }
+                    RadioUiAction::OpenExploreDrawer => {
+                        self.act(Action::RadioToggleDrawer, window, cx);
+                    }
+                    RadioUiAction::BackToShelf => self.act(Action::Page(Page::Shelf), window, cx),
+                    RadioUiAction::BackToReader => {
+                        if self.active_book.is_some() {
+                            self.act(Action::Page(Page::Reader), window, cx);
+                        }
+                    }
+                    RadioUiAction::OpenPalette => self.act(Action::TogglePalette, window, cx),
+                    RadioUiAction::Escape => self.handle_escape(window, cx),
+                    RadioUiAction::PickCustomBackdrop => {
+                        self.act(Action::RadioPickCustomBackdrop, window, cx);
+                    }
+                    RadioUiAction::ClearCustomBackdrop => {
+                        self.act(Action::RadioClearCustomBackdrop, window, cx);
+                    }
+                },
+                RadioBridgeEvent::TuneStation { station_id } => {
+                    self.act(Action::RadioTuneStation(station_id), window, cx);
+                }
+                RadioBridgeEvent::TuneMhz { mhz } => {
+                    self.act(Action::RadioTuneMhz(mhz), window, cx);
+                }
+                RadioBridgeEvent::ToggleFavorite { station_id } => {
+                    self.act(Action::RadioToggleFavorite(station_id), window, cx);
+                }
+                RadioBridgeEvent::SetVolume { volume } => {
+                    self.act(Action::RadioSetVolume(volume), window, cx);
+                }
+                RadioBridgeEvent::SetLamp { color, mode } => {
+                    if let Some(c) = color {
+                        self.act(Action::RadioLampColor(c), window, cx);
+                    }
+                    if let Some(m) = mode {
+                        self.act(Action::RadioLampMode(m), window, cx);
+                    }
+                }
+                RadioBridgeEvent::UpdateVisual { params } => {
+                    self.store.state.radio.visual = params.sanitized();
+                    self.save();
+                    if self.radio_webview_ready {
+                        self.sync_radio_state_if_changed(cx);
+                    }
+                }
+                RadioBridgeEvent::SaveVisualSlot { index, name } => {
+                    let slot = RadioVisualSlot {
+                        name,
+                        lamp_color: self.store.state.radio.lamp_color.clone(),
+                        lamp_mode: self.store.state.radio.lamp_mode.clone(),
+                        params: self.store.state.radio.visual.sanitized(),
+                    }
+                    .sanitized();
+                    let idx = index as usize;
+                    if idx < 3 && slot.is_valid() {
+                        if idx < self.store.state.radio.visual_slots.len() {
+                            self.store.state.radio.visual_slots[idx] = slot;
+                        } else {
+                            self.store.state.radio.visual_slots.push(slot);
+                        }
+                        self.store.state.radio.visual_slots.truncate(3);
+                        self.save();
+                        if self.radio_webview_ready {
+                            self.sync_radio_state_if_changed(cx);
+                        }
+                        self.set_radio_toast(
+                            self.tr("已保存当前意境配方。", "Saved visual preset slot."),
+                            cx,
+                        );
+                    }
+                }
+                RadioBridgeEvent::ApplyVisualSlot { index } => {
+                    if let Some(slot) = self
+                        .store
+                        .state
+                        .radio
+                        .visual_slots
+                        .get(index as usize)
+                        .cloned()
+                    {
+                        let clean = slot.sanitized();
+                        self.store.state.radio.lamp_color = clean.lamp_color;
+                        self.store.state.radio.lamp_mode = clean.lamp_mode.clone();
+                        if clean.lamp_mode == "breathe_478" {
+                            self.radio_breathe_started = Instant::now();
+                        }
+                        self.store.state.radio.visual = clean.params;
+                        self.save();
+                        if self.radio_webview_ready {
+                            self.sync_radio_state_if_changed(cx);
+                        }
+                        self.set_radio_toast(
+                            self.tr("已应用视觉配方槽位。", "Applied visual preset slot."),
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+                RadioBridgeEvent::BackdropError { reason } => {
+                    self.store.state.radio.visual.backdrop_mode = "pure".into();
+                    self.save();
+                    if self.radio_webview_ready {
+                        self.sync_radio_state_if_changed(cx);
+                    }
+                    let msg = if reason.trim().is_empty() {
+                        self.tr(
+                            "自定义背景加载失败，已回落至纯净玻璃。",
+                            "Custom backdrop failed to load; restored pure glass.",
+                        )
+                        .to_owned()
+                    } else {
+                        reason
+                    };
+                    self.set_error(msg.clone());
+                    if self.is_radio_webview_ready_visible() {
+                        self.send_radio(
+                            RadioBridgeCommand::Toast {
+                                message: msg,
+                                is_error: true,
+                            },
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
             }
@@ -556,14 +1284,18 @@ impl ReadingApp {
                             p.resume();
                         }
                         self.radio_status.paused = false;
-                        self.schedule_motion_frame(window, cx);
+                        if !self.is_radio_webview_ready_visible() {
+                            self.schedule_motion_frame(window, cx);
+                        }
                     } else {
                         if let Some(p) = &self.radio_player {
                             p.pause();
                         }
                         self.radio_status.paused = true;
                         self.radio_audio_level = 0.0;
-                        self.schedule_motion_frame(window, cx);
+                        if !self.is_radio_webview_ready_visible() {
+                            self.schedule_motion_frame(window, cx);
+                        }
                     }
                 } else {
                     let st = self.current_radio_station();
@@ -577,24 +1309,22 @@ impl ReadingApp {
                 let title = st.display_name(en);
                 let mhz = st.frequency_mhz;
                 self.tune_to_station(st, true, window, cx);
-                self.set_radio_toast(if en {
-                    format!("Tuned to FM {mhz:.1} · {title}")
-                } else {
-                    format!("已调频至 FM {mhz:.1} · {title}")
-                });
+                self.set_radio_toast(
+                    if en {
+                        format!("Tuned to FM {mhz:.1} · {title}")
+                    } else {
+                        format!("已调频至 FM {mhz:.1} · {title}")
+                    },
+                    cx,
+                );
             }
             Action::RadioTuneMhz(mhz) => {
-                let en = self.locale().is_english();
-                let stations = self.all_radio_stations();
-                if let Some(st) = radio::nearest_station_for_mhz(&stations, mhz) {
-                    let title = st.display_name(en);
-                    let actual = st.frequency_mhz;
-                    self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(if en {
-                        format!("Locked onto FM {actual:.1} · {title}")
-                    } else {
-                        format!("已吸附至 FM {actual:.1} · {title}")
-                    });
+                if cfg!(test) {
+                    self.execute_tune_mhz(mhz, window, cx);
+                } else {
+                    self.radio_pending_tune_mhz = Some(mhz.clamp(88.0, 108.0));
+                    self.radio_tune_debounce_until =
+                        Some(Instant::now() + Duration::from_millis(120));
                 }
             }
             Action::RadioPrevStation => {
@@ -613,11 +1343,14 @@ impl ReadingApp {
                     let st = stations[prev_idx].clone();
                     let label = format!("FM {:.1} · {}", st.frequency_mhz, st.display_name(en));
                     self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(if en {
-                        format!("Tuned to {label}")
-                    } else {
-                        format!("已调频至 {label}")
-                    });
+                    self.set_radio_toast(
+                        if en {
+                            format!("Tuned to {label}")
+                        } else {
+                            format!("已调频至 {label}")
+                        },
+                        cx,
+                    );
                 }
             }
             Action::RadioNextStation => {
@@ -632,11 +1365,14 @@ impl ReadingApp {
                     let st = stations[next_idx].clone();
                     let label = format!("FM {:.1} · {}", st.frequency_mhz, st.display_name(en));
                     self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(if en {
-                        format!("Tuned to {label}")
-                    } else {
-                        format!("已调频至 {label}")
-                    });
+                    self.set_radio_toast(
+                        if en {
+                            format!("Tuned to {label}")
+                        } else {
+                            format!("已调频至 {label}")
+                        },
+                        cx,
+                    );
                 }
             }
             Action::RadioNextSegment => {
@@ -659,27 +1395,39 @@ impl ReadingApp {
                     self.store.state.radio.favorites.remove(pos);
                     self.set_radio_toast(
                         self.tr("已从红心频段移出。", "Removed from favorite stations."),
+                        cx,
                     );
                 } else {
                     self.store.state.radio.favorites.push(id);
-                    self.set_radio_toast(self.tr(
-                        "已点亮红心收藏，刻度尺上会为你保留这颗星点。",
-                        "Starred station pinned as a warm marker on your dial.",
-                    ));
+                    self.set_radio_toast(
+                        self.tr(
+                            "已点亮红心收藏，刻度尺上会为你保留这颗星点。",
+                            "Starred station pinned as a warm marker on your dial.",
+                        ),
+                        cx,
+                    );
                 }
                 self.save();
+                if self.radio_webview_ready {
+                    self.send_radio_stations(cx);
+                }
             }
             Action::RadioLampColor(color) => {
                 let en = self.locale().is_english();
                 let resolved = RadioLampColor::from_id(&color);
                 self.store.state.radio.lamp_color = resolved.id().into();
                 self.save();
-                self.schedule_motion_frame(window, cx);
-                self.set_radio_toast(if en {
-                    format!("Lamp tone switched to {}.", resolved.label_for(true))
-                } else {
-                    format!("氛围灯色温已切至「{}」。", resolved.label())
-                });
+                if !self.is_radio_webview_ready_visible() {
+                    self.schedule_motion_frame(window, cx);
+                }
+                self.set_radio_toast(
+                    if en {
+                        format!("Lamp tone switched to {}.", resolved.label_for(true))
+                    } else {
+                        format!("氛围灯色温已切至「{}」。", resolved.label())
+                    },
+                    cx,
+                );
             }
             Action::RadioLampMode(mode) => {
                 let en = self.locale().is_english();
@@ -689,20 +1437,25 @@ impl ReadingApp {
                     self.radio_breathe_started = Instant::now();
                 }
                 self.save();
-                self.schedule_motion_frame(window, cx);
-                self.set_radio_toast(if en {
-                    format!(
-                        "Lamp cadence set to {} ({}).",
-                        resolved.label_for(true),
-                        resolved.hint_for(true)
-                    )
-                } else {
-                    format!(
-                        "呼吸灯律动已切换为「{}」（{}）。",
-                        resolved.label(),
-                        resolved.hint()
-                    )
-                });
+                if !self.is_radio_webview_ready_visible() {
+                    self.schedule_motion_frame(window, cx);
+                }
+                self.set_radio_toast(
+                    if en {
+                        format!(
+                            "Lamp cadence set to {} ({}).",
+                            resolved.label_for(true),
+                            resolved.hint_for(true)
+                        )
+                    } else {
+                        format!(
+                            "呼吸灯律动已切换为「{}」（{}）。",
+                            resolved.label(),
+                            resolved.hint()
+                        )
+                    },
+                    cx,
+                );
             }
             Action::RadioVolume(delta) => {
                 let steps = (self.store.state.radio.volume * 20.0).round() as i32 + delta as i32;
@@ -726,29 +1479,38 @@ impl ReadingApp {
                 if self.radio_pure_glow && self.is_radio_drawer_open() {
                     self.close_modal(window, cx);
                 }
-                self.schedule_motion_frame(window, cx);
+                if !self.is_radio_webview_ready_visible() {
+                    self.schedule_motion_frame(window, cx);
+                }
             }
             Action::RadioToggleImmersive => {
                 self.radio_hide_sidebar = !self.radio_hide_sidebar;
                 if !self.radio_hide_sidebar {
                     self.radio_pure_glow = false;
                 }
-                self.schedule_motion_frame(window, cx);
+                if !self.is_radio_webview_ready_visible() {
+                    self.schedule_motion_frame(window, cx);
+                }
             }
             Action::RadioToggleVisualMode => {
                 self.radio_visual_mode = if self.radio_visual_mode == 0 { 1 } else { 0 };
-                self.schedule_motion_frame(window, cx);
-                self.set_radio_toast(if self.radio_visual_mode == 0 {
-                    self.tr(
-                        "已切至「旋转黑胶唱片」沉浸主视觉。",
-                        "Switched to spinning vinyl stage.",
-                    )
-                } else {
-                    self.tr(
-                        "已切至「治愈呼吸光球」床头氛围主视觉。",
-                        "Switched to breathing bedside lamp orb.",
-                    )
-                });
+                if !self.is_radio_webview_ready_visible() {
+                    self.schedule_motion_frame(window, cx);
+                }
+                self.set_radio_toast(
+                    if self.radio_visual_mode == 0 {
+                        self.tr(
+                            "已切至「旋转黑胶唱片」沉浸主视觉。",
+                            "Switched to spinning vinyl stage.",
+                        )
+                    } else {
+                        self.tr(
+                            "已切至「治愈呼吸光球」床头氛围主视觉。",
+                            "Switched to breathing bedside lamp orb.",
+                        )
+                    },
+                    cx,
+                );
             }
             Action::RadioCycleSleepTimer => {
                 let cur_mins = if self.radio_sleep_started.is_some() {
@@ -770,6 +1532,7 @@ impl ReadingApp {
                     }
                     self.set_radio_toast(
                         self.tr("已关闭电台伴眠定时。", "Radio sleep timer turned off."),
+                        cx,
                     );
                 } else {
                     self.radio_sleep_total_secs = next_mins * 60;
@@ -778,15 +1541,18 @@ impl ReadingApp {
                     if let Some(p) = &self.radio_player {
                         p.set_fade_multiplier(1.0);
                     }
-                    self.set_radio_toast(if self.locale().is_english() {
-                        format!(
-                            "Sleep timer set for {next_mins} min: audio and lamp fade gently in the final minute."
-                        )
-                    } else {
-                        format!(
-                            "已开启 {next_mins} 分钟伴眠定时：最后 1 分钟音量与氛围灯将同步渐暗。"
-                        )
-                    });
+                    self.set_radio_toast(
+                        if self.locale().is_english() {
+                            format!(
+                                "Sleep timer set for {next_mins} min: audio and lamp fade gently in the final minute."
+                            )
+                        } else {
+                            format!(
+                                "已开启 {next_mins} 分钟伴眠定时：最后 1 分钟音量与氛围灯将同步渐暗。"
+                            )
+                        },
+                        cx,
+                    );
                 }
             }
             Action::RadioToggleDrawer => {
@@ -822,11 +1588,14 @@ impl ReadingApp {
                 let custom = self.store.state.radio.custom_stations.clone();
                 let (tx, rx) = mpsc::channel();
                 self.radio_search_rx = Some(rx);
-                self.set_radio_toast(if self.locale().is_english() {
-                    format!("Filtering stations matching \"{query}\"...")
-                } else {
-                    format!("正在筛选匹配「{query}」的频段…")
-                });
+                self.set_radio_toast(
+                    if self.locale().is_english() {
+                        format!("Filtering stations matching \"{query}\"...")
+                    } else {
+                        format!("正在筛选匹配「{query}」的频段…")
+                    },
+                    cx,
+                );
                 std::thread::spawn(move || {
                     let _ = tx.send(radio::search_curated_stations(&query, None, &custom));
                 });
@@ -839,11 +1608,14 @@ impl ReadingApp {
                 let custom = self.store.state.radio.custom_stations.clone();
                 let (tx, rx) = mpsc::channel();
                 self.radio_search_rx = Some(rx);
-                self.set_radio_toast(if self.locale().is_english() {
-                    format!("Filtering \"{tag}\" stations...")
-                } else {
-                    format!("正在筛选「{tag}」治愈频段…")
-                });
+                self.set_radio_toast(
+                    if self.locale().is_english() {
+                        format!("Filtering \"{tag}\" stations...")
+                    } else {
+                        format!("正在筛选「{tag}」治愈频段…")
+                    },
+                    cx,
+                );
                 std::thread::spawn(move || {
                     let _ = tx.send(radio::search_curated_stations(
                         "",
@@ -938,18 +1710,24 @@ impl ReadingApp {
                         self.store.state.radio.favorites.push(hit.id.clone());
                     }
                     self.save();
+                    if self.radio_webview_ready {
+                        self.send_radio_stations(cx);
+                    }
                     let stations = self.all_radio_stations();
                     let st = radio::station_by_id(&stations, &hit.id);
                     let st_name = st.display_name(self.locale().is_english());
                     self.tune_to_station(st, true, window, cx);
-                    self.set_radio_toast(if self.locale().is_english() {
-                        format!("Pinned \"{st_name}\" to FM {:.1}.", hit.suggested_mhz)
-                    } else {
-                        format!(
-                            "已将「{}」收藏至 FM {:.1} 刻度尺。",
-                            hit.name, hit.suggested_mhz
-                        )
-                    });
+                    self.set_radio_toast(
+                        if self.locale().is_english() {
+                            format!("Pinned \"{st_name}\" to FM {:.1}.", hit.suggested_mhz)
+                        } else {
+                            format!(
+                                "已将「{}」收藏至 FM {:.1} 刻度尺。",
+                                hit.name, hit.suggested_mhz
+                            )
+                        },
+                        cx,
+                    );
                 }
             }
             Action::RadioAddCustomStream => {
@@ -1005,6 +1783,9 @@ impl ReadingApp {
                     });
                 self.store.state.radio.favorites.push(id.clone());
                 self.save();
+                if self.radio_webview_ready {
+                    self.send_radio_stations(cx);
+                }
                 self.radio_custom_name_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.radio_custom_url_input
@@ -1012,11 +1793,14 @@ impl ReadingApp {
                 let stations = self.all_radio_stations();
                 let st = radio::station_by_id(&stations, &id);
                 self.tune_to_station(st, true, window, cx);
-                self.set_radio_toast(if en {
-                    format!("Saved and tuned to custom station \"{name}\" (FM {mhz:.1}).")
-                } else {
-                    format!("已收藏并调频至自定义电台「{name}」(FM {mhz:.1})。")
-                });
+                self.set_radio_toast(
+                    if en {
+                        format!("Saved and tuned to custom station \"{name}\" (FM {mhz:.1}).")
+                    } else {
+                        format!("已收藏并调频至自定义电台「{name}」(FM {mhz:.1})。")
+                    },
+                    cx,
+                );
             }
             Action::RadioRemoveCustomStation(id) => {
                 self.open_modal(
@@ -1046,21 +1830,26 @@ impl ReadingApp {
                             let stations = this.all_radio_stations();
                             let st = radio::station_by_id(&stations, "local-tape-fm");
                             this.tune_to_station(st, true, window, cx);
-                            this.set_radio_toast(if count > 0 {
-                                if en {
-                                    format!("Loaded local tape folder with {count} audio tracks.")
+                            this.set_radio_toast(
+                                if count > 0 {
+                                    if en {
+                                        format!(
+                                            "Loaded local tape folder with {count} audio tracks."
+                                        )
+                                    } else {
+                                        format!(
+                                            "已载入本地私藏磁带目录，共发现 {count} 首音频，正在温柔连播。"
+                                        )
+                                    }
                                 } else {
-                                    format!(
-                                        "已载入本地私藏磁带目录，共发现 {count} 首音频，正在温柔连播。"
+                                    this.tr(
+                                        "已保存该目录，但未找到 MP3 / WAV / OGG 文件，暂以雨夜炉火陪伴。",
+                                        "Saved folder, though no MP3 / WAV / OGG files were found yet.",
                                     )
-                                }
-                            } else {
-                                this.tr(
-                                    "已保存该目录，但未找到 MP3 / WAV / OGG 文件，暂以雨夜炉火陪伴。",
-                                    "Saved folder, though no MP3 / WAV / OGG files were found yet.",
-                                )
-                                .into()
-                            });
+                                    .into()
+                                },
+                                cx,
+                            );
                             cx.notify();
                         });
                     }
@@ -1081,11 +1870,14 @@ impl ReadingApp {
                 {
                     self.tune_to_station(cur, false, window, cx);
                 }
-                self.set_radio_toast(if en {
-                    format!("Night host voice switched to {label}.")
-                } else {
-                    format!("深夜电台主播音色已切为「{label}」。")
-                });
+                self.set_radio_toast(
+                    if en {
+                        format!("Night host voice switched to {label}.")
+                    } else {
+                        format!("深夜电台主播音色已切为「{label}」。")
+                    },
+                    cx,
+                );
             }
             Action::RadioSaveLineToJournal => {
                 let en = self.locale().is_english();
@@ -1125,10 +1917,133 @@ impl ReadingApp {
                     },
                     None,
                 )?;
-                self.set_radio_toast(self.tr(
-                    "已把这句深夜电台夜话温柔收入私人手账。",
-                    "Saved this radio reflection to your Journal.",
-                ));
+                self.set_radio_toast(
+                    self.tr(
+                        "已把这句深夜电台夜话温柔收入私人手账。",
+                        "Saved this radio reflection to your Journal.",
+                    ),
+                    cx,
+                );
+            }
+            Action::RadioPickCustomBackdrop => {
+                self.hide(cx);
+                self.busy = true;
+                let root = self.store.root.clone();
+                let title = self
+                    .tr(
+                        "选择电台自定义背景（图片或 MP4 视频）",
+                        "Select Radio Backdrop (Image or MP4)",
+                    )
+                    .to_owned();
+                let filter_name = self.tr("图片或 MP4 视频", "Image or MP4 Video").to_owned();
+                let err_ext = self
+                    .tr(
+                        "仅支持 PNG、JPG、WEBP 或 MP4 文件。",
+                        "Only PNG, JPG, WEBP, or MP4 files are supported.",
+                    )
+                    .to_owned();
+                let err_magic = self
+                    .tr(
+                        "文件内容与扩展名不匹配或超过大小限制。",
+                        "File signature does not match extension or exceeds size limit.",
+                    )
+                    .to_owned();
+                let dialog = rfd::AsyncFileDialog::new()
+                    .set_parent(window)
+                    .set_title(title)
+                    .add_filter(filter_name, &["png", "jpg", "jpeg", "webp", "mp4"]);
+                cx.spawn_in(window, async move |this, cx| {
+                    let picked = dialog.pick_file().await;
+                    let result: Option<anyhow::Result<String>> = if let Some(handle) = picked {
+                        let src_path = handle.path().to_owned();
+                        let res = (|| -> anyhow::Result<String> {
+                            let lower_ext = src_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(str::to_ascii_lowercase)
+                                .unwrap_or_default();
+                            anyhow::ensure!(
+                                matches!(
+                                    lower_ext.as_str(),
+                                    "png" | "jpg" | "jpeg" | "webp" | "mp4"
+                                ),
+                                "{err_ext}"
+                            );
+                            let mut file = fs::File::open(&src_path)?;
+                            let total = file.metadata()?.len();
+                            let mut header = [0u8; 16];
+                            let n = file.read(&mut header)?;
+                            let kind = sniff_radio_bg_media(&header[..n])
+                                .filter(|k| {
+                                    k.matches_extension(&lower_ext)
+                                        && total > 0
+                                        && total <= k.max_bytes()
+                                })
+                                .ok_or_else(|| anyhow::anyhow!("{err_magic}"))?;
+                            let _ = kind;
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0);
+                            let dest_name = format!("bg-{ts}.{lower_ext}");
+                            anyhow::ensure!(valid_radio_bg_file(&dest_name), "{err_ext}");
+                            let bg_dir = root.join("radio_bg");
+                            fs::create_dir_all(&bg_dir)?;
+                            let dest_path = bg_dir.join(&dest_name);
+                            fs::copy(&src_path, &dest_path)?;
+                            Self::retain_recent_radio_bg(&root, 2);
+                            Ok(dest_name)
+                        })();
+                        Some(res)
+                    } else {
+                        None
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.busy = false;
+                        match result {
+                            Some(Ok(dest_name)) => {
+                                this.store.state.radio.custom_bg_file = Some(dest_name);
+                                this.store.state.radio.visual.backdrop_mode = "custom".into();
+                                this.save();
+                                if this.radio_webview_ready {
+                                    this.sync_radio_state_if_changed(cx);
+                                }
+                                this.set_radio_toast(
+                                    this.tr("已更新自定义意境背景。", "Custom backdrop updated."),
+                                    cx,
+                                );
+                            }
+                            Some(Err(err)) => {
+                                let msg = err.to_string();
+                                this.set_error(msg.clone());
+                                if this.is_radio_webview_ready_visible() {
+                                    this.send_radio(
+                                        RadioBridgeCommand::Toast {
+                                            message: msg,
+                                            is_error: true,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                            None => {}
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Action::RadioClearCustomBackdrop => {
+                self.store.state.radio.custom_bg_file = None;
+                self.store.state.radio.visual.backdrop_mode = "pure".into();
+                self.save();
+                if self.radio_webview_ready {
+                    self.sync_radio_state_if_changed(cx);
+                }
+                self.set_radio_toast(
+                    self.tr("已恢复纯净玻璃背景。", "Restored pure glass backdrop."),
+                    cx,
+                );
             }
             _ => {}
         }
@@ -1269,9 +2184,128 @@ impl ReadingApp {
             .into_any_element()
     }
 
+    /// New-version entry screen shown while the WebGL radio stage warms up (WebView creating
+    /// or its page not ready yet). It speaks the same design language as the new stage, so
+    /// the first click on 电台 never lands on the legacy GPUI radio page.
+    fn radio_boot_stage(&self, _cx: &Context<Self>) -> AnyElement {
+        #[cfg(all(test, feature = "ui-test"))]
+        self.radio_boot_stage_rendered.set(true);
+        let en = self.locale().is_english();
+        let snap = self.motion_snapshot();
+        let lamp_color = RadioLampColor::from_id(&self.store.state.radio.lamp_color);
+        let lamp_mode = RadioLampMode::from_id(&self.store.state.radio.lamp_mode);
+        let (primary_hex, core_hex, _outer_hex, stage_bg_hex) = lamp_color.palette();
+        let current = self.current_radio_station();
+        let playing_active = self.radio_status.playing && !self.radio_status.paused;
+        let (_, dim_factor) = self.radio_sleep_remaining_and_dim();
+        let station_mhz = if self.radio_status.playing && self.radio_status.frequency_mhz > 0.0 {
+            self.radio_status.frequency_mhz
+        } else {
+            current.frequency_mhz
+        };
+        let station_name = current.display_name(en);
+
+        v_flex()
+            .id("radio-boot-stage")
+            .debug_selector(|| "radio-boot-stage".into())
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .items_center()
+            .justify_center()
+            .bg(rgb(stage_bg_hex))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .child(prism::radio_ambient_room_canvas(
+                        snap,
+                        lamp_color,
+                        lamp_mode,
+                        self.radio_audio_level,
+                        self.radio_breathe_started.elapsed().as_secs_f32(),
+                        playing_active,
+                        dim_factor,
+                        true,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .relative()
+                    .items_center()
+                    .gap_2()
+                    .max_w(px(520.))
+                    .px_8()
+                    .py_6()
+                    .rounded_2xl()
+                    .bg(rgb(0x16110e).opacity(0.74))
+                    .border_1()
+                    .border_color(rgb(0xf4ebdd).opacity(0.14))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(primary_hex))
+                                    .child(format!("{station_mhz:.1} MHz")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(0xc4b09d))
+                                    .child(station_name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BODY + 6.0))
+                            .font_family(self.display_font())
+                            .text_color(rgb(0xf4ebdd))
+                            .child(self.tr("正在为你调频…", "Tuning your stage…")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(core_hex).opacity(0.72))
+                            .child(self.tr(
+                                "新舞台正在预热，片刻后即可入座",
+                                "The new stage is warming up, it will be ready in a moment",
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     // ================= UI: Glow FM Immersive Sanctuary Page =================
     #[inline(never)]
     pub(super) fn radio_page(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        if self.is_radio_webview_ready_visible() {
+            let mut stage = div()
+                .id("radio-page")
+                .debug_selector(|| "radio-page".into())
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .bg(rgb(0x120f0d));
+            if let Some(view) = &self.radio_webview {
+                stage = stage.child(view.clone());
+            }
+            return stage.into_any_element();
+        }
+        // The new stage is warming up (WebView creating / page not ready yet): show the
+        // new-version entry screen, never the legacy GPUI radio page.
+        if !self.radio_webview_failed
+            && (self.radio_webview.is_some() || self.radio_webview_creating)
+        {
+            return self.radio_boot_stage(cx);
+        }
         let en = self.locale().is_english();
         let snap = self.motion_snapshot();
         let lamp_color = RadioLampColor::from_id(&self.store.state.radio.lamp_color);

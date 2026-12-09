@@ -30,7 +30,9 @@ use glow_core::{
     SoundscapeMix, Store, Theme as ReadingTheme,
     bridge::{
         BRIDGE_PROTOCOL_VERSION, BridgeCommand, BridgeCommandEnvelope, BridgeEvent,
-        BridgeHighlight, BridgeTheme, EdgePosition, ReaderMode, SearchHit, TocEntry, ZenAction,
+        BridgeHighlight, BridgeTheme, EdgePosition, RADIO_TELEMETRY_LEN, RadioBridgeCommand,
+        RadioBridgeCommandEnvelope, RadioBridgeEvent, RadioBridgeState, RadioStationSummary,
+        RadioUiAction, ReaderMode, SearchHit, TocEntry, ZenAction,
     },
     catalog, clipper, diagnostics, dictionary, e2ee, echo, exporter, i18n,
     model::themes,
@@ -53,8 +55,12 @@ use std::{
     collections::HashSet,
     fs,
     path::PathBuf,
-    sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 actions!(
@@ -352,6 +358,8 @@ enum Action {
     RadioPickLocalFolder,
     RadioSetHostVoice(String),
     RadioSaveLineToJournal,
+    RadioPickCustomBackdrop,
+    RadioClearCustomBackdrop,
     // Phase 1 V1.0 Core Experience
     OnboardingStep(u8),
     OnboardingPickCatalog(String),
@@ -643,6 +651,29 @@ pub struct ReadingApp {
     radio_search_results: Vec<radio::OnlineStationHit>,
     radio_custom_name_input: Entity<InputState>,
     radio_custom_url_input: Entity<InputState>,
+    // Isolated Living Sanctuary Radio WebView stage
+    radio_webview: Option<Entity<WebView>>,
+    radio_webview_creating: bool,
+    radio_webview_ready: bool,
+    radio_webview_failed: bool,
+    radio_webview_was_visible: bool,
+    radio_session: String,
+    radio_request: u64,
+    radio_last_event: u64,
+    radio_rx: Option<mpsc::Receiver<String>>,
+    radio_state_rev: u64,
+    last_sent_radio_state: Option<RadioBridgeState>,
+    radio_telemetry_loop_started: bool,
+    radio_telemetry_in_flight: Arc<AtomicBool>,
+    radio_telemetry_sent_at_ms: Arc<AtomicU64>,
+    radio_telemetry_epoch: Instant,
+    radio_scatter_until: Option<Instant>,
+    radio_tune_debounce_until: Option<Instant>,
+    radio_pending_tune_mhz: Option<f32>,
+    #[cfg(all(test, feature = "ui-test"))]
+    sent_radio_commands: Vec<RadioBridgeCommand>,
+    #[cfg(all(test, feature = "ui-test"))]
+    radio_boot_stage_rendered: std::cell::Cell<bool>,
 }
 
 impl ReadingApp {
@@ -1202,10 +1233,50 @@ impl ReadingApp {
             radio_search_results: vec![],
             radio_custom_name_input,
             radio_custom_url_input,
+            radio_webview: None,
+            radio_webview_creating: false,
+            radio_webview_ready: false,
+            radio_webview_failed: false,
+            radio_webview_was_visible: false,
+            radio_session: String::new(),
+            radio_request: 0,
+            radio_last_event: 0,
+            radio_rx: None,
+            radio_state_rev: 0,
+            last_sent_radio_state: None,
+            radio_telemetry_loop_started: false,
+            radio_telemetry_in_flight: Arc::new(AtomicBool::new(false)),
+            radio_telemetry_sent_at_ms: Arc::new(AtomicU64::new(0)),
+            radio_telemetry_epoch: Instant::now(),
+            radio_scatter_until: None,
+            radio_tune_debounce_until: None,
+            radio_pending_tune_mhz: None,
+            #[cfg(all(test, feature = "ui-test"))]
+            sent_radio_commands: vec![],
+            #[cfg(all(test, feature = "ui-test"))]
+            radio_boot_stage_rendered: std::cell::Cell::new(false),
         };
+        Self::gc_radio_bg(
+            &app.store.root,
+            app.store.state.radio.custom_bg_file.as_deref(),
+        );
         app.install_native_theme(cx);
         window.focus(&app.focus, cx);
         if !cfg!(test) {
+            // Pre-warm the Radio WebView stage shortly after launch so that the very first
+            // click on 电台 lands on the new stage instead of a boot screen (or the legacy page).
+            let warm_handle = window.window_handle();
+            let warm_view = cx.weak_entity();
+            cx.spawn(async move |_, cx| {
+                futures_timer::Delay::new(Duration::from_millis(900)).await;
+                let Some(view) = warm_view.upgrade() else {
+                    return;
+                };
+                let _ = warm_handle.update(cx, |_, window, cx| {
+                    view.update(cx, |app, cx| app.ensure_radio_webview(window, cx));
+                });
+            })
+            .detach();
             let window_handle = window.window_handle();
             let view = cx.weak_entity();
             cx.spawn(async move |_, cx| {
@@ -1850,6 +1921,12 @@ impl ReadingApp {
         }
         self.modal_error = None;
         self.hide(cx);
+        if self.radio_webview_was_visible {
+            self.radio_webview_was_visible = false;
+            if self.radio_webview_ready {
+                self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
+            }
+        }
         let focus_target = match &modal {
             ActiveModal::CommandPalette => {
                 self.palette_selected = 0;
@@ -1918,9 +1995,15 @@ impl ReadingApp {
             self.act(Action::ExitFocus, window, cx);
         } else if self.page == Page::Radio && self.radio_pure_glow {
             self.radio_pure_glow = false;
+            if self.radio_webview_ready {
+                self.sync_radio_state_if_changed(cx);
+            }
             cx.notify();
         } else if self.page == Page::Radio && self.radio_hide_sidebar {
             self.radio_hide_sidebar = false;
+            if self.radio_webview_ready {
+                self.sync_radio_state_if_changed(cx);
+            }
             cx.notify();
         } else {
             self.act(Action::CloseEcho, window, cx);
@@ -1967,20 +2050,73 @@ impl ReadingApp {
         if let Some(view) = self.webview.take() {
             view.update(cx, |v, _| v.hide());
         }
-        self.session = format!(
+        if self.page == Page::Radio {
+            self.park_radio_webview(cx);
+            self.radio_webview_was_visible = false;
+            if self.radio_webview_ready {
+                self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
+            }
+        }
+        let session = format!(
             "{}-{}",
             id,
             glow_core::model::now().replace([':', '.'], "-")
         );
+        self.session = session.clone();
         let (tx, rx) = mpsc::sync_channel(128);
-        self.webview = Some(platform::create_reader(
-            window,
-            cx,
-            self.session.clone(),
-            bytes,
-            self.store.root.clone(),
-            tx,
-        )?);
+        #[cfg(all(target_os = "windows", not(test)))]
+        {
+            let raw_handle = wry::raw_window_handle::HasWindowHandle::window_handle(window)
+                .map_err(|e| anyhow::anyhow!("阅读组件启动失败：{e}"))?
+                .as_raw();
+            let root = self.store.root.clone();
+            let async_session = session.clone();
+            self.webview = None;
+            cx.spawn_in(window, async move |this, cx| {
+                futures_timer::Delay::new(Duration::ZERO).await;
+                let should_build = this
+                    .read_with(cx, |app, _| {
+                        app.session == async_session
+                            && app.webview.is_none()
+                            && app.active_book.is_some()
+                    })
+                    .unwrap_or(false);
+                if !should_build {
+                    return;
+                }
+                let built =
+                    platform::build_reader_raw(raw_handle, async_session.clone(), bytes, root, tx);
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session != async_session || app.active_book.is_none() {
+                        return;
+                    }
+                    match built {
+                        Ok(raw_webview) => {
+                            let view = cx.new(|cx| WebView::new(raw_webview, window, cx));
+                            app.webview = Some(view);
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            app.reader_load_started = None;
+                            app.error = Some(err.to_string());
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        #[cfg(any(not(target_os = "windows"), test))]
+        {
+            self.webview = Some(platform::create_reader(
+                window,
+                cx,
+                session,
+                bytes,
+                self.store.root.clone(),
+                tx,
+            )?);
+        }
         self.rx = Some(rx);
         self.request = 0;
         self.last_event = 0;
@@ -2028,7 +2164,10 @@ impl Render for ReadingApp {
         }
         let t = self.theme().clone();
         let dark = self.is_dark();
-        let radio_live_on_stage = self.page == Page::Radio
+        let radio_wv_visible = self.is_radio_webview_visible();
+        let radio_wv_ready_visible = self.is_radio_webview_ready_visible();
+        let radio_live_on_stage = !radio_wv_ready_visible
+            && self.page == Page::Radio
             && ((self.radio_status.playing && !self.radio_status.paused)
                 || self.store.state.radio.lamp_mode == "breathe_478");
         let tts_meter_visible = self.page == Page::Reader
@@ -2083,6 +2222,29 @@ impl Render for ReadingApp {
             } else {
                 view.update(cx, |v, _| v.hide());
             }
+        }
+        if self.radio_webview_was_visible != radio_wv_visible {
+            self.radio_webview_was_visible = radio_wv_visible;
+            if radio_wv_ready_visible {
+                // Only reveal the child WebView once its page is ready: until then the new
+                // boot stage stays on screen instead of a blank WebView background.
+                if let Some(view) = &self.radio_webview {
+                    view.update(cx, |v, _| v.show());
+                    let _ = view.read(cx).raw().focus();
+                }
+            } else {
+                self.park_radio_webview(cx);
+            }
+            if self.radio_webview_ready {
+                self.send_radio(
+                    RadioBridgeCommand::SetActive {
+                        active: radio_wv_visible,
+                    },
+                    cx,
+                );
+            }
+        } else if !radio_wv_visible {
+            self.park_radio_webview(cx);
         }
         let page = match self.page {
             Page::Shelf => self.shelf(window, cx),
@@ -2223,6 +2385,7 @@ impl Render for ReadingApp {
         // Unified floating non-shifting Toast overlay (zero layout shift; WebView2-safe band on Reader)
         if self.store.state.privacy_seen
             && self.active_modal.is_none()
+            && !radio_wv_visible
             && let Some(toast) = self.render_floating_toast(&t, visible, cx)
         {
             root = root.child(toast);

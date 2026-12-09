@@ -11,6 +11,7 @@ use std::{
     sync::Mutex,
 };
 
+pub const CURRENT_STATE_VERSION: u32 = 2;
 const META_SNAPSHOT_SHA256: &str = "last_snapshot_sha256";
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -90,6 +91,15 @@ impl Store {
             None
         };
         let repaired = Self::repair_recoverable_state(&mut state);
+
+        state.radio.visual = state.radio.visual.sanitized();
+        for slot in &mut state.radio.visual_slots {
+            *slot = slot.sanitized();
+        }
+        state.radio.visual_slots.truncate(3);
+        if state.version == 1 {
+            state.version = CURRENT_STATE_VERSION;
+        }
 
         Self::validate_state(&state)?;
 
@@ -197,7 +207,10 @@ impl Store {
     }
 
     pub fn validate_state(state: &State) -> Result<()> {
-        ensure!(state.version == 1, "不支持的本地数据版本");
+        ensure!(
+            (1..=CURRENT_STATE_VERSION).contains(&state.version),
+            "不支持的本地数据版本"
+        );
         ensure!(
             state
                 .soundscape_preset
@@ -210,6 +223,24 @@ impl Store {
                 && crate::model::valid_radio_lamp_mode(&state.radio.lamp_mode)
                 && (0.05..=1.0).contains(&state.radio.volume),
             "深夜电台设置损坏"
+        );
+        ensure!(state.radio.visual.is_valid(), "深夜电台视觉舞台设置损坏");
+        ensure!(
+            state.radio.visual_slots.len() <= 3
+                && state
+                    .radio
+                    .visual_slots
+                    .iter()
+                    .all(RadioVisualSlot::is_valid),
+            "深夜电台视觉预设槽位损坏"
+        );
+        ensure!(
+            state
+                .radio
+                .custom_bg_file
+                .as_deref()
+                .is_none_or(crate::model::valid_radio_bg_file),
+            "深夜电台自定义背景文件名无效"
         );
         for station in &state.radio.custom_stations {
             ensure!(
@@ -282,14 +313,16 @@ impl Store {
 
     pub fn save(&self) -> Result<()> {
         Self::validate_state(&self.state)?;
-        let json_bytes = serde_json::to_vec_pretty(&self.state)?;
+        let mut persisted = self.state.clone();
+        persisted.version = CURRENT_STATE_VERSION;
+        let json_bytes = serde_json::to_vec_pretty(&persisted)?;
         let snapshot_hash = sha256_hex(&json_bytes);
         atomic_write(&self.root.join("state.json"), &json_bytes)?;
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
-        db.save_state(&self.state)?;
+        db.save_state(&persisted)?;
         db.set_meta(META_SNAPSHOT_SHA256, &snapshot_hash)?;
         Ok(())
     }
@@ -1750,5 +1783,169 @@ mod tests {
         drop(recovered);
         let reopened = Store::open(root).expect("subsequent Store::open must succeed");
         assert_eq!(reopened.state.books.len(), 1);
+    }
+
+    #[test]
+    fn radio_visual_params_sanitizes_nan_and_truncates_slots_to_three() {
+        let dirty = RadioVisualParams {
+            scene: "liquid_vinyl".into(),
+            backdrop_mode: "unknown".into(),
+            mood_preset: "neon".into(),
+            intensity: f32::NAN,
+            mist: -0.5,
+            refraction: 2.5,
+            reactivity: f32::INFINITY,
+            camera_motion: f32::NEG_INFINITY,
+            glass_opacity: 0.77,
+        };
+        let clean = dirty.sanitized();
+        let def = RadioVisualParams::default();
+        assert_eq!(clean.scene, "auto");
+        assert_eq!(clean.backdrop_mode, "pure");
+        assert_eq!(clean.mood_preset, "balanced");
+        assert_eq!(clean.intensity, def.intensity);
+        assert_eq!(clean.mist, 0.0);
+        assert_eq!(clean.refraction, 1.0);
+        assert_eq!(clean.reactivity, def.reactivity);
+        assert_eq!(clean.camera_motion, def.camera_motion);
+        assert!((clean.glass_opacity - 0.77).abs() < 1e-6);
+        assert!(clean.is_valid());
+
+        let slot_def = RadioVisualSlot::default();
+        assert_eq!(slot_def.lamp_color, "amber");
+        assert_eq!(slot_def.lamp_mode, "audio");
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let mut raw_state = State::default();
+        raw_state.radio.visual.scene = "invalid_scene".into();
+        raw_state.radio.visual.intensity = 9.0;
+        raw_state.radio.visual_slots = (1..=5)
+            .map(|idx| RadioVisualSlot {
+                name: format!("  Slot {idx} {}  ", "x".repeat(45)),
+                lamp_color: "neon_purple".into(),
+                lamp_mode: "strobe".into(),
+                params: RadioVisualParams {
+                    mist: -2.0,
+                    refraction: 4.0,
+                    ..RadioVisualParams::default()
+                },
+            })
+            .collect();
+        fs::write(
+            root.join("state.json"),
+            serde_json::to_vec_pretty(&raw_state).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::open(root).expect("Store::open should sanitize and truncate slots");
+        assert_eq!(store.state.radio.visual.scene, "auto");
+        assert_eq!(store.state.radio.visual.intensity, 1.0);
+        assert_eq!(store.state.radio.visual_slots.len(), 3);
+        for slot in &store.state.radio.visual_slots {
+            assert_eq!(slot.lamp_color, "amber");
+            assert_eq!(slot.lamp_mode, "audio");
+            assert!(slot.name.chars().count() <= 40);
+            assert_eq!(slot.params.mist, 0.0);
+            assert_eq!(slot.params.refraction, 1.0);
+            assert!(slot.is_valid());
+        }
+    }
+
+    #[test]
+    fn state_v1_migrates_to_v2_and_rejects_unknown_future_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let legacy_v1 = serde_json::json!({
+            "version": 1,
+            "books": [],
+            "journal": [],
+            "theme": Theme::default(),
+            "custom_themes": [],
+            "mode": "scrolled",
+            "last_book": null,
+            "privacy_seen": true,
+            "radio": {
+                "current_station_id": "lofi-rain",
+                "lamp_color": "ember",
+                "lamp_mode": "steady",
+                "volume": 0.65,
+                "favorites": ["lofi-rain"],
+                "custom_stations": [],
+                "local_audio_folder": null,
+                "host_voice": "zh-CN-XiaoxiaoNeural"
+            }
+        });
+        fs::write(
+            root.join("state.json"),
+            serde_json::to_vec_pretty(&legacy_v1).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::open(root.clone()).expect("v1 state must migrate cleanly");
+        assert_eq!(store.state.version, CURRENT_STATE_VERSION);
+        assert_eq!(store.state.radio.current_station_id, "lofi-rain");
+        assert_eq!(store.state.radio.lamp_color, "ember");
+        assert_eq!(store.state.radio.visual, RadioVisualParams::default());
+        assert!(store.state.radio.visual_slots.is_empty());
+        assert_eq!(store.state.radio.custom_bg_file, None);
+
+        store.save().expect("save after v1->v2 migration");
+        let saved_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("state.json")).unwrap()).unwrap();
+        assert_eq!(saved_json["version"], CURRENT_STATE_VERSION);
+
+        // Reject future version 3 and version 0
+        for bad_ver in [0u32, CURRENT_STATE_VERSION + 1] {
+            let bad_dir = tempfile::tempdir().unwrap();
+            let mut bad_json = legacy_v1.clone();
+            bad_json["version"] = serde_json::json!(bad_ver);
+            fs::write(
+                bad_dir.path().join("state.json"),
+                serde_json::to_vec_pretty(&bad_json).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                Store::open(bad_dir.path().to_path_buf()).is_err(),
+                "version {bad_ver} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_radio_bg_file_and_magic_bytes_reject_traversal_and_forged_headers() {
+        assert!(valid_radio_bg_file("bg-170000.png"));
+        assert!(valid_radio_bg_file("window_rain.JPEG"));
+        assert!(valid_radio_bg_file("loop.Mp4"));
+        assert!(valid_radio_bg_file("cover.webp"));
+        assert!(!valid_radio_bg_file(""));
+        assert!(!valid_radio_bg_file(".hidden.png"));
+        assert!(!valid_radio_bg_file("../escape.png"));
+        assert!(!valid_radio_bg_file("dir/file.png"));
+        assert!(!valid_radio_bg_file("dir\\file.png"));
+        assert!(!valid_radio_bg_file("bad\0.png"));
+        assert!(!valid_radio_bg_file("clip.webm"));
+        assert!(!valid_radio_bg_file(&format!("{}.png", "a".repeat(125))));
+
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0];
+        let jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0];
+        let webp = *b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        let mp4 = *b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00";
+
+        assert_eq!(sniff_radio_bg_media(&png), Some(RadioBgKind::Png));
+        assert_eq!(sniff_radio_bg_media(&jpg), Some(RadioBgKind::Jpeg));
+        assert_eq!(sniff_radio_bg_media(&webp), Some(RadioBgKind::Webp));
+        assert_eq!(sniff_radio_bg_media(&mp4), Some(RadioBgKind::Mp4));
+
+        assert!(RadioBgKind::Png.matches_extension("PNG"));
+        assert!(!RadioBgKind::Jpeg.matches_extension("png"));
+        assert!(RadioBgKind::Mp4.is_video());
+        assert_eq!(RadioBgKind::Mp4.max_bytes(), 64 * 1024 * 1024);
+
+        // Forged / unsupported headers
+        assert_eq!(sniff_radio_bg_media(b"RIFF\x24\x00\x00\x00AVI "), None);
+        assert_eq!(sniff_radio_bg_media(b"\x00\x00\x00\x18ftypwebm"), None);
+        assert_eq!(sniff_radio_bg_media(b"<svg></svg>"), None);
+        assert_eq!(sniff_radio_bg_media(&[0xFF, 0xD8]), None);
     }
 }

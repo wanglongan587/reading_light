@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use ts_rs::TS;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Location {
@@ -514,12 +515,257 @@ pub fn valid_soundscape_preset(value: &str) -> bool {
     )
 }
 
+#[inline]
+pub fn clamp_finite(value: f32, min: f32, max: f32, default: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 pub fn valid_radio_lamp_color(value: &str) -> bool {
     matches!(value, "amber" | "ember" | "starry" | "rose")
 }
 
 pub fn valid_radio_lamp_mode(value: &str) -> bool {
     matches!(value, "audio" | "breathe_478" | "steady")
+}
+
+pub fn valid_radio_scene(value: &str) -> bool {
+    matches!(
+        value,
+        "auto"
+            | "rain_glass"
+            | "dust_particles"
+            | "cover_mosaic"
+            | "star_river"
+            | "eclipse_halo"
+            | "neon_drizzle"
+            | "prism_flock"
+            | "abyssal_bloom"
+            | "sonic_topography"
+            | "vinyl_orbit"
+            | "tunnel_drum"
+            | "planet"
+            | "pure_glass"
+            | "hearth_ember"
+            | "moonlit_caustics"
+    )
+}
+
+pub fn valid_radio_backdrop_mode(value: &str) -> bool {
+    matches!(value, "pure" | "station" | "fluid" | "custom")
+}
+
+pub fn valid_radio_mood_preset(value: &str) -> bool {
+    matches!(value, "calm" | "balanced" | "expressive" | "custom")
+}
+
+pub fn valid_radio_bg_file(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("mp4")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioBgKind {
+    Png,
+    Jpeg,
+    Webp,
+    Mp4,
+}
+
+impl RadioBgKind {
+    pub fn mime(&self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+            Self::Mp4 => "video/mp4",
+        }
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        match self {
+            Self::Png | Self::Jpeg | Self::Webp => 20 * 1024 * 1024,
+            Self::Mp4 => 64 * 1024 * 1024,
+        }
+    }
+
+    pub fn is_video(&self) -> bool {
+        matches!(self, Self::Mp4)
+    }
+
+    pub fn matches_extension(&self, ext: &str) -> bool {
+        match self {
+            Self::Png => ext.eq_ignore_ascii_case("png"),
+            Self::Jpeg => ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"),
+            Self::Webp => ext.eq_ignore_ascii_case("webp"),
+            Self::Mp4 => ext.eq_ignore_ascii_case("mp4"),
+        }
+    }
+}
+
+pub fn sniff_radio_bg_media(header: &[u8]) -> Option<RadioBgKind> {
+    if header.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(RadioBgKind::Png);
+    }
+    if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some(RadioBgKind::Jpeg);
+    }
+    if header.len() >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        return Some(RadioBgKind::Webp);
+    }
+    if header.len() >= 12
+        && &header[4..8] == b"ftyp"
+        && matches!(
+            &header[8..12],
+            b"isom" | b"iso2" | b"avc1" | b"mp41" | b"mp42" | b"M4V " | b"qt  "
+        )
+    {
+        return Some(RadioBgKind::Mp4);
+    }
+    None
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[serde(default)]
+pub struct RadioVisualParams {
+    pub scene: String,
+    pub backdrop_mode: String,
+    pub mood_preset: String,
+    pub intensity: f32,
+    pub mist: f32,
+    pub refraction: f32,
+    pub reactivity: f32,
+    pub camera_motion: f32,
+    pub glass_opacity: f32,
+}
+
+impl Default for RadioVisualParams {
+    fn default() -> Self {
+        Self {
+            scene: "auto".into(),
+            backdrop_mode: "pure".into(),
+            mood_preset: "balanced".into(),
+            intensity: 0.68,
+            mist: 0.42,
+            refraction: 0.58,
+            reactivity: 0.55,
+            camera_motion: 0.45,
+            glass_opacity: 0.52,
+        }
+    }
+}
+
+impl RadioVisualParams {
+    pub fn sanitized(&self) -> Self {
+        let def = Self::default();
+        Self {
+            scene: if valid_radio_scene(&self.scene) {
+                self.scene.clone()
+            } else {
+                def.scene
+            },
+            backdrop_mode: if valid_radio_backdrop_mode(&self.backdrop_mode) {
+                self.backdrop_mode.clone()
+            } else {
+                def.backdrop_mode
+            },
+            mood_preset: if valid_radio_mood_preset(&self.mood_preset) {
+                self.mood_preset.clone()
+            } else {
+                def.mood_preset
+            },
+            intensity: clamp_finite(self.intensity, 0.0, 1.0, def.intensity),
+            mist: clamp_finite(self.mist, 0.0, 1.0, def.mist),
+            refraction: clamp_finite(self.refraction, 0.0, 1.0, def.refraction),
+            reactivity: clamp_finite(self.reactivity, 0.0, 1.0, def.reactivity),
+            camera_motion: clamp_finite(self.camera_motion, 0.0, 1.0, def.camera_motion),
+            glass_opacity: clamp_finite(self.glass_opacity, 0.0, 1.0, def.glass_opacity),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        valid_radio_scene(&self.scene)
+            && valid_radio_backdrop_mode(&self.backdrop_mode)
+            && valid_radio_mood_preset(&self.mood_preset)
+            && [
+                self.intensity,
+                self.mist,
+                self.refraction,
+                self.reactivity,
+                self.camera_motion,
+                self.glass_opacity,
+            ]
+            .into_iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
+#[serde(default)]
+pub struct RadioVisualSlot {
+    pub name: String,
+    pub lamp_color: String,
+    pub lamp_mode: String,
+    pub params: RadioVisualParams,
+}
+
+impl Default for RadioVisualSlot {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            lamp_color: "amber".into(),
+            lamp_mode: "audio".into(),
+            params: RadioVisualParams::default(),
+        }
+    }
+}
+
+impl RadioVisualSlot {
+    pub fn sanitized(&self) -> Self {
+        let name: String = self.name.trim().chars().take(40).collect();
+        Self {
+            name,
+            lamp_color: if valid_radio_lamp_color(&self.lamp_color) {
+                self.lamp_color.clone()
+            } else {
+                "amber".into()
+            },
+            lamp_mode: if valid_radio_lamp_mode(&self.lamp_mode) {
+                self.lamp_mode.clone()
+            } else {
+                "audio".into()
+            },
+            params: self.params.sanitized(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let trimmed = self.name.trim();
+        !trimmed.is_empty()
+            && self.name.chars().count() <= 40
+            && valid_radio_lamp_color(&self.lamp_color)
+            && valid_radio_lamp_mode(&self.lamp_mode)
+            && self.params.is_valid()
+    }
 }
 
 pub fn valid_radio_stream_url(url: &str) -> bool {
@@ -571,6 +817,12 @@ pub struct RadioSettings {
     /// Local machine audio folder for the personal tape station (never synced).
     pub local_audio_folder: Option<String>,
     pub host_voice: String,
+    #[serde(default)]
+    pub visual: RadioVisualParams,
+    #[serde(default)]
+    pub visual_slots: Vec<RadioVisualSlot>,
+    #[serde(default)]
+    pub custom_bg_file: Option<String>,
 }
 
 impl Default for RadioSettings {
@@ -584,6 +836,9 @@ impl Default for RadioSettings {
             custom_stations: vec![],
             local_audio_folder: None,
             host_voice: "zh-CN-XiaoxiaoNeural".into(),
+            visual: RadioVisualParams::default(),
+            visual_slots: vec![],
+            custom_bg_file: None,
         }
     }
 }
@@ -916,7 +1171,7 @@ fn default_locale() -> String {
 impl Default for State {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: crate::store::CURRENT_STATE_VERSION,
             books: vec![],
             journal: vec![],
             theme: Theme::default(),

@@ -27,6 +27,17 @@
 - **本地健康诊断与完整备份中心**：内置 SQLite 完整性校验（`PRAGMA quick_check`）、FTS5 记忆索引重建、`VACUUM` 与冗余目录清理；支持一键导出/无损恢复便携式 `.glowbackup` 完整备份包（有同步密钥时自动全包加密）以及零隐私泄露的脱敏诊断报告 `.json`。
 - **移动端伴侣 C-ABI 内核桥（`crates/mobile-ffi`）**：零额外依赖的 panic-safe C-ABI + JSON 信封动态/静态库（`rlib`/`cdylib`/`staticlib`）与 C 头文件 `include/glow_mobile.h`，直接为 iOS (Swift)、Android (Kotlin/JNI) 与 Flutter (`dart:ffi`) 提供书架进度、通勤听书分段、离线纸边注脚、手账检索、每日重逢明信片小组件与零知识 E2EE 同步合并能力。
 
+## 「一窗一页」体验原型
+
+阅读体验的独立评审原型位于 `web/prototype/`，默认采用书房与静态雨窗分层的最终 C 方案，并包含可从书房、书页和手账进入的深夜电台。它不连接真实书库、AI 或账号，刷新后状态复位。
+
+```bash
+cd web
+npm run prototype
+```
+
+打开 `http://127.0.0.1:4199/prototype/`。设计定稿见 `docs/GLOW_ONE_WINDOW_DESIGN.md`，三轮专家对抗记录见 `docs/GLOW_EXPERT_REVIEW.md`，实际渲染截图与验证报告见 `docs/screenshots/one-window/`；`npm run prototype:verify` 可重跑 34 项原型检查。**原型是主链路垂直切片，正式开发必须保留全部既有功能，非回归清单见 `docs/GLOW_FEATURE_COVERAGE.md`。**
+
 ## 直接运行与发布
 
 解压对应平台发布包（Windows ZIP / NSIS 安装包，或 macOS 应用包）。Windows 需要 Microsoft Edge WebView2 Runtime（官方页面：https://developer.microsoft.com/microsoft-edge/webview2/ ）。发布流水线（`.github/workflows/release.yml`）支持 Windows Authenticode 与 macOS Developer ID / Notarization 签名及 `latest.json` 更新清单。

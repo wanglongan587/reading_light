@@ -1,0 +1,1421 @@
+import type {
+  RadioBridgeEvent,
+  RadioBridgeState,
+  RadioStationSummary,
+  RadioUiAction,
+  RadioVisualParams,
+  RadioVisualSlot,
+} from '../bridge.generated';
+import { applyLocale, getCopy, normalizeLocale, type RadioLocale } from '../shared/i18n';
+import type { RadioRendererKind, RadioTextRect } from './engine';
+import { POINT_CLOUD_SCENES, resolveRadioScene } from './fallback2d';
+import { createGlass, type GlassController } from './glass';
+
+const BANNED_FONTS = new Set([
+  'serif',
+  'inter',
+  'simsun',
+  'times new roman',
+  'georgia',
+  'garamond',
+  'palatino',
+]);
+
+const DEFAULT_VISUAL: RadioVisualParams = {
+  scene: 'auto',
+  backdrop_mode: 'pure',
+  mood_preset: 'balanced',
+  intensity: 0.68,
+  mist: 0.42,
+  refraction: 0.58,
+  reactivity: 0.55,
+  camera_motion: 0.45,
+  glass_opacity: 0.52,
+};
+
+const MOOD_CURVES: Record<'calm' | 'balanced' | 'expressive', { reactivity: number; camera_motion: number }> = {
+  calm: { reactivity: 0.25, camera_motion: 0.18 },
+  balanced: { reactivity: 0.55, camera_motion: 0.45 },
+  expressive: { reactivity: 0.9, camera_motion: 0.8 },
+};
+
+const FM_MIN = 88.0;
+const FM_MAX = 108.0;
+
+type GlassMode = 'dispersion' | 'soft';
+type DensityMode = 'fine' | 'balanced' | 'eco';
+
+const DENSITY_SCALE: Record<DensityMode, number> = {
+  fine: 1.0,
+  balanced: 0.6,
+  eco: 0.32,
+};
+
+const FX_PREFS_KEY = 'glowRadioFxPrefs';
+
+function clamp(v: number, min: number, max: number): number {
+  return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : min;
+}
+
+function roundMhz(mhz: number): number {
+  return Math.round(clamp(mhz, FM_MIN, FM_MAX) * 10) / 10;
+}
+
+function sanitizeFontStack(raw: string | undefined, extraFamily?: string): string {
+  const parts = (raw || '')
+    .split(',')
+    .map((p) => p.trim())
+    .filter((p) => {
+      const unquoted = p.replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+      return unquoted.length > 0 && !BANNED_FONTS.has(unquoted);
+    });
+  if (extraFamily) {
+    const cleanExtra = `"${extraFamily.replace(/["\\]/g, '')}"`;
+    if (!parts.some((p) => p.replace(/^['"]|['"]$/g, '').toLowerCase() === extraFamily.toLowerCase())) {
+      parts.unshift(cleanExtra);
+    }
+  }
+  if (parts.length === 0) {
+    return '"LXGW WenKai", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "Noto Serif CJK SC", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif';
+  }
+  if (!parts.some((p) => p.toLowerCase() === 'sans-serif')) {
+    parts.push('sans-serif');
+  }
+  return parts.join(', ');
+}
+
+export interface RadioUiCallbacks {
+  onEmit: (event: RadioBridgeEvent) => void;
+  onLocalVisualChange: (params: RadioVisualParams) => void;
+  onLocalLampChange: (color?: string, mode?: string) => void;
+  onLocalFreezeChange: (frozen: boolean) => void;
+  onTextRectChange: (rect: RadioTextRect) => void;
+  onScatter: () => void;
+  onQualityChange?: (densityScale: number) => void;
+  getDebugSnapshot?: () => { softwareGl: boolean };
+}
+
+export class RadioUiController {
+  private readonly callbacks: RadioUiCallbacks;
+  private locale: RadioLocale = 'zh-CN';
+  private state: RadioBridgeState | null = null;
+  private stations: RadioStationSummary[] = [];
+  private visual: RadioVisualParams = { ...DEFAULT_VISUAL };
+  private lampColor = 'amber';
+  private lampMode = 'audio';
+  private frozen = false;
+  private localPureGlow = false;
+  private loadedFontUrl: string | null = null;
+  private loadedFontFamily: string | null = null;
+  private fontLoadGen = 0;
+  private visualSlots: RadioVisualSlot[] = [];
+  private entryRitualDone = false;
+  private entryRitualTimers: number[] = [];
+  private topIdleTimer: number | undefined;
+  private visualThrottleTimer: number | undefined;
+  private pendingVisualEmit = false;
+  private activeDialPointerId: number | null = null;
+  private dialDragging = false;
+  private previewMhz = 98.6;
+  private lastDialKeyChanged = false;
+  private clockTimer: number | undefined;
+
+  // DOM refs
+  private readonly root = document.documentElement;
+  private readonly topBar = document.getElementById('top-bar')!;
+  private readonly lyricCard = document.getElementById('lyric-card')!;
+  private readonly stationFreq = document.getElementById('station-freq')!;
+  private readonly stationName = document.getElementById('station-name')!;
+  private readonly statusBadge = document.getElementById('status-badge')!;
+  private readonly lyricLine = document.getElementById('lyric-line')!;
+  private readonly nowPlayingTitle = document.getElementById('now-playing-title')!;
+  private readonly sourceHint = document.getElementById('source-hint')!;
+  private readonly streamMeta = document.getElementById('stream-meta')!;
+  private readonly pureGlowPill = document.getElementById('pure-glow-pill')!;
+  private readonly sleepLabel = document.getElementById('sleep-label')!;
+  private readonly topClock = document.getElementById('top-clock')!;
+  private readonly rightToolbar = document.getElementById('right-toolbar')!;
+  private readonly fxPopover = document.getElementById('fx-popover')!;
+  private readonly stationPopover = document.getElementById('station-popover')!;
+  private readonly stationList = document.getElementById('station-list')!;
+  private readonly fmDial = document.getElementById('fm-dial')!;
+  private readonly fmStationDots = document.getElementById('fm-station-dots')!;
+  private readonly fmNeedle = document.getElementById('fm-needle')!;
+  private readonly fmReadout = document.getElementById('fm-readout')!;
+  private readonly volumeSlider = document.getElementById('volume-slider') as HTMLInputElement;
+  private readonly volumeReadout = document.getElementById('volume-readout')!;
+  private readonly toastRegion = document.getElementById('toast-region')!;
+  private readonly srLive = document.getElementById('sr-live')!;
+
+  private readonly btnBackShelf = document.getElementById('btn-back-shelf') as HTMLButtonElement;
+  private readonly btnBackReader = document.getElementById('btn-back-reader') as HTMLButtonElement;
+  private readonly btnToggleSidebar = document.getElementById('btn-toggle-sidebar') as HTMLButtonElement;
+  private readonly btnSleepTimer = document.getElementById('btn-sleep-timer') as HTMLButtonElement;
+  private readonly btnFreeze = document.getElementById('btn-freeze') as HTMLButtonElement;
+  private readonly btnPureGlow = document.getElementById('btn-pure-glow') as HTMLButtonElement;
+  private readonly btnExitPureGlow = document.getElementById('btn-exit-pure-glow') as HTMLButtonElement;
+  private readonly btnFavorite = document.getElementById('btn-favorite') as HTMLButtonElement;
+  private readonly btnPlayPause = document.getElementById('btn-play-pause') as HTMLButtonElement;
+  private readonly btnPrevStation = document.getElementById('btn-prev-station') as HTMLButtonElement;
+  private readonly btnNextStation = document.getElementById('btn-next-station') as HTMLButtonElement;
+  private readonly btnNextSegment = document.getElementById('btn-next-segment') as HTMLButtonElement;
+  private readonly btnSaveJournal = document.getElementById('btn-save-journal') as HTMLButtonElement;
+  private readonly btnFxConsole = document.getElementById('btn-fx-console') as HTMLButtonElement;
+  private readonly btnStationList = document.getElementById('btn-station-list') as HTMLButtonElement;
+  private readonly btnExploreDrawer = document.getElementById('btn-explore-drawer') as HTMLButtonElement;
+  private readonly btnPalette = document.getElementById('btn-palette') as HTMLButtonElement;
+  private readonly btnCloseFx = document.getElementById('btn-close-fx') as HTMLButtonElement;
+  private readonly btnCloseStations = document.getElementById('btn-close-stations') as HTMLButtonElement;
+  private readonly btnPickBackdrop = document.getElementById('btn-pick-backdrop') as HTMLButtonElement;
+  private readonly btnClearBackdrop = document.getElementById('btn-clear-backdrop') as HTMLButtonElement;
+  private readonly btnOpenExploreFromList = document.getElementById('btn-open-explore-from-list') as HTMLButtonElement;
+  private readonly slotNameInput = document.getElementById('slot-name-input') as HTMLInputElement;
+  private readonly entryRitualHint = document.getElementById('entry-ritual-hint') as HTMLElement;
+  private readonly btnDismissEntryHint = document.getElementById('btn-dismiss-entry-hint') as HTMLButtonElement;
+
+  private readonly sceneButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-scene]'));
+  private readonly moodButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-mood]'));
+  private readonly lampColorButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-lamp-color]'));
+  private readonly lampModeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-lamp-mode]'));
+  private readonly backdropButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-backdrop-mode]'));
+  private readonly glassButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-glass]'));
+  private readonly densityButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-density]'));
+  private readonly paramSliders = Array.from(document.querySelectorAll<HTMLInputElement>('input[data-param]'));
+  private readonly slotApplyButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-slot-apply]'));
+  private readonly slotSaveButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-slot-save]'));
+
+  private glass: GlassController | null = null;
+  private glassMode: GlassMode = 'dispersion';
+  private densityMode: DensityMode = 'fine';
+  private autoSoftGlass = false;
+  private glassForced = false;
+
+  constructor(callbacks: RadioUiCallbacks) {
+    this.callbacks = callbacks;
+    this.loadFxPrefs();
+    this.applyLanguage('zh-CN');
+    this.bindActions();
+    this.bindToolbarFocusgroupFallback();
+    this.bindPopovers();
+    this.bindSliders();
+    this.bindFmDial();
+    this.bindTopIdle();
+    this.bindTextRectObserver();
+    this.bindGlobalShortcuts();
+    this.initStaggerFallback();
+    this.initGlass();
+    this.updateClock();
+    this.clockTimer = window.setInterval(() => this.updateClock(), 15000);
+    this.syncRangeVisuals();
+  }
+
+  private loadFxPrefs(): void {
+    try {
+      const raw = window.localStorage.getItem(FX_PREFS_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as { glass?: string; density?: string };
+      if (parsed.glass === 'soft' || parsed.glass === 'dispersion') this.glassMode = parsed.glass;
+      if (parsed.density === 'fine' || parsed.density === 'balanced' || parsed.density === 'eco') {
+        this.densityMode = parsed.density;
+      }
+    } catch {
+      // storage may be unavailable under the custom protocol origin; defaults apply
+    }
+  }
+
+  private saveFxPrefs(): void {
+    try {
+      window.localStorage.setItem(
+        FX_PREFS_KEY,
+        JSON.stringify({ glass: this.glassMode, density: this.densityMode })
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  private initGlass(): void {
+    const reduced =
+      typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    this.glass = createGlass(this.root);
+    // Low-spec doctrine: software rasterisers and reduced-motion sessions start in soft mode
+    const software = this.callbacks.getDebugSnapshot?.().softwareGl ?? false;
+    if (reduced || !this.glass.supported || software) {
+      this.glassMode = 'soft';
+      this.autoSoftGlass = software;
+    }
+    // Verification-only override (?glass=dispersion): lets a software-GL test machine render
+    // the real SVG displacement glass so it can be inspected; never set by the host.
+    if (this.glass.supported && new URLSearchParams(window.location.search).get('glass') === 'dispersion') {
+      this.glassMode = 'dispersion';
+      this.autoSoftGlass = false;
+      this.glassForced = true;
+    }
+    this.applyGlassMode();
+    this.applyDensityMode();
+  }
+
+  private applyGlassMode(): void {
+    const effective: GlassMode = this.autoSoftGlass ? 'soft' : this.glassMode;
+    this.glass?.setMode(effective);
+    for (const btn of this.glassButtons) {
+      // The pressed state always shows what is actually on screen
+      btn.setAttribute('aria-pressed', String(btn.dataset.glass === effective));
+      const unavailable = btn.dataset.glass === 'dispersion' && (!this.glass?.supported || this.autoSoftGlass);
+      btn.disabled = unavailable;
+      btn.title = unavailable ? getCopy(this.locale).glassSoft : '';
+    }
+  }
+
+  private applyDensityMode(): void {
+    for (const btn of this.densityButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.density === this.densityMode));
+    }
+    this.callbacks.onQualityChange?.(DENSITY_SCALE[this.densityMode]);
+  }
+
+  /** Low-spec doctrine: when the render governor has to scale down, drop the SVG glass first. */
+  public setPerformancePressure(pressure: boolean): void {
+    if (this.glassForced || this.autoSoftGlass === pressure) return;
+    this.autoSoftGlass = pressure;
+    this.applyGlassMode();
+  }
+
+  public setRendererKind(kind: RadioRendererKind): void {
+    this.root.dataset.renderer = kind;
+  }
+
+  public setActive(active: boolean): void {
+    this.root.dataset.active = active ? 'true' : 'false';
+  }
+
+  public syncStations(stations: RadioStationSummary[]): void {
+    this.stations = stations;
+    this.renderStationDots();
+    this.renderStationList();
+  }
+
+  public syncState(state: RadioBridgeState): void {
+    const prevState = this.state;
+    const prevStationId = prevState?.station_id;
+    this.state = state;
+    this.localPureGlow = state.pure_glow;
+    this.visual = { ...state.visual };
+    this.visualSlots = (state.visual_slots ?? []).slice(0, 3);
+    this.lampColor = state.lamp_color || 'amber';
+    this.lampMode = state.lamp_mode || 'audio';
+
+    const nextLocale = normalizeLocale(state.locale);
+    if (nextLocale !== this.locale || !prevState) {
+      this.applyLanguage(nextLocale);
+    }
+
+    this.root.dataset.reducedMotion = state.reduced_motion ? 'true' : 'false';
+    this.root.dataset.pureGlow = state.pure_glow ? 'true' : 'false';
+    this.root.dataset.lampColor = state.lamp_color || 'amber';
+    this.root.dataset.scene = state.visual.scene || 'auto';
+    this.root.style.setProperty('--card-glass-alpha', String(clamp(state.visual.glass_opacity, 0, 1)));
+
+    this.pureGlowPill.hidden = !state.pure_glow;
+    this.btnBackReader.hidden = !state.can_back_to_reader;
+    this.btnToggleSidebar.setAttribute('aria-pressed', String(state.sidebar_hidden));
+    this.btnPureGlow.setAttribute('aria-pressed', String(state.pure_glow));
+    this.btnPlayPause.setAttribute('aria-pressed', String(state.playing && !state.paused));
+
+    const copy = getCopy(this.locale);
+    const isPlaying = state.playing && !state.paused;
+    this.btnPlayPause.setAttribute('aria-label', isPlaying ? copy.pause : copy.play);
+    this.btnPlayPause.title = isPlaying ? copy.pause : copy.play;
+    this.btnToggleSidebar.setAttribute('aria-label', state.sidebar_hidden ? copy.showSidebar : copy.hideSidebar);
+    this.btnToggleSidebar.title = state.sidebar_hidden ? copy.showSidebar : copy.hideSidebar;
+
+    if (typeof state.sleep_remaining_secs === 'number' && state.sleep_remaining_secs > 0) {
+      const mins = Math.max(1, Math.ceil(state.sleep_remaining_secs / 60));
+      this.sleepLabel.textContent = copy.sleepRemaining(mins);
+      this.btnSleepTimer.setAttribute('aria-pressed', 'true');
+    } else {
+      this.sleepLabel.textContent = copy.sleepOff;
+      this.btnSleepTimer.setAttribute('aria-pressed', 'false');
+    }
+
+    const activeStation = this.stations.find((s) => s.id === state.station_id);
+    const isFav = Boolean(activeStation?.is_favorite);
+    this.btnFavorite.setAttribute('aria-pressed', String(isFav));
+    this.btnFavorite.setAttribute('aria-label', isFav ? copy.favoriteRemove : copy.favoriteAdd);
+    this.btnFavorite.title = isFav ? copy.favoriteRemove : copy.favoriteAdd;
+
+    this.stationFreq.textContent = `${state.frequency_mhz.toFixed(1)} MHz`;
+    this.stationName.textContent = state.station_name || copy.noStationSelected;
+    this.lyricLine.textContent = state.current_line || copy.defaultLyricLine;
+    this.nowPlayingTitle.textContent = state.now_playing_title || '';
+    this.sourceHint.textContent = state.source_hint || '';
+    this.streamMeta.textContent = state.stream_meta || '';
+    this.streamMeta.hidden = !state.stream_meta;
+
+    const statusText = this.resolveStatusBadge(state);
+    this.statusBadge.textContent = statusText;
+    this.statusBadge.hidden = statusText.length === 0;
+
+    if (!this.dialDragging) {
+      this.previewMhz = roundMhz(state.frequency_mhz);
+      this.renderFmDial(this.previewMhz);
+    }
+
+    const vol = clamp(state.volume, 0.05, 1.0);
+    this.volumeSlider.value = vol.toFixed(2);
+    this.volumeReadout.textContent = `${Math.round(vol * 100)}%`;
+
+    this.syncVisualControls(state.visual, this.lampColor, this.lampMode, Boolean(state.custom_bg_url));
+    this.syncParamLabels();
+    this.renderVisualSlots();
+    this.syncRangeVisuals();
+    this.renderStationDots();
+    this.renderStationList();
+    void this.syncFont(state.font_url, state.font_family);
+
+    if (!this.entryRitualDone) {
+      this.maybeRunFirstEntryRitual(state);
+    }
+
+    if (prevStationId && prevStationId !== state.station_id) {
+      this.callbacks.onScatter();
+    }
+
+    requestAnimationFrame(() => this.reportTextRect());
+  }
+
+  public showToast(message: string, isError: boolean): void {
+    const toast = document.createElement('div');
+    toast.className = 'radio-toast';
+    toast.dataset.error = isError ? 'true' : 'false';
+    toast.setAttribute('role', isError ? 'alert' : 'status');
+    toast.textContent = message;
+    this.toastRegion.appendChild(toast);
+    window.setTimeout(() => {
+      toast.remove();
+    }, isError ? 4800 : 3200);
+  }
+
+  public isFrozen(): boolean {
+    return this.frozen;
+  }
+
+  public destroy(): void {
+    if (this.topIdleTimer !== undefined) clearTimeout(this.topIdleTimer);
+    if (this.visualThrottleTimer !== undefined) clearTimeout(this.visualThrottleTimer);
+    if (this.clockTimer !== undefined) clearInterval(this.clockTimer);
+    for (const id of this.entryRitualTimers) clearTimeout(id);
+    this.entryRitualTimers = [];
+    this.glass?.destroy();
+    this.glass = null;
+  }
+
+  private resolveStatusBadge(state: RadioBridgeState): string {
+    const copy = getCopy(this.locale);
+    if (this.frozen) return copy.statusFrozen;
+    if (state.tuning) return copy.statusTuning;
+    if (state.connecting) return copy.statusConnecting;
+    if (state.fallback_offline) return copy.statusOffline;
+    if (state.host_speaking) return copy.statusHostSpeaking;
+    if (state.paused || !state.playing) return copy.statusPaused;
+    return '';
+  }
+
+  private applyLanguage(rawLocale: string): void {
+    this.locale = applyLocale(this.root, rawLocale);
+    const copy = getCopy(this.locale);
+
+    this.topBar.setAttribute('aria-label', copy.topBarLabel);
+    this.rightToolbar.setAttribute('aria-label', copy.toolbarLabel);
+    document.getElementById('lyric-stage')?.setAttribute('aria-label', copy.stageLabel);
+    document.getElementById('fm-ribbon')?.setAttribute('aria-label', copy.fmRibbonLabel);
+    this.fmDial.setAttribute('aria-label', copy.fmSliderLabel);
+    this.volumeSlider.setAttribute('aria-label', copy.volumeLabel);
+
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-i18n-text]'))) {
+      const key = el.dataset.i18nText as keyof typeof copy | undefined;
+      if (!key) continue;
+      const val = copy[key];
+      if (typeof val === 'string') {
+        const span = el.querySelector('.btn-text');
+        if (span) {
+          span.textContent = val;
+        } else {
+          el.textContent = val;
+        }
+      }
+    }
+
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-i18n-aria]'))) {
+      const key = el.dataset.i18nAria as keyof typeof copy | undefined;
+      if (!key) continue;
+      const val = copy[key];
+      if (typeof val === 'string') {
+        el.setAttribute('aria-label', val);
+      }
+    }
+
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-i18n-title]'))) {
+      const key = el.dataset.i18nTitle as keyof typeof copy | undefined;
+      if (!key) continue;
+      const val = copy[key];
+      if (typeof val === 'string') {
+        el.setAttribute('title', val);
+      }
+    }
+
+    this.slotNameInput.placeholder = copy.visualSlotNamePlaceholder;
+    this.updateFreezeButtonLabel();
+    this.syncParamLabels();
+    this.renderVisualSlots();
+  }
+
+  private resolvedScene(): string {
+    return resolveRadioScene(this.visual.scene || 'auto', this.state?.station_id ?? 'lofi-rain');
+  }
+
+  // Scene-aware vocabulary: rain -> 雨势 / 雾气 / 折射率, point cloud -> 星点亮度 / 光晕 / 色散
+  private syncParamLabels(): void {
+    const copy = getCopy(this.locale);
+    const scene = this.resolvedScene();
+    const variant = scene === 'rain_glass' ? 'rain' : (POINT_CLOUD_SCENES as readonly string[]).includes(scene) ? 'cloud' : 'base';
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-i18n-rain]'))) {
+      const key = (
+        variant === 'rain'
+          ? el.dataset.i18nRain
+          : variant === 'cloud'
+            ? el.dataset.i18nCloud
+            : el.dataset.i18nText
+      ) as keyof typeof copy | undefined;
+      if (!key) continue;
+      const val = copy[key];
+      if (typeof val === 'string') {
+        el.textContent = val;
+      }
+    }
+  }
+
+  private updateFreezeButtonLabel(): void {
+    const copy = getCopy(this.locale);
+    const text = this.frozen ? copy.unfreezeFrame : copy.freezeFrame;
+    const span = this.btnFreeze.querySelector('.btn-text');
+    if (span) span.textContent = text;
+    this.btnFreeze.title = text;
+    this.btnFreeze.setAttribute('aria-pressed', String(this.frozen));
+  }
+
+  private async syncFont(fontUrl: string | undefined, fontFamily: string): Promise<void> {
+    const gen = ++this.fontLoadGen;
+    if (fontUrl && fontUrl !== this.loadedFontUrl) {
+      try {
+        const family = 'GlowRadioEditorial';
+        const face = new FontFace(family, `url("${fontUrl}")`);
+        await face.load();
+        if (gen !== this.fontLoadGen) return;
+        (document.fonts as unknown as { add: (f: FontFace) => void }).add(face);
+        this.loadedFontUrl = fontUrl;
+        this.loadedFontFamily = family;
+      } catch {
+        if (gen !== this.fontLoadGen) return;
+        this.loadedFontFamily = null;
+      }
+    } else if (!fontUrl) {
+      this.loadedFontUrl = null;
+      this.loadedFontFamily = null;
+    }
+    if (gen !== this.fontLoadGen) return;
+    const safeStack = sanitizeFontStack(fontFamily, this.loadedFontFamily ?? undefined);
+    this.root.style.setProperty('--font-editorial', safeStack);
+  }
+
+  private syncVisualControls(
+    visual: RadioVisualParams,
+    lampColor: string,
+    lampMode: string,
+    hasCustomBg: boolean,
+  ): void {
+    for (const btn of this.sceneButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.scene === visual.scene));
+    }
+    for (const btn of this.moodButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.mood === visual.mood_preset));
+    }
+    for (const btn of this.lampColorButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.lampColor === lampColor));
+    }
+    for (const btn of this.lampModeButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.lampMode === lampMode));
+    }
+    for (const btn of this.backdropButtons) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.backdropMode === visual.backdrop_mode));
+    }
+    this.btnClearBackdrop.hidden = !hasCustomBg;
+
+    for (const slider of this.paramSliders) {
+      const key = slider.dataset.param as keyof RadioVisualParams | undefined;
+      if (!key) continue;
+      const val = Number(visual[key]);
+      if (Number.isFinite(val)) {
+        slider.value = val.toFixed(2);
+        const out = document.querySelector<HTMLOutputElement>(`output[for="${slider.id}"]`);
+        if (out) out.textContent = `${Math.round(val * 100)}%`;
+      }
+    }
+  }
+
+  private syncRangeVisuals(): void {
+    for (const input of Array.from(document.querySelectorAll<HTMLInputElement>('input[type="range"]'))) {
+      const min = Number(input.min || 0);
+      const max = Number(input.max || 1);
+      const val = Number(input.value || 0);
+      const pct = max > min ? clamp(((val - min) / (max - min)) * 100, 0, 100) : 0;
+      input.style.setProperty('--slider-progress', `${pct.toFixed(1)}%`);
+    }
+  }
+
+  private emitAction(action: RadioUiAction): void {
+    this.callbacks.onEmit({ kind: 'action', action });
+  }
+
+  private bindActions(): void {
+    this.btnBackShelf.addEventListener('click', () => this.emitAction('back_to_shelf'));
+    this.btnBackReader.addEventListener('click', () => this.emitAction('back_to_reader'));
+    this.btnToggleSidebar.addEventListener('click', () => this.emitAction('toggle_sidebar'));
+    this.btnSleepTimer.addEventListener('click', () => this.emitAction('cycle_sleep_timer'));
+
+    this.btnFreeze.addEventListener('click', () => {
+      this.frozen = !this.frozen;
+      this.updateFreezeButtonLabel();
+      this.callbacks.onLocalFreezeChange(this.frozen);
+      if (this.state) {
+        const badge = this.resolveStatusBadge(this.state);
+        this.statusBadge.textContent = badge;
+        this.statusBadge.hidden = badge.length === 0;
+      }
+      const copy = getCopy(this.locale);
+      this.announce(this.frozen ? copy.announcedFrozen : copy.announcedUnfrozen);
+    });
+
+    const handlePureGlowToggle = () => {
+      this.localPureGlow = !this.localPureGlow;
+      this.root.dataset.pureGlow = this.localPureGlow ? 'true' : 'false';
+      this.pureGlowPill.hidden = !this.localPureGlow;
+      this.btnPureGlow.setAttribute('aria-pressed', String(this.localPureGlow));
+      this.reportTextRect();
+      this.emitAction('toggle_pure_glow');
+      const copy = getCopy(this.locale);
+      this.announce(this.localPureGlow ? copy.announcedPureGlowOn : copy.announcedPureGlowOff);
+    };
+
+    this.btnPureGlow.addEventListener('click', handlePureGlowToggle);
+    this.btnExitPureGlow.addEventListener('click', handlePureGlowToggle);
+
+    this.btnFavorite.addEventListener('click', () => {
+      const stationId = this.state?.station_id;
+      if (stationId) {
+        this.callbacks.onEmit({ kind: 'toggle_favorite', station_id: stationId });
+      }
+    });
+
+    this.btnPlayPause.addEventListener('click', () => this.emitAction('toggle_play'));
+    this.btnPrevStation.addEventListener('click', () => this.emitAction('prev_station'));
+    this.btnNextStation.addEventListener('click', () => this.emitAction('next_station'));
+    this.btnNextSegment.addEventListener('click', () => this.emitAction('next_segment'));
+    this.btnSaveJournal.addEventListener('click', () => this.emitAction('save_line_to_journal'));
+    this.btnExploreDrawer.addEventListener('click', () => this.emitAction('open_explore_drawer'));
+    this.btnOpenExploreFromList.addEventListener('click', () => {
+      this.closePopover(this.stationPopover);
+      this.emitAction('open_explore_drawer');
+    });
+    this.btnPalette.addEventListener('click', () => this.emitAction('open_palette'));
+
+    this.btnPickBackdrop.addEventListener('click', () => this.emitAction('pick_custom_backdrop'));
+    this.btnClearBackdrop.addEventListener('click', () => this.emitAction('clear_custom_backdrop'));
+
+    for (const btn of this.sceneButtons) {
+      btn.addEventListener('click', () => {
+        const scene = btn.dataset.scene;
+        if (!scene) return;
+        this.visual = { ...this.visual, scene };
+        this.root.dataset.scene = scene;
+        this.syncParamLabels();
+        this.applyVisualUpdate(true);
+      });
+    }
+
+    for (const btn of this.moodButtons) {
+      btn.addEventListener('click', () => {
+        const mood = btn.dataset.mood as 'calm' | 'balanced' | 'expressive' | undefined;
+        if (!mood || !(mood in MOOD_CURVES)) return;
+        const curve = MOOD_CURVES[mood];
+        this.visual = {
+          ...this.visual,
+          mood_preset: mood,
+          reactivity: curve.reactivity,
+          camera_motion: curve.camera_motion,
+        };
+        this.applyVisualUpdate(true);
+      });
+    }
+
+    for (const btn of this.lampColorButtons) {
+      btn.addEventListener('click', () => {
+        const color = btn.dataset.lampColor;
+        if (!color) return;
+        this.lampColor = color;
+        this.root.dataset.lampColor = color;
+        for (const other of this.lampColorButtons) {
+          other.setAttribute('aria-pressed', String(other === btn));
+        }
+        this.callbacks.onLocalLampChange(color, undefined);
+        this.callbacks.onEmit({ kind: 'set_lamp', color });
+      });
+    }
+
+    for (const btn of this.lampModeButtons) {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.lampMode;
+        if (!mode) return;
+        this.lampMode = mode;
+        for (const other of this.lampModeButtons) {
+          other.setAttribute('aria-pressed', String(other === btn));
+        }
+        this.callbacks.onLocalLampChange(undefined, mode);
+        this.callbacks.onEmit({ kind: 'set_lamp', mode });
+      });
+    }
+
+    for (const btn of this.backdropButtons) {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.backdropMode;
+        if (!mode) return;
+        this.visual = { ...this.visual, backdrop_mode: mode };
+        this.applyVisualUpdate(true);
+      });
+    }
+
+    for (const btn of this.glassButtons) {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.glass as GlassMode | undefined;
+        // Low-spec doctrine: the dispersion glass is unavailable while the governor is
+        // holding the stage in soft mode (button disabled + tooltip explains why)
+        if (!mode || (mode === 'dispersion' && (!this.glass?.supported || this.autoSoftGlass))) return;
+        this.glassMode = mode;
+        // autoSoftGlass belongs to the low-spec doctrine (software GL / render pressure) and
+        // clears only when the governor reports a healthy stage again
+        this.saveFxPrefs();
+        this.applyGlassMode();
+      });
+    }
+
+    for (const btn of this.densityButtons) {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.density as DensityMode | undefined;
+        if (!mode || !(mode in DENSITY_SCALE)) return;
+        this.densityMode = mode;
+        this.saveFxPrefs();
+        this.applyDensityMode();
+      });
+    }
+
+    for (const btn of this.slotApplyButtons) {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.slotApply);
+        const slot = Number.isInteger(idx) ? this.visualSlots[idx] : undefined;
+        if (!slot) return;
+        this.lampColor = slot.lamp_color;
+        this.lampMode = slot.lamp_mode;
+        this.visual = { ...slot.params };
+        this.root.dataset.lampColor = this.lampColor;
+        this.root.dataset.scene = this.visual.scene || 'auto';
+        this.root.style.setProperty('--card-glass-alpha', String(clamp(this.visual.glass_opacity, 0, 1)));
+        this.syncVisualControls(this.visual, this.lampColor, this.lampMode, Boolean(this.state?.custom_bg_url));
+        this.syncParamLabels();
+        this.syncRangeVisuals();
+        this.renderVisualSlots();
+        this.callbacks.onLocalLampChange(this.lampColor, this.lampMode);
+        this.callbacks.onLocalVisualChange({ ...this.visual });
+        this.callbacks.onEmit({ kind: 'apply_visual_slot', index: idx });
+        this.announce(getCopy(this.locale).visualSlotApply(slot.name));
+      });
+    }
+
+    for (const btn of this.slotSaveButtons) {
+      btn.addEventListener('click', () => {
+        const rawIdx = Number(btn.dataset.slotSave);
+        if (!Number.isInteger(rawIdx) || rawIdx < 0 || rawIdx > 2) return;
+        const targetIdx = Math.min(rawIdx, this.visualSlots.length);
+        const copy = getCopy(this.locale);
+        const rawName = this.slotNameInput.value.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+        const fallbackName = copy.visualSlotDefaultName(targetIdx, this.sceneLabelFor(this.visual.scene));
+        const name = Array.from(rawName || fallbackName)
+          .slice(0, 40)
+          .join('');
+        this.slotNameInput.value = '';
+        const nextSlot: RadioVisualSlot = {
+          name,
+          lamp_color: this.lampColor,
+          lamp_mode: this.lampMode,
+          params: { ...this.visual },
+        };
+        const updated = [...this.visualSlots];
+        if (targetIdx < updated.length) {
+          updated[targetIdx] = nextSlot;
+        } else {
+          updated.push(nextSlot);
+        }
+        this.visualSlots = updated.slice(0, 3);
+        this.renderVisualSlots();
+        this.callbacks.onEmit({ kind: 'save_visual_slot', index: targetIdx, name });
+        this.announce(copy.visualSlotSavedNotice(name));
+      });
+    }
+
+    this.btnDismissEntryHint.addEventListener('click', () => this.dismissEntryHint());
+  }
+
+  private sceneLabelFor(scene: string): string {
+    const copy = getCopy(this.locale);
+    switch (scene) {
+      case 'rain_glass':
+        return copy.sceneRainGlass;
+      case 'dust_particles':
+        return copy.sceneDustParticles;
+      case 'cover_mosaic':
+        return copy.sceneCoverMosaic;
+      case 'star_river':
+        return copy.sceneStarRiver;
+      case 'eclipse_halo':
+        return copy.sceneEclipseHalo;
+      case 'neon_drizzle':
+        return copy.sceneNeonDrizzle;
+      case 'prism_flock':
+        return copy.scenePrismFlock;
+      case 'abyssal_bloom':
+        return copy.sceneAbyssalBloom;
+      case 'sonic_topography':
+        return copy.sceneSonicTopography;
+      case 'vinyl_orbit':
+        return copy.sceneVinylOrbit;
+      case 'tunnel_drum':
+        return copy.sceneTunnelDrum;
+      case 'planet':
+        return copy.scenePlanet;
+      case 'pure_glass':
+        return copy.scenePureGlass;
+      case 'hearth_ember':
+        return copy.sceneHearthEmber;
+      case 'moonlit_caustics':
+        return copy.sceneMoonlitCaustics;
+      default:
+        return copy.sceneAuto;
+    }
+  }
+
+  private lampLabelFor(color: string): string {
+    const copy = getCopy(this.locale);
+    switch (color) {
+      case 'ember':
+        return copy.lampEmber;
+      case 'starry':
+        return copy.lampStarry;
+      case 'rose':
+        return copy.lampRose;
+      default:
+        return copy.lampAmber;
+    }
+  }
+
+  private matchesVisualSlot(slot: RadioVisualSlot): boolean {
+    const eps = 0.015;
+    return (
+      slot.lamp_color === this.lampColor &&
+      slot.lamp_mode === this.lampMode &&
+      slot.params.scene === this.visual.scene &&
+      slot.params.backdrop_mode === this.visual.backdrop_mode &&
+      Math.abs(slot.params.intensity - this.visual.intensity) < eps &&
+      Math.abs(slot.params.mist - this.visual.mist) < eps &&
+      Math.abs(slot.params.refraction - this.visual.refraction) < eps &&
+      Math.abs(slot.params.reactivity - this.visual.reactivity) < eps &&
+      Math.abs(slot.params.camera_motion - this.visual.camera_motion) < eps &&
+      Math.abs(slot.params.glass_opacity - this.visual.glass_opacity) < eps
+    );
+  }
+
+  private renderVisualSlots(): void {
+    const copy = getCopy(this.locale);
+    for (let i = 0; i < 3; i++) {
+      const applyBtn = this.slotApplyButtons[i];
+      const saveBtn = this.slotSaveButtons[i];
+      const slot = this.visualSlots[i];
+      if (applyBtn) {
+        const titleEl = applyBtn.querySelector('.slot-title');
+        const subEl = applyBtn.querySelector('.slot-sub');
+        if (slot) {
+          applyBtn.disabled = false;
+          if (titleEl) titleEl.textContent = slot.name;
+          if (subEl) subEl.textContent = `${this.sceneLabelFor(slot.params.scene)}, ${this.lampLabelFor(slot.lamp_color)}`;
+          applyBtn.setAttribute('aria-pressed', String(this.matchesVisualSlot(slot)));
+          const applyLabel = copy.visualSlotApply(slot.name);
+          applyBtn.setAttribute('aria-label', applyLabel);
+          applyBtn.title = applyLabel;
+        } else {
+          applyBtn.disabled = true;
+          if (titleEl) titleEl.textContent = copy.visualSlotEmpty;
+          if (subEl) subEl.textContent = '';
+          applyBtn.setAttribute('aria-pressed', 'false');
+          applyBtn.removeAttribute('aria-label');
+          applyBtn.removeAttribute('title');
+        }
+      }
+      if (saveBtn) {
+        const targetIdx = Math.min(i, this.visualSlots.length);
+        const saveLabel = copy.visualSlotSave(targetIdx);
+        saveBtn.setAttribute('aria-label', saveLabel);
+        saveBtn.title = saveLabel;
+      }
+    }
+  }
+
+  private initStaggerFallback(): void {
+    if (window.CSS?.supports?.('animation-delay: calc(sibling-index() * 0.1s)')) {
+      return;
+    }
+    const buttons = Array.from(this.rightToolbar.querySelectorAll<HTMLButtonElement>('.tool-btn'));
+    buttons.forEach((btn, idx) => {
+      btn.style.setProperty('--sibling-index', String(idx));
+    });
+  }
+
+  private maybeRunFirstEntryRitual(state: RadioBridgeState): void {
+    this.entryRitualDone = true;
+    const osReduced =
+      typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (state.reduced_motion || osReduced) {
+      return;
+    }
+    try {
+      if (window.sessionStorage.getItem('glowRadioEntryDone') === '1') {
+        return;
+      }
+      window.sessionStorage.setItem('glowRadioEntryDone', '1');
+    } catch {
+      // sessionStorage may be restricted under custom protocol origins; in-memory guard still applies
+    }
+
+    // 1. 1.2s ease-out FM needle sweep from 88.0 MHz to active station frequency
+    const targetMhz = roundMhz(state.frequency_mhz);
+    this.fmNeedle.classList.remove('fm-needle-sweep');
+    this.fmNeedle.style.setProperty('--needle-ratio', '0');
+    void this.fmNeedle.offsetWidth;
+    this.fmNeedle.classList.add('fm-needle-sweep');
+    requestAnimationFrame(() => {
+      this.renderFmDial(targetMhz);
+    });
+    this.entryRitualTimers.push(
+      window.setTimeout(() => {
+        this.fmNeedle.classList.remove('fm-needle-sweep');
+      }, 1260),
+    );
+
+    // 2. 600ms staggered toolbar fade-in
+    this.root.dataset.entryRitual = 'true';
+    this.entryRitualTimers.push(
+      window.setTimeout(() => {
+        delete this.root.dataset.entryRitual;
+      }, 680),
+    );
+
+    // 3. 5s auto-dismiss bilingual hint (long enough to read, short enough to stay out of the way)
+    this.entryRitualHint.hidden = false;
+    requestAnimationFrame(() => {
+      this.entryRitualHint.dataset.visible = 'true';
+      this.entryRitualTimers.push(
+        window.setTimeout(() => {
+          this.dismissEntryHint();
+        }, 5000),
+      );
+    });
+  }
+
+  private dismissEntryHint(): void {
+    if (this.entryRitualHint.hidden) return;
+    this.entryRitualHint.dataset.visible = 'false';
+    this.entryRitualTimers.push(
+      window.setTimeout(() => {
+        this.entryRitualHint.hidden = true;
+      }, 200),
+    );
+  }
+
+  private applyVisualUpdate(immediate: boolean): void {
+    this.syncVisualControls(
+      this.visual,
+      this.lampColor,
+      this.lampMode,
+      Boolean(this.state?.custom_bg_url),
+    );
+    this.renderVisualSlots();
+    this.syncRangeVisuals();
+    this.root.style.setProperty('--card-glass-alpha', String(clamp(this.visual.glass_opacity, 0, 1)));
+    this.callbacks.onLocalVisualChange({ ...this.visual });
+
+    if (immediate) {
+      if (this.visualThrottleTimer !== undefined) {
+        clearTimeout(this.visualThrottleTimer);
+        this.visualThrottleTimer = undefined;
+      }
+      this.pendingVisualEmit = false;
+      this.callbacks.onEmit({ kind: 'update_visual', params: { ...this.visual } });
+      return;
+    }
+
+    this.pendingVisualEmit = true;
+    if (this.visualThrottleTimer === undefined) {
+      this.visualThrottleTimer = window.setTimeout(() => {
+        this.visualThrottleTimer = undefined;
+        if (this.pendingVisualEmit) {
+          this.pendingVisualEmit = false;
+          this.callbacks.onEmit({ kind: 'update_visual', params: { ...this.visual } });
+        }
+      }, 60);
+    }
+  }
+
+  private bindSliders(): void {
+    for (const slider of this.paramSliders) {
+      const key = slider.dataset.param as keyof RadioVisualParams | undefined;
+      if (!key) continue;
+      slider.addEventListener('input', () => {
+        const val = clamp(Number(slider.value), 0, 1);
+        const next: RadioVisualParams = { ...this.visual, [key]: val } as RadioVisualParams;
+        if (key === 'reactivity' || key === 'camera_motion') {
+          next.mood_preset = 'custom';
+        }
+        this.visual = next;
+        this.applyVisualUpdate(false);
+      });
+      slider.addEventListener('change', () => {
+        const val = clamp(Number(slider.value), 0, 1);
+        const next: RadioVisualParams = { ...this.visual, [key]: val } as RadioVisualParams;
+        if (key === 'reactivity' || key === 'camera_motion') {
+          next.mood_preset = 'custom';
+        }
+        this.visual = next;
+        this.applyVisualUpdate(true);
+      });
+    }
+
+    this.volumeSlider.addEventListener('input', () => {
+      const vol = clamp(Number(this.volumeSlider.value), 0.05, 1.0);
+      this.volumeReadout.textContent = `${Math.round(vol * 100)}%`;
+      this.syncRangeVisuals();
+    });
+    this.volumeSlider.addEventListener('change', () => {
+      const vol = clamp(Number(this.volumeSlider.value), 0.05, 1.0);
+      this.callbacks.onEmit({ kind: 'set_volume', volume: vol });
+    });
+  }
+
+  private bindToolbarFocusgroupFallback(): void {
+    if ('focusGroup' in HTMLElement.prototype) return;
+
+    const getItems = () =>
+      Array.from(this.rightToolbar.querySelectorAll<HTMLButtonElement>('button')).filter(
+        (btn) => !btn.hidden && !btn.disabled,
+      );
+
+    const items = getItems();
+    items.forEach((btn, idx) => {
+      btn.tabIndex = idx === 0 ? 0 : -1;
+    });
+
+    this.rightToolbar.addEventListener('focusin', (event) => {
+      const target = event.target;
+      if (!(target instanceof HTMLButtonElement)) return;
+      const liveItems = getItems();
+      if (!liveItems.includes(target)) return;
+      for (const item of liveItems) {
+        item.tabIndex = item === target ? 0 : -1;
+      }
+    });
+
+    this.rightToolbar.addEventListener('keydown', (event) => {
+      const liveItems = getItems();
+      if (liveItems.length === 0) return;
+      const current = document.activeElement instanceof HTMLButtonElement ? document.activeElement : liveItems[0];
+      const index = liveItems.indexOf(current);
+      if (index < 0) return;
+
+      let nextIndex: number | null = null;
+      if (event.key === 'ArrowDown') {
+        nextIndex = (index + 1) % liveItems.length;
+      } else if (event.key === 'ArrowUp') {
+        nextIndex = (index - 1 + liveItems.length) % liveItems.length;
+      } else if (event.key === 'Home') {
+        nextIndex = 0;
+      } else if (event.key === 'End') {
+        nextIndex = liveItems.length - 1;
+      }
+
+      if (nextIndex !== null) {
+        event.preventDefault();
+        const target = liveItems[nextIndex];
+        for (const item of liveItems) {
+          item.tabIndex = item === target ? 0 : -1;
+        }
+        target.focus();
+      }
+    });
+  }
+
+  private supportsTopLayerExit(): boolean {
+    return Boolean(
+      window.CSS?.supports?.('overlay', 'auto') &&
+        window.CSS?.supports?.('transition-behavior', 'allow-discrete'),
+    );
+  }
+
+  private async closePopover(pop: HTMLElement): Promise<void> {
+    if (!pop.matches(':popover-open')) return;
+    if (!this.supportsTopLayerExit()) {
+      pop.setAttribute('data-closing', '');
+      const animations = pop.getAnimations({ subtree: true });
+      if (animations.length > 0) {
+        await Promise.race([
+          Promise.allSettled(animations.map((a) => a.finished)),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 400)),
+        ]);
+      }
+      pop.removeAttribute('data-closing');
+    }
+    try {
+      if (pop.matches(':popover-open')) {
+        (pop as HTMLElement & { hidePopover: () => void }).hidePopover();
+      }
+    } catch {
+      // ignore if already closed
+    }
+  }
+
+  private bindPopovers(): void {
+    this.btnCloseFx.addEventListener('click', () => {
+      void this.closePopover(this.fxPopover);
+    });
+    this.btnCloseStations.addEventListener('click', () => {
+      void this.closePopover(this.stationPopover);
+    });
+
+    const wireToggle = (pop: HTMLElement, trigger: HTMLButtonElement, labelKey: 'fxConsole' | 'stationSwitcher') => {
+      pop.addEventListener('toggle', (ev) => {
+        const isOpen = (ev as ToggleEvent).newState === 'open';
+        trigger.setAttribute('aria-expanded', String(isOpen));
+        const copy = getCopy(this.locale);
+        const name = copy[labelKey];
+        this.announce(isOpen ? copy.announcedPanelOpened(name) : copy.announcedPanelClosed(name));
+      });
+    };
+
+    wireToggle(this.fxPopover, this.btnFxConsole, 'fxConsole');
+    wireToggle(this.stationPopover, this.btnStationList, 'stationSwitcher');
+  }
+
+  private renderStationDots(): void {
+    this.fmStationDots.replaceChildren();
+    const activeId = this.state?.station_id;
+    for (const station of this.stations) {
+      const dot = document.createElement('span');
+      dot.className = 'fm-station-dot';
+      dot.dataset.active = String(station.id === activeId);
+      const ratio = clamp((station.frequency_mhz - FM_MIN) / (FM_MAX - FM_MIN), 0, 1);
+      dot.style.setProperty('inset-inline-start', `${(ratio * 100).toFixed(2)}%`);
+      this.fmStationDots.appendChild(dot);
+    }
+  }
+
+  private renderStationList(): void {
+    this.stationList.replaceChildren();
+    const copy = getCopy(this.locale);
+    if (this.stations.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'station-empty';
+      empty.textContent = copy.stationsEmpty;
+      this.stationList.appendChild(empty);
+      return;
+    }
+
+    const activeId = this.state?.station_id;
+    for (const station of this.stations) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'station-item';
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(station.id === activeId));
+
+      const main = document.createElement('span');
+      main.className = 'station-item-main';
+
+      const title = document.createElement('span');
+      title.className = 'station-item-title';
+      title.textContent = station.name;
+
+      const sub = document.createElement('span');
+      sub.className = 'station-item-sub';
+      sub.textContent = station.subtitle || station.mood_line;
+
+      main.append(title, sub);
+
+      const freq = document.createElement('span');
+      freq.className = 'station-item-freq';
+      freq.textContent = `${station.frequency_mhz.toFixed(1)} MHz`;
+
+      btn.append(main, freq);
+      btn.addEventListener('click', () => {
+        this.callbacks.onEmit({ kind: 'tune_station', station_id: station.id });
+        void this.closePopover(this.stationPopover);
+      });
+      this.stationList.appendChild(btn);
+    }
+  }
+
+  private renderFmDial(mhz: number): void {
+    const ratio = clamp((mhz - FM_MIN) / (FM_MAX - FM_MIN), 0, 1);
+    this.fmNeedle.style.setProperty('--needle-ratio', ratio.toFixed(4));
+    const text = `${mhz.toFixed(1)} MHz`;
+    this.fmReadout.textContent = text;
+    this.fmDial.setAttribute('aria-valuenow', mhz.toFixed(1));
+    this.fmDial.setAttribute('aria-valuetext', text);
+  }
+
+  private mhzFromClientX(clientX: number): number {
+    const rect = this.fmDial.getBoundingClientRect();
+    if (rect.width <= 1) return this.previewMhz;
+    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
+    return roundMhz(FM_MIN + ratio * (FM_MAX - FM_MIN));
+  }
+
+  private bindFmDial(): void {
+    this.fmDial.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      this.activeDialPointerId = event.pointerId;
+      this.dialDragging = true;
+      this.fmDial.setPointerCapture(event.pointerId);
+      this.previewMhz = this.mhzFromClientX(event.clientX);
+      this.renderFmDial(this.previewMhz);
+    });
+
+    this.fmDial.addEventListener('pointermove', (event) => {
+      if (!this.dialDragging || event.pointerId !== this.activeDialPointerId) return;
+      this.previewMhz = this.mhzFromClientX(event.clientX);
+      this.renderFmDial(this.previewMhz);
+    });
+
+    const finishPointer = (event: PointerEvent, commit: boolean) => {
+      if (!this.dialDragging || event.pointerId !== this.activeDialPointerId) return;
+      this.dialDragging = false;
+      this.activeDialPointerId = null;
+      if (this.fmDial.hasPointerCapture(event.pointerId)) {
+        this.fmDial.releasePointerCapture(event.pointerId);
+      }
+      if (commit) {
+        this.previewMhz = this.mhzFromClientX(event.clientX);
+        this.renderFmDial(this.previewMhz);
+        this.callbacks.onEmit({ kind: 'tune_mhz', mhz: this.previewMhz });
+      }
+    };
+
+    this.fmDial.addEventListener('pointerup', (event) => finishPointer(event, true));
+    this.fmDial.addEventListener('pointercancel', (event) => finishPointer(event, false));
+
+    this.fmDial.addEventListener('keydown', (event) => {
+      let delta = 0;
+      let target: number | null = null;
+      switch (event.key) {
+        case 'ArrowLeft':
+        case 'ArrowDown':
+          delta = -0.1;
+          break;
+        case 'ArrowRight':
+        case 'ArrowUp':
+          delta = 0.1;
+          break;
+        case 'PageDown':
+          delta = -1.0;
+          break;
+        case 'PageUp':
+          delta = 1.0;
+          break;
+        case 'Home':
+          target = FM_MIN;
+          break;
+        case 'End':
+          target = FM_MAX;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      this.previewMhz = target !== null ? target : roundMhz(this.previewMhz + delta);
+      this.renderFmDial(this.previewMhz);
+      this.lastDialKeyChanged = true;
+    });
+
+    this.fmDial.addEventListener('keyup', () => {
+      if (!this.lastDialKeyChanged) return;
+      this.lastDialKeyChanged = false;
+      this.callbacks.onEmit({ kind: 'tune_mhz', mhz: this.previewMhz });
+    });
+
+    this.fmDial.addEventListener(
+      'wheel',
+      (event) => {
+        event.preventDefault();
+        const dir = event.deltaY > 0 || event.deltaX > 0 ? 0.2 : -0.2;
+        this.previewMhz = roundMhz(this.previewMhz + dir);
+        this.renderFmDial(this.previewMhz);
+        this.callbacks.onEmit({ kind: 'tune_mhz', mhz: this.previewMhz });
+      },
+      { passive: false },
+    );
+  }
+
+  private bindTopIdle(): void {
+    const bump = () => {
+      this.root.dataset.topIdle = 'false';
+      if (this.topIdleTimer !== undefined) clearTimeout(this.topIdleTimer);
+      this.topIdleTimer = window.setTimeout(() => {
+        const hasOpenPopover =
+          this.fxPopover.matches(':popover-open') || this.stationPopover.matches(':popover-open');
+        const hasFocus = this.topBar.contains(document.activeElement);
+        if (!hasOpenPopover && !hasFocus) {
+          this.root.dataset.topIdle = 'true';
+        }
+      }, 4000);
+    };
+    window.addEventListener('pointermove', bump, { passive: true });
+    window.addEventListener('pointerdown', bump, { passive: true });
+    window.addEventListener('keydown', bump, { passive: true });
+    this.topBar.addEventListener('focusin', bump);
+    bump();
+  }
+
+  private bindTextRectObserver(): void {
+    const observer = new ResizeObserver(() => this.reportTextRect());
+    observer.observe(this.lyricCard);
+    window.addEventListener('resize', () => this.reportTextRect());
+  }
+
+  private reportTextRect(): void {
+    if (this.localPureGlow) {
+      this.callbacks.onTextRectChange({ x: 0, y: 0, w: 0, h: 0 });
+      return;
+    }
+    const rect = this.lyricCard.getBoundingClientRect();
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+    if (rect.width <= 0 || rect.height <= 0) {
+      this.callbacks.onTextRectChange({ x: 0, y: 0, w: 0, h: 0 });
+      return;
+    }
+    const x = clamp(rect.left / vw, 0, 1);
+    const y = clamp(1.0 - rect.bottom / vh, 0, 1);
+    const w = clamp(rect.width / vw, 0, 1 - x);
+    const h = clamp(rect.height / vh, 0, 1 - y);
+    this.callbacks.onTextRectChange({ x, y, w, h });
+  }
+
+  private bindGlobalShortcuts(): void {
+    window.addEventListener('keydown', (event) => {
+      const target = event.target as HTMLElement | null;
+      const inEditable =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        Boolean(target?.isContentEditable);
+
+      if (event.key === 'Escape') {
+        if (!this.entryRitualHint.hidden) {
+          this.dismissEntryHint();
+        }
+        if (this.fxPopover.matches(':popover-open')) {
+          event.preventDefault();
+          void this.closePopover(this.fxPopover);
+          return;
+        }
+        if (this.stationPopover.matches(':popover-open')) {
+          event.preventDefault();
+          void this.closePopover(this.stationPopover);
+          return;
+        }
+        if (this.localPureGlow) {
+          event.preventDefault();
+          this.btnExitPureGlow.click();
+          return;
+        }
+        this.emitAction('escape');
+        return;
+      }
+
+      if (inEditable) return;
+
+      if ((event.key === 'p' || event.key === 'P') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        this.btnPureGlow.click();
+        return;
+      }
+
+      // Mineradio-style effect hotkeys: [ ] cycle presets, G toggles glass dispersion
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === '[' || event.key === ']')) {
+        event.preventDefault();
+        this.cycleScene(event.key === ']' ? 1 : -1);
+        return;
+      }
+
+      if ((event.key === 'g' || event.key === 'G') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (!this.glass?.supported || (this.autoSoftGlass && !this.glassForced)) return;
+        event.preventDefault();
+        this.glassMode = this.glassMode === 'dispersion' ? 'soft' : 'dispersion';
+        this.saveFxPrefs();
+        this.applyGlassMode();
+        this.announce(getCopy(this.locale)[this.glassMode === 'dispersion' ? 'glassDispersion' : 'glassSoft']);
+        return;
+      }
+
+      if (event.key === ' ' && !(target instanceof HTMLButtonElement) && target !== this.fmDial) {
+        event.preventDefault();
+        this.emitAction('toggle_play');
+      }
+    });
+
+    const stageShell = document.getElementById('stage-shell');
+    stageShell?.addEventListener('dblclick', (ev) => {
+      if (ev.target === stageShell) {
+        this.btnPureGlow.click();
+      }
+    });
+  }
+
+  private cycleScene(step: number): void {
+    const order = this.sceneButtons.map((btn) => btn.dataset.scene).filter((s): s is string => Boolean(s));
+    if (order.length === 0) return;
+    const current = order.indexOf(this.visual.scene || 'auto');
+    const next = order[(current + step + order.length) % order.length];
+    this.visual = { ...this.visual, scene: next };
+    this.root.dataset.scene = next;
+    this.syncParamLabels();
+    this.applyVisualUpdate(true);
+    this.announce(this.sceneLabelFor(next));
+  }
+
+  private updateClock(): void {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    this.topClock.textContent = `${hh}:${mm}`;
+  }
+
+  private announce(message: string): void {
+    this.srLive.textContent = '';
+    void this.srLive.offsetWidth;
+    this.srLive.textContent = message;
+  }
+}

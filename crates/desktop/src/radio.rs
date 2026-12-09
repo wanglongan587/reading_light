@@ -1,5 +1,5 @@
 use crate::{
-    soundscape::{SoundscapeHandle, SoundscapeSource},
+    soundscape::{SoundscapeEventSignals, SoundscapeHandle, SoundscapeSource},
     tts,
 };
 use anyhow::{Result, anyhow, ensure};
@@ -20,6 +20,12 @@ use std::{
 
 const SAMPLE_RATE: u32 = 44_100;
 const CHANNELS: u16 = 2;
+
+pub const FFT_SIZE: usize = 1024;
+pub const FFT_HOP: usize = 512;
+pub const BAND_COUNT: usize = 24;
+pub const BAND_MIN_HZ: f32 = 45.0;
+pub const BAND_MAX_HZ: f32 = 10_000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RadioStationKind {
@@ -349,6 +355,41 @@ pub fn nearest_station_for_mhz(stations: &[RadioStation], mhz: f32) -> Option<Ra
         .cloned()
 }
 
+pub fn stable_fnv1a(s: &str) -> u64 {
+    let mut hash: u64 = 14695981039346656037;
+    for b in s.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    hash
+}
+
+pub fn station_default_scene(station_id: &str) -> &'static str {
+    match station_id {
+        "lofi-rain" | "offline-piano-rain" => "rain_glass",
+        "glow-night-talk" => "dust_particles",
+        "deep-space-sleep" => "planet",
+        "local-tape-fm" => "vinyl_orbit",
+        "midnight-jazz" => "hearth_ember",
+        "classical-nocturne" | "book-echo-fm" => "moonlit_caustics",
+        other => {
+            // Keep this list and its order in sync with SCENE_POOL in web/src/radio/fallback2d.ts
+            const SCENES: &[&str] = &[
+                "rain_glass",
+                "dust_particles",
+                "star_river",
+                "eclipse_halo",
+                "vinyl_orbit",
+                "tunnel_drum",
+                "planet",
+                "hearth_ember",
+                "moonlit_caustics",
+            ];
+            SCENES[(stable_fnv1a(other) as usize) % SCENES.len()]
+        }
+    }
+}
+
 /// Curated atmospheric cover & backdrop artwork per FM station.
 /// Custom stations deterministically map onto one of the 8 bundled scenic illustrations.
 pub fn station_scene_asset(station_id: &str) -> &'static str {
@@ -372,12 +413,7 @@ pub fn station_scene_asset(station_id: &str) -> &'static str {
                 "scene-prism.png",
                 "scene.png",
             ];
-            let mut hash: u64 = 14695981039346656037;
-            for b in other.bytes() {
-                hash ^= b as u64;
-                hash = hash.wrapping_mul(1099511628211);
-            }
-            POOL[(hash as usize) % POOL.len()]
+            POOL[(stable_fnv1a(other) as usize) % POOL.len()]
         }
     }
 }
@@ -920,37 +956,395 @@ impl Source for TuningStaticSource {
     }
 }
 
+#[inline]
+fn unit_finite(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Lock-free 32-slot atomic audio telemetry buffer (indices 0..32 matching
+/// `RADIO_TELEMETRY_INDEX` before host-appended `breath_factor`, `dim_factor`, `playing_bit`).
+#[derive(Debug)]
+pub struct AtomicTelemetry {
+    slots: [AtomicU32; 32],
+    seq: AtomicU64,
+}
+
+impl Default for AtomicTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AtomicTelemetry {
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| AtomicU32::new(0.0_f32.to_bits())),
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    pub fn snapshot(&self) -> ([f32; 32], u64) {
+        let seq = self.seq.load(Ordering::Acquire);
+        let mut out = [0.0_f32; 32];
+        for (dst, src) in out.iter_mut().zip(self.slots.iter()) {
+            let v = f32::from_bits(src.load(Ordering::Relaxed));
+            *dst = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        (out, seq)
+    }
+
+    pub fn publish_zero(&self) {
+        let zero = 0.0_f32.to_bits();
+        for slot in &self.slots {
+            slot.store(zero, Ordering::Relaxed);
+        }
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_voice(&self, level: f32) {
+        let v = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.slots[5].store(v.to_bits(), Ordering::Relaxed);
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn clear_voice(&self) {
+        self.slots[5].store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_analysis(
+        &self,
+        rms: f32,
+        bass: f32,
+        mid: f32,
+        treble: f32,
+        onset: f32,
+        piano_pulse: f32,
+        crackle_pulse: f32,
+        bands: &[f32; BAND_COUNT],
+    ) {
+        self.slots[0].store(unit_finite(rms).to_bits(), Ordering::Relaxed);
+        self.slots[1].store(unit_finite(bass).to_bits(), Ordering::Relaxed);
+        self.slots[2].store(unit_finite(mid).to_bits(), Ordering::Relaxed);
+        self.slots[3].store(unit_finite(treble).to_bits(), Ordering::Relaxed);
+        self.slots[4].store(unit_finite(onset).to_bits(), Ordering::Relaxed);
+        // slot 5 is owned by VoiceMeterSource
+        self.slots[6].store(unit_finite(piano_pulse).to_bits(), Ordering::Relaxed);
+        self.slots[7].store(unit_finite(crackle_pulse).to_bits(), Ordering::Relaxed);
+        for (i, &b) in bands.iter().enumerate() {
+            self.slots[8 + i].store(unit_finite(b).to_bits(), Ordering::Relaxed);
+        }
+        self.seq.fetch_add(1, Ordering::Release);
+    }
+}
+
+struct FftFrame {
+    bass: f32,
+    mid: f32,
+    treble: f32,
+    onset: f32,
+    bands: [f32; BAND_COUNT],
+}
+
+/// Zero-allocation 1024-pt Radix-2 Cooley-Tukey FFT & 24-band log-spaced analyzer.
+struct RadioFftAnalyzer {
+    window: [f32; FFT_SIZE],
+    bit_rev: [u16; FFT_SIZE],
+    twiddle_re: [f32; FFT_SIZE / 2],
+    twiddle_im: [f32; FFT_SIZE / 2],
+    band_bounds: [(f32, f32); BAND_COUNT],
+    ring: [f32; FFT_SIZE],
+    ring_pos: usize,
+    hop_count: usize,
+    re: [f32; FFT_SIZE],
+    im: [f32; FFT_SIZE],
+    mag: [f32; FFT_SIZE / 2],
+    band_peak: [f32; BAND_COUNT],
+    band_env: [f32; BAND_COUNT],
+    prev_norm: [f32; BAND_COUNT],
+    flux_mean: f32,
+    onset_env: f32,
+}
+
+impl RadioFftAnalyzer {
+    fn new(sample_rate: u32) -> Self {
+        let mut window = [0.0_f32; FFT_SIZE];
+        for (i, w) in window.iter_mut().enumerate() {
+            *w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / FFT_SIZE as f32).cos());
+        }
+
+        let mut bit_rev = [0_u16; FFT_SIZE];
+        let bits = FFT_SIZE.trailing_zeros();
+        for (i, slot) in bit_rev.iter_mut().enumerate() {
+            *slot = (i.reverse_bits() >> (usize::BITS - bits)) as u16;
+        }
+
+        let mut twiddle_re = [0.0_f32; FFT_SIZE / 2];
+        let mut twiddle_im = [0.0_f32; FFT_SIZE / 2];
+        for i in 0..(FFT_SIZE / 2) {
+            let angle = std::f32::consts::TAU * i as f32 / FFT_SIZE as f32;
+            twiddle_re[i] = angle.cos();
+            twiddle_im[i] = -angle.sin();
+        }
+
+        let sr = sample_rate.max(8_000) as f32;
+        let bin_hz = sr / FFT_SIZE as f32;
+        let ratio = BAND_MAX_HZ / BAND_MIN_HZ;
+        let max_bin = (FFT_SIZE / 2 - 1) as f32;
+        let mut band_bounds = [(1.0_f32, 1.0_f32); BAND_COUNT];
+        for (i, slot) in band_bounds.iter_mut().enumerate() {
+            let f_lo = BAND_MIN_HZ * ratio.powf(i as f32 / BAND_COUNT as f32);
+            let f_hi = BAND_MIN_HZ * ratio.powf((i as f32 + 1.0) / BAND_COUNT as f32);
+            let b_lo = (f_lo / bin_hz).clamp(1.0, max_bin);
+            let b_hi = (f_hi / bin_hz).clamp(b_lo, max_bin);
+            *slot = (b_lo, b_hi);
+        }
+
+        Self {
+            window,
+            bit_rev,
+            twiddle_re,
+            twiddle_im,
+            band_bounds,
+            ring: [0.0; FFT_SIZE],
+            ring_pos: 0,
+            hop_count: 0,
+            re: [0.0; FFT_SIZE],
+            im: [0.0; FFT_SIZE],
+            mag: [0.0; FFT_SIZE / 2],
+            band_peak: [0.04; BAND_COUNT],
+            band_env: [0.0; BAND_COUNT],
+            prev_norm: [0.0; BAND_COUNT],
+            flux_mean: 0.0,
+            onset_env: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.ring_pos = 0;
+        self.hop_count = 0;
+        self.band_peak.fill(0.04);
+        self.band_env.fill(0.0);
+        self.prev_norm.fill(0.0);
+        self.flux_mean = 0.0;
+        self.onset_env = 0.0;
+    }
+
+    fn push_mono_sample(&mut self, sample: f32) -> Option<FftFrame> {
+        self.ring[self.ring_pos] = if sample.is_finite() { sample } else { 0.0 };
+        self.ring_pos = (self.ring_pos + 1) % FFT_SIZE;
+        self.hop_count += 1;
+        if self.hop_count < FFT_HOP {
+            return None;
+        }
+        self.hop_count = 0;
+        Some(self.analyze_window())
+    }
+
+    fn analyze_window(&mut self) -> FftFrame {
+        for n in 0..FFT_SIZE {
+            let src_idx = (self.ring_pos + n) % FFT_SIZE;
+            let dst = self.bit_rev[n] as usize;
+            self.re[dst] = self.ring[src_idx] * self.window[n];
+            self.im[dst] = 0.0;
+        }
+
+        let mut len = 2;
+        while len <= FFT_SIZE {
+            let half = len / 2;
+            let stride = FFT_SIZE / len;
+            let mut start = 0;
+            while start < FFT_SIZE {
+                for k in 0..half {
+                    let tw_idx = k * stride;
+                    let wr = self.twiddle_re[tw_idx];
+                    let wi = self.twiddle_im[tw_idx];
+                    let i0 = start + k;
+                    let i1 = i0 + half;
+                    let tr = self.re[i1] * wr - self.im[i1] * wi;
+                    let ti = self.re[i1] * wi + self.im[i1] * wr;
+                    let ur = self.re[i0];
+                    let ui = self.im[i0];
+                    self.re[i0] = ur + tr;
+                    self.im[i0] = ui + ti;
+                    self.re[i1] = ur - tr;
+                    self.im[i1] = ui - ti;
+                }
+                start += len;
+            }
+            len *= 2;
+        }
+
+        let scale = 4.0 / FFT_SIZE as f32;
+        for k in 0..(FFT_SIZE / 2) {
+            self.mag[k] = self.re[k].hypot(self.im[k]) * scale;
+        }
+
+        let mut norms = [0.0_f32; BAND_COUNT];
+        for (i, &(b_lo, b_hi)) in self.band_bounds.iter().enumerate() {
+            let raw_i = if (b_hi - b_lo) < 1.0 {
+                let b_center = 0.5 * (b_lo + b_hi);
+                let k0 = (b_center.floor() as usize).clamp(1, FFT_SIZE / 2 - 2);
+                let k1 = k0 + 1;
+                let frac = (b_center - k0 as f32).clamp(0.0, 1.0);
+                self.mag[k0] * (1.0 - frac) + self.mag[k1] * frac
+            } else {
+                let k_start = (b_lo.floor() as usize).clamp(1, FFT_SIZE / 2 - 1);
+                let k_end = (b_hi.ceil() as usize).clamp(k_start, FFT_SIZE / 2 - 1);
+                let mut power = 0.0_f32;
+                for k in k_start..=k_end {
+                    let bin_left = (k as f32 - 0.5).max(b_lo);
+                    let bin_right = (k as f32 + 0.5).min(b_hi);
+                    let w = (bin_right - bin_left).max(0.0);
+                    let m = self.mag[k];
+                    power += m * m * w;
+                }
+                power.sqrt()
+            };
+
+            self.band_peak[i] = raw_i.max(self.band_peak[i] * 0.996).max(0.04);
+            let norm_i = (raw_i / self.band_peak[i]).clamp(0.0, 1.0);
+            norms[i] = norm_i;
+            let coeff = if norm_i > self.band_env[i] {
+                0.42
+            } else {
+                0.14
+            };
+            self.band_env[i] += (norm_i - self.band_env[i]) * coeff;
+        }
+
+        let bass = self.band_env[0..=5].iter().sum::<f32>() / 6.0;
+        let mid = self.band_env[6..=16].iter().sum::<f32>() / 11.0;
+        let treble = self.band_env[17..=23].iter().sum::<f32>() / 7.0;
+
+        let mut flux = 0.0_f32;
+        for (&norm, prev) in norms.iter().zip(self.prev_norm.iter_mut()).take(17) {
+            flux += (norm - *prev).max(0.0);
+            *prev = norm;
+        }
+        self.flux_mean = self.flux_mean * 0.92 + flux * 0.08;
+        let threshold = (self.flux_mean * 1.45).max(0.06);
+        let raw_onset = if flux > threshold {
+            ((flux - threshold) / threshold.max(0.01)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let onset_coeff = if raw_onset > self.onset_env {
+            0.65
+        } else {
+            0.18
+        };
+        self.onset_env += (raw_onset - self.onset_env) * onset_coeff;
+
+        FftFrame {
+            bass,
+            mid,
+            treble,
+            onset: self.onset_env,
+            bands: self.band_env,
+        }
+    }
+}
+
 /// Real-time audio wrapper that publishes smoothed RMS energy for the breathing lamp,
-/// honors sleep-timer fade multipliers, and performs click-free fade-out on stop.
+/// 24-band FFT telemetry for the visual stage, honors sleep-timer fade multipliers,
+/// and performs click-free fade-out on stop.
 pub struct MeteredRadioSource<S> {
     inner: S,
     audio_level: Arc<AtomicU32>,
     fade_multiplier: Arc<AtomicU32>,
     stop_flag: Arc<AtomicBool>,
+    telemetry: Option<Arc<AtomicTelemetry>>,
+    event_signals: Option<Arc<SoundscapeEventSignals>>,
+    paused: Option<Arc<AtomicBool>>,
     smoothed_fade: f32,
     stop_fade: Option<u32>,
     accum_sq: f32,
     accum_count: u32,
     smoothed_rms: f32,
+    channel_accum: f32,
+    channel_pos: usize,
+    piano_env: f32,
+    crackle_env: f32,
+    analyzer: RadioFftAnalyzer,
 }
 
 impl<S: Source<Item = f32>> MeteredRadioSource<S> {
+    #[allow(dead_code)]
     pub fn new(
         inner: S,
         audio_level: Arc<AtomicU32>,
         fade_multiplier: Arc<AtomicU32>,
         stop_flag: Arc<AtomicBool>,
     ) -> Self {
+        Self::with_telemetry(
+            inner,
+            audio_level,
+            fade_multiplier,
+            stop_flag,
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub fn with_telemetry(
+        inner: S,
+        audio_level: Arc<AtomicU32>,
+        fade_multiplier: Arc<AtomicU32>,
+        stop_flag: Arc<AtomicBool>,
+        telemetry: Option<Arc<AtomicTelemetry>>,
+        event_signals: Option<Arc<SoundscapeEventSignals>>,
+        paused: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let sample_rate = inner.sample_rate().max(8_000);
         Self {
             inner,
             audio_level,
             fade_multiplier,
             stop_flag,
+            telemetry,
+            event_signals,
+            paused,
             smoothed_fade: 1.0,
             stop_fade: None,
             accum_sq: 0.0,
             accum_count: 0,
             smoothed_rms: 0.0,
+            channel_accum: 0.0,
+            channel_pos: 0,
+            piano_env: 0.0,
+            crackle_env: 0.0,
+            analyzer: RadioFftAnalyzer::new(sample_rate),
+        }
+    }
+
+    fn publish_zero_all(&mut self) {
+        self.audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.accum_sq = 0.0;
+        self.accum_count = 0;
+        self.smoothed_rms = 0.0;
+        self.piano_env = 0.0;
+        self.crackle_env = 0.0;
+        self.analyzer.reset();
+        if let Some(ref tel) = self.telemetry {
+            tel.publish_zero();
         }
     }
 }
@@ -959,6 +1353,14 @@ impl<S: Source<Item = f32>> Iterator for MeteredRadioSource<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self
+            .paused
+            .as_ref()
+            .is_some_and(|p| p.load(Ordering::Relaxed))
+        {
+            return Some(0.0);
+        }
+
         let stop_samples =
             (self.inner.sample_rate().max(8_000) * self.inner.channels().max(1) as u32) / 6; // ~166ms smooth stop fade
         if self.stop_fade.is_none() && self.stop_flag.load(Ordering::Relaxed) {
@@ -966,7 +1368,7 @@ impl<S: Source<Item = f32>> Iterator for MeteredRadioSource<S> {
         }
         let stop_gain = if let Some(ref mut step) = self.stop_fade {
             if *step >= stop_samples {
-                self.audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                self.publish_zero_all();
                 return None;
             }
             let p = *step as f32 / stop_samples.max(1) as f32;
@@ -977,13 +1379,21 @@ impl<S: Source<Item = f32>> Iterator for MeteredRadioSource<S> {
         };
 
         let Some(raw) = self.inner.next() else {
-            self.audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+            self.publish_zero_all();
             return None;
         };
+        let raw = if raw.is_finite() { raw } else { 0.0 };
 
-        let target_fade =
-            f32::from_bits(self.fade_multiplier.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let raw_fade = f32::from_bits(self.fade_multiplier.load(Ordering::Relaxed));
+        let target_fade = if raw_fade.is_finite() {
+            raw_fade.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         self.smoothed_fade += (target_fade - self.smoothed_fade) * 0.002;
+        if !self.smoothed_fade.is_finite() {
+            self.smoothed_fade = 1.0;
+        }
         let out = (raw * self.smoothed_fade * stop_gain).clamp(-0.98, 0.98);
 
         self.accum_sq += out * out;
@@ -991,18 +1401,140 @@ impl<S: Source<Item = f32>> Iterator for MeteredRadioSource<S> {
         if self.accum_count >= 512 {
             let rms = (self.accum_sq / self.accum_count as f32).sqrt();
             // Gentle perceptual boost for lamp visual responsiveness
-            let norm = (rms * 3.1).clamp(0.0, 1.0);
-            self.smoothed_rms += (norm - self.smoothed_rms) * 0.24;
-            self.audio_level
-                .store(self.smoothed_rms.to_bits(), Ordering::Relaxed);
+            let norm = unit_finite(rms * 3.1);
+            if !self.smoothed_rms.is_finite() {
+                self.smoothed_rms = 0.0;
+            }
+            self.smoothed_rms = unit_finite(self.smoothed_rms + (norm - self.smoothed_rms) * 0.24);
+            if !self
+                .paused
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::Relaxed))
+            {
+                self.audio_level
+                    .store(self.smoothed_rms.to_bits(), Ordering::Relaxed);
+            }
             self.accum_sq = 0.0;
             self.accum_count = 0;
+        }
+
+        let channels = self.inner.channels().max(1) as usize;
+        self.channel_accum += out;
+        self.channel_pos += 1;
+        if self.channel_pos >= channels {
+            let mono = self.channel_accum / channels as f32;
+            self.channel_accum = 0.0;
+            self.channel_pos = 0;
+            if let Some(frame) = self.analyzer.push_mono_sample(mono) {
+                if let Some(ref sig) = self.event_signals {
+                    let p = sig.take_piano();
+                    let c = sig.take_crackle();
+                    self.piano_env = p.max(self.piano_env * 0.88);
+                    self.crackle_env = c.max(self.crackle_env * 0.84);
+                } else {
+                    self.piano_env *= 0.88;
+                    self.crackle_env *= 0.84;
+                }
+                if let Some(ref tel) = self.telemetry
+                    && !self
+                        .paused
+                        .as_ref()
+                        .is_some_and(|p| p.load(Ordering::Relaxed))
+                {
+                    tel.publish_analysis(
+                        self.smoothed_rms,
+                        frame.bass,
+                        frame.mid,
+                        frame.treble,
+                        frame.onset,
+                        self.piano_env,
+                        self.crackle_env,
+                        &frame.bands,
+                    );
+                }
+            }
         }
         Some(out)
     }
 }
 
 impl<S: Source<Item = f32>> Source for MeteredRadioSource<S> {
+    fn current_frame_len(&self) -> Option<usize> {
+        self.inner.current_frame_len()
+    }
+
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        self.inner.total_duration()
+    }
+}
+
+/// Real-time voice wrapper for TTS host monologues, publishing RMS into `AtomicTelemetry` slot 5.
+pub struct VoiceMeterSource<S> {
+    inner: S,
+    telemetry: Arc<AtomicTelemetry>,
+    paused: Arc<AtomicBool>,
+    accum_sq: f32,
+    accum_count: u32,
+    smoothed_voice: f32,
+}
+
+impl<S: Source<Item = f32>> VoiceMeterSource<S> {
+    pub fn new(inner: S, telemetry: Arc<AtomicTelemetry>, paused: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            telemetry,
+            paused,
+            accum_sq: 0.0,
+            accum_count: 0,
+            smoothed_voice: 0.0,
+        }
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for VoiceMeterSource<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.paused.load(Ordering::Relaxed) {
+            return Some(0.0);
+        }
+        let Some(sample) = self.inner.next() else {
+            self.accum_sq = 0.0;
+            self.accum_count = 0;
+            self.smoothed_voice = 0.0;
+            self.telemetry.clear_voice();
+            return None;
+        };
+        let sample = if sample.is_finite() { sample } else { 0.0 };
+        self.accum_sq += sample * sample;
+        self.accum_count += 1;
+        if self.accum_count >= 512 {
+            let rms = (self.accum_sq / self.accum_count as f32).sqrt();
+            let norm = unit_finite(rms * 3.4);
+            if !self.smoothed_voice.is_finite() {
+                self.smoothed_voice = 0.0;
+            }
+            self.smoothed_voice =
+                unit_finite(self.smoothed_voice + (norm - self.smoothed_voice) * 0.30);
+            if !self.paused.load(Ordering::Relaxed) {
+                self.telemetry.set_voice(self.smoothed_voice);
+            }
+            self.accum_sq = 0.0;
+            self.accum_count = 0;
+        }
+        Some(sample)
+    }
+}
+
+impl<S: Source<Item = f32>> Source for VoiceMeterSource<S> {
     fn current_frame_len(&self) -> Option<usize> {
         self.inner.current_frame_len()
     }
@@ -1043,9 +1575,11 @@ pub struct RadioPlayer {
     cmd_tx: mpsc::Sender<RadioCommand>,
     status: Arc<Mutex<RadioStatus>>,
     audio_level: Arc<AtomicU32>,
+    telemetry: Arc<AtomicTelemetry>,
     fade_multiplier: Arc<AtomicU32>,
     generation: Arc<AtomicU64>,
     stream_stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
 }
 
 impl RadioPlayer {
@@ -1053,20 +1587,26 @@ impl RadioPlayer {
         let (cmd_tx, cmd_rx) = mpsc::channel::<RadioCommand>();
         let status = Arc::new(Mutex::new(RadioStatus::default()));
         let audio_level = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let telemetry = Arc::new(AtomicTelemetry::new());
         let fade_multiplier = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let generation = Arc::new(AtomicU64::new(0));
         let stream_stop = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
 
         let st_bg = Arc::clone(&status);
         let lvl_bg = Arc::clone(&audio_level);
+        let tel_bg = Arc::clone(&telemetry);
         let fade_bg = Arc::clone(&fade_multiplier);
         let gen_bg = Arc::clone(&generation);
         let stop_bg = Arc::clone(&stream_stop);
+        let paused_bg = Arc::clone(&paused);
 
         std::thread::Builder::new()
             .name("glow-fm-radio".into())
             .spawn(move || {
-                radio_worker_loop(cmd_rx, st_bg, lvl_bg, fade_bg, gen_bg, stop_bg);
+                radio_worker_loop(
+                    cmd_rx, st_bg, lvl_bg, tel_bg, fade_bg, gen_bg, stop_bg, paused_bg,
+                );
             })
             .expect("spawn glow-fm-radio thread");
 
@@ -1074,9 +1614,11 @@ impl RadioPlayer {
             cmd_tx,
             status,
             audio_level,
+            telemetry,
             fade_multiplier,
             generation,
             stream_stop,
+            paused,
         }
     }
 
@@ -1086,6 +1628,15 @@ impl RadioPlayer {
 
     pub fn audio_level(&self) -> f32 {
         f32::from_bits(self.audio_level.load(Ordering::Relaxed)).clamp(0.0, 1.0)
+    }
+
+    pub fn telemetry_handle(&self) -> Arc<AtomicTelemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    #[allow(dead_code)]
+    pub fn telemetry_snapshot(&self) -> ([f32; 32], u64) {
+        self.telemetry.snapshot()
     }
 
     pub fn set_fade_multiplier(&self, factor: f32) {
@@ -1106,6 +1657,9 @@ impl RadioPlayer {
     ) {
         let cmd_gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.stream_stop.store(true, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+        self.audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.telemetry.publish_zero();
         self.set_fade_multiplier(1.0);
         // Update shared status synchronously so UI ticks never revert back to the previous station
         // while the audio worker finishes tearing down or connecting.
@@ -1140,7 +1694,9 @@ impl RadioPlayer {
     }
 
     pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
         self.audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.telemetry.publish_zero();
         update_status(&self.status, |s| {
             if s.playing {
                 s.paused = true;
@@ -1150,6 +1706,7 @@ impl RadioPlayer {
     }
 
     pub fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
         update_status(&self.status, |s| {
             if s.playing {
                 s.paused = false;
@@ -1161,7 +1718,9 @@ impl RadioPlayer {
     pub fn stop(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.stream_stop.store(true, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
         self.audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.telemetry.publish_zero();
         update_status(&self.status, |s| {
             s.playing = false;
             s.paused = false;
@@ -1212,6 +1771,7 @@ struct ActivePlayback {
     voice_sink: Option<rodio::Sink>,
     bed_handle: Option<SoundscapeHandle>,
     source_stop: Arc<AtomicBool>,
+    telemetry: Arc<AtomicTelemetry>,
 }
 
 impl ActivePlayback {
@@ -1245,6 +1805,7 @@ impl ActivePlayback {
         if let Some(vs) = self.voice_sink {
             vs.stop();
         }
+        self.telemetry.publish_zero();
     }
 }
 
@@ -1300,11 +1861,14 @@ fn open_online_stream(
     Err(last_err.unwrap_or_else(|| anyhow!("当前无法连接到在线电台")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_bed_playback(
     mix: &SoundscapeMix,
     volume: f32,
     audio_level: &Arc<AtomicU32>,
+    telemetry: &Arc<AtomicTelemetry>,
     fade_multiplier: &Arc<AtomicU32>,
+    paused: &Arc<AtomicBool>,
     with_static: bool,
 ) -> Result<ActivePlayback> {
     let (stream, handle) = crate::soundscape::try_default_output_stream()
@@ -1319,12 +1883,17 @@ fn start_bed_playback(
     }
 
     let source_stop = Arc::new(AtomicBool::new(false));
-    let (bed_src, bed_handle) = SoundscapeSource::with_mix_handle(mix);
-    let metered = MeteredRadioSource::new(
+    let event_signals = Arc::new(SoundscapeEventSignals::new());
+    let (bed_src, bed_handle) =
+        SoundscapeSource::with_mix_handle_and_signals(mix, Some(Arc::clone(&event_signals)));
+    let metered = MeteredRadioSource::with_telemetry(
         bed_src,
         Arc::clone(audio_level),
         Arc::clone(fade_multiplier),
         Arc::clone(&source_stop),
+        Some(Arc::clone(telemetry)),
+        Some(event_signals),
+        Some(Arc::clone(paused)),
     );
     primary_sink.append(metered);
 
@@ -1334,16 +1903,20 @@ fn start_bed_playback(
         voice_sink: Some(voice_sink),
         bed_handle: Some(bed_handle),
         source_stop,
+        telemetry: Arc::clone(telemetry),
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn radio_worker_loop(
     cmd_rx: mpsc::Receiver<RadioCommand>,
     status: Arc<Mutex<RadioStatus>>,
     audio_level: Arc<AtomicU32>,
+    telemetry: Arc<AtomicTelemetry>,
     fade_multiplier: Arc<AtomicU32>,
     generation: Arc<AtomicU64>,
     stream_stop: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
 ) {
     let mut active_playback: Option<ActivePlayback> = None;
     let mut current_station: Option<RadioStation> = None;
@@ -1375,9 +1948,11 @@ fn radio_worker_loop(
                         pb.stop_all();
                     }
                     paused = false;
+                    paused_flag.store(false, Ordering::SeqCst);
                     host_speaking = false;
                     next_host_speak_at = None;
                     audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    telemetry.publish_zero();
                     update_status(&status, |s| {
                         s.playing = false;
                         s.paused = false;
@@ -1388,16 +1963,19 @@ fn radio_worker_loop(
                 }
                 RadioCommand::Pause => {
                     paused = true;
+                    paused_flag.store(true, Ordering::SeqCst);
                     if let Some(pb) = &active_playback {
                         pb.pause();
                     }
                     audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    telemetry.publish_zero();
                     update_status(&status, |s| {
                         s.paused = true;
                     });
                 }
                 RadioCommand::Resume => {
                     paused = false;
+                    paused_flag.store(false, Ordering::SeqCst);
                     if let Some(pb) = &active_playback {
                         pb.play();
                     }
@@ -1423,6 +2001,7 @@ fn radio_worker_loop(
                                         vs.clear();
                                         vs.play();
                                     }
+                                    telemetry.clear_voice();
                                     host_speaking = false;
                                     next_host_speak_at = Some(Instant::now());
                                 }
@@ -1437,7 +2016,9 @@ fn radio_worker_loop(
                                     local_idx,
                                     volume,
                                     &audio_level,
+                                    &telemetry,
                                     &fade_multiplier,
+                                    &paused_flag,
                                     false,
                                     &status,
                                 );
@@ -1467,6 +2048,9 @@ fn radio_worker_loop(
                         continue;
                     }
                     stream_stop.store(false, Ordering::SeqCst);
+                    paused_flag.store(false, Ordering::SeqCst);
+                    audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                    telemetry.publish_zero();
                     volume = next_vol;
                     host_voice = next_voice;
                     tts_config = next_tts_config;
@@ -1554,11 +2138,14 @@ fn radio_worker_loop(
                                                 })?;
                                         let sink = rodio::Sink::try_new(&handle)?;
                                         sink.set_volume(volume);
-                                        let metered = MeteredRadioSource::new(
+                                        let metered = MeteredRadioSource::with_telemetry(
                                             src,
                                             Arc::clone(&audio_level),
                                             Arc::clone(&fade_multiplier),
                                             Arc::clone(&per_stream_stop),
+                                            Some(Arc::clone(&telemetry)),
+                                            None,
+                                            Some(Arc::clone(&paused_flag)),
                                         );
                                         sink.append(metered);
                                         Ok(ActivePlayback {
@@ -1567,6 +2154,7 @@ fn radio_worker_loop(
                                             voice_sink: None,
                                             bed_handle: None,
                                             source_stop: per_stream_stop,
+                                            telemetry: Arc::clone(&telemetry),
                                         })
                                     }) {
                                         Ok(pb) => {
@@ -1601,7 +2189,9 @@ fn radio_worker_loop(
                                                 &fallback_mix,
                                                 volume,
                                                 &audio_level,
+                                                &telemetry,
                                                 &fade_multiplier,
+                                                &paused_flag,
                                                 false,
                                             ) {
                                                 active_playback = Some(pb);
@@ -1631,7 +2221,9 @@ fn radio_worker_loop(
                                         &fallback_mix,
                                         volume,
                                         &audio_level,
+                                        &telemetry,
                                         &fade_multiplier,
+                                        &paused_flag,
                                         false,
                                     ) {
                                         active_playback = Some(pb);
@@ -1682,7 +2274,9 @@ fn radio_worker_loop(
                                 &mix,
                                 volume,
                                 &audio_level,
+                                &telemetry,
                                 &fade_multiplier,
+                                &paused_flag,
                                 with_static,
                             ) {
                                 Ok(pb) => {
@@ -1723,7 +2317,9 @@ fn radio_worker_loop(
                                 &mix,
                                 volume,
                                 &audio_level,
+                                &telemetry,
                                 &fade_multiplier,
+                                &paused_flag,
                                 with_static,
                             ) {
                                 Ok(pb) => {
@@ -1758,7 +2354,9 @@ fn radio_worker_loop(
                                     &warm_idle,
                                     volume,
                                     &audio_level,
+                                    &telemetry,
                                     &fade_multiplier,
+                                    &paused_flag,
                                     with_static,
                                 ) {
                                     if generation.load(Ordering::SeqCst) != my_gen {
@@ -1781,7 +2379,9 @@ fn radio_worker_loop(
                                     local_idx,
                                     volume,
                                     &audio_level,
+                                    &telemetry,
                                     &fade_multiplier,
+                                    &paused_flag,
                                     with_static,
                                     &status,
                                 );
@@ -1845,12 +2445,24 @@ fn radio_worker_loop(
                                 let decoded_ok = match audio {
                                     tts::SynthAudio::Mp3(bytes) => {
                                         rodio::Decoder::new_mp3(Cursor::new(bytes))
-                                            .map(|src| vs.append(src))
+                                            .map(|src| {
+                                                vs.append(VoiceMeterSource::new(
+                                                    src.convert_samples::<f32>(),
+                                                    Arc::clone(&telemetry),
+                                                    Arc::clone(&paused_flag),
+                                                ));
+                                            })
                                             .is_ok()
                                     }
                                     tts::SynthAudio::Wav(bytes) => {
                                         rodio::Decoder::new_wav(Cursor::new(bytes))
-                                            .map(|src| vs.append(src))
+                                            .map(|src| {
+                                                vs.append(VoiceMeterSource::new(
+                                                    src.convert_samples::<f32>(),
+                                                    Arc::clone(&telemetry),
+                                                    Arc::clone(&paused_flag),
+                                                ));
+                                            })
                                             .is_ok()
                                     }
                                 };
@@ -1892,7 +2504,9 @@ fn radio_worker_loop(
                         local_idx,
                         volume,
                         &audio_level,
+                        &telemetry,
                         &fade_multiplier,
+                        &paused_flag,
                         false,
                         &status,
                     );
@@ -1903,12 +2517,15 @@ fn radio_worker_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_local_track_playback(
     tracks: &[PathBuf],
     idx: usize,
     volume: f32,
     audio_level: &Arc<AtomicU32>,
+    telemetry: &Arc<AtomicTelemetry>,
     fade_multiplier: &Arc<AtomicU32>,
+    paused: &Arc<AtomicBool>,
     with_static: bool,
     status: &Arc<Mutex<RadioStatus>>,
 ) -> Option<ActivePlayback> {
@@ -1927,11 +2544,14 @@ fn start_local_track_playback(
         sink.append(TuningStaticSource::new(300));
     }
     let source_stop = Arc::new(AtomicBool::new(false));
-    let metered = MeteredRadioSource::new(
+    let metered = MeteredRadioSource::with_telemetry(
         decoder.convert_samples::<f32>(),
         Arc::clone(audio_level),
         Arc::clone(fade_multiplier),
         Arc::clone(&source_stop),
+        Some(Arc::clone(telemetry)),
+        None,
+        Some(Arc::clone(paused)),
     );
     sink.append(metered);
     update_status(status, |s| {
@@ -1949,6 +2569,7 @@ fn start_local_track_playback(
         voice_sink: None,
         bed_handle: None,
         source_stop,
+        telemetry: Arc::clone(telemetry),
     })
 }
 
@@ -2159,5 +2780,346 @@ mod tests {
         assert!(!player.status().paused);
         player.stop();
         assert!(!player.status().playing);
+    }
+
+    struct TestSineSource {
+        sample_rate: u32,
+        channels: u16,
+        freq_hz: f32,
+        total_frames: usize,
+        frame: usize,
+        ch: u16,
+    }
+
+    impl TestSineSource {
+        fn new(sample_rate: u32, channels: u16, freq_hz: f32, total_frames: usize) -> Self {
+            Self {
+                sample_rate,
+                channels,
+                freq_hz,
+                total_frames,
+                frame: 0,
+                ch: 0,
+            }
+        }
+    }
+
+    impl Iterator for TestSineSource {
+        type Item = f32;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.frame >= self.total_frames {
+                return None;
+            }
+            let t = self.frame as f32 / self.sample_rate as f32;
+            let sample = (std::f32::consts::TAU * self.freq_hz * t).sin() * 0.5;
+            self.ch += 1;
+            if self.ch >= self.channels {
+                self.ch = 0;
+                self.frame += 1;
+            }
+            Some(sample)
+        }
+    }
+
+    impl Source for TestSineSource {
+        fn current_frame_len(&self) -> Option<usize> {
+            Some(1024)
+        }
+        fn channels(&self) -> u16 {
+            self.channels
+        }
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    #[test]
+    fn fft_1khz_sine_maps_to_identical_band_across_22k_44k_48k_mono_stereo() {
+        let mut peak_bands = Vec::new();
+        for (sr, ch) in [(22_050_u32, 1_u16), (44_100, 2), (48_000, 2)] {
+            let level = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+            let fade = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let tel = Arc::new(AtomicTelemetry::new());
+            let paused = Arc::new(AtomicBool::new(false));
+            let src = TestSineSource::new(sr, ch, 1_000.0, 4_096);
+            let mut metered = MeteredRadioSource::with_telemetry(
+                src,
+                level,
+                fade,
+                stop,
+                Some(Arc::clone(&tel)),
+                None,
+                Some(paused),
+            );
+            // Leave at least 512 frames before EOF so publish_zero on EOF hasn't run yet.
+            for _ in 0..(3_584 * ch as usize) {
+                assert!(metered.next().is_some());
+            }
+            let (snap, seq) = tel.snapshot();
+            assert!(seq > 0);
+            let bands = &snap[8..8 + BAND_COUNT];
+            let (best_idx, &best_val) = bands
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap();
+            assert!(
+                best_val > 0.7,
+                "sr={sr} ch={ch} peak band {best_idx} too small: {best_val}"
+            );
+            assert!(
+                snap[1] < 0.15 && snap[3] < 0.15,
+                "1 kHz sine should not excite bass ({}) or treble ({}) at sr={sr}",
+                snap[1],
+                snap[3]
+            );
+            peak_bands.push(best_idx);
+        }
+        assert_eq!(peak_bands[0], peak_bands[1]);
+        assert_eq!(peak_bands[1], peak_bands[2]);
+    }
+
+    #[test]
+    fn telemetry_publishes_zero_on_pause_stop_eof_and_retune() {
+        // 1. Pause gating + zeroing prevents audio thread race
+        let level = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let fade = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let tel = Arc::new(AtomicTelemetry::new());
+        let paused = Arc::new(AtomicBool::new(false));
+        let mut metered = MeteredRadioSource::with_telemetry(
+            TestSineSource::new(44_100, 2, 440.0, 200_000),
+            Arc::clone(&level),
+            Arc::clone(&fade),
+            Arc::clone(&stop),
+            Some(Arc::clone(&tel)),
+            None,
+            Some(Arc::clone(&paused)),
+        );
+        for _ in 0..8_192 {
+            assert!(metered.next().is_some());
+        }
+        assert!(tel.snapshot().0[0] > 0.1);
+
+        paused.store(true, Ordering::SeqCst);
+        tel.publish_zero();
+        for _ in 0..2_048 {
+            assert_eq!(metered.next(), Some(0.0));
+        }
+        assert!(tel.snapshot().0.iter().all(|&v| v == 0.0));
+
+        // 2. Resume then stop-fade zeroes all slots
+        paused.store(false, Ordering::SeqCst);
+        for _ in 0..8_192 {
+            assert!(metered.next().is_some());
+        }
+        assert!(tel.snapshot().0[0] > 0.1);
+        stop.store(true, Ordering::SeqCst);
+        let drained: Vec<f32> = metered.take(40_000).collect();
+        assert!(drained.len() < 40_000);
+        assert!(tel.snapshot().0.iter().all(|&v| v == 0.0));
+
+        // 3. Natural EOF zeroes all slots
+        let tel_eof = Arc::new(AtomicTelemetry::new());
+        let mut eof_src = MeteredRadioSource::with_telemetry(
+            TestSineSource::new(44_100, 1, 440.0, 2_048),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::clone(&tel_eof)),
+            None,
+            None,
+        );
+        for _ in 0..1_536 {
+            assert!(eof_src.next().is_some());
+        }
+        assert!(tel_eof.snapshot().0[0] > 0.1);
+        while eof_src.next().is_some() {}
+        assert!(tel_eof.snapshot().0.iter().all(|&v| v == 0.0));
+
+        // 4. VoiceMeterSource clears slot 5 on EOF
+        let tel_voice = Arc::new(AtomicTelemetry::new());
+        let voice_paused = Arc::new(AtomicBool::new(false));
+        let mut voice = VoiceMeterSource::new(
+            TestSineSource::new(24_000, 1, 300.0, 1_536),
+            Arc::clone(&tel_voice),
+            Arc::clone(&voice_paused),
+        );
+        for _ in 0..1_024 {
+            assert!(voice.next().is_some());
+        }
+        assert!(tel_voice.snapshot().0[5] > 0.1);
+        while voice.next().is_some() {}
+        assert_eq!(tel_voice.snapshot().0[5], 0.0);
+
+        // 5. RadioPlayer handles & scene mapping helpers
+        assert_eq!(station_default_scene("lofi-rain"), "rain_glass");
+        assert_eq!(station_default_scene("midnight-jazz"), "hearth_ember");
+        assert_eq!(
+            station_default_scene("classical-nocturne"),
+            "moonlit_caustics"
+        );
+        assert_eq!(station_default_scene("glow-night-talk"), "dust_particles");
+        assert_eq!(station_default_scene("deep-space-sleep"), "planet");
+        assert_eq!(station_default_scene("local-tape-fm"), "vinyl_orbit");
+        for scene in [
+            "rain_glass",
+            "dust_particles",
+            "cover_mosaic",
+            "star_river",
+            "eclipse_halo",
+            "neon_drizzle",
+            "prism_flock",
+            "abyssal_bloom",
+            "sonic_topography",
+            "vinyl_orbit",
+            "tunnel_drum",
+            "planet",
+            "pure_glass",
+            "hearth_ember",
+            "moonlit_caustics",
+        ] {
+            assert!(
+                glow_core::valid_radio_scene(scene),
+                "{scene} must be a valid scene"
+            );
+        }
+        assert_eq!(stable_fnv1a("custom-a"), stable_fnv1a("custom-a"));
+        let player = RadioPlayer::new();
+        let (_, seq0) = player.telemetry_snapshot();
+        player.pause();
+        let (snap_p, seq1) = player.telemetry_snapshot();
+        assert!(seq1 > seq0);
+        assert!(snap_p.iter().all(|&v| v == 0.0));
+        player.stop();
+        let (snap_s, seq2) = player.telemetry_snapshot();
+        assert!(seq2 > seq1);
+        assert!(snap_s.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn soundscape_native_events_emit_piano_and_crackle_pulses() {
+        let mix = SoundscapeMix {
+            rain: 0.0,
+            fireplace: 0.85,
+            breeze: 0.0,
+            cosmos: 0.0,
+            train: 0.0,
+            piano: 0.85,
+            recipe: None,
+        };
+        let signals = Arc::new(SoundscapeEventSignals::new());
+        let (bed, _handle) =
+            SoundscapeSource::with_mix_handle_and_signals(&mix, Some(Arc::clone(&signals)));
+        let tel = Arc::new(AtomicTelemetry::new());
+        let mut metered = MeteredRadioSource::with_telemetry(
+            bed,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(AtomicBool::new(false)),
+            Some(Arc::clone(&tel)),
+            Some(signals),
+            None,
+        );
+
+        let mut max_piano = 0.0_f32;
+        let mut max_crackle = 0.0_f32;
+        for step in 0..(44_100 * 2 * 2) {
+            assert!(metered.next().is_some());
+            if step % 1024 == 0 {
+                let (snap, _) = tel.snapshot();
+                max_piano = max_piano.max(snap[6]);
+                max_crackle = max_crackle.max(snap[7]);
+            }
+        }
+        assert!(
+            max_piano > 0.15,
+            "expected piano_pulse > 0.15, got {max_piano}"
+        );
+        assert!(
+            max_crackle > 0.15,
+            "expected crackle_pulse > 0.15, got {max_crackle}"
+        );
+    }
+
+    struct NonFiniteSampleSource {
+        remaining: usize,
+    }
+
+    impl Iterator for NonFiniteSampleSource {
+        type Item = f32;
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.remaining == 0 {
+                return None;
+            }
+            self.remaining -= 1;
+            Some(if self.remaining.is_multiple_of(3) {
+                f32::NAN
+            } else if self.remaining % 3 == 1 {
+                f32::INFINITY
+            } else {
+                0.25
+            })
+        }
+    }
+
+    impl Source for NonFiniteSampleSource {
+        fn current_frame_len(&self) -> Option<usize> {
+            Some(512)
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn sample_rate(&self) -> u32 {
+            44_100
+        }
+        fn total_duration(&self) -> Option<Duration> {
+            None
+        }
+    }
+
+    #[test]
+    fn non_finite_upstream_samples_never_latch_telemetry_or_audio_level_to_nan() {
+        let level = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let fade = Arc::new(AtomicU32::new(f32::NAN.to_bits()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let tel = Arc::new(AtomicTelemetry::new());
+        let mut metered = MeteredRadioSource::with_telemetry(
+            NonFiniteSampleSource { remaining: 2_048 },
+            Arc::clone(&level),
+            fade,
+            stop,
+            Some(Arc::clone(&tel)),
+            None,
+            None,
+        );
+        for _ in 0..1_536 {
+            let s = metered.next().unwrap();
+            assert!(s.is_finite());
+        }
+        let lvl = f32::from_bits(level.load(Ordering::Relaxed));
+        assert!(lvl.is_finite() && (0.0..=1.0).contains(&lvl));
+        let (snap, _) = tel.snapshot();
+        assert!(
+            snap.iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+
+        let mut voice = VoiceMeterSource::new(
+            NonFiniteSampleSource { remaining: 1_024 },
+            Arc::clone(&tel),
+            Arc::new(AtomicBool::new(false)),
+        );
+        for _ in 0..600 {
+            let s = voice.next().unwrap();
+            assert!(s.is_finite());
+        }
+        let (snap_v, _) = tel.snapshot();
+        assert!(snap_v[5].is_finite() && (0.0..=1.0).contains(&snap_v[5]));
     }
 }

@@ -1,0 +1,37 @@
+// Dev-only: reproduce the user's station (glow-night-talk, auto scene) with station / pure backdrops.
+import { chromium } from 'playwright';
+import { spawn } from 'node:child_process';
+import { mkdir } from 'node:fs/promises';
+import path from 'node:path';
+const outDir = process.argv[2] ?? 'shots/user';
+await mkdir(outDir, { recursive: true });
+const PORT = Number(process.env.SHOT_PORT ?? 4197);
+const baseURL = `http://127.0.0.1:${PORT}`;
+const server = spawn(process.execPath, ['test-server.mjs'], { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env, GLOW_E2E_PORT: String(PORT) }, stdio: 'ignore' });
+for (let i = 0; i < 80; i++) { try { const r = await fetch(`${baseURL}/index.html`); if (r.ok) break; } catch {} await new Promise((r) => setTimeout(r, 250)); }
+const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-webgl', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+const VW = Number(process.env.SHOT_W ?? 1920);
+const VH = Number(process.env.SHOT_H ?? 980);
+const page = await browser.newPage({ viewport: { width: VW, height: VH }, deviceScaleFactor: 1 });
+page.setDefaultTimeout(180000);
+page.on('pageerror', (e) => console.log(`[pageerror] ${e.message}`));
+await page.goto(`${baseURL}/radio.html?session=user&renderScale=1&fullDensity=1`);
+await page.waitForFunction(() => typeof window.glowRadioReceive === 'function');
+const stations = [{ id: 'glow-night-talk', frequency_mhz: 94.2, name: '微光深夜夜话', subtitle: '', mood_line: '', kind: 'soundscape', badge_label: '夜话', scene_url: `${baseURL}/assets/scene-spirited.png`, suggested_lamp: 'amber', default_scene: 'dust_particles', is_favorite: false, is_custom: false, tags: [] }];
+const base = { locale: 'zh-CN', reduced_motion: false, font_family: '"LXGW WenKai", "Microsoft YaHei UI", sans-serif', playing: true, paused: false, tuning: false, connecting: false, fallback_offline: false, host_speaking: true, station_id: 'glow-night-talk', station_name: '微光深夜夜话', frequency_mhz: 94.2, now_playing_title: '', current_line: '欢迎来到微光深夜电台。如果你刚刚合上书页，觉得眼睛有些发酸，现在可以把视线从文字上移开，只看着屏幕里这盏慢慢呼吸的暖灯。', source_hint: '本地离线系统语音', lamp_color: 'amber', lamp_mode: 'audio', volume: 0.4, pure_glow: false, sidebar_hidden: false, can_back_to_reader: true, dim_factor: 1.0, visual_slots: [], custom_bg_is_video: false, visual: { scene: 'auto', backdrop_mode: 'pure', mood_preset: 'balanced', intensity: 0.68, mist: 0.42, refraction: 0.58, reactivity: 0.55, camera_motion: 0.45, glass_opacity: 0.52 } };
+let req = 0;
+const send = (command) => page.evaluate(({ command, requestId }) => window.glowRadioReceive({ version: 1, session: 'user', request_id: requestId, ...command }), { command, requestId: ++req });
+await send({ kind: 'sync_stations', stations });
+await send({ kind: 'sync_state', state_rev: 1, state: base });
+await send({ kind: 'set_active', active: true });
+const tel = setInterval(() => page.evaluate(() => { const p = new Array(35).fill(0); p[0] = 0.4; p[1] = 0.45; p[2] = 0.35; p[3] = 0.3; p[33] = 1; p[34] = 1; for (let i = 8; i < 32; i++) p[i] = 0.3; window.glowRadioTelemetry?.(p); }).catch(() => {}), 60);
+await page.waitForTimeout(2200);
+await page.screenshot({ path: path.join(outDir, 'user-pure.png') });
+await send({ kind: 'sync_state', state_rev: 2, state: { ...base, visual: { ...base.visual, backdrop_mode: 'station' } } });
+await page.waitForTimeout(2200);
+await page.screenshot({ path: path.join(outDir, 'user-station.png') });
+const dbg = await page.evaluate(() => window.__glowRadioDebug());
+console.log('scene', dbg.scene, 'backdrop', dbg.backdropKind);
+clearInterval(tel);
+await browser.close();
+server.kill();

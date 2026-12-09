@@ -4064,3 +4064,81 @@ fn theme_asset_picker_callback_defers_state_mutation(cx: &mut TestAppContext) {
         "no crash log may be produced during asset picker stress"
     );
 }
+
+#[gpui::test]
+fn radio_page_shows_new_boot_stage_while_the_webview_warms_up(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = Store::open(dir.path().to_path_buf()).expect("open store");
+    store.state.privacy_seen = true;
+    cx.update(gpui_kit::init);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut app = test_app(store, window, cx);
+        app.page = Page::Radio;
+        app.radio_webview_creating = true;
+        app
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(cx, |app, _| {
+        assert!(
+            app.radio_boot_stage_rendered.get(),
+            "the new-version boot stage must replace the legacy GPUI radio page while the WebView warms up"
+        );
+    });
+
+    // A failed WebView build falls back to the legacy page (the only functional UI then)
+    view.update_in(cx, |app, _window, cx| {
+        app.radio_boot_stage_rendered.set(false);
+        app.radio_webview_creating = false;
+        app.radio_webview_failed = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.read_with(cx, |app, _| {
+        assert!(
+            !app.radio_boot_stage_rendered.get(),
+            "a failed WebView build must fall back to the legacy radio page"
+        );
+    });
+}
+
+#[gpui::test]
+fn radio_webview_ready_suppresses_gpui_motion_frames(cx: &mut gpui::TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut store = Store::open(dir.path().to_path_buf()).expect("open store");
+    store.state.privacy_seen = true;
+    store.state.theme.reduced_motion = false;
+    cx.update(gpui_kit::init);
+    let (view, cx) = cx.add_window_view(|window, cx| {
+        let mut app = test_app(store, window, cx);
+        app.radio_webview_ready = true;
+        app.radio_status.playing = true;
+        app.radio_status.paused = false;
+        app
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Radio), window, cx);
+        app.motion_frame_requests = 0;
+        for _ in 0..4 {
+            app.tick(window, cx);
+        }
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |app, window, cx| {
+        app.act(Action::RadioTogglePlay, window, cx);
+        app.act(Action::RadioLampMode("breathe_478".into()), window, cx);
+        for _ in 0..4 {
+            app.tick(window, cx);
+        }
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |app, _| {
+        assert_eq!(app.page, Page::Radio);
+        assert_eq!(
+            app.motion_frame_requests, 0,
+            "ready Radio WebView stage must suppress GPUI motion frames"
+        );
+    });
+}

@@ -5,7 +5,7 @@
 #   rust-crates     – rustfmt, clippy, glow-core / glow-mobile-ffi tests, fixtures, bridge contract drift
 #   e2e-integration – glow-e2e loopback-stub + restart suites (real HTTP sockets + child processes)
 #   gpui-ui         – GPUI UI regression tests (glow-reading --features ui-test, Linux only)
-#   web-e2e         – WebView reader Playwright suite (Chromium), 3 platforms
+#   web-e2e         – WebView reader & radio Playwright matrix (reader, radio-webgl, radio-fallback) + web/dist sync check, 3 platforms
 #   smoke-windows   – native Windows smoke test with --features smoke-test
 #   ci-ok           – aggregate gate: the single required check for branch protection
 #
@@ -58,6 +58,7 @@ jobs:
               - 'web/src/bridge.generated.ts'
             e2e:
               - *shared
+              - 'e2e/**'
             ui:
               - *shared
               - 'web/**'
@@ -147,11 +148,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc g++ clang cmake pkg-config libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan-dev libxcb-shape0-dev libxcb-xfixes0-dev fonts-noto-cjk
-      - name: Build web
+      - name: Build web and verify web/dist sync
         working-directory: web
+        shell: bash
         run: |
           npm ci
           npm run build
+          git diff --exit-code -- dist
+          test -z "$(git status --porcelain -- dist)"
       - name: UI tests
         shell: bash
         run: |
@@ -201,12 +205,20 @@ jobs:
       - name: Install web dependencies
         working-directory: web
         run: npm ci
+      - name: Verify web/dist sync
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: web
+        shell: bash
+        run: |
+          npm run build
+          git diff --exit-code -- dist
+          test -z "$(git status --porcelain -- dist)"
       - name: Install Playwright Chromium
         working-directory: web
         run: npx playwright install --with-deps chromium
-      - name: Playwright suite
+      - name: Playwright suite (reader, radio-webgl, radio-fallback)
         working-directory: web
-        run: npm test
+        run: npx playwright test --project=reader --project=radio-webgl --project=radio-fallback
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

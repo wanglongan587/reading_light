@@ -1,0 +1,2020 @@
+import type { RadioBridgeState } from '../bridge.generated';
+import { RADIO_TELEMETRY_INDEX } from '../bridge.generated';
+import {
+  RadioFallback2DRenderer,
+  resolveRadioScene,
+  type RadioSceneKind,
+} from './fallback2d';
+import {
+  BACKDROP_FRAG_SHADER,
+  FULLSCREEN_VERT_SHADER,
+  UBO_BINDING_POINT,
+  UBO_BYTE_LENGTH,
+  UBO_FLOAT_COUNT,
+} from './shaders/common';
+import {
+  createPointSeedData,
+  POINT_CLOUD_FRAG_SHADER,
+  POINT_CLOUD_VERT_SHADER,
+  POINT_COMPOSITE_FRAG_SHADER,
+  POINT_DEFAULT_COUNT,
+  POINT_SEED_TEX_HEIGHT,
+  POINT_SEED_TEX_WIDTH,
+  pointPresetIndex,
+} from './shaders/pointCloud';
+import {
+  createHearthSeedData,
+  HEARTH_COMPOSITE_FRAG_SHADER,
+  HEARTH_DEFAULT_COUNT,
+  HEARTH_EMBER_FRAG_SHADER,
+  HEARTH_EMBER_VERT_SHADER,
+  HEARTH_SEED_TEX_HEIGHT,
+  HEARTH_SEED_TEX_WIDTH,
+} from './shaders/hearthEmber';
+import { MOONLIT_CAUSTICS_FRAG_SHADER } from './shaders/moonlitCaustics';
+import { RAIN_GLASS_FRAG_SHADER, RAIN_MASK_FRAG_SHADER } from './shaders/rainGlass';
+
+export type RadioRendererKind = 'webgl2' | 'canvas2d';
+
+export interface RadioTextRect {
+  x: number; // WebGL UV bottom-left origin [0..1]
+  y: number; // WebGL UV bottom-left origin [0..1] (1.0 - domBottom / vh)
+  w: number;
+  h: number;
+}
+
+export interface RadioDebugSnapshot {
+  renderer: RadioRendererKind;
+  scene: string;
+  compileOk: boolean;
+  linkOk: boolean;
+  glError: number;
+  timeDelta: number; // elapsed animation uTime delta from previous step; 0 when reducedMotion || frozen || !active
+  displayRms: number;
+  renderScale: number;
+  contextLostCount: number;
+  active: boolean;
+  reducedMotion: boolean;
+  frozen: boolean;
+  backdropKind: string;
+  stateRev: number;
+  /** True when WebGL runs on a software rasteriser (SwiftShader / llvmpipe): CSS glass stays in soft mode. */
+  softwareGl: boolean;
+}
+
+export interface RadioRendererOptions {
+  onRendererKindChange?: (kind: RadioRendererKind) => void;
+  onBackdropError?: (reason: string) => void;
+  particleDensityScale?: number; // default 1.0 (allows test overrides if needed)
+  renderScaleLock?: number; // dev/verification only: pin the backing scale (disables the governor)
+  fullDensity?: boolean; // dev/verification only: draw the full cloud + dispersion even on software GL
+}
+
+export interface RadioRenderer {
+  readonly kind: RadioRendererKind;
+  setState(state: RadioBridgeState, stateRev: number): void;
+  setTelemetry(packet: ArrayLike<number>): void;
+  setActive(active: boolean): void;
+  setFrozen(frozen: boolean): void;
+  setTextRect(rect: RadioTextRect): void;
+  setParticleDensity(scale: number): void;
+  /** Cheap read of the adaptive render scale (no GL round trip). */
+  getRenderScale(): number;
+  setPointer(px: number, py: number, down: boolean, speed: number): void; // py in WebGL bottom-left UV [0..1]
+  triggerScatter(): void;
+  setBackdropImage(url: string | null, isCustom: boolean): Promise<void>;
+  setBackdropVideo(url: string | null): Promise<void>;
+  releaseMedia(): void;
+  resize(width: number, height: number, dpr: number): void;
+  getDebugSnapshot(): RadioDebugSnapshot;
+  destroy(): void;
+}
+
+interface LampColors {
+  primary: [number, number, number];
+  core: [number, number, number];
+  stageBg: [number, number, number];
+  fluidA: [number, number, number];
+  fluidB: [number, number, number];
+}
+
+// Calibrated low-saturation sanctuary lamp colors (< 80% HSL sat) matching crates/desktop/src/prism.rs & DESIGN.md
+// fluidA / fluidB are the two tones of the default dual-colour gradient fluid backdrop.
+const LAMP_COLORS: Record<string, LampColors> = {
+  amber: {
+    primary: [0xd9 / 255, 0x94 / 255, 0x4e / 255], // #d9944e (64.7% HSL sat)
+    core: [0xff / 255, 0xf1 / 255, 0xd0 / 255],
+    stageBg: [0x16 / 255, 0x11 / 255, 0x0e / 255],
+    fluidA: [0x10 / 255, 0x25 / 255, 0x42 / 255], // deep night blue
+    fluidB: [0xbc / 255, 0x7c / 255, 0x44 / 255], // warm amber
+  },
+  ember: {
+    primary: [0xe0 / 255, 0x6d / 255, 0x53 / 255],
+    core: [0xff / 255, 0xd2 / 255, 0x9d / 255],
+    stageBg: [0x15 / 255, 0x0f / 255, 0x0d / 255],
+    fluidA: [0x1d / 255, 0x14 / 255, 0x30 / 255], // deep plum
+    fluidB: [0xc2 / 255, 0x5a / 255, 0x42 / 255], // ember
+  },
+  starry: {
+    primary: [0x5a / 255, 0x96 / 255, 0xbd / 255],
+    core: [0xd8 / 255, 0xf3 / 255, 0xff / 255],
+    stageBg: [0x0f / 255, 0x15 / 255, 0x1e / 255],
+    fluidA: [0x0c / 255, 0x1a / 255, 0x34 / 255], // deep navy
+    fluidB: [0x4a / 255, 0x84 / 255, 0xae / 255], // starry blue
+  },
+  rose: {
+    primary: [0xe5 / 255, 0x98 / 255, 0x9b / 255],
+    core: [0xff / 255, 0xe5 / 255, 0xec / 255],
+    stageBg: [0x16 / 255, 0x11 / 255, 0x14 / 255],
+    fluidA: [0x20 / 255, 0x15 / 255, 0x30 / 255], // deep plum
+    fluidB: [0xbe / 255, 0x76 / 255, 0x82 / 255], // dusk rose
+  },
+};
+
+const RENDER_SCALE_STEPS = [1.0, 0.85, 0.72, 0.58, 0.50] as const;
+const EWMA_ALPHA = 2 / 21; // 20-frame EWMA
+
+/**
+ * Decodes a backdrop image so that texture row 0 is the *bottom* of the picture.
+ *
+ * The stage shaders sample the backdrop with a bottom-left UV origin, so the texture has to
+ * be uploaded bottom-up. `UNPACK_FLIP_Y_WEBGL` is ignored for `ImageBitmap` sources, which
+ * is why the flip has to happen while the bitmap is decoded; older engines without
+ * `imageOrientation` fall back to a flipped canvas copy.
+ */
+async function decodeBackdropBitmap(blob: Blob): Promise<ImageBitmap> {
+  try {
+    return await createImageBitmap(blob, { imageOrientation: 'flipY' });
+  } catch {
+    const plain = await createImageBitmap(blob);
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = plain.width;
+      canvas.height = plain.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return plain;
+      }
+      ctx.translate(0, canvas.height);
+      ctx.scale(1, -1);
+      ctx.drawImage(plain, 0, 0);
+      plain.close();
+      return await createImageBitmap(canvas);
+    } catch {
+      return plain;
+    }
+  }
+}
+
+interface CompiledProgram {
+  program: WebGLProgram;
+  uniforms: Record<string, WebGLUniformLocation | null>;
+}
+
+class WebGL2RadioRenderer implements RadioRenderer {
+  private canvas: HTMLCanvasElement;
+  private readonly gl: WebGL2RenderingContext;
+  private readonly options: RadioRendererOptions;
+  private readonly osReducedMotionQuery: MediaQueryList | null;
+  private readonly onReducedMotionChange: () => void;
+
+  private fallback: RadioFallback2DRenderer | null = null;
+  private destroyed = false;
+
+  // Logical & backing viewport state
+  private logicalWidth = 1280;
+  private logicalHeight = 720;
+  private dpr = 1;
+  private renderScale = 1.0;
+  private backingWidth = 1280;
+  private backingHeight = 720;
+  private resizeDebounceId: number | null = null;
+  private fbosInitialized = false;
+  private hasExplicitResize = false;
+
+  // Performance governor
+  private ewmaFrameMs = 16.0;
+  private governorSamples = 0;
+  private fastStreak = 0;
+
+  // Lifecycle & state
+  private active = true;
+  private frozen = false;
+  private stateRev = 0;
+  private state: RadioBridgeState | null = null;
+  private textRect: RadioTextRect = { x: 0, y: 0, w: 0, h: 0 };
+  private pointer = { px: 0.5, py: 0.5, down: false, speed: 0 };
+  private prevPointer = { px: 0.5, py: 0.5, hasPrev: false };
+
+  // Timing
+  private animTime = 0;
+  private lastStepTimeDelta = 0;
+  private lastRafAt = 0;
+  private rafId: number | null = null;
+  private scatterAmount = 0;
+
+  // Telemetry & WCAG 2.3.1 low-pass filter
+  private lastTelemetryAt = 0;
+  private targetAudio = {
+    rms: 0,
+    bass: 0,
+    mid: 0,
+    treble: 0,
+    onset: 0,
+    voice: 0,
+    piano: 0,
+    crackle: 0,
+    breath: 0.35,
+    dim: 1.0,
+    playingBit: 0,
+  };
+  private smoothAudio = {
+    rms: 0,
+    bass: 0,
+    mid: 0,
+    treble: 0,
+    onset: 0,
+    voice: 0,
+    piano: 0,
+    crackle: 0,
+    breath: 0.35,
+    dim: 1.0,
+  };
+  private targetBands = new Float32Array(24);
+  private smoothBands = new Float32Array(24);
+  private wcagLumaMod = 0;
+
+  // Moonlit caustics 8-slot ripple ring buffer
+  private ripples = new Float32Array(8 * 4);
+  private rippleCursor = 0;
+  private prevPiano = 0;
+  private prevOnset = 0;
+  private lastRippleTime = -1;
+
+  // Backdrop state (image & MP4 video)
+  private backdropUrl: string | null = null;
+  private backdropIsCustom = false;
+  private backdropIsVideo = false;
+  private backdropKind = 'none';
+  private hasBackdropTex = false;
+  private backdropAspect = 16 / 9;
+  private currentBitmap: ImageBitmap | null = null;
+  private fetchAbort: AbortController | null = null;
+
+  private videoEl: HTMLVideoElement | null = null;
+  private videoRvfcId: number | null = null;
+  private videoProbeTimer: number | null = null;
+  private videoReady = false;
+  private videoHasRvfc = false;
+  private videoHasNewFrame = false;
+  private videoLastTime = -1;
+  private videoToken = 0;
+
+  // Context loss recovery state machine
+  private contextLost = false;
+  private contextLostCount = 0;
+  private lossTimestamps: number[] = [];
+
+  // Diagnostics
+  private compileOk = true;
+  private linkOk = true;
+  private lastGlError = 0;
+  private softwareGl = false;
+
+  // WebGL2 GPU resources
+  private uboData = new Float32Array(UBO_FLOAT_COUNT);
+  private ubo: WebGLBuffer | null = null;
+  private emptyVao: WebGLVertexArrayObject | null = null;
+
+  private progBackdrop: CompiledProgram | null = null;
+  private progRainMask: CompiledProgram | null = null;
+  private progRainGlass: CompiledProgram | null = null;
+  private progPointCloud: CompiledProgram | null = null;
+  private progPointComposite: CompiledProgram | null = null;
+  private progHearthEmber: CompiledProgram | null = null;
+  private progHearthComposite: CompiledProgram | null = null;
+  private progMoonlitCaustics: CompiledProgram | null = null;
+
+  private imageTex: WebGLTexture | null = null;
+  private backdropFbo: WebGLFramebuffer | null = null;
+  private backdropTex: WebGLTexture | null = null;
+
+  private rainMaskFbos: [WebGLFramebuffer | null, WebGLFramebuffer | null] = [null, null];
+  private rainMaskTexs: [WebGLTexture | null, WebGLTexture | null] = [null, null];
+  private rainMaskPing = 0;
+  private maskWidth = 0;
+  private maskHeight = 0;
+
+  private pointSeedTex: WebGLTexture | null = null;
+  private pointCount = POINT_DEFAULT_COUNT;
+  private hearthSeedTex: WebGLTexture | null = null;
+  private hearthEmberCount = HEARTH_DEFAULT_COUNT;
+  private particleFbo: WebGLFramebuffer | null = null;
+  private particleTex: WebGLTexture | null = null;
+  private particleWidth = 0;
+  private particleHeight = 0;
+  private pointFbo: WebGLFramebuffer | null = null;
+  private pointTex: WebGLTexture | null = null;
+
+  // Point cloud preset morph (the same cloud re-forms into the next shape)
+  private pointPreset = 0;
+  private pointPrevPreset = 0;
+  private pointMorph = 0;
+  private pointMorphStartAt = 0;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    gl: WebGL2RenderingContext,
+    options: RadioRendererOptions = {}
+  ) {
+    this.canvas = canvas;
+    this.gl = gl;
+    this.options = options;
+
+    const density = Math.max(0.05, Math.min(1.5, options.particleDensityScale ?? 1.0));
+    this.pointCount = Math.max(1, Math.round(POINT_DEFAULT_COUNT * density));
+    this.hearthEmberCount = Math.max(1, Math.round(HEARTH_DEFAULT_COUNT * density));
+    if (options.renderScaleLock !== undefined) {
+      this.renderScale = Math.max(0.25, Math.min(1.0, options.renderScaleLock));
+    }
+
+    // Seed one gentle initial ripple so moonlit_caustics begins with soft interference
+    this.ripples[0] = 0.42;
+    this.ripples[1] = 0.56;
+    this.ripples[2] = 0.0;
+    this.ripples[3] = 0.45;
+    this.rippleCursor = 1;
+
+    this.osReducedMotionQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-reduced-motion: reduce)')
+        : null;
+    this.onReducedMotionChange = () => {
+      this.syncLoopState();
+      this.syncVideoPlayback();
+    };
+    this.osReducedMotionQuery?.addEventListener('change', this.onReducedMotionChange);
+
+    this.canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
+    this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
+
+    this.logicalWidth = Math.max(1, Math.round(canvas.clientWidth || 1280));
+    this.logicalHeight = Math.max(1, Math.round(canvas.clientHeight || 720));
+    this.dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+
+    this.detectSoftwareGl();
+    this.initGpuResources();
+    this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
+    this.renderFrame(0);
+    this.syncLoopState();
+  }
+
+  private detectSoftwareGl(): void {
+    try {
+      const dbg = this.gl.getExtension('WEBGL_debug_renderer_info');
+      const name = String(
+        dbg ? this.gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : this.gl.getParameter(this.gl.RENDERER)
+      );
+      this.softwareGl = /swiftshader|llvmpipe|software|basic render/i.test(name);
+    } catch {
+      this.softwareGl = false;
+    }
+  }
+
+  get kind(): RadioRendererKind {
+    return this.fallback ? 'canvas2d' : 'webgl2';
+  }
+
+  /** Backdrop modes rendered procedurally (no media texture). */
+  private proceduralBackdrop(): 'fluid' | 'pure' | null {
+    const mode = this.state?.visual.backdrop_mode;
+    return mode === 'fluid' || mode === 'pure' ? mode : null;
+  }
+
+  private isReducedMotion(): boolean {
+    return Boolean(this.state?.reduced_motion || this.osReducedMotionQuery?.matches);
+  }
+
+  private getResolvedScene(): RadioSceneKind {
+    return resolveRadioScene(
+      this.state?.visual.scene ?? 'auto',
+      this.state?.station_id ?? 'lofi-rain'
+    );
+  }
+
+  private getTimeScale(): number {
+    if (this.isReducedMotion() || this.frozen || !this.active) return 0;
+    const preset = this.state?.visual.mood_preset ?? 'balanced';
+    if (preset === 'calm') return 0.55;
+    if (preset === 'expressive') return 1.35;
+    return 1.0;
+  }
+
+  private pushRipple(cx: number, cy: number, strength: number): void {
+    const base = this.rippleCursor * 4;
+    this.ripples[base] = Math.max(0.04, Math.min(0.96, cx));
+    this.ripples[base + 1] = Math.max(0.04, Math.min(0.96, cy));
+    this.ripples[base + 2] = this.animTime;
+    this.ripples[base + 3] = Math.max(0.15, Math.min(1.0, strength));
+    this.rippleCursor = (this.rippleCursor + 1) % 8;
+    this.lastRippleTime = this.animTime;
+  }
+
+  setState(state: RadioBridgeState, stateRev: number): void {
+    if (this.fallback) {
+      this.fallback.setState(state, stateRev);
+      return;
+    }
+    const prevStation = this.state?.station_id;
+    this.state = state;
+    this.stateRev = stateRev;
+
+    if (prevStation && prevStation !== state.station_id && !this.isReducedMotion()) {
+      this.triggerScatter();
+    }
+
+    const dim = Number(state.dim_factor);
+    if (Number.isFinite(dim) && dim > 0) {
+      this.targetAudio.dim = Math.max(0.08, Math.min(1.0, dim));
+      this.smoothAudio.dim = this.targetAudio.dim;
+    }
+
+    if (state.visual.backdrop_mode === 'fluid' || state.visual.backdrop_mode === 'pure') {
+      this.backdropKind = state.visual.backdrop_mode;
+    } else if (this.hasBackdropTex) {
+      this.backdropKind = this.backdropIsVideo
+        ? 'custom_video'
+        : this.backdropIsCustom
+          ? 'custom_image'
+          : 'station_image';
+    } else {
+      this.backdropKind = 'none';
+    }
+
+    this.syncLoopState();
+    this.syncVideoPlayback();
+    if (this.isReducedMotion() || this.frozen) {
+      this.lastStepTimeDelta = 0;
+      this.renderFrame(0);
+    }
+  }
+
+  setTelemetry(packet: ArrayLike<number>): void {
+    if (this.fallback) {
+      this.fallback.setTelemetry(packet);
+      return;
+    }
+    if (packet.length < 35) return;
+    this.lastTelemetryAt = performance.now();
+
+    const clamp01 = (v: number) => (Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0);
+    this.targetAudio.rms = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.rms]));
+    this.targetAudio.bass = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.bass]));
+    this.targetAudio.mid = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.mid]));
+    this.targetAudio.treble = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.treble]));
+    this.targetAudio.onset = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.onset]));
+    this.targetAudio.voice = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.voice]));
+    this.targetAudio.piano = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.piano_pulse]));
+    this.targetAudio.crackle = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.crackle_pulse]));
+    this.targetAudio.breath = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.breath_factor]));
+    const pktDim = Number(packet[RADIO_TELEMETRY_INDEX.dim_factor]);
+    if (Number.isFinite(pktDim) && pktDim > 0) {
+      this.targetAudio.dim = Math.max(0.08, Math.min(1.0, pktDim));
+    }
+    this.targetAudio.playingBit = Number(packet[RADIO_TELEMETRY_INDEX.playing_bit]) > 0.5 ? 1 : 0;
+
+    for (let i = 0; i < 24; i++) {
+      this.targetBands[i] = clamp01(Number(packet[RADIO_TELEMETRY_INDEX.bands_start + i]));
+    }
+
+    // Trigger moonlit_caustics ripple on piano_pulse or onset rising edges
+    const piano = this.targetAudio.piano;
+    const onset = this.targetAudio.onset;
+    const pianoEdge = (piano > 0.24 && this.prevPiano <= 0.24) || piano - this.prevPiano > 0.16;
+    const onsetEdge = (onset > 0.36 && this.prevOnset <= 0.36) || onset - this.prevOnset > 0.22;
+    if ((pianoEdge || onsetEdge) && this.animTime - this.lastRippleTime > 0.18) {
+      const seed = (this.rippleCursor * 1664525 + Math.floor(this.animTime * 120)) >>> 0;
+      const cx = 0.18 + ((seed & 0xff) / 255) * 0.64;
+      const cy = 0.20 + (((seed >>> 8) & 0xff) / 255) * 0.60;
+      this.pushRipple(cx, cy, Math.max(piano, onset * 0.85));
+    }
+    this.prevPiano = piano;
+    this.prevOnset = onset;
+  }
+
+  setActive(active: boolean): void {
+    if (this.fallback) {
+      this.fallback.setActive(active);
+      return;
+    }
+    this.active = active;
+    if (!active) {
+      this.lastStepTimeDelta = 0;
+    }
+    this.syncLoopState();
+    this.syncVideoPlayback();
+  }
+
+  setFrozen(frozen: boolean): void {
+    if (this.fallback) {
+      this.fallback.setFrozen(frozen);
+      return;
+    }
+    this.frozen = frozen;
+    if (frozen) {
+      this.lastStepTimeDelta = 0;
+    }
+    this.syncLoopState();
+    this.syncVideoPlayback();
+  }
+
+  getRenderScale(): number {
+    return this.renderScale;
+  }
+
+  setParticleDensity(scale: number): void {
+    const density = Math.max(0.05, Math.min(1.5, scale));
+    this.pointCount = Math.max(1, Math.round(POINT_DEFAULT_COUNT * density));
+    this.hearthEmberCount = Math.max(1, Math.round(HEARTH_DEFAULT_COUNT * density));
+    if (this.isReducedMotion() || this.frozen) {
+      this.renderFrame(0);
+    }
+  }
+
+  setTextRect(rect: RadioTextRect): void {
+    if (this.fallback) {
+      this.fallback.setTextRect(rect);
+      return;
+    }
+    this.textRect = {
+      x: Number.isFinite(rect.x) ? rect.x : 0,
+      y: Number.isFinite(rect.y) ? rect.y : 0,
+      w: Number.isFinite(rect.w) ? rect.w : 0,
+      h: Number.isFinite(rect.h) ? rect.h : 0,
+    };
+    if (this.isReducedMotion() || this.frozen) {
+      this.renderFrame(0);
+    }
+  }
+
+  setPointer(px: number, py: number, down: boolean, speed: number): void {
+    if (this.fallback) {
+      this.fallback.setPointer(px, py, down, speed);
+      return;
+    }
+    const clampedPx = Math.max(0, Math.min(1, px));
+    const clampedPy = Math.max(0, Math.min(1, py));
+    const justPressed = down && !this.pointer.down;
+
+    if (!down) {
+      this.prevPointer.hasPrev = false;
+    } else if (this.pointer.down) {
+      this.prevPointer = { px: this.pointer.px, py: this.pointer.py, hasPrev: true };
+    } else {
+      this.prevPointer = { px: clampedPx, py: clampedPy, hasPrev: true };
+    }
+    this.pointer = {
+      px: clampedPx,
+      py: clampedPy,
+      down,
+      speed: Math.max(0, speed),
+    };
+
+    if (justPressed || (down && speed > 0.7 && this.animTime - this.lastRippleTime > 0.14)) {
+      this.pushRipple(clampedPx, clampedPy, justPressed ? 0.90 : 0.58);
+    }
+  }
+
+  triggerScatter(): void {
+    if (this.fallback) {
+      this.fallback.triggerScatter();
+      return;
+    }
+    if (!this.isReducedMotion()) {
+      this.scatterAmount = 1.0;
+    }
+  }
+
+  async setBackdropImage(url: string | null, isCustom: boolean): Promise<void> {
+    this.backdropUrl = url;
+    this.backdropIsCustom = isCustom;
+    this.backdropIsVideo = false;
+
+    if (this.fallback) {
+      await this.fallback.setBackdropImage(url, isCustom);
+      return;
+    }
+
+    this.releaseVideoElement();
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+
+    if (!url) {
+      this.currentBitmap?.close();
+      this.currentBitmap = null;
+      this.hasBackdropTex = false;
+      this.backdropKind = this.proceduralBackdrop() ?? 'none';
+      this.uploadFallbackImagePixel();
+      this.renderFrame(0);
+      return;
+    }
+
+    const controller = new AbortController();
+    this.fetchAbort = controller;
+    try {
+      const resp = await fetch(url, { mode: 'cors', signal: controller.signal });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      const bmp = await decodeBackdropBitmap(blob);
+      if (controller.signal.aborted || this.destroyed) {
+        bmp.close();
+        return;
+      }
+
+      this.currentBitmap?.close();
+      this.currentBitmap = bmp;
+      this.backdropAspect = bmp.width / Math.max(1, bmp.height);
+      this.hasBackdropTex = true;
+      this.backdropKind =
+        this.proceduralBackdrop() ??
+        (isCustom ? 'custom_image' : 'station_image');
+
+      if (!this.contextLost && !this.fallback) {
+        this.uploadBitmapToTexture(bmp);
+        this.renderFrame(0);
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') return;
+      this.currentBitmap?.close();
+      this.currentBitmap = null;
+      this.hasBackdropTex = false;
+      this.backdropKind = 'none';
+      this.uploadFallbackImagePixel();
+      this.options.onBackdropError?.(err instanceof Error ? err.message : String(err));
+      this.renderFrame(0);
+    }
+  }
+
+  async setBackdropVideo(url: string | null): Promise<void> {
+    this.backdropUrl = url;
+    this.backdropIsCustom = Boolean(url);
+    this.backdropIsVideo = Boolean(url);
+
+    if (this.fallback) {
+      await this.fallback.setBackdropVideo(url);
+      return;
+    }
+
+    this.releaseVideoElement();
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+    this.currentBitmap?.close();
+    this.currentBitmap = null;
+
+    if (!url) {
+      this.hasBackdropTex = false;
+      this.backdropKind = this.proceduralBackdrop() ?? 'none';
+      this.uploadFallbackImagePixel();
+      this.renderFrame(0);
+      return;
+    }
+
+    const token = ++this.videoToken;
+    const video = document.createElement('video');
+    video.crossOrigin = 'anonymous';
+    video.muted = true;
+    video.loop = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+
+    this.videoEl = video;
+    this.videoReady = false;
+    this.videoHasNewFrame = false;
+    this.videoLastTime = -1;
+    this.videoHasRvfc = typeof video.requestVideoFrameCallback === 'function';
+
+    const failVideo = (reason: string) => {
+      if (token !== this.videoToken || this.destroyed) return;
+      this.releaseVideoElement();
+      this.backdropIsVideo = false;
+      this.backdropIsCustom = false;
+      this.hasBackdropTex = false;
+      this.backdropKind = 'none';
+      this.uploadFallbackImagePixel();
+      this.options.onBackdropError?.(reason);
+      this.renderFrame(0);
+    };
+
+    // 10-second readiness probe fallback (slow disks / software decoders need more than 3s)
+    this.videoProbeTimer = window.setTimeout(() => {
+      if (!this.videoReady && token === this.videoToken) {
+        failVideo('Video backdrop readiness probe timed out after 10s');
+      }
+    }, 10000);
+
+    const scheduleRvfc = () => {
+      if (
+        token !== this.videoToken ||
+        this.destroyed ||
+        !this.videoEl ||
+        typeof this.videoEl.requestVideoFrameCallback !== 'function'
+      ) {
+        return;
+      }
+      this.videoRvfcId = this.videoEl.requestVideoFrameCallback(() => {
+        this.videoRvfcId = null;
+        if (token !== this.videoToken || this.destroyed || !this.videoEl) return;
+        this.videoHasNewFrame = true;
+        if (!this.contextLost && !this.fallback && this.rafId === null && this.videoReady) {
+          if (this.uploadVideoToTexture(this.videoEl)) {
+            this.renderFrame(0);
+          }
+        }
+        if (this.active && !this.frozen && !this.isReducedMotion()) {
+          scheduleRvfc();
+        }
+      });
+    };
+
+    video.addEventListener('error', () => {
+      failVideo('Video backdrop failed to load or decode');
+    });
+
+    video.addEventListener('loadeddata', () => {
+      if (token !== this.videoToken || this.destroyed) return;
+      if (this.videoProbeTimer !== null) {
+        clearTimeout(this.videoProbeTimer);
+        this.videoProbeTimer = null;
+      }
+
+      const vw = video.videoWidth || 0;
+      const vh = video.videoHeight || 0;
+      // <= 1080p resolution guard (supports both landscape 1920x1080 and portrait 1080x1920)
+      if (vw <= 0 || vh <= 0 || Math.max(vw, vh) > 1920 || Math.min(vw, vh) > 1080) {
+        failVideo(`Video backdrop resolution exceeds 1080p guard (${vw}x${vh})`);
+        return;
+      }
+
+      this.videoReady = true;
+      this.backdropAspect = vw / Math.max(1, vh);
+      this.hasBackdropTex = true;
+      this.backdropKind =
+        this.proceduralBackdrop() ?? 'custom_video';
+
+      if (!this.uploadVideoToTexture(video)) {
+        return;
+      }
+      this.videoLastTime = video.currentTime;
+      this.videoHasNewFrame = false;
+      this.renderFrame(0);
+      this.syncVideoPlayback();
+      if (this.videoHasRvfc && this.active && !this.frozen && !this.isReducedMotion()) {
+        scheduleRvfc();
+      }
+    });
+
+    video.src = url;
+    video.load();
+  }
+
+  private syncVideoPlayback(): void {
+    const video = this.videoEl;
+    if (!video || !this.videoReady) return;
+    if (this.active && !this.frozen && !this.isReducedMotion()) {
+      void video.play().catch(() => {
+        // Ignored if headless/autoplay blocked; decoded frame remains on texture
+      });
+      if (
+        this.videoHasRvfc &&
+        this.videoRvfcId === null &&
+        typeof video.requestVideoFrameCallback === 'function'
+      ) {
+        const token = this.videoToken;
+        const stepRvfc = () => {
+          this.videoRvfcId = null;
+          if (token !== this.videoToken || this.destroyed || !this.videoEl) return;
+          this.videoHasNewFrame = true;
+          if (this.active && !this.frozen && !this.isReducedMotion()) {
+            this.videoRvfcId = this.videoEl.requestVideoFrameCallback(stepRvfc);
+          }
+        };
+        this.videoRvfcId = video.requestVideoFrameCallback(stepRvfc);
+      }
+    } else {
+      video.pause();
+      if (
+        this.videoRvfcId !== null &&
+        typeof video.cancelVideoFrameCallback === 'function'
+      ) {
+        video.cancelVideoFrameCallback(this.videoRvfcId);
+        this.videoRvfcId = null;
+      }
+    }
+  }
+
+  private releaseVideoElement(): void {
+    this.videoToken += 1;
+    if (this.videoProbeTimer !== null) {
+      clearTimeout(this.videoProbeTimer);
+      this.videoProbeTimer = null;
+    }
+    const video = this.videoEl;
+    this.videoEl = null;
+    this.videoReady = false;
+    this.videoHasNewFrame = false;
+    this.videoLastTime = -1;
+    if (video) {
+      if (
+        this.videoRvfcId !== null &&
+        typeof video.cancelVideoFrameCallback === 'function'
+      ) {
+        video.cancelVideoFrameCallback(this.videoRvfcId);
+      }
+      this.videoRvfcId = null;
+      video.pause();
+      video.removeAttribute('src');
+      video.load();
+    }
+  }
+
+  releaseMedia(): void {
+    this.releaseVideoElement();
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+    this.currentBitmap?.close();
+    this.currentBitmap = null;
+    this.backdropIsVideo = false;
+    this.hasBackdropTex = false;
+    this.backdropKind = this.proceduralBackdrop() ?? 'none';
+    if (this.fallback) {
+      this.fallback.releaseMedia();
+    } else if (!this.contextLost) {
+      this.uploadFallbackImagePixel();
+    }
+  }
+
+  resize(width: number, height: number, dpr: number): void {
+    if (this.fallback) {
+      this.fallback.resize(width, height, dpr);
+      return;
+    }
+    const nextW = Math.max(1, Math.round(width));
+    const nextH = Math.max(1, Math.round(height));
+    const nextDpr = Math.max(1, Math.min(2, dpr || 1));
+
+    if (!this.fbosInitialized || !this.hasExplicitResize) {
+      this.hasExplicitResize = true;
+      this.applyImmediateResize(nextW, nextH, nextDpr);
+      this.renderFrame(0);
+      return;
+    }
+
+    if (nextW === this.logicalWidth && nextH === this.logicalHeight && nextDpr === this.dpr) {
+      return;
+    }
+    this.logicalWidth = nextW;
+    this.logicalHeight = nextH;
+    this.dpr = nextDpr;
+
+    if (this.resizeDebounceId !== null) {
+      window.clearTimeout(this.resizeDebounceId);
+    }
+    this.resizeDebounceId = window.setTimeout(() => {
+      this.resizeDebounceId = null;
+      if (!this.destroyed && !this.contextLost && !this.fallback) {
+        this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
+        this.renderFrame(0);
+      }
+    }, 100);
+  }
+
+  getDebugSnapshot(): RadioDebugSnapshot {
+    if (this.fallback) {
+      return this.fallback.getDebugSnapshot();
+    }
+    this.applyTelemetryWatchdog(performance.now(), 0);
+    if (!this.contextLost) {
+      const err = this.gl.getError();
+      if (err !== this.gl.NO_ERROR) {
+        this.lastGlError = err;
+      }
+    }
+    const stopped = this.isReducedMotion() || this.frozen || !this.active;
+    return {
+      renderer: 'webgl2',
+      scene: this.getResolvedScene(),
+      compileOk: this.compileOk,
+      linkOk: this.linkOk,
+      glError: this.lastGlError,
+      timeDelta: stopped ? 0 : this.lastStepTimeDelta,
+      displayRms: this.smoothAudio.rms,
+      renderScale: this.renderScale,
+      contextLostCount: this.contextLostCount,
+      active: this.active,
+      reducedMotion: this.isReducedMotion(),
+      frozen: this.frozen,
+      backdropKind: this.backdropKind,
+      stateRev: this.stateRev,
+      softwareGl: this.softwareGl,
+    };
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.resizeDebounceId !== null) {
+      window.clearTimeout(this.resizeDebounceId);
+      this.resizeDebounceId = null;
+    }
+    this.osReducedMotionQuery?.removeEventListener('change', this.onReducedMotionChange);
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+
+    this.releaseMedia();
+    if (this.fallback) {
+      this.fallback.destroy();
+      this.fallback = null;
+    } else {
+      this.disposeGpuResources();
+    }
+  }
+
+  // --- Context Loss & Recovery ---
+
+  private resetGpuHandles(): void {
+    this.fbosInitialized = false;
+    this.maskWidth = 0;
+    this.maskHeight = 0;
+    this.particleWidth = 0;
+    this.particleHeight = 0;
+    this.ubo = null;
+    this.emptyVao = null;
+    this.progBackdrop = null;
+    this.progRainMask = null;
+    this.progRainGlass = null;
+    this.progPointCloud = null;
+    this.progPointComposite = null;
+    this.progHearthEmber = null;
+    this.progHearthComposite = null;
+    this.progMoonlitCaustics = null;
+    this.imageTex = null;
+    this.backdropTex = null;
+    this.backdropFbo = null;
+    this.rainMaskTexs = [null, null];
+    this.rainMaskFbos = [null, null];
+    this.pointSeedTex = null;
+    this.hearthSeedTex = null;
+    this.particleTex = null;
+    this.particleFbo = null;
+    this.pointTex = null;
+    this.pointFbo = null;
+  }
+
+  private handleContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+    this.contextLostCount += 1;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.resetGpuHandles();
+
+    const now = Date.now();
+    this.lossTimestamps.push(now);
+    this.lossTimestamps = this.lossTimestamps.filter((ts) => now - ts <= 60_000);
+
+    if (this.lossTimestamps.length >= 3) {
+      this.switchToPermanentFallback2d();
+    }
+  };
+
+  private handleContextRestored = (): void => {
+    if (this.destroyed || this.fallback) return;
+    this.contextLost = false;
+    this.fbosInitialized = false;
+    this.initGpuResources();
+    this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
+    if (this.videoEl && this.videoReady) {
+      this.uploadVideoToTexture(this.videoEl);
+    } else if (this.currentBitmap) {
+      this.uploadBitmapToTexture(this.currentBitmap);
+    }
+    this.renderFrame(0);
+    this.syncLoopState();
+  };
+
+  private switchToPermanentFallback2d(): void {
+    if (this.fallback) return;
+    if (this.resizeDebounceId !== null) {
+      window.clearTimeout(this.resizeDebounceId);
+      this.resizeDebounceId = null;
+    }
+    this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
+
+    this.releaseVideoElement();
+    this.fetchAbort?.abort();
+    this.fetchAbort = null;
+    this.currentBitmap?.close();
+    this.currentBitmap = null;
+    this.resetGpuHandles();
+
+    const fresh = this.canvas.cloneNode(false) as HTMLCanvasElement;
+    this.canvas.replaceWith(fresh);
+    this.canvas = fresh;
+
+    const fb = new RadioFallback2DRenderer(fresh, this.options, this.contextLostCount);
+    this.fallback = fb;
+    if (this.state) {
+      fb.setState(this.state, this.stateRev);
+    }
+    fb.setTextRect(this.textRect);
+    fb.setActive(this.active);
+    fb.setFrozen(this.frozen);
+    fb.resize(this.logicalWidth, this.logicalHeight, this.dpr);
+    if (this.backdropUrl) {
+      if (this.backdropIsVideo) {
+        void fb.setBackdropVideo(this.backdropUrl);
+      } else {
+        void fb.setBackdropImage(this.backdropUrl, this.backdropIsCustom);
+      }
+    }
+    this.options.onRendererKindChange?.('canvas2d');
+  }
+
+  // --- WebGL2 Resource Management ---
+
+  private compileShader(type: number, source: string, label: string): WebGLShader | null {
+    const gl = this.gl;
+    const shader = gl.createShader(type);
+    if (!shader) {
+      this.compileOk = false;
+      return null;
+    }
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(shader) || 'unknown shader error';
+      console.error(`[RadioWebGL2] Shader compile failed (${label}): ${log}`);
+      this.compileOk = false;
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+
+  private buildProgram(
+    vertSrc: string,
+    fragSrc: string,
+    uniformNames: string[],
+    label: string
+  ): CompiledProgram | null {
+    const gl = this.gl;
+    const vs = this.compileShader(gl.VERTEX_SHADER, vertSrc, `${label}.vert`);
+    const fs = this.compileShader(gl.FRAGMENT_SHADER, fragSrc, `${label}.frag`);
+    if (!vs || !fs) {
+      if (vs) gl.deleteShader(vs);
+      if (fs) gl.deleteShader(fs);
+      this.linkOk = false;
+      return null;
+    }
+
+    const program = gl.createProgram();
+    if (!program) {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      this.linkOk = false;
+      return null;
+    }
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(program) || 'unknown link error';
+      console.error(`[RadioWebGL2] Program link failed (${label}): ${log}`);
+      this.linkOk = false;
+      gl.deleteProgram(program);
+      return null;
+    }
+
+    const blockIdx = gl.getUniformBlockIndex(program, 'RadioUniforms');
+    if (blockIdx !== gl.INVALID_INDEX) {
+      gl.uniformBlockBinding(program, blockIdx, UBO_BINDING_POINT);
+    }
+
+    const uniforms: Record<string, WebGLUniformLocation | null> = {};
+    for (const name of uniformNames) {
+      uniforms[name] = gl.getUniformLocation(program, name);
+    }
+    return { program, uniforms };
+  }
+
+  private initGpuResources(): void {
+    const gl = this.gl;
+    this.compileOk = true;
+    this.linkOk = true;
+    while (gl.getError() !== gl.NO_ERROR) {
+      // clear queue
+    }
+
+    this.emptyVao = gl.createVertexArray();
+    gl.bindVertexArray(this.emptyVao);
+
+    // UBO (288 bytes)
+    this.ubo = gl.createBuffer();
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.ubo);
+    gl.bufferData(gl.UNIFORM_BUFFER, UBO_BYTE_LENGTH, gl.DYNAMIC_DRAW);
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, UBO_BINDING_POINT, this.ubo);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+
+    // Programs for all 4 scenes
+    this.progBackdrop = this.buildProgram(
+      FULLSCREEN_VERT_SHADER,
+      BACKDROP_FRAG_SHADER,
+      ['uImageTex'],
+      'backdrop'
+    );
+    this.progRainMask = this.buildProgram(
+      FULLSCREEN_VERT_SHADER,
+      RAIN_MASK_FRAG_SHADER,
+      ['uPrevMaskTex', 'uPrevPointer'],
+      'rainMask'
+    );
+    this.progRainGlass = this.buildProgram(
+      FULLSCREEN_VERT_SHADER,
+      RAIN_GLASS_FRAG_SHADER,
+      ['uBackdropTex', 'uMaskTex'],
+      'rainGlass'
+    );
+    this.progPointCloud = this.buildProgram(
+      POINT_CLOUD_VERT_SHADER,
+      POINT_CLOUD_FRAG_SHADER,
+      ['uParticleSeedTex', 'uBackdropTex', 'uSeedTexWidth', 'uStride', 'uPreset', 'uPrevPreset', 'uMorph'],
+      'pointCloud'
+    );
+    this.progPointComposite = this.buildProgram(
+      FULLSCREEN_VERT_SHADER,
+      POINT_COMPOSITE_FRAG_SHADER,
+      ['uBackdropTex', 'uPointTex', 'uPointParams'],
+      'pointComposite'
+    );
+    this.progHearthEmber = this.buildProgram(
+      HEARTH_EMBER_VERT_SHADER,
+      HEARTH_EMBER_FRAG_SHADER,
+      ['uParticleSeedTex', 'uSeedTexWidth'],
+      'hearthEmber'
+    );
+    this.progHearthComposite = this.buildProgram(
+      FULLSCREEN_VERT_SHADER,
+      HEARTH_COMPOSITE_FRAG_SHADER,
+      ['uBackdropTex', 'uParticleTex'],
+      'hearthComposite'
+    );
+    this.progMoonlitCaustics = this.buildProgram(
+      FULLSCREEN_VERT_SHADER,
+      MOONLIT_CAUSTICS_FRAG_SHADER,
+      ['uBackdropTex', 'uRipples[0]', 'uRipples', 'uBreathe478'],
+      'moonlitCaustics'
+    );
+
+    // Source image/video texture (with 1x1 warm walnut fallback pixel)
+    this.imageTex = gl.createTexture();
+    this.uploadFallbackImagePixel();
+
+    // Point cloud RGBA32F vertex seed texture (36,864)
+    this.pointSeedTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.pointSeedTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA32F,
+      POINT_SEED_TEX_WIDTH,
+      POINT_SEED_TEX_HEIGHT,
+      0,
+      gl.RGBA,
+      gl.FLOAT,
+      createPointSeedData(POINT_SEED_TEX_WIDTH, POINT_SEED_TEX_HEIGHT)
+    );
+
+    // Hearth ember RGBA32F vertex seed texture (3,200)
+    this.hearthSeedTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.hearthSeedTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA32F,
+      HEARTH_SEED_TEX_WIDTH,
+      HEARTH_SEED_TEX_HEIGHT,
+      0,
+      gl.RGBA,
+      gl.FLOAT,
+      createHearthSeedData(HEARTH_SEED_TEX_WIDTH, HEARTH_SEED_TEX_HEIGHT)
+    );
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private uploadFallbackImagePixel(): void {
+    if (!this.imageTex || this.contextLost) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      1,
+      1,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      new Uint8Array([22, 17, 14, 255])
+    );
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private uploadBitmapToTexture(bmp: ImageBitmap): void {
+    if (!this.imageTex || this.contextLost) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
+    // The bitmap is already flipped at decode time (see decodeBackdropBitmap): WebGL ignores
+    // UNPACK_FLIP_Y_WEBGL for ImageBitmap sources, so the pixel-store flip would be a no-op
+    // and the backdrop would render upside down.
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private uploadVideoToTexture(video: HTMLVideoElement): boolean {
+    if (!this.imageTex || this.contextLost) return false;
+    if (video.readyState < 2 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      return false;
+    }
+    const gl = this.gl;
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      return true;
+    } catch (err) {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+      this.releaseVideoElement();
+      this.backdropIsVideo = false;
+      this.backdropIsCustom = false;
+      this.hasBackdropTex = false;
+      this.backdropKind = 'none';
+      this.uploadFallbackImagePixel();
+      this.options.onBackdropError?.(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  private createColorFbo(
+    width: number,
+    height: number,
+    internalFormat: number,
+    format: number,
+    minFilter: number
+  ): { fbo: WebGLFramebuffer | null; tex: WebGLTexture | null } {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, minFilter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, format, gl.UNSIGNED_BYTE, null);
+    if (minFilter === gl.LINEAR_MIPMAP_LINEAR) {
+      gl.generateMipmap(gl.TEXTURE_2D);
+    }
+
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    return { fbo, tex };
+  }
+
+  private applyImmediateResize(width: number, height: number, dpr: number): void {
+    this.logicalWidth = Math.max(1, width);
+    this.logicalHeight = Math.max(1, height);
+    this.dpr = Math.max(1, Math.min(2, dpr));
+    const bw = Math.max(1, Math.round(this.logicalWidth * this.dpr * this.renderScale));
+    const bh = Math.max(1, Math.round(this.logicalHeight * this.dpr * this.renderScale));
+
+    this.backingWidth = bw;
+    this.backingHeight = bh;
+    this.canvas.width = bw;
+    this.canvas.height = bh;
+
+    this.rebuildFramebuffers(bw, bh);
+    this.fbosInitialized = true;
+  }
+
+  private rebuildFramebuffers(bw: number, bh: number): void {
+    if (this.contextLost) return;
+    const gl = this.gl;
+
+    // 1. Backdrop FBO (RGBA8 + native NPOT Mipmap)
+    if (this.backdropFbo) gl.deleteFramebuffer(this.backdropFbo);
+    if (this.backdropTex) gl.deleteTexture(this.backdropTex);
+    const bd = this.createColorFbo(bw, bh, gl.RGBA8, gl.RGBA, gl.LINEAR_MIPMAP_LINEAR);
+    this.backdropFbo = bd.fbo;
+    this.backdropTex = bd.tex;
+
+    // 2. Half-res ember FBO (RGBA8 premultiplied)
+    const halfW = Math.max(1, Math.floor(bw * 0.5));
+    const halfH = Math.max(1, Math.floor(bh * 0.5));
+    if (this.particleFbo) gl.deleteFramebuffer(this.particleFbo);
+    if (this.particleTex) gl.deleteTexture(this.particleTex);
+    const dp = this.createColorFbo(halfW, halfH, gl.RGBA8, gl.RGBA, gl.LINEAR);
+    this.particleFbo = dp.fbo;
+    this.particleTex = dp.tex;
+    this.particleWidth = halfW;
+    this.particleHeight = halfH;
+
+    // 2b. Full-res additive point cloud FBO (crisp 1-3px stars)
+    if (this.pointFbo) gl.deleteFramebuffer(this.pointFbo);
+    if (this.pointTex) gl.deleteTexture(this.pointTex);
+    const pc = this.createColorFbo(bw, bh, gl.RGBA8, gl.RGBA, gl.LINEAR);
+    this.pointFbo = pc.fbo;
+    this.pointTex = pc.tex;
+
+    // 3. Half-res RG8 ping-pong rain trail mask FBO (preserve existing trails across resize via blit!)
+    const prevMaskFbo = this.rainMaskFbos[this.rainMaskPing];
+    const prevMaskW = this.maskWidth;
+    const prevMaskH = this.maskHeight;
+    const otherIdx = 1 - this.rainMaskPing;
+    if (this.rainMaskFbos[otherIdx]) gl.deleteFramebuffer(this.rainMaskFbos[otherIdx]);
+    if (this.rainMaskTexs[otherIdx]) gl.deleteTexture(this.rainMaskTexs[otherIdx]);
+
+    const newA = this.createColorFbo(halfW, halfH, gl.RG8, gl.RG, gl.LINEAR);
+    const newB = this.createColorFbo(halfW, halfH, gl.RG8, gl.RG, gl.LINEAR);
+
+    if (prevMaskFbo && prevMaskW > 0 && prevMaskH > 0 && newA.fbo) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prevMaskFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, newA.fbo);
+      gl.blitFramebuffer(
+        0,
+        0,
+        prevMaskW,
+        prevMaskH,
+        0,
+        0,
+        halfW,
+        halfH,
+        gl.COLOR_BUFFER_BIT,
+        gl.LINEAR
+      );
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    }
+
+    if (this.rainMaskFbos[this.rainMaskPing]) gl.deleteFramebuffer(this.rainMaskFbos[this.rainMaskPing]);
+    if (this.rainMaskTexs[this.rainMaskPing]) gl.deleteTexture(this.rainMaskTexs[this.rainMaskPing]);
+
+    this.rainMaskFbos = [newA.fbo, newB.fbo];
+    this.rainMaskTexs = [newA.tex, newB.tex];
+    this.rainMaskPing = 0;
+    this.maskWidth = halfW;
+    this.maskHeight = halfH;
+  }
+
+  private disposeGpuResources(): void {
+    const gl = this.gl;
+    if (this.ubo) gl.deleteBuffer(this.ubo);
+    if (this.emptyVao) gl.deleteVertexArray(this.emptyVao);
+    for (const p of [
+      this.progBackdrop,
+      this.progRainMask,
+      this.progRainGlass,
+      this.progPointCloud,
+      this.progPointComposite,
+      this.progHearthEmber,
+      this.progHearthComposite,
+      this.progMoonlitCaustics,
+    ]) {
+      if (p?.program) gl.deleteProgram(p.program);
+    }
+    for (const tex of [
+      this.imageTex,
+      this.backdropTex,
+      this.rainMaskTexs[0],
+      this.rainMaskTexs[1],
+      this.pointSeedTex,
+      this.hearthSeedTex,
+      this.particleTex,
+      this.pointTex,
+    ]) {
+      if (tex) gl.deleteTexture(tex);
+    }
+    for (const fbo of [
+      this.backdropFbo,
+      this.rainMaskFbos[0],
+      this.rainMaskFbos[1],
+      this.particleFbo,
+      this.pointFbo,
+    ]) {
+      if (fbo) gl.deleteFramebuffer(fbo);
+    }
+    this.ubo = null;
+    this.emptyVao = null;
+    this.progBackdrop = null;
+    this.progRainMask = null;
+    this.progRainGlass = null;
+    this.progPointCloud = null;
+    this.progPointComposite = null;
+    this.progHearthEmber = null;
+    this.progHearthComposite = null;
+    this.progMoonlitCaustics = null;
+    this.imageTex = null;
+    this.backdropTex = null;
+    this.backdropFbo = null;
+    this.rainMaskTexs = [null, null];
+    this.rainMaskFbos = [null, null];
+    this.pointSeedTex = null;
+    this.hearthSeedTex = null;
+    this.particleTex = null;
+    this.particleFbo = null;
+    this.pointTex = null;
+    this.pointFbo = null;
+  }
+
+  // --- Animation Loop & Governor ---
+
+  private syncLoopState(): void {
+    if (this.destroyed || this.contextLost || this.fallback) return;
+    const shouldAnimate = this.active && !this.frozen && !this.isReducedMotion();
+    if (!shouldAnimate) {
+      this.lastStepTimeDelta = 0;
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this.renderFrame(0);
+      return;
+    }
+    if (this.rafId === null) {
+      this.lastRafAt = performance.now();
+      this.rafId = requestAnimationFrame(this.onRaf);
+    }
+  }
+
+  private onRaf = (now: number): void => {
+    this.rafId = null;
+    if (this.destroyed || this.contextLost || this.fallback) return;
+    if (!this.active || this.frozen || this.isReducedMotion()) {
+      this.lastStepTimeDelta = 0;
+      return;
+    }
+
+    const dt = Math.min(0.05, Math.max(0.001, (now - this.lastRafAt) / 1000));
+    this.lastRafAt = now;
+
+    const timeScale = this.getTimeScale();
+    const animDelta = dt * timeScale;
+    this.animTime += animDelta;
+    this.lastStepTimeDelta = animDelta;
+
+    if (this.scatterAmount > 0.001) {
+      this.scatterAmount *= Math.exp(-dt * 3.8);
+      if (this.scatterAmount < 0.002) this.scatterAmount = 0;
+    }
+
+    this.applyTelemetryWatchdog(now, dt);
+
+    const t0 = performance.now();
+    this.renderFrame(dt);
+    const frameCpuMs = performance.now() - t0;
+    this.stepPerformanceGovernor(frameCpuMs);
+
+    this.rafId = requestAnimationFrame(this.onRaf);
+  };
+
+  private stepPerformanceGovernor(frameCpuMs: number): void {
+    if (this.options.renderScaleLock !== undefined) return;
+    this.governorSamples += 1;
+    this.ewmaFrameMs = this.ewmaFrameMs * (1 - EWMA_ALPHA) + frameCpuMs * EWMA_ALPHA;
+
+    if (this.governorSamples >= 20 && this.ewmaFrameMs > 22.0) {
+      // Extremely slow frames (software GL, overloaded GPU) converge in a few frames, not 20
+      const urgent = this.ewmaFrameMs > 80;
+      const needed = urgent ? 3 : this.ewmaFrameMs > 40 ? 8 : 20;
+      if (this.governorSamples < needed) {
+        return;
+      }
+      const steps = urgent ? 2 : 1;
+      let idx = RENDER_SCALE_STEPS.findIndex((s) => s < this.renderScale - 0.01);
+      if (idx !== -1) {
+        idx = Math.min(RENDER_SCALE_STEPS.length - 1, idx + steps - 1);
+        this.renderScale = RENDER_SCALE_STEPS[idx];
+        this.ewmaFrameMs = 16.0;
+        this.governorSamples = 0;
+        this.fastStreak = 0;
+        this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
+        // Resizing the canvas clears the drawing buffer: repaint now so no black frame is shown
+        this.renderFrame(0);
+      }
+      return;
+    }
+
+    if (frameCpuMs < 13.0) {
+      this.fastStreak += 1;
+      if (this.fastStreak >= 90 && this.renderScale < 1.0) {
+        this.renderScale = Math.min(1.0, Math.round((this.renderScale + 0.1) * 100) / 100);
+        this.fastStreak = 0;
+        this.ewmaFrameMs = 12.0;
+        this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
+        this.renderFrame(0);
+      }
+    } else {
+      this.fastStreak = 0;
+    }
+  }
+
+  private applyTelemetryWatchdog(now: number, dt: number): void {
+    if (this.lastTelemetryAt === 0) {
+      this.zeroAllAudio();
+      return;
+    }
+    const elapsed = now - this.lastTelemetryAt;
+    if (elapsed > 145) {
+      this.zeroAllAudio();
+    } else if (elapsed > 120) {
+      const decay = Math.max(0, 1 - (elapsed - 120) / 25);
+      this.smoothAudio.rms = this.targetAudio.rms * decay;
+      this.smoothAudio.bass = this.targetAudio.bass * decay;
+      this.smoothAudio.mid = this.targetAudio.mid * decay;
+      this.smoothAudio.treble = this.targetAudio.treble * decay;
+      this.smoothAudio.onset = this.targetAudio.onset * decay;
+      this.smoothAudio.voice = this.targetAudio.voice * decay;
+      this.smoothAudio.piano = this.targetAudio.piano * decay;
+      this.smoothAudio.crackle = this.targetAudio.crackle * decay;
+      for (let i = 0; i < 24; i++) {
+        this.smoothBands[i] = this.targetBands[i] * decay;
+      }
+    } else {
+      const k = dt > 0 ? 1 - Math.exp(-dt * 18.0) : 1.0;
+      const lerp = (a: number, b: number) => a + (b - a) * k;
+      this.smoothAudio.rms = lerp(this.smoothAudio.rms, this.targetAudio.rms);
+      this.smoothAudio.bass = lerp(this.smoothAudio.bass, this.targetAudio.bass);
+      this.smoothAudio.mid = lerp(this.smoothAudio.mid, this.targetAudio.mid);
+      this.smoothAudio.treble = lerp(this.smoothAudio.treble, this.targetAudio.treble);
+      this.smoothAudio.onset = lerp(this.smoothAudio.onset, this.targetAudio.onset);
+      this.smoothAudio.voice = lerp(this.smoothAudio.voice, this.targetAudio.voice);
+      this.smoothAudio.piano = lerp(this.smoothAudio.piano, this.targetAudio.piano);
+      this.smoothAudio.crackle = lerp(this.smoothAudio.crackle, this.targetAudio.crackle);
+      this.smoothAudio.breath = lerp(this.smoothAudio.breath, this.targetAudio.breath);
+      this.smoothAudio.dim = lerp(this.smoothAudio.dim, this.targetAudio.dim);
+      for (let i = 0; i < 24; i++) {
+        this.smoothBands[i] = lerp(this.smoothBands[i], this.targetBands[i]);
+      }
+    }
+
+    // WCAG 2.3.1 low-pass filter <= 0.7 Hz, clamped strictly to +/- 12%
+    const rawLumaTarget =
+      (this.smoothAudio.rms * 0.08 + (this.smoothAudio.breath - 0.5) * 0.08) *
+      (this.state?.visual.reactivity ?? 0.55);
+    const lpfAlpha = dt > 0 ? 1 - Math.exp(-2 * Math.PI * 0.7 * dt) : 0;
+    this.wcagLumaMod += (rawLumaTarget - this.wcagLumaMod) * lpfAlpha;
+    this.wcagLumaMod = Math.max(-0.12, Math.min(0.12, this.wcagLumaMod));
+  }
+
+  private zeroAllAudio(): void {
+    this.targetAudio.rms = 0;
+    this.targetAudio.bass = 0;
+    this.targetAudio.mid = 0;
+    this.targetAudio.treble = 0;
+    this.targetAudio.onset = 0;
+    this.targetAudio.voice = 0;
+    this.targetAudio.piano = 0;
+    this.targetAudio.crackle = 0;
+    this.targetAudio.playingBit = 0;
+    this.targetBands.fill(0);
+
+    this.smoothAudio.rms = 0;
+    this.smoothAudio.bass = 0;
+    this.smoothAudio.mid = 0;
+    this.smoothAudio.treble = 0;
+    this.smoothAudio.onset = 0;
+    this.smoothAudio.voice = 0;
+    this.smoothAudio.piano = 0;
+    this.smoothAudio.crackle = 0;
+    this.smoothBands.fill(0);
+    this.wcagLumaMod = 0;
+  }
+
+  private updateUbo(dt: number): void {
+    const gl = this.gl;
+    const d = this.uboData;
+    const v = this.state?.visual;
+    const lamp = LAMP_COLORS[this.state?.lamp_color ?? 'amber'] ?? LAMP_COLORS.amber;
+    const reducedFlag = this.isReducedMotion() ? 1.0 : 0.0;
+    const timeScale = this.getTimeScale();
+
+    const intensity = v?.intensity ?? 0.68;
+    const mist = v?.mist ?? 0.42;
+    const refraction = v?.refraction ?? 0.58;
+    const reactivity = v?.reactivity ?? 0.55;
+    const cameraMotion = v?.camera_motion ?? 0.45;
+    const glassOpacity = v?.glass_opacity ?? 0.52;
+    const backdropModeStr = v?.backdrop_mode ?? 'pure';
+    const backdropModeNum =
+      backdropModeStr === 'fluid' ? 1.0 : backdropModeStr === 'custom' ? 2.0 : backdropModeStr === 'pure' ? 3.0 : 0.0;
+    const fogHealSec = Math.max(6.0, Math.min(14.0, 14.0 - mist * 8.0));
+
+    // [0..4] uViewport
+    d[0] = this.backingWidth;
+    d[1] = this.backingHeight;
+    d[2] = this.backingWidth / Math.max(1, this.backingHeight);
+    d[3] = this.renderScale;
+
+    // [4..8] uTiming
+    d[4] = this.animTime;
+    d[5] = timeScale;
+    d[6] = dt;
+    d[7] = reducedFlag;
+
+    // [8..12] uParamsA
+    d[8] = intensity;
+    d[9] = mist;
+    d[10] = refraction;
+    d[11] = reactivity;
+
+    // [12..16] uParamsB
+    d[12] = cameraMotion;
+    d[13] = glassOpacity;
+    d[14] = this.scatterAmount;
+    d[15] = this.targetAudio.playingBit;
+
+    // [16..20] uAudioA
+    d[16] = this.smoothAudio.rms;
+    d[17] = this.smoothAudio.bass;
+    d[18] = this.smoothAudio.mid;
+    d[19] = this.smoothAudio.treble;
+
+    // [20..24] uAudioB
+    d[20] = this.smoothAudio.onset;
+    d[21] = this.smoothAudio.voice;
+    d[22] = this.smoothAudio.piano;
+    d[23] = this.smoothAudio.crackle;
+
+    // [24..28] uBreathDim
+    d[24] = this.smoothAudio.breath;
+    d[25] = this.smoothAudio.dim;
+    d[26] = this.hasBackdropTex ? 1.0 : 0.0;
+    d[27] = this.backdropAspect;
+
+    // [28..32] uLampPrimary
+    d[28] = lamp.primary[0];
+    d[29] = lamp.primary[1];
+    d[30] = lamp.primary[2];
+    d[31] = fogHealSec;
+
+    // [32..36] uLampCore
+    d[32] = lamp.core[0];
+    d[33] = lamp.core[1];
+    d[34] = lamp.core[2];
+    d[35] = this.wcagLumaMod;
+
+    // [36..40] uStageBg
+    d[36] = lamp.stageBg[0];
+    d[37] = lamp.stageBg[1];
+    d[38] = lamp.stageBg[2];
+    d[39] = backdropModeNum;
+
+    // [40..44] uTextRect (bottom-left UV [0..1])
+    d[40] = this.textRect.x;
+    d[41] = this.textRect.y;
+    d[42] = this.textRect.w;
+    d[43] = this.textRect.h;
+
+    // [44..48] uPointer (bottom-left UV [0..1])
+    d[44] = this.pointer.px;
+    d[45] = this.pointer.py;
+    d[46] = this.pointer.down ? 1.0 : 0.0;
+    d[47] = this.pointer.speed;
+
+    // [48..52] uFluidA / [52..56] uFluidB (dual-colour gradient fluid tones)
+    d[48] = lamp.fluidA[0];
+    d[49] = lamp.fluidA[1];
+    d[50] = lamp.fluidA[2];
+    d[51] = 0.0;
+    d[52] = lamp.fluidB[0];
+    d[53] = lamp.fluidB[1];
+    d[54] = lamp.fluidB[2];
+    d[55] = 0.0;
+
+    // [56..80] uBands[6]
+    for (let i = 0; i < 24; i++) {
+      d[56 + i] = this.smoothBands[i];
+    }
+
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.ubo);
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, d);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+  }
+
+  private renderFrame(dt: number): void {
+    if (this.contextLost || this.fallback || !this.fbosInitialized) return;
+    if (!this.compileOk || !this.linkOk) return;
+    const gl = this.gl;
+
+    // Upload newly decoded video frame (via RVFC or currentTime fallback) before Pass 1
+    if (this.videoEl && this.videoReady && !this.proceduralBackdrop()) {
+      const shouldUpload = this.videoHasRvfc
+        ? this.videoHasNewFrame
+        : this.videoEl.readyState >= 2 && this.videoEl.currentTime !== this.videoLastTime;
+      if (shouldUpload) {
+        this.videoHasNewFrame = false;
+        this.videoLastTime = this.videoEl.currentTime;
+        this.uploadVideoToTexture(this.videoEl);
+      }
+    }
+
+    this.updateUbo(dt);
+
+    // Point cloud preset morph: the same cloud re-forms into the next shape (~0.9s)
+    const scene = this.getResolvedScene();
+    if (scene !== 'rain_glass' && scene !== 'hearth_ember' && scene !== 'moonlit_caustics') {
+      const target = scene === 'pure_glass' ? this.pointPreset : pointPresetIndex(scene);
+      if (target !== this.pointPreset) {
+        this.pointPrevPreset = this.pointPreset;
+        this.pointPreset = target;
+        this.pointMorph = this.isReducedMotion() ? 0 : 1;
+        this.pointMorphStartAt = performance.now();
+      }
+    }
+    if (this.pointMorph > 0) {
+      // Wall-clock based so slow frames do not stretch the transition
+      this.pointMorph = Math.max(0, 1 - (performance.now() - this.pointMorphStartAt) / 900);
+    }
+
+    gl.bindVertexArray(this.emptyVao);
+    gl.disable(gl.DEPTH_TEST);
+    gl.disable(gl.CULL_FACE);
+    gl.disable(gl.BLEND);
+
+    // Pass 1: Render backdrop (image/video cover or Monet fluid) -> uBackdropFBO -> native NPOT Mipmap
+    if (this.progBackdrop && this.backdropFbo && this.backdropTex && this.imageTex) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.backdropFbo);
+      gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+      gl.useProgram(this.progBackdrop.program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
+      gl.uniform1i(this.progBackdrop.uniforms.uImageTex, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+
+    if (scene === 'rain_glass') {
+      // Pass 1b: Half-res RG8 ping-pong persistent rain wipe/wetness mask
+      const readIdx = this.rainMaskPing;
+      const writeIdx = 1 - readIdx;
+      const readTex = this.rainMaskTexs[readIdx];
+      const writeFbo = this.rainMaskFbos[writeIdx];
+      if (this.progRainMask && readTex && writeFbo) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo);
+        gl.viewport(0, 0, this.maskWidth, this.maskHeight);
+        gl.useProgram(this.progRainMask.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, readTex);
+        gl.uniform1i(this.progRainMask.uniforms.uPrevMaskTex, 0);
+        gl.uniform4f(
+          this.progRainMask.uniforms.uPrevPointer,
+          this.prevPointer.px,
+          this.prevPointer.py,
+          this.prevPointer.hasPrev ? 1.0 : 0.0,
+          0.0
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        this.rainMaskPing = writeIdx;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+
+      // Pass 3: Rainy night glass composite
+      const activeMaskTex = this.rainMaskTexs[this.rainMaskPing];
+      if (this.progRainGlass && this.backdropTex && activeMaskTex) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+        gl.useProgram(this.progRainGlass.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+        gl.uniform1i(this.progRainGlass.uniforms.uBackdropTex, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, activeMaskTex);
+        gl.uniform1i(this.progRainGlass.uniforms.uMaskTex, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+    } else if (scene === 'hearth_ember') {
+      // Pass 2: Half-res 3,200 instanced quad rising embers (premultiplied alpha, NO gl.POINTS)
+      if (
+        this.progHearthEmber &&
+        this.particleFbo &&
+        this.hearthSeedTex
+      ) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.particleFbo);
+        gl.viewport(0, 0, this.particleWidth, this.particleHeight);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+        gl.useProgram(this.progHearthEmber.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.hearthSeedTex);
+        gl.uniform1i(this.progHearthEmber.uniforms.uParticleSeedTex, 0);
+        gl.uniform1i(this.progHearthEmber.uniforms.uSeedTexWidth, HEARTH_SEED_TEX_WIDTH);
+
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, this.hearthEmberCount);
+
+        gl.disable(gl.BLEND);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
+
+      // Pass 3: Hearth ember composite + convective heat distortion + optical glass card
+      if (this.progHearthComposite && this.backdropTex && this.particleTex) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+        gl.useProgram(this.progHearthComposite.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+        gl.uniform1i(this.progHearthComposite.uniforms.uBackdropTex, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.particleTex);
+        gl.uniform1i(this.progHearthComposite.uniforms.uParticleTex, 1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+    } else if (scene === 'moonlit_caustics') {
+      // Pass 3: Moonlit caustics, 8-slot ripple interference, fluted glass & 4-7-8 tidal ring
+      if (this.progMoonlitCaustics && this.backdropTex) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+        gl.useProgram(this.progMoonlitCaustics.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+        gl.uniform1i(this.progMoonlitCaustics.uniforms.uBackdropTex, 0);
+
+        const ripplesLoc =
+          this.progMoonlitCaustics.uniforms['uRipples[0]'] ??
+          this.progMoonlitCaustics.uniforms.uRipples;
+        if (ripplesLoc) {
+          gl.uniform4fv(ripplesLoc, this.ripples);
+        }
+        const breatheLoc = this.progMoonlitCaustics.uniforms.uBreathe478;
+        if (breatheLoc) {
+          gl.uniform1f(breatheLoc, this.state?.lamp_mode === 'breathe_478' ? 1.0 : 0.0);
+        }
+
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+    } else {
+      // Point cloud stage (8 presets) and the pure glass stage share one composite
+      const preset = scene === 'pure_glass' ? -1 : pointPresetIndex(scene);
+      const isMosaic = preset === 1;
+      // Low-spec doctrine: software rasterisers draw a thinner cloud without dispersion
+      const softThin = this.softwareGl && !this.options.fullDensity;
+      const stride = softThin ? 6 : this.renderScale < 0.75 ? 2 : 1;
+
+      // Pass 2: full-res instanced quad point cloud (additive, NO gl.POINTS)
+      if (this.progPointCloud && this.pointFbo && this.pointSeedTex && this.backdropTex && preset >= 0) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.pointFbo);
+        gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE);
+
+        gl.useProgram(this.progPointCloud.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.pointSeedTex);
+        gl.uniform1i(this.progPointCloud.uniforms.uParticleSeedTex, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+        gl.uniform1i(this.progPointCloud.uniforms.uBackdropTex, 1);
+        gl.uniform1i(this.progPointCloud.uniforms.uSeedTexWidth, POINT_SEED_TEX_WIDTH);
+        gl.uniform1i(this.progPointCloud.uniforms.uStride, stride);
+        gl.uniform1i(this.progPointCloud.uniforms.uPreset, this.pointPreset);
+        gl.uniform1i(this.progPointCloud.uniforms.uPrevPreset, this.pointPrevPreset);
+        gl.uniform1f(this.progPointCloud.uniforms.uMorph, this.pointMorph);
+
+        gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, Math.max(1, Math.floor(this.pointCount / stride)));
+
+        gl.disable(gl.BLEND);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
+
+      // Pass 3: stage + points (chromatic split) + optical glass card + clean tone map
+      if (this.progPointComposite && this.backdropTex && this.pointTex) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+        gl.useProgram(this.progPointComposite.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+        gl.uniform1i(this.progPointComposite.uniforms.uBackdropTex, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.pointTex);
+        gl.uniform1i(this.progPointComposite.uniforms.uPointTex, 1);
+        const refraction = this.state?.visual.refraction ?? 0.58;
+        // Media backdrops are shown as authored (the artwork is the hero); only the mosaic
+        // dims the stage, because it rebuilds the picture from points.
+        const dimOf = (p: number) => (p === 1 ? 0.07 : 1.0);
+        const m = this.pointMorph;
+        const stageDim = preset < 0 ? 1.0 : m > 0 ? dimOf(this.pointPrevPreset) * m + dimOf(this.pointPreset) * (1 - m) : dimOf(this.pointPreset);
+        gl.uniform4f(
+          this.progPointComposite.uniforms.uPointParams,
+          stageDim, // the mosaic rebuilds the image from points, so the stage is dimmed
+          preset < 0 ? 0.0 : 1.5, // point gain
+          softThin ? 0.0 : refraction * 0.9, // dispersion in px (kept under the point size)
+          0.0
+        );
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+      }
+    }
+
+    const err = gl.getError();
+    this.lastGlError = err === gl.NO_ERROR ? 0 : err;
+  }
+}
+
+export function createRadioRenderer(
+  canvas: HTMLCanvasElement,
+  options: RadioRendererOptions = {}
+): RadioRenderer {  const gl = canvas.getContext('webgl2', {
+    alpha: false,
+    antialias: false,
+    depth: false,
+    stencil: false,
+    powerPreference: 'high-performance',
+  });
+
+  if (!gl) {
+    options.onRendererKindChange?.('canvas2d');
+    return new RadioFallback2DRenderer(canvas, options, 0);
+  }
+
+  options.onRendererKindChange?.('webgl2');
+  return new WebGL2RadioRenderer(canvas, gl, options);
+}

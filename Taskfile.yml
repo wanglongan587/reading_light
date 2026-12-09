@@ -68,6 +68,13 @@ tasks:
       - git diff --exit-code -- web/src/bridge.generated.ts
       - test -z "$(git status --porcelain -- web/src/bridge.generated.ts)"
 
+  check:web-dist:
+    desc: Fail when web/dist drifts from web/src
+    cmds:
+      - task: build:web
+      - git diff --exit-code -- web/dist
+      - test -z "$(git status --porcelain -- web/dist)"
+
   ###################################################
   ############## Quality gates ######################
   ###################################################
@@ -130,12 +137,13 @@ tasks:
       - cargo run -p glow-core --example fixtures -- target/fixtures
 
   test:all:
-    desc: Every local check CI runs (fmt, clippy, contracts, core, ffi, ui, e2e, web)
+    desc: Every local check CI runs (fmt, clippy, contracts, web-dist, core, ffi, ui, e2e, web)
     cmds:
       - task: fmt:check
       - task: lint:rust
       - task: lint:web
       - task: check:contracts
+      - task: check:web-dist
       - task: test:core
       - task: test:e2e
       - task: test:ui
@@ -146,7 +154,7 @@ tasks:
     cmds:
       - task: fmt:check
       - task: lint:rust
-      - task: build:web
+      - task: check:web-dist
       - task: check:contracts
       - task: test:core
       - task: test:e2e

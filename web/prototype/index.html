@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="description" content="微光阅读产品原型：一窗一页，让文字重新回到生活。">
+  <title>微光阅读 · 一窗一页产品原型</title>
+  <link rel="stylesheet" href="./fonts.css">
+  <link rel="stylesheet" href="./prototype.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <div id="app" class="app">
+    <aside id="sidebar" class="sidebar" aria-label="主导航"></aside>
+    <main id="main" class="main" tabindex="-1"></main>
+    <div id="ambient-dock" class="ambient-dock" aria-label="阅读氛围"></div>
+  </div>
+
+  <div id="selection-tools" class="selection-tools" role="toolbar" aria-label="选文工具" hidden>
+    <button type="button" data-selection="highlight"><span data-icon="pen"></span>划线</button>
+    <button type="button" data-selection="footnote"><span data-icon="footnote"></span>注脚</button>
+    <button type="button" data-selection="echo"><span data-icon="echo"></span>回响</button>
+    <button type="button" data-selection="close" aria-label="收起选文工具"><span data-icon="close"></span></button>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="live-region" class="sr-only" role="status" aria-live="polite"></div>
+  <div id="variant-switcher" class="variant-switcher" aria-label="原型方案切换" hidden></div>
+  <script type="module" src="./prototype.js"></script>
+</body>
+</html>
