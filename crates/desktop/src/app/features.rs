@@ -1,13 +1,163 @@
 use super::*;
 use crate::soundscape::MIXER_RECIPES;
 use glow_core::book_context;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct CompletionUiState {
+    pub book_id: String,
+    pub selected_highlight_id: Option<String>,
+    pub custom_mode: bool,
+}
+
+fn completion_ui_map() -> &'static Mutex<HashMap<PathBuf, CompletionUiState>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, CompletionUiState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 impl ReadingApp {
+    pub(super) fn inline_completion_book_id(&self) -> Option<String> {
+        self.spoilers
+            .iter()
+            .find_map(|f| f.strip_prefix("__inline_completion_book:"))
+            .map(str::to_owned)
+    }
+
+    pub(super) fn resolve_completion_book_id(&self) -> Option<String> {
+        self.inline_completion_book_id()
+            .or_else(|| self.active_completion_book_id().map(str::to_owned))
+    }
+
+    pub(super) fn completion_ui_state(&self, book_id: &str) -> CompletionUiState {
+        if let Ok(map) = completion_ui_map().lock()
+            && let Some(state) = map.get(&self.store.root)
+            && state.book_id == book_id
+        {
+            return state.clone();
+        }
+        let book = self.store.state.books.iter().find(|b| b.id == book_id);
+        let latest_id = book.and_then(|b| b.highlights.last()).map(|h| h.id.clone());
+        CompletionUiState {
+            book_id: book_id.to_owned(),
+            custom_mode: latest_id.is_none(),
+            selected_highlight_id: latest_id,
+        }
+    }
+
+    pub(super) fn set_completion_ui_state(&self, state: CompletionUiState) {
+        if let Ok(mut map) = completion_ui_map().lock() {
+            map.insert(self.store.root.clone(), state);
+        }
+    }
+
+    pub(super) fn clear_completion_ui_state(&self) {
+        if let Ok(mut map) = completion_ui_map().lock() {
+            map.remove(&self.store.root);
+        }
+    }
+
+    pub(super) fn resolve_completion_quote(
+        &self,
+        book_id: &str,
+        cx: &Context<Self>,
+    ) -> Option<String> {
+        let ui = self.completion_ui_state(book_id);
+        if ui.custom_mode {
+            let typed = self.highlight_note_input.read(cx).value().trim().to_owned();
+            return (!typed.is_empty()).then_some(typed);
+        }
+        let book = self.store.state.books.iter().find(|b| b.id == book_id)?;
+        let selected = ui
+            .selected_highlight_id
+            .as_deref()
+            .and_then(|hid| book.highlights.iter().find(|h| h.id == hid))
+            .or_else(|| book.highlights.last());
+        selected
+            .map(|h| h.text.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(super) fn init_completion_session(
+        &mut self,
+        book_id: &str,
+        inline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let book = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .context(self.tr("未找到这本书", "Book not found"))?;
+        let highlights: Vec<String> = book.highlights.iter().map(|h| h.text.clone()).collect();
+        let latest_hl_id = book.highlights.last().map(|h| h.id.clone());
+        let draft_letter = book.finish_letter.clone().unwrap_or_else(|| {
+            mood::offline_completion_letter(
+                &book.title,
+                &book.author,
+                &highlights,
+                book.total_reading_minutes,
+            )
+        });
+        self.completion_letter_rx = None;
+        self.completion_draft_letter = draft_letter;
+        self.highlight_note_target = None;
+        self.highlight_note_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.set_completion_ui_state(CompletionUiState {
+            book_id: book_id.to_owned(),
+            custom_mode: latest_hl_id.is_none(),
+            selected_highlight_id: latest_hl_id,
+        });
+        if inline {
+            self.spoilers
+                .retain(|flag| !flag.starts_with("__inline_completion_book:"));
+            self.spoilers
+                .insert(format!("__inline_completion_book:{book_id}"));
+            self.reunion_dismissed = true;
+            if matches!(self.drawer.as_str(), "echo" | "highlights" | "tools") {
+                self.drawer.clear();
+            }
+            if matches!(self.active_modal, Some(ActiveModal::Completion { .. })) {
+                self.close_modal(window, cx);
+            }
+        } else {
+            self.spoilers
+                .retain(|flag| !flag.starts_with("__inline_completion_book:"));
+            self.open_modal(
+                ActiveModal::Completion {
+                    book_id: book_id.to_owned(),
+                },
+                window,
+                cx,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn close_completion_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.completion_letter_rx = None;
+        self.spoilers
+            .retain(|flag| !flag.starts_with("__inline_completion_book:"));
+        self.clear_completion_ui_state();
+        if matches!(self.active_modal, Some(ActiveModal::Completion { .. })) {
+            self.close_modal(window, cx);
+        }
+    }
+
     pub(super) fn ensure_tts(&mut self) -> &tts::TtsPlayer {
         self.tts_player.get_or_insert_with(tts::TtsPlayer::new)
     }
 
     pub(super) fn tick_features(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 0. Expire 5-second Journal delete undo window cleanly
+        if self.expire_journal_undo_if_needed() {
+            cx.notify();
+        }
+
         // 1. Poll Spoiler-Free AI Companion generation
         if let Some(res) = self.companion_rx.as_ref().map(|rx| rx.try_recv()) {
             match res {
@@ -234,7 +384,10 @@ impl ReadingApp {
                 Ok(Ok(letter)) => {
                     self.completion_letter_rx = None;
                     self.completion_draft_letter = letter;
-                    self.notice = Some("已为你润色完读纪念信。".into());
+                    self.notice = Some(
+                        self.tr("已为你润色完读信。", "Polished your closing letter.")
+                            .into(),
+                    );
                     cx.notify();
                 }
                 Ok(Err(err)) => {
@@ -446,16 +599,26 @@ impl ReadingApp {
 
             // ================= Spoiler-Free AI Companion =================
             Action::ToggleCompanion => {
+                if self.page != Page::Reader && self.active_book.is_some() {
+                    self.page = Page::Reader;
+                    self.reader_sidebar_open = false;
+                }
                 if self.drawer == "companion" {
                     self.drawer.clear();
                     self.send(BridgeCommand::Restore {}, cx);
                 } else {
                     self.drawer = "companion".into();
+                    self.drawer_opened_at = Instant::now();
                     self.ensure_companion_preview()?;
                 }
             }
             Action::CompanionTab(tab) => {
                 self.companion_tab = tab.min(1);
+                if self.drawer != "companion" && self.active_book.is_some() {
+                    self.drawer = "companion".into();
+                    self.drawer_opened_at = Instant::now();
+                    self.ensure_companion_preview()?;
+                }
             }
             Action::SelectCharacter(idx) => {
                 self.companion_selected_char = idx;
@@ -1005,6 +1168,8 @@ impl ReadingApp {
             }
             Action::DismissReunion => {
                 self.reunion_dismissed = true;
+                self.spoilers
+                    .retain(|flag| !flag.starts_with("__reunion_eligible:"));
             }
             Action::OpenFootnote(term) => {
                 let cleaned = term.trim().to_owned();
@@ -1051,50 +1216,39 @@ impl ReadingApp {
                 }
             }
             Action::OpenCompletionModal(book_id) => {
-                let book = self
-                    .store
-                    .state
-                    .books
-                    .iter()
-                    .find(|b| b.id == book_id)
-                    .context("未找到这本书")?;
-                let highlights: Vec<String> =
-                    book.highlights.iter().map(|h| h.text.clone()).collect();
-                let draft_letter = book.finish_letter.clone().unwrap_or_else(|| {
-                    mood::offline_completion_letter(
-                        &book.title,
-                        &book.author,
-                        &highlights,
-                        book.total_reading_minutes,
-                    )
-                });
-                self.completion_letter_rx = None;
-                self.completion_draft_letter = draft_letter;
-                self.open_modal(ActiveModal::Completion { book_id }, window, cx);
+                let inline = self.page == Page::Reader
+                    && self.active_book.as_deref() == Some(book_id.as_str());
+                self.init_completion_session(&book_id, inline, window, cx)?;
             }
             Action::GenerateAiCompletionLetter => {
                 if self.completion_letter_rx.is_some() {
                     return Ok(());
                 }
                 let book_id = self
-                    .active_completion_book_id()
-                    .map(str::to_owned)
-                    .context("请先打开完读仪式")?;
+                    .resolve_completion_book_id()
+                    .context(self.tr("请先打开完读仪式", "Open the closing ritual first"))?;
                 let book = self
                     .store
                     .state
                     .books
                     .iter()
                     .find(|b| b.id == book_id)
-                    .context("书籍已不在书架中")?
+                    .context(self.tr("书籍已不在书架中", "Book is no longer in your library"))?
                     .clone();
-                let highlights: Vec<String> =
-                    book.highlights.iter().map(|h| h.text.clone()).collect();
+                let mut highlights: Vec<String> = Vec::new();
+                if let Some(chosen) = self.resolve_completion_quote(&book_id, cx) {
+                    highlights.push(chosen);
+                }
+                for h in &book.highlights {
+                    if !highlights.contains(&h.text) {
+                        highlights.push(h.text.clone());
+                    }
+                }
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
                 let (tx, rx) = mpsc::channel();
                 self.completion_letter_rx = Some(rx);
-                self.set_notice("正在为你写一封专属完读纪念信…");
+                self.set_notice(self.tr("正在为你润色完读信…", "Polishing your closing letter…"));
                 std::thread::spawn(move || {
                     let _ = tx.send(mood::generate_completion_letter(
                         &ai_settings,
@@ -1107,40 +1261,76 @@ impl ReadingApp {
                 });
             }
             Action::ConfirmCompleteBook => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再珍藏完读纸签。",
+                        "Journal Privacy Lock is active. Unlock your journal before archiving."
+                    )
+                );
                 let book_id = self
-                    .active_completion_book_id()
-                    .map(str::to_owned)
-                    .context("请先打开完读仪式")?;
-                let favorite_quote = self
+                    .resolve_completion_book_id()
+                    .context(self.tr("请先打开完读仪式", "Open the closing ritual first"))?;
+                let favorite_quote = self.resolve_completion_quote(&book_id, cx);
+                anyhow::ensure!(
+                    favorite_quote.is_some(),
+                    "{}",
+                    self.tr(
+                        "请先从本书划线中点选一句，或手写一句完读寄语。",
+                        "Please select a highlight or write a closing line first."
+                    )
+                );
+                let prev_ticket_no = self
                     .store
                     .state
                     .books
                     .iter()
                     .find(|b| b.id == book_id)
-                    .and_then(|b| b.highlights.last())
-                    .map(|h| h.text.clone());
+                    .and_then(|b| b.completion_ticket_no);
                 let letter = self.completion_draft_letter.clone();
                 let ticket_no = self.store.complete_book(&book_id, letter, favorite_quote)?;
-                let origin = self.pet_celebration_origin(window);
-                self.motion
-                    .trigger_pet_celebration(origin, self.theme().reduced_motion);
+                if prev_ticket_no.is_some() {
+                    let marker_id = format!("ticket-{ticket_no:04}");
+                    let marker_suffix = format!("NO.{ticket_no:04}");
+                    let _ = self.store.edit_journal(|entries| {
+                        let mut seen_first = false;
+                        entries.retain(|entry| {
+                            if entry.kind != "ticket" {
+                                return true;
+                            }
+                            let same_book = entry
+                                .location
+                                .as_ref()
+                                .is_some_and(|loc| loc.book_id == book_id)
+                                || entry.echo.quotes.first().is_some_and(|q| q.id == marker_id)
+                                || entry.input.contains(&marker_suffix);
+                            if !same_book {
+                                return true;
+                            }
+                            if !seen_first {
+                                seen_first = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    });
+                }
                 self.play_chime();
-                self.set_notice(format!(
-                    "完读仪式完成！已珍藏纪念票根 NO.{ticket_no:04} 至你的微光手账。"
-                ));
             }
             Action::SaveCompletionTicketPng => {
                 let book_id = self
-                    .active_completion_book_id()
-                    .map(str::to_owned)
-                    .context("请先打开完读仪式")?;
+                    .resolve_completion_book_id()
+                    .context(self.tr("请先打开完读仪式", "Open the closing ritual first"))?;
                 let book = self
                     .store
                     .state
                     .books
                     .iter()
                     .find(|b| b.id == book_id)
-                    .context("书籍已不在书架中")?;
+                    .context(self.tr("书籍已不在书架中", "Book is no longer in your library"))?;
+                let chosen_quote = self.resolve_completion_quote(&book_id, cx);
                 let draft = CompletionTicketDraft {
                     ticket_no: book
                         .completion_ticket_no
@@ -1148,17 +1338,20 @@ impl ReadingApp {
                     title: book.title.clone(),
                     author: book.author.clone(),
                     finished_date: today_ymd(),
-                    reading_minutes: book.total_reading_minutes,
-                    highlight: book.highlights.last().map(|h| h.text.clone()),
+                    reading_minutes: 0,
+                    highlight: chosen_quote,
                     letter: self.completion_draft_letter.clone(),
                     style: QuoteCardStyle::from_theme_id(&self.theme().id),
                 };
                 self.hide(cx);
+                let dialog_title = self
+                    .tr("保存高清完读纪念票根 PNG", "Save Completion Ticket PNG")
+                    .to_owned();
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("保存高清完读纪念票根 PNG")
-                    .set_file_name(format!("完读票根-NO{:04}.png", draft.ticket_no))
-                    .add_filter("PNG 图片", &["png"]);
+                    .set_title(&dialog_title)
+                    .set_file_name("完读纪念票根.png")
+                    .add_filter("PNG", &["png"]);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
@@ -1166,7 +1359,10 @@ impl ReadingApp {
                         let _ = this.update(cx, |this, cx| {
                             match res {
                                 Ok(()) => {
-                                    this.set_notice("完读纪念票根已保存为高清 PNG。");
+                                    this.set_notice(this.tr(
+                                        "完读纪念票根已保存为高清 PNG。",
+                                        "Saved completion ticket PNG.",
+                                    ));
                                 }
                                 Err(err) => this.set_error(err.to_string()),
                             }
@@ -1191,13 +1387,24 @@ impl ReadingApp {
                     .journal
                     .iter()
                     .find(|e| e.id == entry_id)
-                    .context("未找到该完读票根")?;
+                    .context(self.tr("未找到该完读票根", "Completion ticket not found"))?;
                 let (title, author, highlight) = entry
                     .echo
                     .quotes
                     .first()
                     .map(|q| (q.work.clone(), q.author.clone(), Some(q.text.clone())))
-                    .unwrap_or_else(|| (entry.input.clone(), "微光藏书".into(), None));
+                    .unwrap_or_else(|| {
+                        let (clean_title, clean_author) =
+                            super::mood_journal::clean_ticket_display_title(
+                                entry,
+                                self.locale().is_english(),
+                            );
+                        (
+                            clean_title.trim_matches(&['《', '》'][..]).to_owned(),
+                            clean_author.unwrap_or_else(|| "微光藏书".into()),
+                            None,
+                        )
+                    });
                 let draft = CompletionTicketDraft {
                     ticket_no: 1,
                     title,
@@ -1213,11 +1420,14 @@ impl ReadingApp {
                     style: QuoteCardStyle::from_theme_id(&self.theme().id),
                 };
                 self.hide(cx);
+                let dialog_title = self
+                    .tr("保存高清完读纪念票根 PNG", "Save Completion Ticket PNG")
+                    .to_owned();
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("保存高清完读纪念票根 PNG")
+                    .set_title(&dialog_title)
                     .set_file_name("完读纪念票根.png")
-                    .add_filter("PNG 图片", &["png"]);
+                    .add_filter("PNG", &["png"]);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
@@ -1225,7 +1435,10 @@ impl ReadingApp {
                         let _ = this.update(cx, |this, cx| {
                             match res {
                                 Ok(()) => {
-                                    this.set_notice("完读纪念票根已保存为高清 PNG。");
+                                    this.set_notice(this.tr(
+                                        "完读纪念票根已保存为高清 PNG。",
+                                        "Saved completion ticket PNG.",
+                                    ));
                                 }
                                 Err(err) => this.set_error(err.to_string()),
                             }
@@ -1236,17 +1449,27 @@ impl ReadingApp {
                 .detach();
             }
             Action::CloseCompletionModal => {
-                self.completion_letter_rx = None;
-                self.close_modal(window, cx);
+                self.close_completion_session(window, cx);
             }
             Action::ToggleJournalLock => {
                 self.store.state.journal_locked = !self.store.state.journal_locked;
+                if self.store.state.journal_locked {
+                    self.close_journal_secondary_layers();
+                    self.clear_journal_undo();
+                    self.mood_rx = None;
+                }
                 self.save();
-                self.notice = Some(if self.store.state.journal_locked {
-                    "已开启手账私密遮罩，旁人路过无法窥见你的心绪。".into()
-                } else {
-                    "已解锁手账内容，欢迎回到私人档案。".into()
-                });
+                self.notice = Some(
+                    if self.store.state.journal_locked {
+                        self.tr(
+                            "已开启手账私密锁，手账正文与派生内容已隐藏保护。",
+                            "Journal Privacy Lock enabled.",
+                        )
+                    } else {
+                        self.tr("已解锁手账内容。", "Journal unlocked.")
+                    }
+                    .into(),
+                );
             }
             Action::ToggleDaylightAuto => {
                 let en = self.locale().is_english();
@@ -1944,7 +2167,7 @@ impl ReadingApp {
         Ok(())
     }
 
-    fn build_active_book_spoiler_context(
+    pub(super) fn build_active_book_spoiler_context(
         &self,
     ) -> anyhow::Result<(String, book_context::SpoilerSafeContext)> {
         let book = self
@@ -1977,17 +2200,21 @@ impl ReadingApp {
         let Some(book_id) = self.active_book.clone() else {
             return Ok(());
         };
-        let has_cache = self
+        let (_, ctx) = self.build_active_book_spoiler_context()?;
+        let cache_valid = self
             .store
             .state
             .books
             .iter()
             .find(|b| b.id == book_id)
-            .is_some_and(|b| b.companion.is_some());
-        if has_cache {
+            .and_then(|b| b.companion.as_ref())
+            .is_some_and(|cached| {
+                cached.progress_percent <= ctx.progress_percent
+                    && cached.cutoff_chapter == ctx.cutoff_chapter_title
+            });
+        if cache_valid {
             return Ok(());
         }
-        let (_, ctx) = self.build_active_book_spoiler_context()?;
         let preview = book_context::offline_companion_preview(&ctx);
         if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == book_id) {
             book.companion = Some(preview);

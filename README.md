@@ -19,7 +19,7 @@
 ### 3. 声音、手账与知识流转
 - **双轨合规听书引擎**：离线系统语音 + 用户自配置的合规 `/audio/speech`（云端或本地 Kokoro）双轨伴听，支持分段磁盘缓存 `tts_cache/`、书页逐句高亮同步、智能压低声景与睡前 60 秒柔缓熄灯。
 - **6 轨程序化自然声景混音台 & 深夜电台**：纯本地实时音频合成（细雨 / 壁炉 / 微风 / 星穹 / 海轨 / 琴韵）与原创程序化治愈电台 + 本地私藏音频目录 + 自定义流 URL。
-- **反焦虑微光手账与知识导出**：融合心情随笔、选文回响、月度静读微光日历、跨时空重逢明信片、完读仪式高清票根 PNG 与手账隐私锁；支持一键导出 **Obsidian Vault**、单书 Markdown 与 **Notion CSV**。
+- **素纸微光手账与知识流转**：采用「左侧素纸即写 + 右侧纯净记忆时间线」双栏自适应布局（不强制前置情绪标签，屏蔽预写鸡汤模板，支持 5 秒删除撤销），将静读月历、4-7-8 呼吸室、跨时空重逢明信片、手账隐私锁收纳至右上角二级入口；全书末章底部内联展开「合上书，留一句话」完读纸签仪式（点选划线或手写寄语，生成零绩效编号纪念票根 PNG）；支持一键导出 **Obsidian Vault**、单书 Markdown 与 **Notion CSV**。
 - **全界面中英双语（ZH-CN / EN-US）**：书房、阅读器与全部抽屉、手账、设置卡、引导/票根/主题预检弹窗及 WebView 划词浮层均支持一键中英切换。
 
 ### 4. 零知识端到端加密同步、本地健康备份与移动端伴侣内核
@@ -27,16 +27,25 @@
 - **本地健康诊断与完整备份中心**：内置 SQLite 完整性校验（`PRAGMA quick_check`）、FTS5 记忆索引重建、`VACUUM` 与冗余目录清理；支持一键导出/无损恢复便携式 `.glowbackup` 完整备份包（有同步密钥时自动全包加密）以及零隐私泄露的脱敏诊断报告 `.json`。
 - **移动端伴侣 C-ABI 内核桥（`crates/mobile-ffi`）**：零额外依赖的 panic-safe C-ABI + JSON 信封动态/静态库（`rlib`/`cdylib`/`staticlib`）与 C 头文件 `include/glow_mobile.h`，直接为 iOS (Swift)、Android (Kotlin/JNI) 与 Flutter (`dart:ffi`) 提供书架进度、通勤听书分段、离线纸边注脚、手账检索、每日重逢明信片小组件与零知识 E2EE 同步合并能力。
 
-## 「一窗一页」体验原型
+## 生产设计基准与桌面架构（`DESIGN.md` v2.3）
 
-阅读体验的独立评审原型位于 `web/prototype/`，默认采用书房与静态雨窗分层的最终 C 方案，并包含可从书房、书页和手账进入的深夜电台。它不连接真实书库、AI 或账号，刷新后状态复位。
+**[`DESIGN.md`](DESIGN.md)（v2.3）是微光阅读唯一的生产视觉与交互规格基准**，配合 [`docs/UI_TRIAGE_CONTRACT.md`](docs/UI_TRIAGE_CONTRACT.md)（34 项功能留存契约）与 `crates/core/src/bridge.rs`（冻结 v1 Rust ↔ WebView 桥接契约）约束全仓生产代码：
+
+- **渲染边界与 0 FPS 静止态**：书房（`shelf.rs`）、手账（`mood_journal.rs`）、184px 精简侧栏（`sidebar.rs`）、偏好设置及所有原生抽屉与纸签全部由纯 Rust GPUI 渲染，静止态严格 0 FPS；正文独占单个 EPUB WebView，原生纸签与抽屉在 WebView 矩形之外分配互不相交的区域；深夜电台（`radio_view.rs` + `web/src/radio/`）独占全屏 `Page::Radio`，离开或遮挡时停帧且仅保留后台音频。
+- **书房 · 纸页续读**：184px 侧栏（进入书页自动收起，`Alt+M` / 左上角边缘按钮随时召回）+ 左下角统一氛围胶囊 + 真实连续原文续读纸页（空库首帧展示内置短篇可读首段），无统计横幅与重复书卡。
+- **书页 · 无框双阶墨痕与内联合书仪式**：默认仅留正文、淡章节名与单处进度；第一阶微墨条提供四色墨点与 112 词条离线注脚（零 Toast 打断），第二阶 `≤300px` 夹书回响纸条提供 Top-1 跨书 FTS5 记忆召回、追加到手账草稿的行内批注与二次确认防剧透 AI 共读；读至全书末章页尾时内联展开「合上书，留一句话」纸签仪式（点选划线或手写完读寄语，生成不含 `#001` 编号与打卡统计的高清纪念票根 PNG）。
+- **手账 · 左侧素纸即写，右侧纯净时间线**：去除运营胶囊、14 点光谱平铺与常驻日历，打开即可落笔（情绪降为左下角可选微标），右侧时间线统一呈现随笔、句子回响与完读纸签，静读月历、4-7-8 呼吸室、重逢明信片与隐私锁/导出/清空撤销统一收纳至右上角二级入口。
+
+### 历史交互评审原型（`web/prototype/`）
+
+前期「一窗一页」体验评审原型保留在 `web/prototype/`（纯前端静态演示，不连接真实书库、AI 或账号），仅供历史设计脉络参考；**全部生产视觉与交互验收均以根目录 `DESIGN.md` v2.3 为唯一基准**。
 
 ```bash
 cd web
 npm run prototype
 ```
 
-打开 `http://127.0.0.1:4199/prototype/`。设计定稿见 `docs/GLOW_ONE_WINDOW_DESIGN.md`，三轮专家对抗记录见 `docs/GLOW_EXPERT_REVIEW.md`，实际渲染截图与验证报告见 `docs/screenshots/one-window/`；`npm run prototype:verify` 可重跑 34 项原型检查。**原型是主链路垂直切片，正式开发必须保留全部既有功能，非回归清单见 `docs/GLOW_FEATURE_COVERAGE.md`。**
+打开 `http://127.0.0.1:4199/prototype/`（历史设计推演与验证记录见 `docs/GLOW_ONE_WINDOW_DESIGN.md`、`docs/GLOW_EXPERT_REVIEW.md` 与 `docs/GLOW_FEATURE_COVERAGE.md`）。
 
 ## 直接运行与发布
 
@@ -88,6 +97,7 @@ GitHub Actions CI（`.github/workflows/ci.yml`）按路径过滤拆成 `rust-cra
 
 ## 项目结构与数据目录
 
+- `DESIGN.md` & `docs/UI_TRIAGE_CONTRACT.md`：微光阅读唯一生产视觉与交互规格基准（v2.3）及 34 项功能留存非回归契约。
 - `crates/core`：多格式重排引擎（EPUB/TXT/MD/HTML/DOCX/PDF，含学术双栏重排）、SQLite + FTS5 持久化、零知识 E2EE 加密、健康诊断与 `.glowbackup` 备份恢复、网页剪藏、RSS 慢读与周末小报、Obsidian/Notion 导出、公版馆、OPDS、112 词条离线词典、主题包与双语词表。
 - `crates/mobile-ffi`：零额外依赖的 C-ABI + JSON 信封移动端伴侣内核（`include/glow_mobile.h`），供 iOS / Android / Flutter 复用 `glow-core` 书库、听书、手账、小组件与 E2EE 同步能力。
 - `crates/desktop`：GPUI 原生界面（模块化 `app/` 子模块）、WebView 桥接、双轨听书、程序化声景与深夜电台、AI 客户端、E2EE 同步客户端与 GPUI UI 回归测试。

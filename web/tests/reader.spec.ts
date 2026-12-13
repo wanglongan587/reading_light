@@ -382,9 +382,10 @@ test('reading progress advances as the reader moves to a later chapter',async({p
  await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((event:any)=>event.kind==='location').at(-1)?.progress)).toBeGreaterThan(before);
 });
 
-test('floating pill supports direct multi-color highlight, note, copy and warm filter',async({page})=>{
+test('floating pill supports two-stage ink highlight, margin markers, 112-entry offline footnote, Ctrl+F and warm filter',async({page})=>{
  await open(page,'scrolled','/book.epub',{...theme,id:'forest',reduced_motion:false,warm_filter:true});
  await expect(page.locator('html')).toHaveAttribute('data-warm-filter','yes');
+ expect(await page.evaluate(()=>(window as any).__glowDebug().offlineDictCount)).toBe(112);
  const frame=page.frames().find(f=>f.parentFrame()!==null)!;
  const selectFirst=()=>frame.evaluate(()=>{
   const p=document.querySelector('p')!;
@@ -393,32 +394,59 @@ test('floating pill supports direct multi-color highlight, note, copy and warm f
   p.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
  });
 
+ // Tier 1 strictly exposes 3 groups: 4 ink dots, offline footnote, and margin echo (no #note-btn / #copy-btn)
  await selectFirst();
  await expect(page.locator('#selection-pill')).toBeVisible();
+ await expect(page.locator('#note-btn')).toHaveCount(0);
+ await expect(page.locator('#copy-btn')).toHaveCount(0);
+ await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-disabled','true');
  await page.locator('.hl-dot[data-color="rose"]').click();
  await expect(page.locator('#selection-pill')).toBeHidden();
  await expect(page.locator('[ref="glow-highlight"]')).toHaveCount(1);
+ await expect(page.locator('#margin-markers .margin-mark[data-color="rose"]')).toHaveCount(1);
  const hlEvent=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='highlight'));
  expect(hlEvent.color).toBe('rose');
  expect(hlEvent.open_note).toBe(false);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='echo'))).toEqual([]);
 
- await selectFirst();
- await page.locator('#note-btn').click();
- const noteEvent=await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='highlight').at(-1));
- expect(noteEvent.open_note).toBe(true);
- // Clicking 批注 on an existing rose highlight must preserve rose instead of clobbering to amber
- expect(noteEvent.color).toBe('rose');
+ // Clicking the thin right-margin color marker enters Tier 2 (emits echo for persisted highlight)
+ await page.locator('#margin-markers .margin-mark[data-color="rose"]').click();
+ await expect.poll(()=>eventCount(page,'echo')).toBe(1);
+ const markerEcho=await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='echo').at(-1));
+ expect(markerEcho.cfi).toBe(hlEvent.cfi);
+ expect(markerEcho.text).toContain('疲惫');
 
- await selectFirst();
- await page.locator('#copy-btn').click();
- const copyEvent=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='copy'));
- expect(copyEvent.text).toContain('疲惫');
+ // Offline 112-entry paper-margin footnote opens in-place with zero IPC and closes first on Escape
+ await frame.evaluate(()=>{
+  const span=document.createElement('p');
+  span.id='fn-probe';
+  span.textContent='复行数十步，豁然开朗。';
+  document.body.prepend(span);
+  const range=document.createRange();range.selectNodeContents(span);
+  const sel=getSelection()!;sel.removeAllRanges();sel.addRange(range);
+  span.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+ });
+ await expect(page.locator('#selection-pill')).toBeVisible();
+ await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-disabled','false');
+ const fnEventsBefore=await eventCount(page,'footnote');
+ await page.locator('#footnote-btn').click();
+ await expect(page.locator('#footnote-card')).toBeVisible();
+ await expect(page.locator('#fn-headword')).toHaveText('豁然开朗');
+ expect(await eventCount(page,'footnote')).toBe(fnEventsBefore);
+ const escBefore=await eventCount(page,'escape');
+ await page.keyboard.press('Escape');
+ await expect(page.locator('#footnote-card')).toBeHidden();
+ await expect(page.locator('#selection-pill')).toBeVisible();
+ expect(await eventCount(page,'escape')).toBe(escBefore);
+ await page.keyboard.press('Escape');
+ await expect(page.locator('#selection-pill')).toBeHidden();
 
- // Ctrl+K inside book iframe forwards palette command to native host
+ // Ctrl+K and Ctrl+F inside book iframe forward palette and search commands to native host
  await frame.locator('p').first().click();
  await page.keyboard.press('Control+k');
  await expect.poll(()=>page.evaluate(()=>(window as any).__events.some((e:any)=>e.kind==='palette'))).toBe(true);
+ await page.keyboard.press('Control+f');
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events.some((e:any)=>e.kind==='zen_action'&&e.action==='search'))).toBe(true);
 
  // Zen edge hysteresis: top trigger stays active across mouseleave onto toolbar, clears in center band
  await page.mouse.move(300, 18);
@@ -431,6 +459,34 @@ test('floating pill supports direct multi-color highlight, note, copy and warm f
  await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,reduced_motion:true,warm_filter:false},mode:'scrolled'});
  await expect(page.locator('html')).toHaveAttribute('data-reduced-motion','yes');
  await expect(page.locator('html')).toHaveAttribute('data-warm-filter','no');
+});
+
+test('slice3b: CSS-variable typography adjustments preserve iframe DOM without blank reflow frames or CFI drift',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,font_size:19,line_height:1.85,width:680,reduced_motion:true});
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ await page.evaluate(()=>{
+  const readerEl=document.querySelector('#reader')!;
+  (window as any).__removedIframes=0;
+  const obs=new MutationObserver((records)=>{
+   for(const r of records){
+    for(const n of r.removedNodes){
+     if(n instanceof HTMLIFrameElement||(n instanceof HTMLElement&&n.querySelector('iframe'))){
+      (window as any).__removedIframes++;
+     }
+    }
+   }
+  });
+  obs.observe(readerEl,{childList:true,subtree:true});
+ });
+ const locBefore=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,font_size:24,line_height:2.1,width:760,reduced_motion:true},mode:'scrolled'});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBefore);
+ await expect(frame.locator('body')).toHaveCSS('font-size','24px');
+ await expect(frame.locator('body')).toHaveCSS('max-width','760px');
+ expect(await page.evaluate(()=>(window as any).__removedIframes)).toBe(0);
+ const latest=await latestLocation(page);
+ expect(latest?.cfi).toMatch(/^epubcfi\(/);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error'))).toEqual([]);
 });
 
 test('miyazaki themes apply healing palettes and dark lantern blending cleanly',async({page})=>{
@@ -727,9 +783,9 @@ test('phase4: color-scheme sync, semantic progress, tabular-nums, popover keyboa
  expect(dotBox!.width).toBeGreaterThanOrEqual(28);
  expect(dotBox!.height).toBeGreaterThanOrEqual(28);
 
- await page.locator('#copy-btn').click();
+ await page.locator('.hl-dot[data-color="amber"]').click();
  await expect(page.locator('#selection-pill')).toBeHidden();
- await expect(page.locator('#live-feedback')).toHaveText('已复制摘录');
+ await expect(page.locator('#live-feedback')).toHaveText('已留下划线');
 
  // 4. Role="toolbar" roving focus inside #zen-bar does not flip paginated pages
  const beforeCfi=(await latestLocation(page))?.cfi;
@@ -759,9 +815,10 @@ test('phase4: en-US locale exposes localized progress, iframe title, live feedba
   sel.addRange(range);
  });
  await expect(page.locator('#selection-pill')).toBeVisible();
- await expect(page.locator('#copy-btn')).toHaveText('Copy');
- await page.locator('#copy-btn').click();
- await expect(page.locator('#live-feedback')).toHaveText('Excerpt copied');
+ await expect(page.locator('#echo')).toHaveText('Echo');
+ await expect(page.locator('#footnote-btn')).toHaveText('Footnote');
+ await page.locator('.hl-dot[data-color="sage"]').click();
+ await expect(page.locator('#live-feedback')).toHaveText('Highlight saved');
 
  await command(page,{version:1,session:'test',request_id:2,kind:'open',url:'/missing.epub',theme:{...theme,id:'forest',locale:'en-US',reduced_motion:true},mode:'scrolled'});
  await expect(page.locator('#status')).toHaveAttribute('role','alert');

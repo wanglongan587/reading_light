@@ -145,14 +145,20 @@ impl ReadingApp {
                         continue;
                     }
                     BridgeEvent::ZenAction { action } => {
-                        if self.page == Page::Reader && self.focus_mode {
-                            match action {
-                                ZenAction::ExitFocus => self.act(Action::ExitFocus, window, cx),
-                                ZenAction::Toc => self.act(Action::Toc, window, cx),
-                                ZenAction::Typography => self.act(Action::Typography, window, cx),
-                                ZenAction::Search => self.act(Action::Search, window, cx),
-                                ZenAction::Prev => self.act(Action::Prev, window, cx),
-                                ZenAction::Next => self.act(Action::Next, window, cx),
+                        if self.page == Page::Reader {
+                            if action == ZenAction::Search {
+                                self.act(Action::Search, window, cx);
+                            } else if self.focus_mode {
+                                match action {
+                                    ZenAction::ExitFocus => self.act(Action::ExitFocus, window, cx),
+                                    ZenAction::Toc => self.act(Action::Toc, window, cx),
+                                    ZenAction::Typography => {
+                                        self.act(Action::Typography, window, cx)
+                                    }
+                                    ZenAction::Search => self.act(Action::Search, window, cx),
+                                    ZenAction::Prev => self.act(Action::Prev, window, cx),
+                                    ZenAction::Next => self.act(Action::Next, window, cx),
+                                }
                             }
                         }
                         continue;
@@ -165,15 +171,15 @@ impl ReadingApp {
                                 ..
                             }
                         );
-                        let celebrated_highlight = matches!(event, BridgeEvent::Highlight { .. });
+                        let is_new_echo = matches!(event, BridgeEvent::Echo { .. });
+                        let prev_echo_cfi = self.echo_cfi.clone();
                         self.event(event, cx);
-                        if celebrated_highlight
-                            && self.error.is_none()
-                            && self.has_visible_companion()
+                        if is_new_echo
+                            && self.highlight_note_target.is_none()
+                            && self.echo_cfi != prev_echo_cfi
                         {
-                            let origin = self.pet_celebration_origin(window);
-                            self.motion
-                                .trigger_pet_celebration(origin, self.theme().reduced_motion);
+                            self.highlight_note_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                         }
                         if open_note
                             && self.error.is_none()
@@ -257,6 +263,19 @@ impl ReadingApp {
         match event {
             BridgeEvent::Ready {} => {
                 self.reader_load_started = Some(Instant::now());
+                self.spoilers
+                    .retain(|flag| !flag.starts_with("__reunion_eligible:"));
+                if let Some(book) = self
+                    .store
+                    .state
+                    .books
+                    .iter()
+                    .find(|b| Some(&b.id) == self.active_book.as_ref())
+                    && Self::book_away_over_72h(book)
+                {
+                    self.spoilers
+                        .insert(format!("__reunion_eligible:{}", book.id));
+                }
                 let (cfi, highlights) = self
                     .store
                     .state
@@ -332,27 +351,58 @@ impl ReadingApp {
                 }
             }
             BridgeEvent::Echo { text, cfi } => {
-                let result = echo::respond(&text, None);
+                let result = echo::passage_echo(&text);
                 let normalized_input = text.trim().to_owned();
                 let journal_locked = self.store.state.journal_locked;
-                self.echo_memories = self
+                let active_book_id = self.active_book.clone();
+                let mut candidates: Vec<(usize, MemoryHit)> = self
                     .store
-                    .recall_related_memories(&normalized_input, 6)
+                    .recall_related_memories(&normalized_input, 12)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|hit| {
                         hit.excerpt.trim() != normalized_input
                             && (!journal_locked || hit.kind != "journal")
+                            && !(hit.kind == "highlight"
+                                && active_book_id.is_some()
+                                && active_book_id.as_deref() == hit.book_id.as_deref())
                     })
-                    .take(3)
+                    .filter_map(|hit| {
+                        let shared = Self::shared_memory_terms(
+                            &normalized_input,
+                            &hit.excerpt,
+                            hit.note.as_deref(),
+                        );
+                        if shared.is_empty() {
+                            None
+                        } else {
+                            Some((shared.len(), hit))
+                        }
+                    })
                     .collect();
+                candidates.sort_by(|(cnt_a, a), (cnt_b, b)| {
+                    cnt_b
+                        .cmp(cnt_a)
+                        .then_with(|| {
+                            a.score
+                                .partial_cmp(&b.score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| b.created_at.cmp(&a.created_at))
+                        .then_with(|| a.entry_id.cmp(&b.entry_id))
+                });
+                self.echo_memories = candidates.into_iter().map(|(_, hit)| hit).take(1).collect();
                 self.echo_input = text;
                 self.echo_cfi = cfi;
                 self.echo = Some(result);
                 self.echo_saved = false;
                 self.echo_ai_rx = None;
+                self.highlight_note_target = None;
                 self.drawer = "echo".into();
-                self.spoilers.clear();
+                self.drawer_opened_at = Instant::now();
+                self.spoilers.retain(|flag| {
+                    flag.starts_with("__reunion_eligible:") || flag == "__reader_tools_open"
+                });
             }
             BridgeEvent::Footnote { text, cfi: _ } => {
                 let term = text.trim().to_owned();
@@ -384,7 +434,7 @@ impl ReadingApp {
                     .store
                     .add_highlight_styled(&book_id, text, cfi.clone(), color, None)
                 {
-                    Ok((highlight, inserted)) => {
+                    Ok((highlight, _inserted)) => {
                         self.error = None;
                         self.send(
                             BridgeCommand::Highlight {
@@ -395,26 +445,6 @@ impl ReadingApp {
                         if open_note {
                             self.drawer = "highlights".into();
                             self.highlight_note_target = Some(highlight.id);
-                            self.notice = Some(
-                                self.tr(
-                                    "棱镜喵：已为你定位划线，写下此刻想法吧。",
-                                    "Highlight located. Write your margin note.",
-                                )
-                                .into(),
-                            );
-                        } else if inserted {
-                            self.notice = Some(
-                                self.tr(
-                                    "棱镜喵：这句微光已经悄悄划下来啦。",
-                                    "Passage highlighted quietly.",
-                                )
-                                .into(),
-                            );
-                        } else {
-                            self.notice = Some(
-                                self.tr("已更新这条划线的颜色。", "Highlight color updated.")
-                                    .into(),
-                            );
                         }
                     }
                     Err(e) => {
@@ -458,25 +488,42 @@ impl ReadingApp {
                 );
             }
             BridgeEvent::Edge { text } => {
-                if self.focus_mode && self.page == Page::Reader {
-                    match text {
-                        EdgePosition::Top => {
-                            self.zen_reveal_top = true;
-                            self.zen_reveal_bottom = false;
-                            self.zen_revealed_at = Some(Instant::now());
-                        }
-                        EdgePosition::Bottom => {
-                            self.zen_reveal_bottom = true;
-                            self.zen_reveal_top = false;
-                            self.zen_revealed_at = Some(Instant::now());
-                        }
-                        EdgePosition::None => {
-                            if self
-                                .zen_revealed_at
-                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
-                            {
-                                self.zen_reveal_top = false;
+                if self.page == Page::Reader {
+                    if self.focus_mode {
+                        match text {
+                            EdgePosition::Top => {
+                                self.zen_reveal_top = true;
                                 self.zen_reveal_bottom = false;
+                                self.zen_revealed_at = Some(Instant::now());
+                            }
+                            EdgePosition::Bottom => {
+                                self.zen_reveal_bottom = true;
+                                self.zen_reveal_top = false;
+                                self.zen_revealed_at = Some(Instant::now());
+                            }
+                            EdgePosition::None => {
+                                if self
+                                    .zen_revealed_at
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
+                                {
+                                    self.zen_reveal_top = false;
+                                    self.zen_reveal_bottom = false;
+                                }
+                            }
+                        }
+                    } else {
+                        match text {
+                            EdgePosition::Top => {
+                                self.zen_reveal_top = true;
+                                self.zen_revealed_at = Some(Instant::now());
+                            }
+                            EdgePosition::None | EdgePosition::Bottom => {
+                                if self
+                                    .zen_revealed_at
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
+                                {
+                                    self.zen_reveal_top = false;
+                                }
                             }
                         }
                     }
@@ -518,8 +565,15 @@ impl ReadingApp {
                     self.modal_error = None;
                 } else if self.highlight_note_target.is_some() {
                     self.highlight_note_target = None;
+                } else if self.drawer == "echo" && self.spoilers.remove("__echo_ai_preview") {
                 } else if !self.drawer.is_empty() {
                     self.drawer.clear();
+                    self.spoilers.remove("__echo_ai_preview");
+                    self.spoilers.remove("__echo_footnote_open");
+                } else if self.page == Page::Reader
+                    && (self.spoilers.remove("__reader_tools_open") || self.zen_reveal_top)
+                {
+                    self.zen_reveal_top = false;
                 } else if self.page == Page::Reader && self.reader_sidebar_open {
                     self.reader_sidebar_open = false;
                 } else {
@@ -1101,7 +1155,7 @@ impl ReadingApp {
                     "{}",
                     self.tr("请先选择一段文字", "Please select a passage first")
                 );
-                let (highlight, inserted) = self.store.add_highlight_styled(
+                let (highlight, _inserted) = self.store.add_highlight_styled(
                     &book_id,
                     self.echo_input.clone(),
                     self.echo_cfi.clone(),
@@ -1114,14 +1168,6 @@ impl ReadingApp {
                     },
                     cx,
                 );
-                if inserted {
-                    let origin = self.pet_celebration_origin(window);
-                    self.motion
-                        .trigger_pet_celebration(origin, self.theme().reduced_motion);
-                    self.notice = Some("已留下划线，之后可以在「划线」里找回。".into());
-                } else {
-                    self.notice = Some("这段文字已经留过划线。".into());
-                }
             }
             Action::HighlightColor(color) => {
                 let book_id = self
@@ -1129,7 +1175,7 @@ impl ReadingApp {
                     .clone()
                     .context("请先打开一本可以划线的书")?;
                 anyhow::ensure!(!self.echo_cfi.is_empty(), "请先选择一段文字");
-                let (highlight, inserted) = self.store.add_highlight_styled(
+                let (highlight, _inserted) = self.store.add_highlight_styled(
                     &book_id,
                     self.echo_input.clone(),
                     self.echo_cfi.clone(),
@@ -1142,14 +1188,6 @@ impl ReadingApp {
                     },
                     cx,
                 );
-                let origin = self.pet_celebration_origin(window);
-                self.motion
-                    .trigger_pet_celebration(origin, self.theme().reduced_motion);
-                self.notice = Some(if inserted {
-                    "棱镜喵：已按你挑选的颜色留住这句微光。".into()
-                } else {
-                    "已更新这条划线的颜色。".into()
-                });
             }
             Action::RecolorHighlight(pair) => {
                 let (id, color) = *pair;
@@ -1166,7 +1204,6 @@ impl ReadingApp {
                         },
                         cx,
                     );
-                    self.notice = Some("已更新划线颜色。".into());
                 }
             }
             Action::EditHighlightNote(id) => {
@@ -1189,14 +1226,124 @@ impl ReadingApp {
                 let Some(book_id) = self.active_book.clone() else {
                     return Ok(());
                 };
-                let Some(target_id) = self.highlight_note_target.clone() else {
-                    return Ok(());
-                };
-                let note = self.highlight_note_input.read(cx).value().to_string();
-                self.store
-                    .update_highlight(&book_id, &target_id, None, Some(Some(note)))?;
-                self.highlight_note_target = None;
-                self.notice = Some("批注已保存。".into());
+                if let Some(target_id) = self.highlight_note_target.clone() {
+                    let note = self.highlight_note_input.read(cx).value().to_string();
+                    self.store
+                        .update_highlight(&book_id, &target_id, None, Some(Some(note)))?;
+                    self.highlight_note_target = None;
+                } else if self.drawer == "echo" {
+                    anyhow::ensure!(
+                        !self.store.state.journal_locked,
+                        "{}",
+                        self.tr(
+                            "手账私密锁已开启，请先解锁手账再保存批注并追加草稿。",
+                            "Journal Privacy Lock is active. Unlock your journal before saving and appending.",
+                        )
+                    );
+                    anyhow::ensure!(
+                        glow_core::model::valid_cfi(&self.echo_cfi),
+                        "{}",
+                        self.tr(
+                            "当前选区缺少有效阅读位置，请重新选文。",
+                            "Selection lacks a valid reading anchor."
+                        )
+                    );
+                    let note_text = self.highlight_note_input.read(cx).value().trim().to_owned();
+                    anyhow::ensure!(
+                        !note_text.is_empty(),
+                        "{}",
+                        self.tr("请先写下批注内容", "Please enter a margin note first")
+                    );
+                    anyhow::ensure!(
+                        note_text.chars().count() <= 1000,
+                        "{}",
+                        self.tr(
+                            "批注请控制在 1000 字以内",
+                            "Margin note must be 1000 characters or less"
+                        )
+                    );
+                    let (book_title, existing_hl) = self
+                        .store
+                        .state
+                        .books
+                        .iter()
+                        .find(|b| b.id == book_id)
+                        .map(|b| {
+                            (
+                                b.title.clone(),
+                                b.highlights
+                                    .iter()
+                                    .find(|h| h.cfi == self.echo_cfi)
+                                    .cloned(),
+                            )
+                        })
+                        .context(
+                            self.tr("书籍已不在书架中", "Book is no longer in your library"),
+                        )?;
+                    // Step 1: Associate note with existing highlight (reusing ID & color) or create amber highlight
+                    let synced_hl = if let Some(prev) = existing_hl {
+                        let merged_note = match prev
+                            .note
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                        {
+                            Some(old) => format!("{old}\n{note_text}"),
+                            None => note_text.clone(),
+                        };
+                        anyhow::ensure!(
+                            merged_note.chars().count() <= 1000,
+                            "{}",
+                            self.tr(
+                                "合并后的批注超过 1000 字上限",
+                                "Combined margin note exceeds 1000 characters"
+                            )
+                        );
+                        self.store
+                            .update_highlight(&book_id, &prev.id, None, Some(Some(merged_note)))?
+                            .unwrap_or(prev)
+                    } else {
+                        let (hl, _) = self.store.add_highlight_styled(
+                            &book_id,
+                            self.echo_input.clone(),
+                            self.echo_cfi.clone(),
+                            Some("amber".into()),
+                            Some(note_text.clone()),
+                        )?;
+                        hl
+                    };
+                    self.send(
+                        BridgeCommand::Highlight {
+                            highlight: Self::bridge_highlight(&synced_hl),
+                        },
+                        cx,
+                    );
+                    // Step 2: Re-check lock & safely APPEND to Journal draft without overwriting unsaved text
+                    anyhow::ensure!(
+                        !self.store.state.journal_locked,
+                        "{}",
+                        self.tr(
+                            "批注已保存，解锁手账后可继续追加草稿。",
+                            "Note saved; unlock journal to append to draft."
+                        )
+                    );
+                    let excerpt_short: String = self.echo_input.trim().chars().take(60).collect();
+                    let appended = if self.locale().is_english() {
+                        format!("\"{excerpt_short}\" — {book_title}\n{note_text}")
+                    } else {
+                        format!("「{excerpt_short}」——《{book_title}》\n{note_text}")
+                    };
+                    let current_draft = self.mood_input.read(cx).value().to_string();
+                    let next_draft = if current_draft.trim().is_empty() {
+                        appended
+                    } else {
+                        format!("{}\n\n{appended}", current_draft.trim_end())
+                    };
+                    self.mood_input
+                        .update(cx, |s, cx| s.set_value(next_draft, window, cx));
+                    self.highlight_note_input
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                }
             }
             Action::CancelHighlightNote => {
                 self.highlight_note_target = None;
@@ -1214,6 +1361,14 @@ impl ReadingApp {
                 }
             }
             Action::SaveEchoToJournal => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再存入。",
+                        "Journal Privacy Lock is active. Unlock your journal first."
+                    )
+                );
                 let echo = self.echo.clone().context("当前没有可保存的回响")?;
                 anyhow::ensure!(!self.echo_saved, "这条回响已经存入私人日记了");
                 let location = self
@@ -1227,17 +1382,17 @@ impl ReadingApp {
                 self.store
                     .record("selection", self.echo_input.clone(), None, echo, location)?;
                 self.echo_saved = true;
-                self.notice = Some("已存入私人微光手账。".into());
             }
             Action::AskAiPassage => {
                 if self.echo_ai_rx.is_some() {
                     return Ok(());
                 }
+                self.spoilers.remove("__echo_ai_preview");
                 let passage = self.echo_input.trim().to_owned();
                 anyhow::ensure!(!passage.is_empty(), "请先在书中选中一段文字");
                 let book_id = self.active_book.clone();
                 let cfi = self.echo_cfi.clone();
-                let book_title = self
+                let base_title = self
                     .store
                     .state
                     .books
@@ -1245,24 +1400,30 @@ impl ReadingApp {
                     .find(|b| Some(&b.id) == book_id.as_ref())
                     .map(|b| b.title.clone())
                     .unwrap_or_else(|| "微光藏书".into());
+                // Strictly enforce spoiler-safe cutoff up to current reading progress
+                let spoiler_bounded_title = match self.build_active_book_spoiler_context() {
+                    Ok((_, ctx)) => format!(
+                        "{base_title}（已读至「{}」{}%，后续 {} 章已截断严禁剧透）",
+                        ctx.cutoff_chapter_title, ctx.progress_percent, ctx.skipped_future_chapters
+                    ),
+                    Err(_) => base_title.clone(),
+                };
                 let worker = self.echo_ai_worker;
                 let use_custom = self.is_custom_mood_worker()
                     || !std::ptr::eq(worker as *const (), mood::generate_passage as *const ());
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
-                let local_memories = self.echo_memories.clone();
                 let (sender, receiver) = mpsc::channel();
                 self.echo_ai_rx = Some(receiver);
                 std::thread::spawn(move || {
                     let generated = if use_custom {
-                        worker(&passage, &book_title)
+                        worker(&passage, &base_title)
                     } else {
-                        mood::generate_passage_with_memories(
+                        mood::generate_passage_with_settings(
                             &ai_settings,
                             &secrets,
                             &passage,
-                            &book_title,
-                            &local_memories,
+                            &spoiler_bounded_title,
                         )
                     };
                     let outcome = generated.map(|result| PassageGenerated {
@@ -1297,10 +1458,10 @@ impl ReadingApp {
                         .and_then(|b| b.location.clone())
                     && self.store.add_bookmark(&book_id, location)?
                 {
-                    let origin = self.pet_celebration_origin(window);
-                    self.motion
-                        .trigger_pet_celebration(origin, self.theme().reduced_motion);
-                    self.notice = Some("棱镜喵：已替你折好这一页的书签。".into());
+                    self.notice = Some(
+                        self.tr("已留下这一页的书签。", "Bookmark saved for this page.")
+                            .into(),
+                    );
                 }
             }
             Action::DeleteBookmark(cfi) => {
@@ -1329,20 +1490,26 @@ impl ReadingApp {
             }
             Action::CloseEcho => {
                 self.highlight_note_target = None;
+                self.spoilers.remove("__echo_ai_preview");
+                self.spoilers.remove("__echo_footnote_open");
                 let was_searching = self.searching;
                 self.searching = false;
-                self.drawer.clear();
-                if was_searching {
-                    self.active_search_id = self.active_search_id.wrapping_add(1);
-                    self.send(
-                        BridgeCommand::Search {
-                            query: String::new(),
-                            search_id: None,
-                        },
-                        cx,
-                    );
+                if !self.drawer.is_empty() {
+                    self.drawer.clear();
+                    if was_searching {
+                        self.active_search_id = self.active_search_id.wrapping_add(1);
+                        self.send(
+                            BridgeCommand::Search {
+                                query: String::new(),
+                                search_id: None,
+                            },
+                            cx,
+                        );
+                    }
+                    self.send(BridgeCommand::Restore {}, cx);
+                } else if self.spoilers.remove("__reader_tools_open") || self.zen_reveal_top {
+                    self.zen_reveal_top = false;
                 }
-                self.send(BridgeCommand::Restore {}, cx);
             }
             Action::Mood(mood) => self.mood = mood,
             Action::CancelMood => {
@@ -1978,9 +2145,26 @@ impl ReadingApp {
                 self.notice = Some(whisper.into());
                 self.schedule_motion_frame(window, cx);
             }
-            Action::RevealSpoiler(id) => {
-                self.spoilers.insert(id);
-            }
+            Action::RevealSpoiler(id) => match id.as_str() {
+                "__reader_tools_toggle" => {
+                    if !self.spoilers.remove("__reader_tools_open") {
+                        self.spoilers.insert("__reader_tools_open".into());
+                    } else {
+                        self.zen_reveal_top = false;
+                    }
+                }
+                "__echo_ai_preview_close" => {
+                    self.spoilers.remove("__echo_ai_preview");
+                }
+                "__echo_footnote_toggle" => {
+                    if !self.spoilers.remove("__echo_footnote_open") {
+                        self.spoilers.insert("__echo_footnote_open".into());
+                    }
+                }
+                _ => {
+                    self.spoilers.insert(id);
+                }
+            },
             Action::Privacy => {
                 self.store.state.privacy_seen = true;
                 self.save();
@@ -2090,14 +2274,15 @@ impl ReadingApp {
     ) {
         match result {
             Err(error) => self.error = Some(error.to_string()),
-            Ok(mut generated) => {
+            Ok(generated) => {
                 let same_passage = self.echo_input.trim() == generated.passage;
-                // Keep any matched classical quotes alongside the fresh AI companion reflection
-                if same_passage && let Some(existing) = &self.echo {
-                    generated.result.quotes = existing.quotes.clone();
-                }
                 if same_passage {
                     self.echo = Some(generated.result.clone());
+                }
+                if self.store.state.journal_locked {
+                    self.error = None;
+                    cx.notify();
+                    return;
                 }
                 let location = generated
                     .book_id
@@ -2122,7 +2307,6 @@ impl ReadingApp {
                             self.echo_saved = true;
                         }
                         self.error = None;
-                        self.notice = Some("AI 段落共读已送达，并为你收入私人手账。".into());
                     }
                     Err(error) => {
                         self.error = Some(format!("AI 共读已生成，但日记保存失败：{error}"));

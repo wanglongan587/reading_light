@@ -1,91 +1,190 @@
 use super::*;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
-impl ReadingApp {
-    pub(super) fn journal(&self, cx: &Context<Self>) -> AnyElement {
-        let t = self.theme();
-        let is_dark = self.is_dark();
-        let snap = self.motion_snapshot();
-        let fav_count = self
-            .store
-            .state
-            .journal
-            .iter()
-            .filter(|e| e.favorite)
-            .count();
-        let locked = self.store.state.journal_locked;
-        let query = if locked {
-            String::new()
+#[derive(Clone)]
+pub(super) struct DeletedJournalUndo {
+    pub entries: Vec<(usize, JournalEntry)>,
+    pub deleted_at: Instant,
+}
+
+fn journal_undo_map() -> &'static Mutex<HashMap<PathBuf, DeletedJournalUndo>> {
+    static MAP: OnceLock<Mutex<HashMap<PathBuf, DeletedJournalUndo>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const JOURNAL_UNDO_WINDOW: Duration = Duration::from_secs(5);
+
+pub(super) fn clean_ticket_display_title(
+    entry: &JournalEntry,
+    en: bool,
+) -> (String, Option<String>) {
+    if let Some(q) = entry.echo.quotes.first() {
+        let title = if en {
+            q.work.clone()
         } else {
-            self.journal_search.read(cx).value().trim().to_lowercase()
+            format!("《{}》", q.work)
         };
-        let filtered: Vec<&JournalEntry> = self
-            .store
-            .state
-            .journal
-            .iter()
-            .filter(|entry| {
-                if locked {
-                    return true;
-                }
-                let kind_ok = match self.journal_filter {
-                    JournalFilter::All => true,
-                    JournalFilter::Favorite => entry.favorite,
-                    JournalFilter::Mood => entry.kind == "mood",
-                    JournalFilter::Selection => entry.kind == "selection",
-                    JournalFilter::Ticket => entry.kind == "ticket",
-                };
-                if !kind_ok {
-                    return false;
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                entry.input.to_lowercase().contains(&query)
-                    || entry.echo.reply.to_lowercase().contains(&query)
-                    || entry
-                        .mood
-                        .as_deref()
-                        .is_some_and(|m| m.to_lowercase().contains(&query))
-            })
-            .collect();
-
-        // Mood Spectrum Bar: last 14 entries rendered purely as soft color temperature dots
-        let mut spectrum_dots = h_flex().gap_1p5().items_center();
-        for entry in self.store.state.journal.iter().take(14).rev() {
-            let dot_hex = mood_spectrum_color(entry.mood.as_deref());
-            spectrum_dots = spectrum_dots.child(
-                div()
-                    .w(px(12.))
-                    .h(px(7.))
-                    .rounded_full()
-                    .bg(rgb(dot_hex).opacity(0.88)),
+        let author = (!q.author.trim().is_empty()).then(|| q.author.clone());
+        return (title, author);
+    }
+    let raw = entry.input.trim();
+    if let Some((prefix, _)) = raw.split_once(" · 完读纪念票根") {
+        let cleaned = prefix.trim();
+        if let Some((book, author)) = cleaned.split_once('·') {
+            let author_clean = author.trim();
+            return (
+                book.trim().to_owned(),
+                (!author_clean.is_empty()).then(|| author_clean.to_owned()),
             );
         }
+        return (cleaned.to_owned(), None);
+    }
+    (raw.to_owned(), None)
+}
 
-        let en = self.locale().is_english();
-        let filter_bar = self.render_segmented_control(
-            "journal-filter",
-            vec![
-                ("all", self.tr("全部", "All"), JournalFilter::All),
-                ("fav", self.tr("已收藏", "Starred"), JournalFilter::Favorite),
-                ("mood", self.tr("心情", "Mood"), JournalFilter::Mood),
-                (
-                    "echo",
-                    self.tr("阅读回响", "Echoes"),
-                    JournalFilter::Selection,
-                ),
-                (
-                    "ticket",
-                    self.tr("完读票根", "Tickets"),
-                    JournalFilter::Ticket,
-                ),
-            ],
-            &self.journal_filter,
-            Action::JournalFilter,
-            cx,
+fn real_entry_reply(entry: &JournalEntry) -> Option<&str> {
+    if entry.kind == "ticket" || !entry.echo.demo {
+        let reply = entry.echo.reply.trim();
+        if !reply.is_empty() {
+            return Some(reply);
+        }
+    }
+    None
+}
+
+impl ReadingApp {
+    pub(super) fn push_journal_undo(&self, entries: Vec<(usize, JournalEntry)>) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = journal_undo_map().lock() {
+            map.insert(
+                self.store.root.clone(),
+                DeletedJournalUndo {
+                    entries,
+                    deleted_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub(super) fn active_journal_undo(&self) -> Option<DeletedJournalUndo> {
+        if self.store.state.journal_locked {
+            return None;
+        }
+        let mut map = journal_undo_map().lock().ok()?;
+        let remove = map
+            .get(&self.store.root)
+            .is_some_and(|u| u.deleted_at.elapsed() >= JOURNAL_UNDO_WINDOW);
+        if remove {
+            map.remove(&self.store.root);
+            return None;
+        }
+        map.get(&self.store.root).cloned()
+    }
+
+    pub(super) fn clear_journal_undo(&self) {
+        if let Ok(mut map) = journal_undo_map().lock() {
+            map.remove(&self.store.root);
+        }
+    }
+
+    pub(super) fn expire_journal_undo_if_needed(&self) -> bool {
+        if let Ok(mut map) = journal_undo_map().lock()
+            && map
+                .get(&self.store.root)
+                .is_some_and(|u| u.deleted_at.elapsed() >= JOURNAL_UNDO_WINDOW)
+        {
+            map.remove(&self.store.root);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn restore_journal_undo(&mut self) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked,
+            "{}",
+            self.tr(
+                "手账私密锁已开启，请先解锁手账。",
+                "Journal Privacy Lock is active. Unlock your journal first."
+            )
         );
+        let pending = {
+            let mut map = journal_undo_map()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("undo state unavailable"))?;
+            let expired = map
+                .get(&self.store.root)
+                .is_some_and(|u| u.deleted_at.elapsed() >= JOURNAL_UNDO_WINDOW);
+            if expired {
+                map.remove(&self.store.root);
+                None
+            } else {
+                map.remove(&self.store.root)
+            }
+        };
+        let Some(mut undo) = pending else {
+            return Ok(false);
+        };
+        undo.entries.sort_by_key(|(idx, _)| *idx);
+        self.store.edit_journal(|entries| {
+            for (orig_idx, entry) in undo.entries {
+                if !entries.iter().any(|existing| existing.id == entry.id) {
+                    let pos = orig_idx.min(entries.len());
+                    entries.insert(pos, entry);
+                }
+            }
+        })?;
+        Ok(true)
+    }
 
-        // Anti-anxiety Monthly Glow Calendar (zero streaks, zero penalties)
+    pub(super) fn close_journal_secondary_layers(&mut self) {
+        self.spoilers.retain(|flag| {
+            !matches!(
+                flag.as_str(),
+                "__journal_drawer_calendar"
+                    | "__journal_drawer_postcard"
+                    | "__journal_more_open"
+                    | "__journal_mood_picker_open"
+            ) && !flag.starts_with("__journal_entry_expanded:")
+        });
+        self.journal_breathing_open = false;
+        self.breathing_started = None;
+    }
+
+    fn journal_inline_button(
+        &self,
+        id: impl Into<SharedString>,
+        selector: impl Into<String>,
+        label: impl Into<String>,
+        icon: Option<IconName>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Button {
+        let id = id.into();
+        let selector = selector.into();
+        #[cfg(all(test, feature = "ui-test"))]
+        self.record_rendered_button_id(id.as_ref());
+        let mut btn = Button::new(id)
+            .label(label.into())
+            .ghost()
+            .font_family(self.ui_font())
+            .text_size(px(TEXT_SM))
+            .disabled(self.busy)
+            .debug_selector(move || selector.clone())
+            .on_click(cx.listener(on_click));
+        if let Some(ic) = icon {
+            btn = btn.icon(ic);
+        }
+        btn
+    }
+
+    fn render_journal_calendar_drawer(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let is_dark = self.is_dark();
+        let en = self.locale().is_english();
         let (ym, year, month) = current_ym();
         let monthly =
             self.store
@@ -107,30 +206,30 @@ impl ReadingApp {
                 .map(|(_, m)| *m)
                 .unwrap_or(0);
             let opacity = if mins >= 40 {
-                0.92
+                0.88
             } else if mins >= 15 {
-                0.62
+                0.58
             } else if mins > 0 {
-                0.34
+                0.30
             } else {
-                0.08
+                0.06
             };
             day_cells = day_cells.child(
                 div()
-                    .w(px(22.))
-                    .h(px(22.))
-                    .rounded_md()
+                    .w(px(24.))
+                    .h(px(24.))
+                    .rounded(px(6.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(if mins > 0 {
                         rgb(hex(&t.accent)).opacity(opacity)
                     } else {
-                        rgb(hex(&t.text)).opacity(0.06)
+                        rgb(hex(&t.text)).opacity(0.05)
                     })
                     .border_1()
                     .border_color(if mins > 0 {
-                        Hsla::from(rgb(hex(&t.accent)).opacity(0.45))
+                        Hsla::from(rgb(hex(&t.accent)).opacity(0.38))
                     } else {
                         self.border_subtle()
                     })
@@ -141,7 +240,7 @@ impl ReadingApp {
                     } else if mins > 0 {
                         rgb(hex(&t.text))
                     } else {
-                        rgb(hex(&t.muted)).opacity(0.65)
+                        rgb(hex(&t.muted))
                     })
                     .child(format!("{day}")),
             );
@@ -153,12 +252,35 @@ impl ReadingApp {
             .iter()
             .filter(|b| b.effective_status() == "finished")
             .count();
-        let calendar_card = v_flex()
+
+        let mut spectrum_dots = h_flex().gap_1p5().items_center().flex_wrap();
+        let recent_with_mood: Vec<&JournalEntry> = self
+            .store
+            .state
+            .journal
+            .iter()
+            .filter(|e| e.mood.is_some())
+            .take(14)
+            .collect();
+        for entry in recent_with_mood.iter().rev() {
+            let dot_hex = mood_spectrum_color(entry.mood.as_deref());
+            spectrum_dots = spectrum_dots.child(
+                div()
+                    .w(px(12.))
+                    .h(px(7.))
+                    .rounded_full()
+                    .bg(rgb(dot_hex).opacity(0.86)),
+            );
+        }
+
+        v_flex()
             .id("monthly-glow-calendar")
-            .p_4()
-            .gap_3()
-            .rounded_2xl()
-            .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.86 } else { 0.92 }))
+            .debug_selector(|| "monthly-glow-calendar".into())
+            .w_full()
+            .p_5()
+            .gap_3p5()
+            .rounded_lg()
+            .bg(rgb(hex(&t.paper)))
             .border_1()
             .border_color(self.border_subtle())
             .child(
@@ -168,39 +290,34 @@ impl ReadingApp {
                     .flex_wrap()
                     .gap_2()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
+                        v_flex()
+                            .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(TEXT_SM))
+                                    .text_size(px(TEXT_HEADING))
                                     .font_family(self.display_font())
+                                    .text_color(rgb(hex(&t.text)))
                                     .child(if en {
-                                        format!("{year}-{month:02} · Glow Calendar")
+                                        format!("{year}-{month:02} · Quiet Reading Log")
                                     } else {
-                                        format!("{year} 年 {month} 月 · 微光日历")
+                                        format!("{year} 年 {month} 月 · 静读月历")
                                     }),
                             )
                             .child(
                                 div()
-                                    .px_2p5()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(rgb(hex(&t.accent)).opacity(0.14))
                                     .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.accent)))
+                                    .text_color(rgb(hex(&t.muted)))
                                     .child(if en {
                                         format!(
-                                            "{} glowing days · {} min · {} finished",
+                                            "{} reading days this month · {} min total · {} finished in library",
                                             monthly.active_days,
                                             monthly.total_minutes,
                                             finished_books_count
                                         )
                                     } else {
                                         format!(
-                                            "{} 个有微光的日子 · 共 {} 分钟 · 已完读 {} 本",
+                                            "本月静读 {} 天 · 共 {} 分钟 · 全库已完读 {} 本",
                                             monthly.active_days,
                                             monthly.total_minutes,
                                             finished_books_count
@@ -208,21 +325,56 @@ impl ReadingApp {
                                     }),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(hex(&t.muted)))
-                            .child(self.tr(
-                                "无连续打卡压力 · 留白的日子同样美好",
-                                "Zero streak pressure · Quiet days belong here too",
-                            )),
-                    ),
+                    .child(self.journal_inline_button(
+                        "journal-calendar-close",
+                        "journal-calendar-close",
+                        self.tr("收起", "Close"),
+                        Some(IconName::X),
+                        |this, _, _, cx| {
+                            this.spoilers.remove("__journal_drawer_calendar");
+                            cx.notify();
+                        },
+                        cx,
+                    )),
             )
-            .child(day_cells);
+            .child(day_cells)
+            .when(!recent_with_mood.is_empty(), |el| {
+                el.child(
+                    h_flex()
+                        .pt_2p5()
+                        .border_t_1()
+                        .border_color(self.border_subtle())
+                        .gap_3()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(self.tr("近期心境回顾", "Recent Mood Notes")),
+                        )
+                        .child(spectrum_dots),
+                )
+            })
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)).opacity(if is_dark { 0.88 } else { 0.92 }))
+                    .child(self.tr(
+                        "无连续打卡要求 · 空白的日子同样属于你。",
+                        "No streaks or penalties · Quiet days belong here too.",
+                    )),
+            )
+            .into_any_element()
+    }
 
-        // Unified Mood & Journal composer (merges former standalone Mood axis + 4-7-8 Breathing Room)
-        let breathing_card = if let Some(started) = self.breathing_started {
+    fn render_journal_breathing_drawer(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let t = self.theme();
+        let en = self.locale().is_english();
+        let snap = self.motion_snapshot();
+        if let Some(started) = self.breathing_started {
             let elapsed = started.elapsed().as_secs_f32();
             let bp = prism::breathing_phase_for(elapsed, en);
             let session_left = (60.0 - elapsed).max(0.0).ceil() as u32;
@@ -231,24 +383,13 @@ impl ReadingApp {
                 v_flex()
                     .id("journal-breathing-card")
                     .debug_selector(|| "journal-breathing-card".into())
-                    .relative()
                     .w_full()
                     .p_5()
-                    .gap_3()
-                    .rounded_2xl()
-                    .overflow_hidden()
-                    .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.92 } else { 0.94 }))
+                    .gap_3p5()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.paper)))
                     .border_1()
-                    .border_color(rgb(hex(&t.accent)).opacity(0.45))
-                    .shadow_md()
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .child(prism::prism_beam_horizontal(snap.clone(), 2.0, 2.6, false)),
-                    )
+                    .border_color(rgb(hex(&t.accent)).opacity(0.42))
                     .child(
                         h_flex()
                             .justify_between()
@@ -259,10 +400,7 @@ impl ReadingApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
-                                    .child(self.tr(
-                                        "4-7-8 呼吸引导 · 进行中",
-                                        "4-7-8 Breathing · In progress",
-                                    )),
+                                    .child(self.tr("4-7-8 呼吸室", "4-7-8 Breathing Room")),
                             )
                             .child(self.button_with_icon_id(
                                 "journal-breathing-card-end",
@@ -276,7 +414,9 @@ impl ReadingApp {
                         h_flex()
                             .gap_5()
                             .items_center()
-                            .child(prism::breathing_orb_canvas(snap.clone(), elapsed))
+                            .when(!t.reduced_motion, |el| {
+                                el.child(prism::breathing_orb_canvas(snap.clone(), elapsed))
+                            })
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -344,68 +484,47 @@ impl ReadingApp {
                     .into_any_element(),
             )
         } else if self.journal_breathing_open {
-            let (hud_hex, _) = self.theme_hud_palette();
-            let hud_bg = rgb(hud_hex).opacity(0.72);
             Some(
-                div()
+                h_flex()
                     .id("journal-breathing-card")
                     .debug_selector(|| "journal-breathing-card".into())
-                    .relative()
                     .w_full()
-                    .h(px(156.))
-                    .rounded_2xl()
-                    .overflow_hidden()
+                    .p_5()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_4()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.paper)))
                     .border_1()
-                    .border_color(self.border_strong())
-                    .shadow_sm()
+                    .border_color(self.border_subtle())
                     .child(
-                        img(self.scene_asset())
-                            .size_full()
-                            .object_fit(ObjectFit::Cover),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .child(prism::prism_beam_horizontal(snap, 1.5, 2.6, false)),
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
+                                    .font_family(self.display_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(self.tr("4-7-8 呼吸室", "4-7-8 Breathing Room")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(self.tr(
+                                        "吸气 4 秒 · 屏息 7 秒 · 呼气 8 秒，坐下来放慢一分钟。",
+                                        "Inhale 4s · Hold 7s · Exhale 8s for a calm one-minute pause.",
+                                    )),
+                            ),
                     )
                     .child(
                         h_flex()
-                            .absolute()
-                            .left_4()
-                            .right_4()
-                            .bottom_4()
-                            .p_3p5()
-                            .justify_between()
+                            .gap_2()
                             .items_center()
-                            .gap_3()
-                            .rounded_xl()
-                            .bg(hud_bg)
-                            .border_1()
-                            .border_color(rgb(0xffffff).opacity(0.18))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_HEADING))
-                                            .font_family(self.display_font())
-                                            .text_color(rgb(0xfffdf7))
-                                            .child(self.tr("先不急着变好。", "No rush to feel better.")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(0xd8e4dd))
-                                            .child(self.tr(
-                                                "在这里坐一会儿，跟着 4-7-8 节拍放慢呼吸。",
-                                                "Sit here for a quiet minute with the 4-7-8 breathing cadence.",
-                                            )),
-                                    ),
-                            )
                             .child(
                                 self.button_with_icon_id(
                                     "journal-breathing-card-start",
@@ -415,512 +534,938 @@ impl ReadingApp {
                                     cx,
                                 )
                                 .primary(),
-                            ),
+                            )
+                            .child(self.journal_inline_button(
+                                "journal-breathing-card-close",
+                                "journal-breathing-card-close",
+                                self.tr("收起", "Close"),
+                                Some(IconName::X),
+                                |this, _, _, cx| {
+                                    this.journal_breathing_open = false;
+                                    cx.notify();
+                                },
+                                cx,
+                            )),
                     )
                     .into_any_element(),
             )
         } else {
             None
+        }
+    }
+
+    fn render_journal_postcard_drawer(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let en = self.locale().is_english();
+        let rediscovery = self.daily_rediscovery();
+        let mut card = v_flex()
+            .id("journal-rediscovery-postcard")
+            .debug_selector(|| "journal-rediscovery-postcard".into())
+            .w_full()
+            .p_5()
+            .gap_3()
+            .rounded_lg()
+            .bg(rgb(hex(&t.paper)))
+            .border_1()
+            .border_color(self.border_subtle())
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::Feather)
+                                    .size(px(14.))
+                                    .text_color(rgb(hex(&t.accent))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
+                                    .font_family(self.display_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(
+                                        self.tr("跨时空重逢明信片", "Postcard from Past Reading"),
+                                    ),
+                            ),
+                    )
+                    .child(self.journal_inline_button(
+                        "journal-postcard-close",
+                        "journal-postcard-close",
+                        self.tr("收起", "Close"),
+                        Some(IconName::X),
+                        |this, _, _, cx| {
+                            this.spoilers.remove("__journal_drawer_postcard");
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            );
+
+        if let Some((quote, source, target, total)) = rediscovery {
+            let mut actions = h_flex().gap_2().items_center().flex_wrap();
+            if let Some(loc) = target {
+                actions = actions.child(
+                    self.button_with_icon_id(
+                        "journal-rediscovery-jump",
+                        self.tr("回到书中这一段", "Jump to Passage"),
+                        IconName::ArrowUpRight,
+                        Action::OpenAt(Box::new(loc)),
+                        cx,
+                    )
+                    .primary(),
+                );
+            }
+            if total > 1 {
+                actions = actions.child(self.button_with_icon_id(
+                    "journal-rediscovery-next",
+                    self.tr("换一封", "Another"),
+                    IconName::RefreshCw,
+                    Action::NextRediscovery,
+                    cx,
+                ));
+            }
+            card = card
+                .child(
+                    div()
+                        .pl_3p5()
+                        .border_l_2()
+                        .border_color(rgb(hex(&t.accent)))
+                        .text_size(px(TEXT_BODY))
+                        .font_family(self.editorial_font())
+                        .line_height(relative(1.7))
+                        .text_color(rgb(hex(&t.text)))
+                        .child(if en {
+                            format!("“{quote}”")
+                        } else {
+                            format!("「{quote}」")
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(source),
+                        )
+                        .child(actions),
+                );
+        } else {
+            card = card.child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(self.tr(
+                        "书页里划下的句子或收藏的手账，会在往后的某一天寄来一封重逢明信片。",
+                        "Highlights or starred journal notes will return here later as a quiet postcard.",
+                    )),
+            );
+        }
+
+        card.into_any_element()
+    }
+
+    fn render_journal_more_menu(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let locked = self.store.state.journal_locked;
+        let export_book_id = self
+            .active_book
+            .clone()
+            .filter(|id| self.store.state.books.iter().any(|b| &b.id == id))
+            .or_else(|| {
+                self.store
+                    .state
+                    .last_book
+                    .clone()
+                    .filter(|id| self.store.state.books.iter().any(|b| &b.id == id))
+            })
+            .or_else(|| self.store.state.books.first().map(|b| b.id.clone()));
+
+        let mut actions = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(
+                self.button_with_icon_id(
+                    "journal-more-lock",
+                    if locked {
+                        self.tr("解锁手账", "Unlock Journal")
+                    } else {
+                        self.tr("手账隐私锁", "Privacy Lock")
+                    },
+                    IconName::Focus,
+                    Action::ToggleJournalLock,
+                    cx,
+                )
+                .toggled(locked),
+            )
+            .child(
+                self.button_with_icon_id(
+                    "journal-more-export-md",
+                    self.tr("导出手账 Markdown", "Export Journal MD"),
+                    IconName::Download,
+                    Action::ExportJournalMarkdown,
+                    cx,
+                )
+                .disabled(locked),
+            )
+            .child(
+                self.button_with_icon_id(
+                    "journal-more-export-obsidian",
+                    self.tr("导出 Obsidian Vault", "Obsidian Vault"),
+                    IconName::ArrowUpRight,
+                    Action::ExportObsidianVault,
+                    cx,
+                )
+                .disabled(locked),
+            );
+
+        if let Some(book_id) = export_book_id {
+            actions = actions.child(self.button_with_icon_id(
+                "journal-more-export-book",
+                self.tr("导出单书 Markdown", "Export Book MD"),
+                IconName::BookOpen,
+                Action::ExportBookMarkdown(book_id),
+                cx,
+            ));
+        }
+
+        actions = actions
+            .child(self.button_with_icon_id(
+                "journal-more-export-notion",
+                self.tr("导出 Notion CSV", "Notion CSV"),
+                IconName::FileText,
+                Action::ExportNotionCsv,
+                cx,
+            ))
+            .child(
+                self.button_with_icon_id(
+                    "journal-more-clear",
+                    self.tr("清空日记", "Clear Journal"),
+                    IconName::Trash,
+                    Action::ClearJournal,
+                    cx,
+                )
+                .disabled(locked || self.store.state.journal.is_empty()),
+            );
+
+        v_flex()
+            .id("journal-more-menu")
+            .debug_selector(|| "journal-more-menu".into())
+            .w_full()
+            .p_4()
+            .gap_2p5()
+            .rounded_lg()
+            .bg(rgb(hex(&t.paper)))
+            .border_1()
+            .border_color(self.border_subtle())
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr("隐私、导出与管理", "Privacy, Export & Manage")),
+                    )
+                    .child(self.journal_inline_button(
+                        "journal-more-close",
+                        "journal-more-close",
+                        self.tr("收起", "Close"),
+                        Some(IconName::X),
+                        |this, _, _, cx| {
+                            this.spoilers.remove("__journal_more_open");
+                            cx.notify();
+                        },
+                        cx,
+                    )),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    pub(super) fn journal(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let is_dark = self.is_dark();
+        let en = self.locale().is_english();
+        let locked = self.store.state.journal_locked;
+
+        // Locked state covers BOTH empty and non-empty journal: reveals zero counts, dates, or content
+        if locked {
+            let locked_content = v_flex()
+                .w_full()
+                .max_w(px(1160.))
+                .mx_auto()
+                .gap_6()
+                .child(
+                    div()
+                        .text_size(px(TEXT_DISPLAY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(self.display_font())
+                        .text_color(rgb(hex(&t.text)))
+                        .child(self.tr("手账", "Journal")),
+                )
+                .child(
+                    v_flex()
+                        .id("journal-locked-veil-bar")
+                        .debug_selector(|| "journal-locked-veil-bar".into())
+                        .w_full()
+                        .py_12()
+                        .px_6()
+                        .items_center()
+                        .gap_4()
+                        .rounded_lg()
+                        .bg(rgb(hex(&t.paper)))
+                        .border_1()
+                        .border_color(self.border_subtle())
+                        .child(
+                            Icon::new(IconName::Focus)
+                                .size(px(24.))
+                                .text_color(rgb(hex(&t.accent))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_HEADING))
+                                .font_family(self.display_font())
+                                .text_color(rgb(hex(&t.text)))
+                                .child(self.tr("手账已上锁", "Journal is Locked")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(self.tr(
+                                    "私密锁开启期间，随笔、检索、书摘卡、明信片与导出均已隐藏保护。",
+                                    "Entries, search, quote cards, postcards, and exports stay concealed while locked.",
+                                )),
+                        )
+                        .child(
+                            self.button_with_icon_id(
+                                "journal-overlay-unlock",
+                                self.tr("解锁手账", "Unlock Journal"),
+                                IconName::Focus,
+                                Action::ToggleJournalLock,
+                                cx,
+                            )
+                            .primary()
+                            .debug_selector(|| "journal-overlay-unlock".into()),
+                        ),
+                );
+            return v_flex()
+                .id("journal-scroll")
+                .track_scroll(&self.mood_scroll)
+                .overflow_y_scroll()
+                .size_full()
+                .px_7()
+                .py_6()
+                .child(locked_content)
+                .into_any_element();
+        }
+
+        let calendar_open = self.spoilers.contains("__journal_drawer_calendar");
+        let postcard_open = self.spoilers.contains("__journal_drawer_postcard");
+        let more_open = self.spoilers.contains("__journal_more_open");
+        let breathing_open = self.breathing_started.is_some() || self.journal_breathing_open;
+
+        // Top quiet header: title + 4 secondary entry buttons (zero stats, zero FM capsule)
+        let header = h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(TEXT_DISPLAY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_family(self.display_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(self.tr("手账", "Journal")),
+            )
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        self.journal_inline_button(
+                            "journal-toggle-calendar",
+                            "journal-toggle-calendar",
+                            self.tr("静读月历", "Reading Log"),
+                            Some(IconName::Sun),
+                            |this, _, _, cx| {
+                                let open = !this.spoilers.remove("__journal_drawer_calendar");
+                                if open {
+                                    this.spoilers.remove("__journal_drawer_postcard");
+                                    this.spoilers.remove("__journal_more_open");
+                                    this.journal_breathing_open = false;
+                                    this.spoilers.insert("__journal_drawer_calendar".into());
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                        .toggled(calendar_open),
+                    )
+                    .child(
+                        self.journal_inline_button(
+                            "journal-header-breathing",
+                            "journal-header-breathing",
+                            if self.breathing_started.is_some() {
+                                self.tr("结束呼吸", "End Breathing")
+                            } else {
+                                self.tr("4-7-8 呼吸室", "4-7-8 Breathing")
+                            },
+                            Some(IconName::Wind),
+                            |this, _, window, cx| {
+                                if this.breathing_started.is_some() {
+                                    this.act(Action::ToggleBreathing, window, cx);
+                                } else if this.journal_breathing_open {
+                                    this.journal_breathing_open = false;
+                                    cx.notify();
+                                } else {
+                                    this.spoilers.remove("__journal_drawer_calendar");
+                                    this.spoilers.remove("__journal_drawer_postcard");
+                                    this.spoilers.remove("__journal_more_open");
+                                    this.journal_breathing_open = true;
+                                    cx.notify();
+                                }
+                            },
+                            cx,
+                        )
+                        .toggled(breathing_open),
+                    )
+                    .child(
+                        self.journal_inline_button(
+                            "journal-toggle-postcard",
+                            "journal-toggle-postcard",
+                            self.tr("重逢明信片", "Postcard"),
+                            Some(IconName::Feather),
+                            |this, _, _, cx| {
+                                let open = !this.spoilers.remove("__journal_drawer_postcard");
+                                if open {
+                                    this.spoilers.remove("__journal_drawer_calendar");
+                                    this.spoilers.remove("__journal_more_open");
+                                    this.journal_breathing_open = false;
+                                    this.spoilers.insert("__journal_drawer_postcard".into());
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                        .toggled(postcard_open),
+                    )
+                    .child(
+                        self.journal_inline_button(
+                            "journal-more-trigger",
+                            "journal-more-trigger",
+                            self.tr("更多", "More"),
+                            Some(IconName::Ellipsis),
+                            |this, _, _, cx| {
+                                let open = !this.spoilers.remove("__journal_more_open");
+                                if open {
+                                    this.spoilers.insert("__journal_more_open".into());
+                                }
+                                cx.notify();
+                            },
+                            cx,
+                        )
+                        .toggled(more_open),
+                    ),
+            );
+
+        // Left Pane: Uncoated-Paper Direct Writer (zero mandatory mood wall, zero pet)
+        let raw_draft = self.mood_input.read(cx).value().to_string();
+        let trimmed_draft = raw_draft.trim();
+        let input_count = trimmed_draft.chars().count();
+        let is_editing = input_count > 0;
+        let mood_picker_open = self.spoilers.contains("__journal_mood_picker_open");
+        let mood_chosen = self.spoilers.contains("__journal_mood_chosen");
+        let retry_pending = self
+            .mood_unsaved
+            .as_ref()
+            .is_some_and(|pending| pending.input == trimmed_draft && pending.mood == self.mood);
+
+        let mood_micro_label = if mood_chosen && !self.mood.trim().is_empty() {
+            i18n::mood_name(self.locale(), &self.mood).to_owned()
+        } else {
+            self.tr("心境（可选）", "Mood (optional)").to_owned()
         };
 
-        let mut quick_moods = h_flex().gap_1p5().flex_wrap().items_center();
-        for m in echo::MOODS {
-            quick_moods = quick_moods.child(self.mood_button(m, self.mood == *m, cx));
-        }
-        let input_count = self.mood_input.read(cx).value().trim().chars().count();
-        let retry_pending = self.mood_unsaved.as_ref().is_some_and(|pending| {
-            pending.input == self.mood_input.read(cx).value().trim() && pending.mood == self.mood
-        });
-        let inline_composer = div()
-            .relative()
-            .pt(if self.store.state.show_companions {
-                px(18.)
-            } else {
-                px(0.)
-            })
+        let mut writer_pane = v_flex()
+            .id("journal-writer-pane")
+            .debug_selector(|| "journal-writer-pane".into())
+            .flex_1()
+            .min_w(px(300.))
+            .gap_4()
             .child(
                 v_flex()
-                    .p_4()
-                    .gap_3()
-                    .rounded_2xl()
-                    .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.86 } else { 0.92 }))
+                    .w_full()
+                    .p_5()
+                    .gap_3p5()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.paper)))
                     .border_1()
                     .border_color(self.border_subtle())
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .gap_2p5()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_HEADING))
-                                            .font_family(self.display_font())
-                                            .child(self.tr(
-                                                "随手记下此刻心绪",
-                                                "Capture a Quiet Thought",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.muted)))
-                                            .child(if en {
-                                                format!("{input_count} / 1000 chars")
-                                            } else {
-                                                format!("{input_count} / 1000 字")
-                                            }),
-                                    ),
-                            )
-                            .child(quick_moods),
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(
+                                "在素纸上直接落笔，仅保存在本机。",
+                                "Write directly on paper. Saved privately on this device.",
+                            )),
                     )
                     .child(
                         Textarea::new(&self.mood_input)
-                            .aria_label(self.tr("心情文字", "Mood entry"))
+                            .aria_label(self.tr("手账随笔", "Journal note"))
                             .w_full(),
                     )
+                    .when(mood_picker_open, |el| {
+                        let mut chips = h_flex().gap_1p5().flex_wrap().items_center();
+                        chips = chips.child(
+                            self.journal_inline_button(
+                                "journal-mood-none",
+                                "journal-mood-none",
+                                self.tr("不标记", "None"),
+                                None,
+                                |this, _, _, cx| {
+                                    this.spoilers.remove("__journal_mood_chosen");
+                                    this.spoilers.remove("__journal_mood_picker_open");
+                                    cx.notify();
+                                },
+                                cx,
+                            )
+                            .toggled(!mood_chosen),
+                        );
+                        for &m in echo::MOODS {
+                            let m_owned = m.to_owned();
+                            let active = mood_chosen && self.mood == m;
+                            chips = chips.child(
+                                self.journal_inline_button(
+                                    format!("journal-mood-opt-{m}"),
+                                    format!("journal-mood-opt-{m}"),
+                                    i18n::mood_name(self.locale(), m),
+                                    None,
+                                    move |this, _, window, cx| {
+                                        this.act(Action::Mood(m_owned.clone()), window, cx);
+                                        this.spoilers.insert("__journal_mood_chosen".into());
+                                        this.spoilers.remove("__journal_mood_picker_open");
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )
+                                .toggled(active),
+                            );
+                        }
+                        el.child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(self.border_subtle())
+                                .child(chips),
+                        )
+                    })
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
                             .flex_wrap()
                             .gap_2()
+                            .pt_1()
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
                                     .child(
-                                        self.button_with_icon(
-                                            if self.mood_rx.is_some() {
-                                                self.tr("正在读你的文字…", "Listening to your words…")
-                                            } else if retry_pending {
-                                                self.tr("重试保存回答", "Retry Saving Reply")
-                                            } else {
-                                                self.tr("记入手账并收下微光", "Save & Receive Glow")
+                                        self.journal_inline_button(
+                                            "journal-mood-toggle",
+                                            "journal-mood-toggle",
+                                            mood_micro_label,
+                                            Some(IconName::Feather),
+                                            |this, _, _, cx| {
+                                                if !this
+                                                    .spoilers
+                                                    .remove("__journal_mood_picker_open")
+                                                {
+                                                    this.spoilers
+                                                        .insert("__journal_mood_picker_open".into());
+                                                }
+                                                cx.notify();
                                             },
-                                            IconName::MessageCircleHeart,
-                                            Action::SubmitMood,
                                             cx,
                                         )
-                                        .primary()
-                                        .disabled(self.mood_rx.is_some()),
+                                        .toggled(mood_chosen || mood_picker_open),
                                     )
+                                    .when(is_editing, |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(TEXT_SM))
+                                                .font_family(self.ui_font())
+                                                .text_color(rgb(hex(&t.muted)))
+                                                .child(format!("{input_count}/1000")),
+                                        )
+                                        .child(self.journal_inline_button(
+                                            "journal-draft-cancel",
+                                            "journal-draft-cancel",
+                                            self.tr("取消", "Clear"),
+                                            None,
+                                            |this, _, window, cx| {
+                                                this.mood_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx)
+                                                });
+                                                this.spoilers.remove("__journal_mood_chosen");
+                                                this.spoilers.remove("__journal_mood_picker_open");
+                                                cx.notify();
+                                            },
+                                            cx,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .when(is_editing || retry_pending || self.mood_rx.is_some(), |el| {
+                                        el.child(
+                                            self.button_with_icon_id(
+                                                "journal-ask-ai-reply",
+                                                if self.mood_rx.is_some() {
+                                                    self.tr("正在回应…", "Listening…")
+                                                } else if retry_pending {
+                                                    self.tr("重试保存回答", "Retry Save")
+                                                } else {
+                                                    self.tr("请求心情回复", "Ask AI Reply")
+                                                },
+                                                IconName::WandSparkles,
+                                                Action::SubmitMood,
+                                                cx,
+                                            )
+                                            .disabled(self.mood_rx.is_some()),
+                                        )
+                                    })
                                     .when(self.mood_rx.is_some(), |el| {
-                                        el.child(self.button(
-                                            self.tr("停止等待", "Stop Waiting"),
+                                        el.child(self.button_with_id(
+                                            "journal-cancel-ai-reply",
+                                            self.tr("停止等待", "Stop"),
                                             Action::CancelMood,
                                             cx,
                                         ))
                                     })
                                     .child(
-                                        self.button_with_icon_id(
-                                            "journal-composer-breathing",
-                                            if self.breathing_started.is_some() {
-                                                self.tr("结束呼吸", "End Breathing")
-                                            } else {
-                                                self.tr("4-7-8 呼吸室", "4-7-8 Breathing")
+                                        self.journal_inline_button(
+                                            "journal-save-note",
+                                            "journal-save-note",
+                                            self.tr("保存随笔", "Save Note"),
+                                            Some(IconName::PenLine),
+                                            |this, _, window, cx| {
+                                                if this.store.state.journal_locked {
+                                                    this.set_error(this.tr(
+                                                        "手账已上锁，请先解锁后再保存。",
+                                                        "Journal is locked. Unlock before saving.",
+                                                    ));
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let text = this
+                                                    .mood_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .trim()
+                                                    .to_owned();
+                                                if text.is_empty() {
+                                                    return;
+                                                }
+                                                if text.chars().count() > 1000 {
+                                                    this.set_error(this.tr(
+                                                        "随笔请控制在 1000 字以内",
+                                                        "Journal note must be 1000 characters or less",
+                                                    ));
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                let optional_mood = if this
+                                                    .spoilers
+                                                    .contains("__journal_mood_chosen")
+                                                    && !this.mood.trim().is_empty()
+                                                {
+                                                    Some(this.mood.clone())
+                                                } else {
+                                                    None
+                                                };
+                                                let pure_echo = EchoResult {
+                                                    quotes: vec![],
+                                                    reply: String::new(),
+                                                    demo: false,
+                                                };
+                                                match this.store.record(
+                                                    "mood",
+                                                    text,
+                                                    optional_mood,
+                                                    pure_echo,
+                                                    None,
+                                                ) {
+                                                    Ok(()) => {
+                                                        this.mood_input.update(cx, |s, cx| {
+                                                            s.set_value("", window, cx)
+                                                        });
+                                                        this.spoilers
+                                                            .remove("__journal_mood_chosen");
+                                                        this.spoilers
+                                                            .remove("__journal_mood_picker_open");
+                                                        this.error = None;
+                                                    }
+                                                    Err(err) => {
+                                                        this.set_error(err.to_string());
+                                                    }
+                                                }
+                                                cx.notify();
                                             },
-                                            IconName::Wind,
-                                            Action::ToggleBreathing,
                                             cx,
                                         )
-                                        .toggled(self.breathing_visible()),
+                                        .primary()
+                                        .disabled(!is_editing || self.mood_rx.is_some()),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(self.tr(
-                                        "仅发送本次文字与心情给已配置模型（支持本地 Ollama 离线）；绝不上传书库与过往日记",
-                                        "Sends only this note to your configured LLM (supports offline Ollama); never uploads your library",
-                                    )),
                             ),
                     ),
-            )
-            .when(self.store.state.show_companions, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(-2.))
-                        .right(px(20.))
-                        .child(self.pet_dock("mood-pet", cx)),
-                )
-            });
+            );
 
-        let inline_mood_reply =
-            (!locked)
-                .then_some(self.mood_reply.as_ref())
-                .flatten()
-                .map(|(input, echo)| {
-                    v_flex()
-                        .id("journal-mood-reply")
-                        .p_5()
-                        .gap_4()
-                        .rounded_2xl()
-                        .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.88 } else { 0.92 }))
-                        .border_1()
-                        .border_color(self.border_subtle())
-                        .shadow_sm()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_SM))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.accent)))
-                                        .child(self.tr("给你的回响", "Reflection for you")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_SM))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.muted)))
-                                        .child(self.tr(
-                                            "已自动存入本地私人日记",
-                                            "Saved automatically to local journal",
-                                        )),
-                                ),
+        // Render real AI mood reply only when explicitly generated (never demo template)
+        if let Some((input, echo)) = self.mood_reply.as_ref()
+            && !echo.demo
+            && !echo.reply.trim().is_empty()
+        {
+            writer_pane = writer_pane.child(
+                v_flex()
+                    .id("journal-mood-reply")
+                    .debug_selector(|| "journal-mood-reply".into())
+                    .w_full()
+                    .p_5()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.paper)))
+                    .border_1()
+                    .border_color(self.border_subtle())
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.accent)))
+                            .child(self.tr("AI 回应", "AI Reflection")),
+                    )
+                    .child(self.echo_card(echo, input, false, cx)),
+            );
+        }
+
+        // Right Pane: Pure Memory Timeline (unified notes, quotes/echoes, completion slips)
+        let query = self.journal_search.read(cx).value().trim().to_lowercase();
+        let filtered: Vec<&JournalEntry> = self
+            .store
+            .state
+            .journal
+            .iter()
+            .filter(|entry| {
+                let kind_ok = match self.journal_filter {
+                    JournalFilter::All => true,
+                    JournalFilter::Favorite => entry.favorite,
+                    JournalFilter::Mood => entry.kind == "mood",
+                    JournalFilter::Selection => entry.kind == "selection",
+                    JournalFilter::Ticket => entry.kind == "ticket",
+                };
+                if !kind_ok {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let input_match = if entry.kind == "ticket" {
+                    let (title, author) = clean_ticket_display_title(entry, en);
+                    title.to_lowercase().contains(&query)
+                        || author.is_some_and(|a| a.to_lowercase().contains(&query))
+                        || entry
+                            .echo
+                            .quotes
+                            .first()
+                            .is_some_and(|q| q.text.to_lowercase().contains(&query))
+                } else {
+                    entry.input.to_lowercase().contains(&query)
+                };
+                let reply_match =
+                    real_entry_reply(entry).is_some_and(|r| r.to_lowercase().contains(&query));
+                let mood_match = entry
+                    .mood
+                    .as_deref()
+                    .is_some_and(|m| m.to_lowercase().contains(&query));
+                input_match || reply_match || mood_match
+            })
+            .collect();
+
+        let filter_bar = self.render_segmented_control(
+            "journal-filter",
+            vec![
+                ("all", self.tr("全部", "All"), JournalFilter::All),
+                ("echo", self.tr("句子", "Quotes"), JournalFilter::Selection),
+                ("mood", self.tr("随笔", "Notes"), JournalFilter::Mood),
+                ("ticket", self.tr("完读", "Finished"), JournalFilter::Ticket),
+            ],
+            &self.journal_filter,
+            Action::JournalFilter,
+            cx,
+        );
+
+        let fav_active = self.journal_filter == JournalFilter::Favorite;
+        let timeline_toolbar = h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(filter_bar)
+                    .child(
+                        self.journal_inline_button(
+                            "journal-filter-fav",
+                            "journal-filter-fav",
+                            self.tr("收藏", "Starred"),
+                            Some(IconName::Heart),
+                            |this, _, window, cx| {
+                                let next = if this.journal_filter == JournalFilter::Favorite {
+                                    JournalFilter::All
+                                } else {
+                                    JournalFilter::Favorite
+                                };
+                                this.act(Action::JournalFilter(next), window, cx);
+                            },
+                            cx,
                         )
-                        .child(self.echo_card(echo, input, false, cx))
-                        .into_any_element()
-                });
+                        .toggled(fav_active),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(200.))
+                    .min_w(px(160.))
+                    .child(Input::new(&self.journal_search).w_full()),
+            );
 
-        let rediscovery_postcard = (!locked).then(|| self.daily_rediscovery()).flatten().map(
-            |(quote, source, target, total)| {
-                let mut actions = h_flex().gap_2().items_center().flex_wrap();
-                if let Some(loc) = target {
-                    actions = actions.child(
-                        self.button_with_icon_id(
-                            "journal-rediscovery-jump",
-                            self.tr("回到书中这一段", "Jump to Passage"),
-                            IconName::ArrowUpRight,
-                            Action::OpenAt(Box::new(loc)),
+        let mut timeline_pane = v_flex()
+            .id("journal-timeline-pane")
+            .debug_selector(|| "journal-timeline-pane".into())
+            .flex_1()
+            .min_w(px(460.))
+            .gap_3p5()
+            .child(timeline_toolbar);
+
+        // In-place 5-second Undo Delete banner
+        if let Some(undo) = self.active_journal_undo() {
+            let secs_left = JOURNAL_UNDO_WINDOW
+                .saturating_sub(undo.deleted_at.elapsed())
+                .as_secs()
+                .max(1);
+            let count = undo.entries.len();
+            let undo_msg = if en {
+                if count == 1 {
+                    format!("Entry deleted · Undo available for {secs_left}s")
+                } else {
+                    format!("{count} entries cleared · Undo available for {secs_left}s")
+                }
+            } else if count == 1 {
+                format!("已删除这篇手账 · {secs_left} 秒内可撤销")
+            } else {
+                format!("已清空 {count} 篇手账 · {secs_left} 秒内可撤销")
+            };
+            timeline_pane = timeline_pane.child(
+                h_flex()
+                    .id("journal-undo-bar")
+                    .debug_selector(|| "journal-undo-bar".into())
+                    .w_full()
+                    .px_4()
+                    .py_2p5()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.paper)))
+                    .border_1()
+                    .border_color(rgb(hex(&t.accent)).opacity(0.45))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(undo_msg),
+                    )
+                    .child(
+                        self.journal_inline_button(
+                            "journal-undo-delete",
+                            "journal-undo-delete",
+                            self.tr("撤销", "Undo"),
+                            Some(IconName::RefreshCw),
+                            |this, _, _, cx| {
+                                match this.restore_journal_undo() {
+                                    Ok(true) => {
+                                        this.set_notice(this.tr(
+                                            "已恢复刚才删除的手账。",
+                                            "Restored deleted journal entry.",
+                                        ));
+                                    }
+                                    Ok(false) => {}
+                                    Err(err) => this.set_error(err.to_string()),
+                                }
+                                cx.notify();
+                            },
                             cx,
                         )
                         .primary(),
-                    );
-                }
-                if total > 1 {
-                    actions = actions.child(self.button_with_icon(
-                        self.tr("换一封", "Another"),
-                        IconName::RefreshCw,
-                        Action::NextRediscovery,
-                        cx,
-                    ));
-                }
-                h_flex()
-                    .id("journal-rediscovery-postcard")
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_4()
-                    .p_4()
-                    .rounded_2xl()
-                    .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.88 } else { 0.94 }))
-                    .border_1()
-                    .border_color(rgb(hex(&t.accent)).opacity(0.32))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(240.))
-                            .gap_1p5()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        Icon::new(IconName::Feather)
-                                            .size(px(12.5))
-                                            .text_color(rgb(hex(&t.accent))),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.accent)))
-                                            .child(if en {
-                                                format!("Postcard from Your Past Self ({source})")
-                                            } else {
-                                                format!("跨时空重逢 · 过去寄来的明信片（{source}）")
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_BODY))
-                                    .font_family(self.display_font())
-                                    .line_height(relative(1.6))
-                                    .text_color(rgb(hex(&t.text)))
-                                    .child(format!("「{quote}」")),
-                            ),
-                    )
-                    .child(actions)
-            },
-        );
-
-        let mut content = v_flex()
-            .w_full()
-            .max_w(px(1160.))
-            .mx_auto()
-            .gap_5()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_start()
-                    .flex_wrap()
-                    .gap_4()
-                    .child(self.heading(
-                        self.tr("", ""),
-                        self.tr("那些被文字接住的时刻", "Moments Held by Words"),
-                        self.tr(
-                            "情绪随笔、4-7-8 呼吸、书摘与完读票根全部沉淀于此，仅保存在这台电脑。",
-                            "Mood thoughts, 4-7-8 breathing, quotes, and completion tickets live here privately on this device.",
-                        ),
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(rgb(hex(&t.paper)).opacity(0.84))
-                                    .border_1()
-                                    .border_color(self.border_subtle())
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(if en {
-                                        format!(
-                                            "{} entries  ·  {} starred",
-                                            self.store.state.journal.len(),
-                                            fav_count
-                                        )
-                                    } else {
-                                        format!(
-                                            "共 {} 篇  ·  收藏 {} 篇",
-                                            self.store.state.journal.len(),
-                                            fav_count
-                                        )
-                                    }),
-                            )
-                            .child(
-                                self.button_with_icon_id(
-                                    "journal-header-breathing",
-                                    if self.breathing_started.is_some() {
-                                        self.tr("结束呼吸", "End Breathing")
-                                    } else {
-                                        self.tr("4-7-8 呼吸室", "4-7-8 Breathing")
-                                    },
-                                    IconName::Wind,
-                                    Action::ToggleBreathing,
-                                    cx,
-                                )
-                                .toggled(self.breathing_visible()),
-                            )
-                            .child(
-                                self.button_with_icon_id(
-                                    "journal-header-lock",
-                                    if locked {
-                                        self.tr("解锁手账", "Unlock")
-                                    } else {
-                                        self.tr("私密遮罩", "Privacy Lock")
-                                    },
-                                    IconName::Focus,
-                                    Action::ToggleJournalLock,
-                                    cx,
-                                )
-                                .toggled(locked),
-                            )
-                            .child(
-                                self.button_with_icon(
-                                    self.tr("导出 Markdown", "Export MD"),
-                                    IconName::Download,
-                                    Action::ExportJournalMarkdown,
-                                    cx,
-                                )
-                                .disabled(locked),
-                            )
-                            .child(
-                                self.button_with_icon(
-                                    self.tr("Obsidian 笔记库", "Obsidian Vault"),
-                                    IconName::ArrowUpRight,
-                                    Action::ExportObsidianVault,
-                                    cx,
-                                )
-                                .disabled(locked),
-                            )
-                            .child(self.button_with_icon(
-                                self.tr("Notion 书单 CSV", "Notion CSV"),
-                                IconName::FileText,
-                                Action::ExportNotionCsv,
-                                cx,
-                            ))
-                            .child(self.button_with_icon(
-                                self.tr("清空日记", "Clear"),
-                                IconName::X,
-                                Action::ClearJournal,
-                                cx,
-                            )),
-                    ),
-            )
-            .when_some(breathing_card, |this, card| this.child(card))
-            .child(calendar_card)
-            .when_some(rediscovery_postcard, |this, card| this.child(card))
-            .child(inline_composer)
-            .when_some(inline_mood_reply, |this, card| this.child(card));
-        if !self.store.state.journal.is_empty() {
-            if locked {
-                content = content.child(
-                    h_flex()
-                        .id("journal-locked-veil-bar")
-                        .justify_between()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_3()
-                        .px_4()
-                        .py_3()
-                        .rounded_2xl()
-                        .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.86 } else { 0.90 }))
-                        .border_1()
-                        .border_color(rgb(hex(&t.accent)).opacity(0.32))
-                        .child(
-                            div()
-                                .text_size(px(TEXT_SM))
-                                .font_family(self.ui_font())
-                                .text_color(rgb(hex(&t.muted)))
-                                .child(self.tr(
-                                    "私密遮罩已开启：搜索、筛选、导出与书摘卡已暂停，保护手账内容不被窥探。",
-                                    "Privacy Lock is active: search, filters, exports, and quote cards are paused.",
-                                )),
-                        )
-                        .child(
-                            self.button_with_icon_id(
-                                "journal-overlay-unlock",
-                                self.tr("解锁手账", "Unlock"),
-                                IconName::Focus,
-                                Action::ToggleJournalLock,
-                                cx,
-                            )
-                            .primary(),
-                        ),
-                );
-            } else {
-                content = content.child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_3()
-                        .px_4()
-                        .py_3()
-                        .rounded_2xl()
-                        .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.86 } else { 0.90 }))
-                        .border_1()
-                        .border_color(self.border_subtle())
-                        .child(
-                            h_flex()
-                                .gap_3()
-                                .items_center()
-                                .flex_wrap()
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_SM))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.accent)))
-                                        .child(self.tr("近期情绪光谱", "Recent Mood Spectrum")),
-                                )
-                                .child(spectrum_dots),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .flex_wrap()
-                                .child(filter_bar)
-                                .child(
-                                    div()
-                                        .w(px(220.))
-                                        .child(Input::new(&self.journal_search).w_full()),
-                                ),
-                        ),
-                );
-            }
-        }
-        if self.store.state.journal.is_empty() {
-            content = content.child(
-                v_flex()
-                    .w_full()
-                    .py_12()
-                    .items_center()
-                    .gap_4()
-                    .rounded_2xl()
-                    .bg(rgb(hex(&t.paper)).opacity(0.76))
-                    .border_1()
-                    .border_color(self.border_subtle())
-                    .child(
-                        div()
-                            .size(px(58.))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(rgb(hex(&t.accent)).opacity(0.12))
-                            .child(
-                                Icon::new(IconName::NotebookPen)
-                                    .size(px(24.))
-                                    .text_color(rgb(hex(&t.accent))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_HEADING))
-                            .font_family(self.display_font())
-                            .child(self.tr("这里还很安静。", "Still quiet here.")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_BODY))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(hex(&t.muted)))
-                            .child(self.tr(
-                                "下一次回响或完读票根，会替你记住那个时刻。",
-                                "Your next echo or completion ticket will keep a gentle mark here.",
-                            )),
                     ),
             );
-        } else if filtered.is_empty() {
-            content = content.child(
+        }
+
+        if self.store.state.journal.is_empty() {
+            timeline_pane = timeline_pane.child(
                 v_flex()
+                    .id("journal-empty-state")
+                    .debug_selector(|| "journal-empty-state".into())
                     .w_full()
-                    .py_10()
+                    .py_12()
+                    .px_6()
                     .items_center()
-                    .gap_2()
-                    .rounded_2xl()
-                    .bg(rgb(hex(&t.paper)).opacity(0.76))
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.86 } else { 0.92 }))
                     .border_1()
                     .border_color(self.border_subtle())
+                    .child(
+                        Icon::new(IconName::NotebookPen)
+                            .size(px(22.))
+                            .text_color(rgb(hex(&t.muted))),
+                    )
                     .child(
                         div()
                             .text_size(px(TEXT_HEADING))
                             .font_family(self.display_font())
-                            .child(self.tr(
-                                "没有符合当前筛选条件的手账记录",
-                                "No journal entries match the current filter",
-                            )),
+                            .text_color(rgb(hex(&t.text)))
+                            .child(self.tr("这里还很安静。", "Still quiet here.")),
                     )
                     .child(
                         div()
@@ -928,181 +1473,419 @@ impl ReadingApp {
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(
-                                "试试切换筛选标签或清空关键词。",
-                                "Try switching filter tabs or clearing the search query.",
+                                "在左侧写下随笔，或在书页中存下句子与完读纸签，都会沉淀在这里。",
+                                "Notes you write, book passages, and closing slips will gather quietly here.",
                             )),
                     ),
             );
-        }
-        for entry in filtered {
-            let localized_mood = entry
-                .mood
-                .as_deref()
-                .map(|m| i18n::mood_name(self.locale(), m));
-            let display_input = if entry.input.trim().is_empty() {
-                localized_mood
-                    .map(|mood| {
-                        if en {
-                            format!("Mood: {mood}")
-                        } else {
-                            format!("此刻的心情：{mood}")
-                        }
-                    })
-                    .unwrap_or_else(|| self.tr("此刻的心情", "Current Mood").into())
-            } else {
-                entry.input.clone()
-            };
-            let card_draft = QuoteCardDraft {
-                text: display_input.clone(),
-                attribution: format!(
-                    "{} · {}",
-                    localized_mood.unwrap_or_else(|| self.tr("阅读回响", "Reading Echo")),
-                    display_time(&entry.created_at)
-                ),
-                note: Some(entry.echo.reply.clone()),
-                style: QuoteCardStyle::from_theme_id(&t.id),
-            };
-            let badge_bg = mood_spectrum_color(entry.mood.as_deref());
-            let badge_text = mood_badge_text_color(entry.mood.as_deref(), is_dark);
-            let mut bar = h_flex()
-                .gap_2()
-                .pb_3()
-                .border_b_1()
-                .border_color(self.border_subtle())
-                .items_center()
-                .flex_wrap()
-                .child(
-                    h_flex()
-                        .flex_1()
-                        .gap_2p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .px_2p5()
-                                .py_0p5()
-                                .rounded_full()
-                                .bg(if locked {
-                                    rgb(hex(&t.muted)).opacity(0.14)
-                                } else {
-                                    rgb(badge_bg).opacity(0.16)
-                                })
-                                .text_size(px(TEXT_SM))
-                                .font_family(self.ui_font())
-                                .text_color(if locked {
-                                    rgb(hex(&t.muted))
-                                } else {
-                                    rgb(badge_text)
-                                })
-                                .child(if locked {
-                                    self.tr("私密手账", "Private Entry").to_owned()
-                                } else if entry.kind == "ticket" {
-                                    self.tr("完读票根", "Completion Ticket").to_owned()
-                                } else {
-                                    localized_mood
-                                        .unwrap_or_else(|| self.tr("阅读回响", "Reading Echo"))
-                                        .to_owned()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(TEXT_SM))
-                                .font_family(self.ui_font())
-                                .text_color(rgb(hex(&t.muted)))
-                                .child(display_time(&entry.created_at)),
-                        ),
-                );
-            if !locked {
-                if entry.kind == "ticket" {
-                    bar = bar.child(self.button_with_icon_id(
-                        format!("journal-entry-ticket-{}", entry.id),
-                        self.tr("保存票根 PNG", "Save Ticket PNG"),
-                        IconName::ImageDown,
-                        Action::SaveJournalTicketPng(entry.id.clone()),
+        } else if filtered.is_empty() {
+            timeline_pane = timeline_pane.child(
+                v_flex()
+                    .id("journal-filter-empty")
+                    .debug_selector(|| "journal-filter-empty".into())
+                    .w_full()
+                    .py_10()
+                    .px_5()
+                    .items_center()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.86 } else { 0.92 }))
+                    .border_1()
+                    .border_color(self.border_subtle())
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BODY))
+                            .font_family(self.display_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(
+                                self.tr("没有符合当前筛选的记录", "No entries match this filter"),
+                            ),
+                    )
+                    .child(self.journal_inline_button(
+                        "journal-filter-reset",
+                        "journal-filter-reset",
+                        self.tr("重置筛选", "Reset Filter"),
+                        Some(IconName::RefreshCw),
+                        |this, _, window, cx| {
+                            this.journal_filter = JournalFilter::All;
+                            this.journal_search
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            cx.notify();
+                        },
                         cx,
-                    ));
-                }
-                bar = bar.child(self.button_with_icon_id(
-                    format!("journal-entry-quote-{}", entry.id),
-                    self.tr("生成书摘卡", "Quote Card"),
-                    IconName::ImageDown,
-                    Action::OpenQuoteCard(Box::new(card_draft)),
-                    cx,
-                ));
-            }
-            bar = bar
-                .child(self.button_with_icon(
-                    if entry.favorite {
-                        self.tr("已收藏", "Starred")
+                    )),
+            );
+        } else {
+            for (entry_idx, entry) in filtered.into_iter().enumerate() {
+                let expanded_key = format!("__journal_entry_expanded:{}", entry.id);
+                let is_expanded = self.spoilers.contains(&expanded_key);
+                let localized_mood = entry
+                    .mood
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .map(|m| i18n::mood_name(self.locale(), m));
+                let real_reply = real_entry_reply(entry);
+
+                let (quote_text, quote_attribution, body_el) = if entry.kind == "ticket" {
+                    let (book_title, book_author) = clean_ticket_display_title(entry, en);
+                    let chosen_line = entry
+                        .echo
+                        .quotes
+                        .first()
+                        .map(|q| q.text.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    let mut ticket_body = v_flex().gap_2p5().child(
+                        h_flex()
+                            .gap_2()
+                            .items_baseline()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_HEADING))
+                                    .font_family(self.editorial_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(book_title.clone()),
+                            )
+                            .when_some(book_author.clone(), |el, author| {
+                                el.child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(author),
+                                )
+                            }),
+                    );
+                    if let Some(line) = &chosen_line {
+                        ticket_body = ticket_body.child(
+                            div()
+                                .pl_3()
+                                .border_l_2()
+                                .border_color(rgb(hex(&t.accent)))
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.editorial_font())
+                                .line_height(relative(1.65))
+                                .text_color(rgb(hex(&t.text)))
+                                .child(if en {
+                                    format!("“{line}”")
+                                } else {
+                                    format!("「{line}」")
+                                }),
+                        );
+                    }
+                    if let Some(letter) = real_reply {
+                        ticket_body = ticket_body.child(
+                            div()
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.ui_font())
+                                .line_height(relative(1.7))
+                                .text_color(rgb(hex(&t.text)).opacity(0.90))
+                                .child(letter.to_owned()),
+                        );
+                    }
+                    let card_text = chosen_line.unwrap_or_else(|| book_title.clone());
+                    let attr = match book_author {
+                        Some(a) => format!("{book_title} · {a}"),
+                        None => book_title,
+                    };
+                    (card_text, attr, ticket_body.into_any_element())
+                } else if entry.kind == "selection" {
+                    let book_name = entry.location.as_ref().and_then(|loc| {
+                        self.store
+                            .state
+                            .books
+                            .iter()
+                            .find(|b| b.id == loc.book_id)
+                            .map(|b| b.title.clone())
+                    });
+                    let mut sel_body = v_flex().gap_2p5().child(
+                        div()
+                            .pl_3()
+                            .border_l_2()
+                            .border_color(rgb(hex(&t.accent)))
+                            .text_size(px(TEXT_BODY))
+                            .font_family(self.editorial_font())
+                            .line_height(relative(1.68))
+                            .text_color(rgb(hex(&t.text)))
+                            .child(entry.input.clone()),
+                    );
+                    if let Some(reply) = real_reply {
+                        sel_body = sel_body.child(
+                            div()
+                                .pt_1()
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.ui_font())
+                                .line_height(relative(1.68))
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(reply.to_owned()),
+                        );
+                    }
+                    let attr = match book_name {
+                        Some(title) if !en => {
+                            format!("《{title}》 · {}", display_time(&entry.created_at))
+                        }
+                        Some(title) => format!("{title} · {}", display_time(&entry.created_at)),
+                        None => format!(
+                            "{} · {}",
+                            self.tr("句子", "Excerpt"),
+                            display_time(&entry.created_at)
+                        ),
+                    };
+                    (entry.input.clone(), attr, sel_body.into_any_element())
+                } else {
+                    let note_text = if entry.input.trim().is_empty() {
+                        localized_mood
+                            .map(|m| m.to_owned())
+                            .unwrap_or_else(|| self.tr("随笔", "Note").to_owned())
                     } else {
-                        self.tr("收藏", "Star")
-                    },
-                    IconName::Heart,
-                    Action::Favorite(entry.id.clone()),
-                    cx,
-                ))
-                .child(self.button_with_icon(
-                    self.tr("删除", "Delete"),
-                    IconName::X,
-                    Action::DeleteEntry(entry.id.clone()),
-                    cx,
-                ));
-            if let Some(loc) = &entry.location
-                && self.store.state.books.iter().any(|b| b.id == loc.book_id)
-            {
-                let loc = loc.clone();
-                bar = bar.child(
-                    Button::new(SharedString::from(format!("return-{}", entry.id)))
-                        .text()
-                        .icon(IconName::BookOpen)
-                        .font_family(self.ui_font())
-                        .text_color(rgb(hex(&t.accent)))
-                        .label(self.tr("回到书中", "Return to Book"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(book) = this
-                                .store
+                        entry.input.clone()
+                    };
+                    let mut mood_body = v_flex().gap_2p5().child(
+                        div()
+                            .text_size(px(TEXT_BODY))
+                            .font_family(self.editorial_font())
+                            .line_height(relative(1.72))
+                            .text_color(rgb(hex(&t.text)))
+                            .child(note_text.clone()),
+                    );
+                    if let Some(reply) = real_reply {
+                        mood_body = mood_body.child(
+                            div()
+                                .pl_3()
+                                .border_l_2()
+                                .border_color(self.border_subtle())
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .line_height(relative(1.65))
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(reply.to_owned()),
+                        );
+                    }
+                    let attr = format!(
+                        "{} · {}",
+                        localized_mood.unwrap_or_else(|| self.tr("随笔", "Note")),
+                        display_time(&entry.created_at)
+                    );
+                    (note_text, attr, mood_body.into_any_element())
+                };
+
+                let kind_label = if entry.kind == "ticket" {
+                    self.tr("完读纸签", "Closing Slip").to_owned()
+                } else if entry.kind == "selection" {
+                    entry
+                        .location
+                        .as_ref()
+                        .and_then(|loc| {
+                            self.store
                                 .state
                                 .books
-                                .iter_mut()
+                                .iter()
                                 .find(|b| b.id == loc.book_id)
-                            {
-                                book.location = Some(loc.clone());
+                                .map(|b| {
+                                    if en {
+                                        b.title.clone()
+                                    } else {
+                                        format!("《{}》", b.title)
+                                    }
+                                })
+                        })
+                        .unwrap_or_else(|| self.tr("句子", "Quote").to_owned())
+                } else if let Some(mood) = localized_mood {
+                    format!("{} · {mood}", self.tr("随笔", "Note"))
+                } else {
+                    self.tr("随笔", "Note").to_owned()
+                };
+
+                // QuoteCardDraft NEVER includes demo templates
+                let card_draft = QuoteCardDraft {
+                    text: quote_text,
+                    attribution: quote_attribution,
+                    note: real_reply.map(str::to_owned),
+                    style: QuoteCardStyle::from_theme_id(&t.id),
+                };
+
+                let entry_id_for_toggle = entry.id.clone();
+                let meta_row = h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(self.border_subtle())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(display_time(&entry.created_at)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(if entry.kind == "mood" && entry.mood.is_some() {
+                                        rgb(mood_badge_text_color(entry.mood.as_deref(), is_dark))
+                                    } else {
+                                        rgb(hex(&t.accent))
+                                    })
+                                    .child(kind_label),
+                            )
+                            .when(entry.favorite, |el| {
+                                el.child(
+                                    Icon::new(IconName::Heart)
+                                        .size(px(12.))
+                                        .text_color(rgb(hex(&t.accent))),
+                                )
+                            }),
+                    )
+                    .child(self.journal_inline_button(
+                        format!("journal-entry-toggle-{}", entry.id),
+                        format!("journal-entry-toggle-{entry_idx}"),
+                        if is_expanded {
+                            self.tr("收起", "Less")
+                        } else {
+                            self.tr("操作", "Actions")
+                        },
+                        Some(if is_expanded {
+                            IconName::X
+                        } else {
+                            IconName::Ellipsis
+                        }),
+                        move |this, _, _, cx| {
+                            let key = format!("__journal_entry_expanded:{entry_id_for_toggle}");
+                            if !this.spoilers.remove(&key) {
+                                this.spoilers.insert(key);
                             }
-                            this.act(Action::Open(loc.book_id.clone()), window, cx);
-                        })),
-                );
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+
+                let mut entry_card = v_flex()
+                    .id(SharedString::from(format!("journal-entry-{}", entry.id)))
+                    .debug_selector({
+                        let eid = entry.id.clone();
+                        move || format!("journal-entry-{eid}")
+                    })
+                    .w_full()
+                    .p_5()
+                    .gap_3()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.paper)))
+                    .border_1()
+                    .border_color(self.border_subtle())
+                    .child(body_el);
+
+                if is_expanded {
+                    let mut actions_row = h_flex().gap_1p5().flex_wrap().items_center().pt_1();
+                    actions_row = actions_row.child(self.button_with_icon_id(
+                        format!("journal-entry-fav-{}", entry.id),
+                        if entry.favorite {
+                            self.tr("已收藏", "Starred")
+                        } else {
+                            self.tr("收藏", "Star")
+                        },
+                        IconName::Heart,
+                        Action::Favorite(entry.id.clone()),
+                        cx,
+                    ));
+                    if let Some(loc) = &entry.location
+                        && glow_core::model::valid_cfi(&loc.cfi)
+                        && self.store.state.books.iter().any(|b| b.id == loc.book_id)
+                    {
+                        let loc = loc.clone();
+                        let ret_id = format!("return-{}", entry.id);
+                        #[cfg(all(test, feature = "ui-test"))]
+                        self.record_rendered_button_id(&ret_id);
+                        actions_row = actions_row.child(
+                            Button::new(SharedString::from(ret_id))
+                                .ghost()
+                                .icon(IconName::BookOpen)
+                                .font_family(self.ui_font())
+                                .text_size(px(TEXT_SM))
+                                .text_color(rgb(hex(&t.accent)))
+                                .label(self.tr("回到书中", "Return to Book"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(book) = this
+                                        .store
+                                        .state
+                                        .books
+                                        .iter_mut()
+                                        .find(|b| b.id == loc.book_id)
+                                    {
+                                        book.location = Some(loc.clone());
+                                    }
+                                    this.act(Action::Open(loc.book_id.clone()), window, cx);
+                                })),
+                        );
+                    }
+                    if entry.kind == "ticket" {
+                        actions_row = actions_row.child(self.button_with_icon_id(
+                            format!("journal-entry-ticket-{}", entry.id),
+                            self.tr("保存票根 PNG", "Save Ticket PNG"),
+                            IconName::ImageDown,
+                            Action::SaveJournalTicketPng(entry.id.clone()),
+                            cx,
+                        ));
+                    }
+                    actions_row = actions_row
+                        .child(self.button_with_icon_id(
+                            format!("journal-entry-quote-{}", entry.id),
+                            self.tr("生成书摘卡", "Quote Card"),
+                            IconName::ImageDown,
+                            Action::OpenQuoteCard(Box::new(card_draft)),
+                            cx,
+                        ))
+                        .child(self.button_with_icon_id(
+                            format!("journal-entry-del-{}", entry.id),
+                            self.tr("删除", "Delete"),
+                            IconName::Trash,
+                            Action::DeleteEntry(entry.id.clone()),
+                            cx,
+                        ));
+                    entry_card = entry_card.child(meta_row).child(actions_row);
+                } else {
+                    entry_card = entry_card.child(meta_row);
+                }
+
+                timeline_pane = timeline_pane.child(entry_card);
             }
-            let entry_body = if locked {
-                div()
-                    .p_5()
-                    .rounded_xl()
-                    .bg(rgb(hex(&t.background)).opacity(0.68))
-                    .border_1()
-                    .border_color(self.border_subtle())
-                    .text_size(px(TEXT_SM))
-                    .font_family(self.ui_font())
-                    .text_color(rgb(hex(&t.muted)))
-                    .child(self.tr(
-                        "手账私密遮罩已开启 · 点击右上角「解锁手账」后阅读内容",
-                        "Journal privacy lock is on · Click Unlock at top-right to read entries",
-                    ))
-                    .into_any_element()
-            } else {
-                self.echo_card(&entry.echo, &display_input, entry.kind == "selection", cx)
-            };
-            content = content.child(
-                v_flex()
-                    .id(SharedString::from(entry.id.clone()))
-                    .p_5()
-                    .gap_4()
-                    .rounded_2xl()
-                    .border_1()
-                    .border_color(self.border_subtle())
-                    .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.90 } else { 0.94 }))
-                    .shadow_sm()
-                    .child(bar)
-                    .child(entry_body),
-            );
         }
+
+        // Responsive 4:6 two-column layout on wide screens, auto-stacks to single column on narrow screens
+        let two_column_body = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_6()
+            .items_start()
+            .child(writer_pane)
+            .child(timeline_pane);
+
+        let mut content = v_flex()
+            .w_full()
+            .max_w(px(1160.))
+            .mx_auto()
+            .gap_5()
+            .child(header);
+
+        if let Some(breathing) = self.render_journal_breathing_drawer(cx) {
+            content = content.child(breathing);
+        } else if calendar_open {
+            content = content.child(self.render_journal_calendar_drawer(cx));
+        } else if postcard_open {
+            content = content.child(self.render_journal_postcard_drawer(cx));
+        }
+        if more_open {
+            content = content.child(self.render_journal_more_menu(cx));
+        }
+        content = content.child(two_column_body);
+
         v_flex()
             .id("journal-scroll")
             .track_scroll(&self.mood_scroll)

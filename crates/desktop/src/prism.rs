@@ -71,6 +71,7 @@ impl ThemeAtmosphere {
 
 #[derive(Clone)]
 pub struct MotionSnapshot {
+    #[allow(dead_code)]
     pub pointer_smooth: Point<Pixels>,
     pub phase: f32,
     pub atmosphere: ThemeAtmosphere,
@@ -81,9 +82,12 @@ pub struct MotionSnapshot {
     pub is_dark: bool,
     pub accent: u32,
     pub reduced_motion: bool,
+    #[allow(dead_code)]
     pub pet_jump: f32,
     pub pet_sparks: Vec<BurstSpark>,
+    #[allow(dead_code)]
     pub pet_happy: bool,
+    #[allow(dead_code)]
     pub pet_mood: Option<String>,
 }
 
@@ -417,6 +421,7 @@ pub fn prism_rail_vertical(_snap: MotionSnapshot) -> impl IntoElement {
 /// Interactive Pixel Prism Cat & Warm Lamp Spirit perched above cards
 /// (directly inspired by Obsidian Prism's Clawd mascot & the user's screenshot).
 /// Their glowing eyes follow the user's mouse cursor in real time and bounce happily on click.
+#[allow(dead_code)]
 pub fn prism_companion_canvas(snap: MotionSnapshot) -> impl IntoElement {
     canvas(
         |_, _, _| (),

@@ -192,6 +192,7 @@ impl ReadingApp {
             _ => [0x385043, 0x69503d, 0x364d56, 0x524656],
         }
     }
+    #[allow(dead_code)]
     pub(super) fn theme_hud_palette(&self) -> (u32, Rgba) {
         match self.theme().id.as_str() {
             "forest" => (0x133352, rgb(0xbae6fd)),
@@ -220,6 +221,7 @@ impl ReadingApp {
             cx.notify();
         });
     }
+    #[allow(dead_code)]
     pub(super) fn scene_asset(&self) -> &'static str {
         Self::scene_asset_for(&self.theme().id).unwrap_or("scene.png")
     }
@@ -333,6 +335,7 @@ impl ReadingApp {
         let (text, source, target) = pool.into_iter().nth(idx)?;
         Some((text, source, target, total))
     }
+    #[allow(dead_code)]
     pub(super) fn pet_dock(&self, id: &'static str, cx: &Context<Self>) -> impl IntoElement {
         let snap = self.motion_snapshot();
         div()
@@ -1208,6 +1211,7 @@ impl ReadingApp {
                 )
             })
     }
+    #[allow(dead_code)]
     pub(super) fn mood_button(&self, mood: &str, active: bool, cx: &Context<Self>) -> Div {
         let t = self.theme();
         let accent_hex = hex(&t.accent);

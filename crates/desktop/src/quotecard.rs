@@ -84,10 +84,14 @@ pub struct QuoteCardDraft {
 
 #[derive(Clone, Debug)]
 pub struct CompletionTicketDraft {
+    /// Retained for data-contract compatibility; intentionally never rendered on the ticket PNG.
+    #[allow(dead_code)]
     pub ticket_no: u32,
     pub title: String,
     pub author: String,
     pub finished_date: String,
+    /// Retained for data-contract compatibility; intentionally never rendered on the ticket PNG.
+    #[allow(dead_code)]
     pub reading_minutes: u32,
     pub highlight: Option<String>,
     pub letter: String,
@@ -648,14 +652,14 @@ fn render_png_with_font_system(
     canvas.fill_rounded_rect(BoxRect::new(pad_x + 16, cy + 70, 8, 8), 4.0, accent, 0.92);
 
     let header_tag = match draft.style {
-        QuoteCardStyle::Sky => "GLOW · 晴空书房书摘",
-        QuoteCardStyle::Totoro => "GLOW · 夏风樟树书摘",
-        QuoteCardStyle::Spirited => "GLOW · 浅海晚风书摘",
-        QuoteCardStyle::Howl => "GLOW · 秘密花园书摘",
-        QuoteCardStyle::Kiki => "GLOW · 海港暖阳书摘",
-        QuoteCardStyle::Lantern => "GLOW · 雨夜灯巷书摘",
-        QuoteCardStyle::Prism => "GLOW · 月夜星砂书摘",
-        QuoteCardStyle::Paper => "GLOW · 素纸晨光书摘",
+        QuoteCardStyle::Sky => "晴空旧书房 · 书摘",
+        QuoteCardStyle::Totoro => "夏风樟树下 · 书摘",
+        QuoteCardStyle::Spirited => "浅海晚风号 · 书摘",
+        QuoteCardStyle::Howl => "山谷秘密花园 · 书摘",
+        QuoteCardStyle::Kiki => "海港烘焙屋 · 书摘",
+        QuoteCardStyle::Lantern => "雨夜灯笼巷 · 书摘",
+        QuoteCardStyle::Prism => "月夜星砂 · 书摘",
+        QuoteCardStyle::Paper => "素纸晨光 · 书摘",
     };
     draw_text(
         &mut canvas,
@@ -736,7 +740,7 @@ fn render_png_with_font_system(
         draw_text(
             &mut canvas,
             &mut text_ctx,
-            "读时批注 · MARGINALIA",
+            "读时批注",
             BoxRect::new(pad_x + 24, box_y + 16, content_w - 40, 26),
             TextStyle::fixed("Microsoft YaHei UI", 17, 600, accent),
         );
@@ -799,7 +803,7 @@ fn render_png_with_font_system(
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "微光阅读 · GLOW READING",
+        "微光阅读",
         BoxRect::new(pad_x + 68, seal_y + 4, 420, 28),
         TextStyle::fixed("Microsoft YaHei UI", 20, 600, ink),
     );
@@ -975,23 +979,32 @@ fn render_ticket_png_with_font_system(
     let pad_x = cx + 62;
     let content_w = cw - 124;
 
-    // Header badge + ticket serial number
-    canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 52, 236, 36), 18.0, accent, 0.14);
+    // Header badge + quiet completion date (zero serial number, zero streak or rank)
+    canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 52, 188, 36), 18.0, accent, 0.14);
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "GLOW · 完读纪念票根",
-        BoxRect::new(pad_x + 20, cy + 58, 200, 26),
+        "完读纪念票根",
+        BoxRect::new(pad_x + 22, cy + 58, 152, 26),
         TextStyle::fixed("Microsoft YaHei UI", 18, 600, accent),
     );
-    let serial = format!("NO. {:04}", draft.ticket_no.max(1));
-    draw_text(
-        &mut canvas,
-        &mut text_ctx,
-        &serial,
-        BoxRect::new(cx + cw - 208, cy + 56, 150, 30),
-        TextStyle::fixed("Consolas", 24, 700, accent),
-    );
+    let header_date = draft.finished_date.trim();
+    if !header_date.is_empty() {
+        draw_text_fitted(
+            &mut canvas,
+            &mut text_ctx,
+            header_date,
+            BoxRect::new(cx + cw - 224, cy + 58, 162, 28),
+            TextStyle {
+                font_family: "Microsoft YaHei UI",
+                max_font_px: 20,
+                min_font_px: 16,
+                weight: 500,
+                color: muted,
+                single_line: true,
+            },
+        );
+    }
 
     // Book title & author
     let title_clean = normalize_card_text(&format!("《{}》", draft.title.trim()), 46);
@@ -1009,20 +1022,11 @@ fn render_ticket_png_with_font_system(
             single_line: false,
         },
     );
-    let meta = if draft.reading_minutes > 0 {
-        format!(
-            "{}  ·  完读于 {}  ·  共静读 {} 分钟",
-            draft.author.trim(),
-            draft.finished_date.trim(),
-            draft.reading_minutes
-        )
-    } else {
-        format!(
-            "{}  ·  完读于 {}",
-            draft.author.trim(),
-            draft.finished_date.trim()
-        )
-    };
+    let meta = format!(
+        "{}  ·  完读于 {}",
+        draft.author.trim(),
+        draft.finished_date.trim()
+    );
     draw_text_fitted(
         &mut canvas,
         &mut text_ctx,
@@ -1093,7 +1097,7 @@ fn render_ticket_png_with_font_system(
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "微光阅读 · GLOW READING",
+        "微光阅读",
         BoxRect::new(pad_x, stub_y + 12, 420, 30),
         TextStyle::fixed("Microsoft YaHei UI", 22, 700, ink),
     );
@@ -1951,6 +1955,28 @@ mod tests {
         assert!(
             render_ticket_png_with_font_system(&ticket, &mut empty_fs).is_err(),
             "rendering completion ticket with zero fonts must return Err"
+        );
+    }
+
+    #[test]
+    fn ticket_and_quote_card_omit_serial_numbers_and_bilingual_prefixes() {
+        let src = include_str!("quotecard.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod_src.contains("NO. {:04}"),
+            "completion ticket PNG must never render performance serial numbers"
+        );
+        assert!(
+            !prod_src.contains("GLOW ·"),
+            "PNG cards must not render decorative bilingual GLOW prefixes"
+        );
+        assert!(
+            !prod_src.contains("MARGINALIA"),
+            "quote card PNG must not render decorative bilingual MARGINALIA suffix"
+        );
+        assert!(
+            !prod_src.contains("共静读"),
+            "completion ticket PNG must not render reading-minute stats"
         );
     }
 }
