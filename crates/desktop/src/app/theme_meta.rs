@@ -1398,6 +1398,7 @@ pub(super) fn mood_badge_text_color(mood: Option<&str>, is_dark: bool) -> u32 {
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn is_late_night_hour() -> bool {
     let hour = time::OffsetDateTime::now_local()
         .unwrap_or_else(|_| time::OffsetDateTime::now_utc())

@@ -1,57 +1,63 @@
-# Design System: 微光阅读 · Glow Reading
+# 微光阅读 · Glow Reading 交互设计规格 v2.3
 
-> **Status**: Single Source of Truth (`v2.2` Redesign Baseline)  
-> **Scope**: GPUI Native Desktop Shell (`crates/desktop/src/app/`) + Embedded WebView Reader (`web/src/`) + Core Theme Tokens (`crates/core/src/model.rs`)  
-> **Languages**: Simplified Chinese (`zh-CN`, primary) & English (`en-US`, full parity)
+**2026-12-13　桌面架构与交互验收基线**　简体中文 `zh-CN` 与英语 `en-US` 同等可用。本文规定下一步的实现与验收，不代表已有功能通过实测。能力编号对齐[留存契约 §4](docs/UI_TRIAGE_CONTRACT.md)，协议以 `crates/core/src/bridge.rs` 为准。尺寸均为逻辑 px，时间从触发事件起算。
 
----
+## 1　阅读从哪一句开始
 
-## 1. Visual Theme & Atmosphere
+| 设计锚点 | 落到组件 | 一眼可验的结果 |
+|---|---|---|
+| Kinfolk 的无涂布书页 | 书房续读切片与书页共用正文排印、单侧浅书脊和静态台灯光晕 | 书名下直接读到原文。切片只有一条阅读路径，页面没有问候横幅、封面墙或推荐栏 |
+| Readwise Reader / iA Writer 的无框阅读 | 正文占满可读区域，边缘工具和页边纸条由读者召回 | 停手后只留正文、淡章节名和一处进度，选一句不会把书推开 |
+| Linear 的键盘调度 | 菜单、快捷键、`Ctrl+K` 共享命令、宿主页及可用性判断 | 用键盘能从任一页进入目标并原路返回，输入焦点不丢失 |
+| Heartfelt 雨窗与 Mineradio 黑场 | 深夜电台独立全屏，纯黑点云舞台与色散玻璃仅在电台内 | 左下角一键切入，`Esc` 可回到原句或未写完的一行 |
 
-**Design Philosophy**: *"When the window opens, the outside world goes quiet."*  
-Glow Reading is a calm, tactile, local-first private reading study — not a flashy AI dashboard, not a noisy media portal, and not a gamified habit tracker. The visual craft draws from fine uncoated book paper, soft daylight shifting toward a warm desk lamp, architectural Japanese/Nordic stationery, and Swiss-editorial typographic restraint. Every pixel exists to protect reading flow; chrome retreats until invited.
+### 1.1　组件树与所有权
 
-### Taste Calibration Spectrum
-- **Density — `4 / 10` (Calm Daily Study)**: Generous margins, scannable breathing room around books and notes, and uncluttered toolbars. Never "Cockpit Dense" and never marketing-site sparse.
-- **Variance — `3 / 10` (Quietly Structured)**: Predictable, restful spatial anchors across Study, Reader, and Journal so long reading sessions require zero reorientation. Asymmetric emphasis is reserved only for editorial moments (e.g., Vinyl Turntable + Broadcast Note in Late-Night Radio, or Quote Cards / Completion Tickets).
-- **Motion — `3 / 10` (Restrained Tactile Ease)**: Brisk, weighty state feedback (`140–200ms`) when the reader touches a control, opens a drawer, or turns a page. **Strictly `0 FPS` at rest.** Organic ambient motion is allowed only during active audio playback (visible turntable/level indicator) or active 4-7-8 breathing sessions.
+下列名称标明目标职责，不宣称存在同名实现。`/` 表示互斥页面，缩进表示渲染边界。
 
----
+```text
+GPUI Window
+  NavigationHost  菜单触发器 → Sidebar (sidebar.rs) → 氛围浮层 / 设置
+  PageHost
+    Study (shelf.rs)      续读纸页 / 示范首段 → 查找与导入 → 单一书列
+    Reader (reader.rs)    上缘工具 → 原生纸签 + EPUB WebView + 原生纸签 → 下缘操作
+      EPUB (web/src/reader.ts)   正文、选区、墨条、词签、边标、专注栏、章节进度
+      NativeDrawer              回响纸条 / 目录 / 搜索 / 排版 / 划线 / 伴读 / 听书
+    Journal (mood_journal.rs)   锁面 / 书写纸 + 时间线 → 更多与二级抽屉
+    Preferences                 阅读空间 / AI 共读 / 听书语音 / 同步与备份 / 通用与快捷键
+    Radio (radio_view.rs)       独立电台 WebView (web/src/radio/) / 原生静态降级
+  OverlayHost  命令面板 / 引导 / 主动确认 / 就地错误与撤销
+```
 
-## 2. Color Palette & Roles
+书房、手账、导航、设置、所有原生抽屉和纸签只用 Rust GPUI 的排版、线、静态填色和图像。禁止 HTML、CSS、Shader、WebGL 或隐藏舞台。正文只用一个 EPUB WebView，保留图文、CFI 与选择能力。原生纸签和抽屉在 WebView **外**分配互不相交的矩形，禁靠浮层穿透子窗口。电台与正文不同时挂载可见视图。跨页只保存状态，绝不在书房、手账创建或挂载后台雨窗。
 
-### Core Color Laws
-1. **Single Accent Discipline**: Each Glow Space exposes **at most 1 functional accent color** with **HSL saturation strictly below 80%** (calibrated between `29%` and `69%`).
-2. **Zero Pure Black, Zero AI Neon**: Pure black (`#000000`), high-saturation neon purple/magenta (`#9B87FF`, `#A855F7`), iridescent rainbow borders, and neon outer-glow shadows are **permanently banned**.
-3. **Guaranteed Contrast Floors (WCAG 2.1)**:
-   - Reading & UI Primary Text (`text` on `paper`): **`>= 7.0:1` (WCAG AAA)** — calibrated `12.5:1 – 14.1:1` across all 9 built-in spaces.
-   - Secondary / Muted Text (`muted` on `paper`): **`>= 4.5:1` (WCAG AA)** — calibrated `6.4:1 – 8.1:1`.
-   - Accent Text & Primary Buttons (`accent` on `paper` AND `accent` on `background`): **`>= 4.5:1` (WCAG AA)**; text inside solid `accent` fills MUST always use `paper` (never hardcoded `#FFFFFF`).
-   - Non-Text UI Boundaries (input borders, focus rings, scrollbar thumbs, active tracks): **`>= 3.0:1` (WCAG 1.4.11)**.
-4. **Unified Luminance Detection**: Light vs. dark polarity MUST be computed identically across Rust (`glow-core` / GPUI) and TypeScript (`web/src/`) via WCAG relative luminance (`L < 0.179` ⇒ dark). Comparing packed RGB integers (`<= 0x606060` or `> 0x808080`) is banned.
+### 1.2　首屏预算与入口
 
-### 2.1 Flagship Light Space — 晴空旧书房 (`forest` · Sunlit Study, Default)
-- **Sky Wash Backdrop** (`#DCEBF8`) — Root app window canvas, subtle window framing behind surfaces
-- **Porcelain Paper** (`#F8FCFF`) — Reading page, sidebar surface, book cards, modal sheets
-- **Deep Ink Navy** (`#1A324C`) — Primary text and headlines (`12.69:1` on paper)
-- **Slate Mist** (`#425F7D`) — Secondary descriptions, chapter metadata, form labels (`6.43:1` on paper)
-- **Architectural Blue** (`#1F66A6`) — Singular accent for primary CTA, active nav bar, links, and focus rings (`5.80:1` on paper, `4.92:1` on backdrop, `68.5%` sat)
-- **Whisper Structural Line** (`rgba(26, 50, 76, 0.12)`) — `1px` dividers and card hairlines
-- **Input Field Border** (`#6B7F94`) — Resting text input/textarea border (`4.00:1` on paper, `3.40:1` on backdrop)
+完成引导，无悬停、选文、展开层时，逐个计独立操作、输入、内容集合及进度。集合内每条只有一个展开目标。宽屏不加项，激活后出现的次级工具失焦即退。首次 `privacy_seen` 门控保留选空间、选书、隐私说明与跳过，跳过即见真实内容。
 
-### 2.2 Redesigned Sanctuary Dark Space — 月夜星砂 (`prism` · Moonlit Slate)
-> *Replaces the legacy dark-slate + neon-purple "Starlight Prism" aesthetic while retaining persisted theme `id: "prism"` for seamless backward compatibility. All cursor trails, spotlight beams, rainbow strips, and click ripples are removed.*
+| 场景 | 硬上限 | 默认构成 |
+|---|---:|---|
+| 书房 | 6 | 菜单、接着读、书列、搜索、导入、找书。空库仅菜单、示范首段、导入、浏览公版馆 |
+| 书页 | 4 | 正文含页眉章节名、单处页脚章节进度。菜单与工具为两个边缘触发位，默认隐去 |
+| 专注 | 2 | 正文、单处进度，隐藏章节名 |
+| 手账 | 5 | 菜单、书写区、保存、时间线、更多。空态原位替换时间线 |
+| 手账已锁 | 3 | 菜单、无内容的遮罩说明、解锁。空库同样处理 |
 
-- **Midnight Harbor** (`#0F151E`) — Root dark window canvas (never `#000000`)
-- **Deep Slate Paper** (`#161F2B`) — Reading page, sidebar surface, card and modal fill
-- **Moonlight Ivory** (`#E7EDF5`) — Primary text (`14.09:1` on paper)
-- **Silver Ash** (`#9BA9BC`) — Secondary copy and metadata (`6.95:1` on paper)
-- **Moonlit Steel Blue** (`#7FA9CE`) — Singular calm accent for CTAs, active tabs, and focus rings (`6.69:1` on paper, `7.39:1` on backdrop, `44.6%` sat)
-- **Night Structural Line** (`rgba(231, 237, 245, 0.12)`) — `1px` structural hairline
-- **Dark Input Border** (`#64788E`) — Resting input/textarea border (`3.65:1` on paper)
+**重逢例外**　编号 13 在 v2.3 从仅在工具内提示改为符合 §3.2 时自动呈现一次内联纸签，同时保留工具入口。此时章节与前情随正文阅读，静止可见项按正文、进度、前情唤醒、收起计 **4 项**。两处边缘按钮在唤起前不可见。专注态暂缓展示，退出专注后再判断，不占专注的两项预算。
 
-### 2.3 Complete Calibrated 9-Space Matrix (`crates/core/src/model.rs`)
-Every built-in space stays within one cohesive temperature family (no warm/cool gray drift) and passes all WCAG AA/AAA & `< 80%` saturation checks:
+**侧栏**　桌面展开宽度从 228px 收至 **184px**。默认收在菜单内。由上到下只留品牌微标、书房 / 书页 / 手账三轴、弹性留白、左下单颗氛围胶囊、设置。进入书页时即使此前展开也用 160ms 收起，释放占位。左上缘悬停显示菜单按钮，点击、触控左上角或 `Alt+M` 展开，再按或 `Esc` 收起。品牌微标兼作菜单的快捷指令入口，含静读计时与快捷键帮助，不加常驻行。设置进入五分区偏好。
+
+**氛围胶囊**　单行，主区以静态图标和短文字显示真实声景开关或正在听的台，尾端电台键有独立焦点和名称。点尾键直接进电台，不先开浮层。点主区才构建同一浮层的「声音」「阅读空间」两页，含播放开关、六轨混音与九空间画廊，关闭销毁控件并保留实际播放与主题。下文「菜单 → 声音 / 阅读空间 / 深夜电台」均指这些命中区。窄窗仍有完整可访问名称。禁止另挂播放条、主题条、计时器或装饰胶囊。
+
+**命令与返回**　`Ctrl+K` 输入筛选，↑↓ 随焦点滚动，Enter 按当前命令标识执行，禁止按固定序号。支持搜主题名、昼夜、暖光、减少动效、声景、静读、电台、公版馆、慢读箱、OPDS、专注、前情、听书、呼吸、私密、导出、同步、备份、诊断、检查更新。先过锁和权限，再切宿主页，最后开目标。无活动书先到书房选书，保留目标，取消回原处。`Ctrl+O` 导入，`Ctrl+F` 搜当前页，`Ctrl+/` 或 `F1` 帮助，macOS 为上述 Ctrl 组合提供 Cmd 等价键。输入法组合中不截键，文本框保留选字、方向键、复制和撤销。
+
+`Esc` 每次只退一层。先处理输入法、未保存编辑的保留 / 放弃选择、顶层确认或弹层，再收词签、墨条、抽屉或侧栏，随后退专注或电台纯享、恢复手动隐藏的电台控制，最后退电台。按栈恢复触发控件、滚动位置、草稿光标和书页 CFI，触发器消失则聚焦所属集合。任何时刻只允许一个阻塞层，阻断背后点击、滚轮与焦点，不叠确认框。
+
+## 2　纸墨、文字与交互令牌
+
+### 2.1　九套微光空间
+
+下表原样继承 v2.2。`forest` 默认，`prism` 保留历史 ID。表中比值和百分数是基线显示值，放行须按实际渲染色重算。
 
 | Theme `id` | Display Name (ZH / EN) | Backdrop | Paper | Primary Ink | Muted Text | Accent (Sat `< 80%`) | Ink/Paper CR | Accent/Bg CR |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -65,10 +71,7 @@ Every built-in space stays within one cohesive temperature family (no warm/cool 
 | `lantern` | 雨夜灯笼巷 · Lantern Alley | `#15121D` | `#201B26` | `#F5E9D6` | `#C4B09D` | `#D99852` (64.0%) | `14.05:1` | `7.54:1` |
 | `prism` | 月夜星砂 · Moonlit Slate | `#0F151E` | `#161F2B` | `#E7EDF5` | `#9BA9BC` | `#7FA9CE` (44.6%) | `14.09:1` | `7.39:1` |
 
-*Late-Night Radio Sanctuary Mode* uses a dedicated warm-dark walnut surface (`#16110E`) with **Warm Lamp Amber** (`#D9944E`, `7.40:1` contrast, `64.7%` sat) and off-white parchment copy (`#F4EBDD`).
-
-### 2.4 Semantic, Status & Highlight Ink Tokens (Polarity-Aware)
-Never reuse a single light-mode hex across light and dark spaces.
+### 2.2　双极性语义与四色墨痕
 
 | Semantic Role | Light Space Token | Dark Space Token | Functional Role |
 | :--- | :--- | :--- | :--- |
@@ -81,181 +84,211 @@ Never reuse a single light-mode hex across light and dark spaces.
 | **Highlight · Rose** (`rose`) | **Dried Rose** (`#AF4556`, `5.35:1`) | **Blush Clay** (`#DF8A97`, `5.99:1+`) | Emotional resonance ink |
 | **Highlight · Dusk** (`prism` key) | **Indigo Slate** (`#4D5E91`, `6.12:1`) | **Periwinkle Mist** (`#92A8D6`, `6.41:1+`) | Replaces neon purple `#A855F7` while preserving persisted highlight key |
 
-*Public Domain Catalog book cards* MUST derive their card accent from the active space's palette or use polarity-adapted dark-safe tints (never rendering hardcoded light-mode hexes directly on dark paper).
+- `background` 取 Backdrop，`paper` 用于书页和抽屉，`text`、`muted`、`accent` 分别映射后三个色槽。每套只用一个功能强调色，HSL 饱和度 **< 80%**。语义色与墨色只表达状态或书摘分类。公版封面周边、预览和自定义主题走同一令牌。组件禁止硬编码单主题色、纯黑底、霓虹、彩虹描边和发光投影。
+- Rust 与 Web 对 sRGB 分量先归一化，`c ≤ 0.04045` 取 `c/12.92`，否则取 `((c+0.055)/1.055)^2.4`。`L = 0.2126R + 0.7152G + 0.0722B`，纸面 `L < 0.179` 判暗。对比度按 `(较亮 L + 0.05)/(较暗 L + 0.05)`，未四舍五入前判定。禁止比较 RGB 整数。
+- 正文 `text/paper` **≥ 7.0:1**（AAA），辅助字、淡页眉页脚、强调字 **≥ 4.5:1**，`accent` 对 `paper` 和 `background` 均 ≥ 4.5:1，实心主键反用 `paper` 作字色。焦点、输入边界、滑块、滚动条与必要图形 **≥ 3:1**。对暖光、透明层、墨痕、悬停、禁用提示与退让后的最终合成色逐一验。先降装饰填色强度，再改用合格语义色或实底，仍失败阻止应用并列明不合格色对。不得直接降低辅助字到阈值以下。
+- 纸面圆角 `6–8px`，分隔用 `text` 的 12% 不透明度 `1px` 结构线，不能代替交互边界。仅装订侧一条浅阴影，外侧页角静态暖晕，均在文字区外、强度 ≤ 4%，强制颜色下移除。块间距 16px，不嵌套描边卡片。四色填充从亮 0.24 / 暗 0.30 起按对比回退，重叠不叠色，色标有名称及形状反馈。
 
----
+### 2.3　排版与控件
 
-## 3. Typography Rules
+| 用途 | 字体与规格 | 约束 |
+|---|---|---|
+| 导航、表单、标签 | 系统无衬线，苹方 / 微软雅黑 UI / Noto Sans CJK SC，拉丁 Geist | 页题 24/600，分题 17/600，正文 14/400–500，辅助 13/500。首屏不小于 13px，其余不小于 12px |
+| 正文、切片、摘录、票根 | 霞鹜文楷或思源宋体，拉丁 Newsreader，回退 Songti SC / STZhongsong / Noto Serif CJK SC | 默认 19px、行距 1.85、版心 680px。范围 16–32px、1.5–2.2、540–820px。可用空间更小时收至实际宽度，不横向裁字 |
+| 时间戳、字数、进度、倒计时、频率与全部音频参数 | Web `font-variant-numeric: tabular-nums`，GPUI 用等宽数字特性或固定数字位宽 | 位数变化预留最大宽度。仅书内代码与原始地址、密钥输入可用等宽字族 |
 
-### 3.1 Font Family Architecture (Maximum 2 Families)
-- **UI Sans (`ui_font`)** — Navigation, buttons, form controls, drawers, tables, settings, and metadata:
-  - macOS: `"PingFang SC"`, `"Geist"`, `system-ui, sans-serif`
-  - Windows: `"Microsoft YaHei UI"`, `"Geist"`, `system-ui, sans-serif`
-  - Linux: `"Noto Sans CJK SC"`, `"Geist"`, `sans-serif`
-- **Editorial & Reading Serif (`editorial_font`)** — Book body prose (WebView), quote excerpts, Quote Cards, Completion Tickets, and major Study/Journal page titles:
-  - Preferred bundled open-source CJK literary face: **`LXGW WenKai` (霞鹜文楷)** or **`Source Han Serif SC` / `Noto Serif SC`** paired with **`Newsreader` / `Instrument Serif`** for Latin scripts.
-  - Platform fallback: macOS `"Songti SC"`, Linux `"Noto Serif CJK SC"`, Windows `"STZhongsong"` / `"FangSong"` — **never `SimSun`**.
-- **Numeric Alignment**: Do **not** add a 3rd UI monospace font for timers, progress percentages, or typography readouts. Apply `font-variant-numeric: tabular-nums` (or fixed-width digit alignment in GPUI). Reserve monospace (`"Cascadia Mono"`, `"JetBrains Mono"`, `ui-monospace`) strictly for `<code>`/`<pre>` inside EPUB books and raw API URL / E2EE passphrase inputs.
-- **Banned Typefaces**: `Inter`, `SimSun` (1995 Windows bitmap Songti), `Times New Roman`, `Georgia`, `Garamond`, `Palatino`. Serif fonts are **banned** inside dense settings forms, toolbar chrome, and diagnostic tables.
+仅两套界面字体角色。禁用 Inter、SimSun、Times New Roman、Georgia、Garamond、Palatino。标题和提示只显示当前语言，英语用句首大写，说明不超过 65ch。禁装饰双语眉题、表情、宠物及其空位、火花、拖尾、虚构热度、统计徽章、读者排名和任何完读编号。
 
-### 3.2 Strict 3-Step Body Scale (+ 1 Exempt Page Title)
-Eliminate all fractional `.5px` steps and all `< 12px` text across the entire application. Differentiate subheadings, labels, and active states through **weight (`400` / `500` / `600`) and text color (`text` / `muted` / `accent`)** rather than inventing intermediate sizes.
+主按钮高 36px，每个当前操作面最多一个。次级动作用文字或线性图标。桌面命中区 ≥ 32×32px，触控 ≥ 44×44px，18px 墨点与细边标扩大透明命中区。按钮释放时提交，移出取消。滑块支持点按、拖动、方向键步进，14px 可见滑块。二值用开关，互斥用连接分段或下拉。标签常在输入框上方，间距 6px，错误紧随字段。密钥、令牌与口令默认遮蔽，显隐与复制须主动触发，禁止在日志、通知或报告中回显。
 
-| Token | Size | Weight | Line Height | Tracking | Usage |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`--text-display`** *(exempt)* | `24px` (`1.5rem`) | `600` SemiBold | `1.28` | `-0.02em` | Top-level view title (`书房`, `手账`, `偏好设置`), onboarding & modal hero title |
-| **`--text-heading`** *(Step 1)* | `17px` (`1.0625rem`) | `600` SemiBold | `1.35` | `-0.01em` | Section headers, drawer headers, dialog headers, featured card titles |
-| **`--text-body`** *(Step 2)* | `14px` (`0.875rem`) | `400` / `500` | `1.60` | `0` | Body prose, list items, navigation rows, buttons, inputs, book card titles (`500`–`600`) |
-| **`--text-sm`** *(Step 3)* | `12.5px` (`0.78125rem`) | `500` Medium | `1.50` | `0` | Form labels above inputs, card author/chapter metadata, helper text, shortcuts, captions *(absolute floor: `12px`; zero `< 13px` text above the fold in Study/Reader hero zones)* |
+Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布局。工具条单 Tab 入口，方向键循环，Web 用 `role="toolbar"` 和 `focusgroup`，不支持时用 roving tabindex。图标提供本地化名称，颜色不作为唯一提示。强制颜色用系统画布、文字、高亮和真实边框。弹层和滚动体限高并可纵向滚动，Web 用 `100dvh`。以 1024×720 和更窄分屏、200% 缩放检验末项可达。
 
-- **Reading Canvas Scale (WebView EPUB Body)**: Default `19px` (adjustable `16px–32px`), default line-height `1.85` (adjustable `1.5–2.2`), default measure `680px` (`~34–38` CJK chars / `~62–65` Latin chars per line; range `540px–820px`).
-- **Case & Measure Discipline**: Use **sentence case** for all English UI labels, tabs, and headers (zero `ALL CAPS` micro-labels). Constrain explanatory/helper prose paragraphs to `max-width: 65ch` (`<= 640px`).
+## 3　三页的空间与内容契约
 
----
+### 3.1　书房 · 先读，再找书
 
-## 4. Information Architecture & Layout Principles
+内容居中，最大宽 1160px，常规左右各 28px，窄窗各 16px。以扣除系统栏和内边距的可视高度 H 为准。正常续读态上方约 `0.60H` 给原文，下方约 `0.40H` 给书列及其搜索、导入、找书。720px 高时至少露出一行藏书。放大字号先缩短摘录，再允许全页纵向滚动，不压缩字形。禁止等大网格、跨栏横幅和第二套推荐。
 
-### 4.1 Converged 3-Axis Navigation Shell
-Directly implements the strategic convergence in [ROADMAP.md](file:///e:/reading_light/docs/ROADMAP.md#L104-L113) to eliminate top-level sprawl and duplicate pages:
+| 数据条件 | 上部阅读面 | 下部与转移 |
+|---|---|---|
+| 当前书有可恢复位置，含仅一本书 | 书名、当前章、上次停留处真实连续原文，缺片段可用同书已读范围内最近划线并标来源。唯一主按钮「接着读」始终回存档 CFI | 默认书列按书 ID 去重。仅一本时不补第二张书卡，切片聚焦或右击也能进书目更多 |
+| 有书但无有效续读点 | 书列前移，点书从书首打开。位置失效给出重试或从目录定位，保留旧位置 | 不伪造进度、摘录或在读书。仅摘录缺失时仍可按有效位置续读，并可重取原文 |
+| 空库 | 首帧直接排印随包内置示范短篇的标题、作者与可读第一段，无需联网、入库、点击或等待动画 | 唯一主键「导入书籍」，次级「浏览微光公版馆」打开找书并选中公版馆，仍可切慢读箱和 OPDS。示范不计入书库和阅读史，加载真实书时不能拿它占位 |
+| 找书、搜索或筛选中 | 收起切片，让位给唯一结果集。找书展开同级下划线标签「我的书架 / 微光公版馆 / 慢读箱 / OPDS 书源」 | 搜索书名、作者、标签，按全部 / 在读 / 想读 / 完读 / 搁置筛选，当前书回归结果。筛空可一键重置。离开恢复切片和滚动锚点 |
 
-1. **Left Navigation Rail (`228px` fixed on desktop, hidden in Reader Focus Mode & Radio Pure Sanctuary)**:
-   - **Brand Wordmark**: `32px` rounded app mark + `17px` SemiBold `"微光阅读"` / `"Glow Reading"` (no sub-12px tagline clutter).
-   - **3 Primary Axes Only**:
-     1. **书房 · Study** — Bookshelf, Public Domain Catalog, Slow-Read Inbox, OPDS Feeds
-     2. **书页 · Reader** — Active book WebView + collapsible Desk Companion drawers
-     3. **手账 · Journal** — Unified mood composer (absorbing former `Page::Mood` with char counter, cancel, 4-7-8 breathing, and inline reply) + unified timeline of mood reflections, highlights, echoes, and completion tickets
-   - **Quick Command Row**: Single clean `Ctrl+K` trigger (`14px` label + `12px` key hint).
-   - **Bottom Persistent Ambient Capsule** (replaces cramped 2×2 truncated buttons):
-     - **Row 1 — Soundscape & Late-Night Radio**: One-click play/pause + active soundscape/station summary + `调音` (Soundscape Mixer) and `电台` (expands full-window Late-Night Radio sanctuary).
-     - **Row 2 — Full-Width Reading Space Switcher**: Color swatch dot + full untruncated space name (e.g., `晴空旧书房` / `雨夜灯笼巷` — never ellipsized to 4 characters) opening the quick switcher popover.
-   - **Minimal Utility Footer** (`32px` min-height targets): Focus Timer (`静读` / live countdown), Daylight Auto toggle, Preferences (`设置`, opens categorized Settings view), and Shortcuts (`?`).
+书列每行一个打开目标，封面无覆盖物，书名至多两行、作者和至多一行真实状态。聚焦或悬停出现更多，右击、触屏长按同路。公版馆分类改变成员，心情只稳定重排同一集合，清除后复原。无重复书卡、今日分钟或情绪推荐墙。
 
-2. **Categorized Preferences View (`偏好设置`, replacing monolithic `Page::Themes`)**:
-   - Organized into **5 clean top/side tabs** so no user ever scrolls past 3,000px to find Language or DIY Theme:
-     - `阅读空间` (Glow Space Gallery + Import/Export + DIY Editor modal/drawer)
-     - `AI 共读` (Provider selector, endpoint, model discovery, masked API key)
-     - `听书语音` (Offline/Cloud TTS engine, voice, rate, audio cache)
-     - `同步与备份` (GitHub / Sync Folder, masked E2EE passphrase, SQLite health & `.glowbackup`)
-     - `通用与快捷键` (Language ZH/EN, Daylight Auto, Reduced Motion, Companions, Updates, Shortcuts)
+### 3.2　书页 · 边缘工具与前情
 
-### 4.2 Opening Screen Immediacy (No Marketing Hero Banner)
-- **Study (`书房`) opens directly into live books**: Never push the library below a `168px+` poetic marketing banner.
-- **When `books.len() >= 2`**: Render a single compact, border-separated **Continue Reading strip (`<= 76px` tall)** showing cover thumb, title, chapter, percentage, and one `"继续阅读"` button (plus optional gentle Daily Rediscovery quote line beside it on wide viewports `>= 1240px`).
-- **When `books.len() == 1`**: Skip the redundant Continue Reading banner so the same book never appears twice on screen; show the book directly in the shelf grid.
-- **When `books.is_empty()`**: Show one calm, composed Empty Study state with **exactly 1 primary CTA** (`导入书籍`) and 1 quiet text action (`浏览微光公版馆`). Never display 2 or 3 competing blue primary `"Import"` buttons on the same screen.
-- **Tab vs. Filter Hierarchy**: Top sub-views (`我的书架` / `微光公版馆` / `慢读箱` / `OPDS`) use a **clean underline tab bar** separated by a `1px` bottom hairline. Shelf status filters (`全部 / 在读 / 想读 / 已完读 / 搁置`) use a **connected segmented control** beside a clearly bordered search input and one `+ 导入书籍` button.
+- **静读**　进入时收侧栏、抽屉和工具。页眉用合格的 `muted` 显示章节名，页脚仅一处章节进度，源自当前章节布局，语义进度提供可读值。全书进度仅供定位与条件判断，禁止原生底栏重复显示。加载时同色静态骨架原位替换正文，失败提供重试、返回和读屏警报。
+- **唤起**　指针到上下缘 44px 内、轻触相应边缘、Tab 聚焦或 `F6` / `Alt+Z` 聚焦上栏。左上菜单命中区优先。上缘出现目录、全书搜索、排版调音台、划线、专注、更多，并直达听书 TTS 与伴读。空间不足时后两者仍在更多。下缘提供前后页和留书签。指针距两缘均 > 84px 且焦点已离开、未拖动时收起。触控点正文空白处收起。选文优先于边缘手势。
+- **工具**　「工具」指唤起的书页工具。「更多」含伴读、听书、电台、阅读方式、全部书签、静读计时、完读，仅 TXT 显示文本编码。分页模式非编辑焦点用 `PageUp` / `PageDown` 或 ← / →。专注时正文内上下缘复用同一 44/84px 滞回，只提供 §7 的六个 `ZenAction`，先退出专注再访问其余工具。原生和正文工具不重叠。
+- **容量**　主区可用宽 W ≥ 972px 时，普通资料抽屉 356px，间距 16px，正文至少 600px。更窄时目录、搜索、划线、伴读和听书临时替换正文区域，保留原 WebView、CFI 与焦点，返回恢复。紧凑排版用 ≤ 148px 底部控制区，正文持续可见。回响纸条例外，见 §4。
+- **久别重逢**　读取本次打开前最后阅读时间，间隔严格 **> 72 小时** 且可续读、未完读时自动展示一次，不以进度百分比代替时间。恰好 72 小时、缺时间、时钟倒退或已收起均不自动展开。以本书及本次重开为作用域，转场、电台返回、改排版不重复触发。在恢复位置的首个可见段落上方预留原生纸签，正文保持原锚点。显示上一章位、已读关键句与可证人物状态，缺项省略，无安全内容仅留位置。点「前情唤醒」查看本地预览，点「收起」一次移除，工具 → 久别重逢和更多 → 伴读 → 前情提要可重开。不弹窗、不自动请求模型。
 
-### 4.3 Grid, Spatial Containment & Responsive Strategy (`1024×720` Min Window)
-- **Grid-First Fluid Layouts**: Use responsive fluid track widths (never hardcoded fixed-width 3-column equal card rows that orphan 2+1 at `1024px`, and never Flexbox `calc()` percentage hacks). Contain ultra-wide views (`Journal`, `Preferences`, `Study`) to `max-width: 1160px` centered with `28px` horizontal gutters.
-- **Zero Overlapping Zones**: Every text block, badge, and control occupies its own spatial zone. Do not place floating badges over book covers or theme illustrations, and do not float decorative companion sprites over active bottom toolbars.
-- **Reader Responsive Breakpoints**:
-  - **Wide (`>= 1200px`, main pane `>= 972px`)**: WebView (`flex-1`, `>= 600px`) beside `356px` docked right drawer.
-  - **Compact (`1024px–1199px`, main pane `796px–971px`)**:
-    - **Typography controls (`排版`)** open as a **compact bottom sheet (`<= 148px` tall)** over the lower chrome so the live EPUB page remains continuously visible while adjusting font size, line height, and measure.
-    - **Reference drawers (`目录 / 搜索 / 划线 / 回响 / 伴读 / 听书`)** open as an anchored right overlay panel (`360px`–`400px`) with subtle scrim — keeping the book visible behind on wide-enough regions and cleanly hiding reader pagination buttons if full-sheet mode is triggered on ultra-narrow splits.
-- **Viewport Safety**: In WebView/web contexts use `100dvh` (never `100vh`); in GPUI every modal and scrollable page MUST specify `.max_h_full().overflow_y_scroll()` on its body container so actions are never clipped at `720px` height.
+### 3.3　手账 · 左纸面即写，右时间线
 
----
+扣除页边距后的宽度 ≥ 840px 时，以 24px 留白隔开，余宽按 **4∶6** 分配。更窄时先书写后时间线，单一纵向滚动，保留光标、筛选和首个可见条目。左侧素纸打开即可输入，已有草稿原样续写。编辑后才显示字数、可选心情与取消。空白禁保存，成功后再清本次已保存文本，失败留稿可重试。保存不触发模型。
 
-## 5. Component Stylings & Interaction Contracts
+右侧按发生时间倒序混排随笔、真实划线、阅读回响与完读纸签，同一来源去重，同刻按稳定 ID 排序。先正文再时间与来源，展开才显示收藏、回书、书摘卡、票根或删除等适用动作。锁定前先收回派生内容。搜索无结果原位重置，空历史留写作入口。禁情绪按钮墙、光谱平铺、月历常驻和统计条。
 
-### 5.1 Buttons & Selection Controls
-- **Primary Button**: Solid `accent` fill, `paper` foreground (`>= 4.5:1`), `10px` radius, `36px` height (`px_4`), `14px` Medium, no outer glow. Hover darkens/brightens `accent` by `7%`; active presses subtly (`scale(0.98)` / `14%` tint shift). Maximum **1 primary CTA per view or modal**.
-- **Secondary Button**: Transparent or subtle `paper` fill, `1px` visible border (`>= 3.0:1`), `text` foreground.
-- **Ghost / Utility Button**: Borderless at rest, `10%` accent tint hover surface, `16%` active surface.
-- **Selection Controls (No Button Walls)**:
-  - Binary settings (Reduced Motion, Warm Filter, Daylight Auto, Sync Books, Duck Soundscape, Privacy Lock): **Native Toggle Switch** (`40×22px` track + `18px` thumb, `>= 3.0:1` border/track contrast) with clear concise label on the left — never text-mutating outline buttons like `"流光动效：已开启"`.
-  - Mutually exclusive choices (Shelf Status, Journal Filter, Language ZH/EN, Reading Mode Scrolled/Paginated, TTS Speed, AI Provider): **Connected Segmented Control** or **Grouped Dropdown / Select** — never loose rows of 6–15 bordered pill buttons.
+右上角「更多」点击、触控或键盘展开，第一行仅两个带名称的线性图标，分别为阅读记录（月度静读日历）与呼吸室。各开独立二级抽屉，互斥，关闭还原时间线。其下列搜索与筛选、心情回顾、重逢明信片、私密锁、导出、管理。月历和最近 14 条情绪光谱只在对应抽屉展开后查询。呼吸只有这一处图形入口，命令面板复用同一动作。
 
-### 5.2 Cards & Elevation
-- **Single-Level Elevation Rule**: Cards (`14px` radius, `paper` fill, `1px` whisper border, diffused hue-tinted shadow) represent discrete user objects (Books, Themes, Journal Entries). **Never nest a bordered card inside another bordered card.** Inside a card or drawer, separate sub-blocks with `16px` whitespace, subtle `4%` surface tint, or `1px` horizontal dividers.
-- **Theme Cards (`阅读空间`)**: Clean `16:10` preview illustration with **zero overlaid corner badges or swatch pills**; below image: `17px` SemiBold space title, 1-line tactile description (`12.5px` muted), and 4 small palette dots aligned cleanly on the footer row. **The entire card is clickable (`on_click`)** to apply the space. Active state uses a crisp `2px` inner outline (via `outline` or constant `2px` border width with transparent resting state to avoid 2px layout jump) and a single `Check` icon — never both `"使用中"` + `"正在使用"` and never a repetitive `"使用此主题"` button wall.
-- **Book Cards (`我的书架`)**: Clean cover (no `"NO. 01"` numbering, no floating dark percentage badge over artwork). Below cover: title (`14px` SemiBold, 1–2 line clamp), author (`12.5px` muted), thin `3px` relative-width progress bar + plain-text status/percentage (`80% · 在读`), and a `32×32px` overflow `···` button opening an anchored light context popover (not a full-screen dimmed modal).
+**删除**　单条删除须明确确认，提交后提供完整 5 秒「撤销」，恢复原 ID、正文、时间、收藏、来源、关联和排序，冲突不得覆盖后续编辑。取消确认不算撤销。窗口内延迟最终删除及同步墓碑，按条目隔离，使用一次性到期事件。锁定即隐藏详情，期间不得旁路访问。清空走更多 → 管理 → 清空全部手账，明确范围并单独确认。移书、删除主题、移除自定义台及丢弃修改均用明确动词确认。
 
-### 5.3 Inputs, Forms & True Interactive Sliders
-- **Form Field Anatomy**: Persistent `12.5px` Medium label **strictly above** input (`6px` gap) → `36px` tall input (`10px` radius, `paper` fill, `1px` `>= 3.0:1` border, `2px` `accent` focus ring) → optional inline helper or inline Danger error message below. **Never rely on placeholder text as a label.**
-- **Secret Fields**: API keys, GitHub PATs, and E2EE recovery passphrases MUST render masked (`••••••`) with an explicit Show/Hide toggle button and Copy action, and MUST never be echoed verbatim into global toast notifications.
-- **Real Interactive Sliders**: Every horizontal value track (Reader Typography font size / line height / measure, 6-Track Soundscape Mixer, Radio Volume) MUST support **direct pointer click-to-seek, smooth drag, and keyboard `← / →` stepping** with a visible `14px` draggable thumb (`>= 3.0:1` contrast). Non-interactive lookalike progress bars paired with `−/+` buttons are banned.
-- **DIY Theme Editor**: Opens in a dedicated right drawer or modal (never appended silently 2,000px down the page); provides curated swatch pickers + validated hex input with adjacent live swatch, real sliders for numeric/opacity/volume parameters, a font dropdown, unsaved-change protection, and a **live reading preview that updates font family, size, line height, and measure in real time**.
+## 4　双阶墨痕选文心流
 
-### 5.4 Modals, Popovers, Toasts & Destructive Guardrails
-- **Single Active Modal (`ActiveModal` Enum)**: At most one modal/popover exists at a time. Opening a new modal closes any prior modal atomically, applies `.occlude()` to block scroll/right-click bleed, locks the sidebar for blocking flows (Onboarding, Delete Confirmation), moves keyboard focus inside on open, and restores `&self.focus` on close.
-- **Unified `Esc` Priority**: `ActiveModal` → Active Reader Drawer → Focus / Pure Sanctuary Mode → Radio Sidebar restore.
-- **Floating Non-Shifting Toasts**: Rendered in an overlay layer (bottom-center or top-right, zero layout shift):
-  - Informational notices (`notice`): subtle `paper` card with `accent` indicator, auto-dismisses after `3.5s`, dismissible via `×`.
-  - Errors (`error`): Danger tint + icon + explicit `×` close (and optional `重试` action); never silently wiped by unrelated navigation clicks; modals render validation/action errors **inline inside the dialog** so backdrop dimmers never hide them.
-- **Destructive Actions**: Deleting a journal entry, custom theme, custom station, book, or resetting a form MUST require confirmation (or offer a 5-second Undo toast for single-item deletes). Confirmation dialogs use a **Danger-colored explicit verb CTA** (`删除这篇手账`, `移出书架`, `清空全部日记`), never a neutral `"确认"` primary button.
+### 4.1　事件、时限与焦点
 
-### 5.5 Loading, Empty, Error & Privacy States
-- **Loading States**: Render quiet surface-matched **skeletal shimmer placeholders** matching the real layout geometry (book reader skeleton paragraphs, card skeletons, search result rows). Never flash hardcoded Chinese demo prose while loading real books, and avoid generic circular spinners.
-- **Empty States**: Every filterable list (Shelf search/filter, Bookmarks, Journal search, Radio Favorites, Radio Search, OPDS) MUST have a composed, actionable empty state explaining what is empty and offering 1 direct next action (e.g., `"重置筛选"`, `"添加书签"`).
-- **Privacy Lock Integrity**: When Journal Privacy Lock is enabled, locked entries MUST be excluded from search filtering, blocked from Quote Card preview generation, and blocked from Markdown/Obsidian/Notion export until explicitly unlocked.
+时限为触发至可见结果的上限，含排队和转场。以 `(会话, 书, 选区 CFI, 本地选择代次)` 识别本次交互，代次只在各端内部管理。保留选区 Range、方向、滚动锚和触发点，浮层取焦不能清掉原句。拖选时不弹层，选区改变撤销过期计时和查询。
 
-### 5.6 Hit Targets & Pointer/Keyboard Ergonomics
-- **Minimum Hit Targets**: `>= 32×32px` on desktop (`>= 44×44px` on touch/coarse pointers). Compact visual dots (highlight colors, lamp swatches) keep an `18px` visual dot centered inside a `>= 28×28px` (desktop) / `44×44px` (touch) clickable button.
-- **Event Hygiene**: All buttons, tabs, list rows, and chips activate on **`on_click` (mouse-up)** so accidental presses can be cancelled by dragging off — reserving `on_mouse_down` strictly for drag-start gestures (sliders, FM tuning dial) and menu dismissal.
-- **Keyboard Parity**: Every interactive control supports `Tab` focusability, visible `2px` `accent` focus rings (`:focus-visible`), `Enter`/`Space` activation, and context-scoped shortcuts (`Ctrl/Cmd+F` focuses the active page's search bar; `PageUp/PageDown`/`←`/`→` paginate only in Reader; Command Palette list auto-scrolls with `↑`/`↓` via `ScrollHandle`).
+| 起点与触发 | 必须到达的状态 | 禁止副作用 |
+|---|---|---|
+| 静读 → 非空有效选择，指针松开、触控选柄结束或键盘选定 | 从释放或最后一次稳定选区事件起 **140ms 内**，原句上方出现可操作微墨条。空间不足翻到下方再夹紧到视口，避开选柄与原句，必要时滚动留白 | 不等待 IPC、词典联网或搜索，不开侧栏、抽屉或模型 |
+| 微墨条 → 点击 `amber` / `sage` / `rose` / `prism` | 同次交互收条，文字底层在点击后 **180ms 内**完成显影，页边出现一枚细色标。写入本书 CFI、原文和颜色。重开可定位 | 零 Toast、零弹窗、零抢焦点。失败按 §7 回滚并可重试 |
+| 微墨条 → 纸边注脚 | 112 词条离线命中才展开原位紧凑释义签，缺词置灰并说明或省略。`Esc` 先退词签 | 不跳页、不自动开共读。未收录也能从第二阶主动请求释义 |
+| 微墨条 → 页边回响图标，或激活既有页边色标 | 进入第二阶。键盘选文后 `Ctrl/Cmd+Enter` 等效主动激活图标 | `selection`、单击墨点、光标经过、读屏聚焦均不可触发 |
+| 失选、重新选文、换书或退出 | 清除旧浮层与瞬态选区。原句仍有效时回焦原句或边标，未保存批注先保留或明确放弃 | 迟到的结果不能写入新选区、其他书或已锁手账 |
 
----
+**第一阶仅三组**　四色墨点、纸边注脚、页边回响。复制走系统选区菜单或 `Ctrl/Cmd+C`。新批注走回响的一行输入，既有划线批注从工具 → 划线编辑。不得扩出第四组。正文工具条使用手动 Popover 或等价无阻塞回退，指针、`selectionchange`、`keyup` 合并去重，悬停只绑定支持悬停的设备。非空但无有效 CFI 时保留复制，提示重新定位，禁止错写。
 
-## 6. Motion & WebView Platform Standards
+### 4.2　第二阶 · 夹书旧纸条
 
-### 6.1 Motion Engineering (GPUI & CSS)
-- **Easing & Duration**: Standard UI transitions run `140ms–200ms` with smooth ease-out `cubic-bezier(0.22, 1, 0.36, 1)`. Never use `ease-in`, linear UI easing, or `transition: all`.
-- **Compositor-Only Properties**: Animate exclusively `transform`, `opacity`, and `clip-path`. Never animate `width`, `height`, `top`, `left`, or `margin`.
-- **Zero Idle GPU Drain**: `schedule_motion_frame` / continuous frame loops run ONLY when an actively animating visual element is on screen (playing Radio vinyl/meter, active 4-7-8 breathing orb, or a `160ms` drawer/page transition). Passive reading, background audio with no visible meter, and 1-second focus countdowns MUST NOT trigger 60–120fps continuous repaints.
-- **Reduced Motion Parity**: Honor both OS `prefers-reduced-motion: reduce` and in-app `reduced_motion`: disable positional/scale motion and keep only subtle `<= 100ms` opacity fades where needed.
+纸条为 GPUI 独立邻接区，宽 `min(300px, 可用宽)`。W ≥ 916px 时右侧 300px，间隔 16px，正文至少 600px。更窄时放在正文下方靠右，限高可用高度的 40%，独立滚动，键盘弹出按剩余高度重算。先保留选句锚点，再一次分配新区域并用 160ms 位移衔接，正文局部重排后将同一 CFI 送回可见区。长选区至少保住活动端所在行，其余可滚读，正文与纸条交集始终为空。顶底工具退让并降低不透明度，仍显示的文字须过对比门槛。关闭按反序恢复。
 
-### 6.2 WebView Reader Platform Contract (`web/src/`, Modern Web Guidance)
-- **Color Scheme & Scrollbars**:
-  - Declare `<meta name="color-scheme" content="light dark">` in `index.html` and synchronize `:root` + EPUB `iframe` `color-scheme: light | dark` whenever the active space changes so native chrome never flashes white.
-  - Style scrollbars with standard `scrollbar-color` and `scrollbar-width: thin` (`>= 3:1` thumb contrast); isolate legacy `::-webkit-scrollbar` fallback strictly inside `@supports not (scrollbar-color: auto)` with `scrollbar-width: auto`.
-- **Toolbars & Selection Floating Pill**:
-  - Every `role="toolbar"` (`#selection-pill`, `#zen-bar`, `#zen-bottom-bar`) uses `focusgroup="toolbar wrap"` paired with a guarded roving-tabindex fallback when `'focusGroup' in HTMLElement.prototype` is false, `role="separator" aria-orientation="vertical"` drawn with `border` (visible in Forced Colors Mode), and `@media (hover: hover)` hover guards.
-  - Render `#selection-pill` using native Popover semantics (`popover="manual"`) animated with `@starting-style`, `transition-behavior: allow-discrete`, and `overlay` (plus graceful fallback), replacing `[hidden] { display: none !important }` which blocks CSS transitions.
-  - Trigger `#selection-pill` from both pointer release (`mouseup`) AND debounced `selectionchange` / `keyup` so keyboard and touch readers can highlight, annotate, and lookup footnotes.
-- **Semantic Progress, Accessibility & Perceptual Color**:
-  - Replace non-semantic `#reading-progress` `width` transitions with a semantic `<progress>` element or GPU-composited `transform: scaleX()` indicator; apply `font-variant-numeric: tabular-nums` to `#zen-pct`.
-  - Use `color-mix(in oklab, ...)` instead of `in srgb` for perceptually even surface tints; add `@media (forced-colors: active)` system-color fallbacks (`Canvas`, `CanvasText`, `ButtonText`, `Highlight`).
-  - Provide a descriptive localized `title` on every `epub.js` `<iframe>`; keep a dedicated polite live region for copy/highlight confirmations and `role="alert"` for localized load errors (never hardcode Chinese error/loading copy in English mode); exclude `pre, code, blockquote` from blanket `background-color: transparent !important` overrides so technical/literary formatting stays legible.
-  - Keep `web/tsconfig.json` (`ES2022`) compatibility in mind when adopting newer JS syntax; upgrade to `Promise.withResolvers()` only if/when target moves to `ES2024`.
+1. **上半部的旧记忆**　在本机 SQLite FTS5 检索真实旧划线或已解锁手账。先排除当前书划线、同一摘录、模板、不可访问项与无实义单字碰撞，再按共同有效词的相关性取 **1 条**，同分取较近者、再按稳定 ID。只显示共同词所在原句、来源、日期与已有批注。有来源位置给「回到原书」，纯手账给「查看原条目」，缺位置不伪造跳转。成功且零命中只写「第一次与这句话相遇」。检索失败显示「暂时无法查找」与重试，不能冒充零命中。无论是否命中都保留批注与次级动作。
+2. **上半部的一行批注**　输入框标明「保存批注并追加到手账草稿」。按 Enter 或点保存触发下述两步，取消不改任一处。单独的「存入手账」另存所选原文及来源为阅读回响，不消费草稿。
+3. **上半部的纸边注脚**　在批注框下方放一行「纸边注脚」，点击原位展开本地释义。未命中时说明未收录，保留「请求 AI 释义」和范围确认，不遮盖批注、不自动外发。
+4. **下半部的共读**　次级入口「问问微光」「人物图谱」，旁注「仅发送本段与已读前文」。第一次点击仅打开本地范围预览，第二次明确点击「发送本段」或「更新分析」才请求。没有有效范围、离线或未配置时保留本地能力和设置入口。等待时可停止，失败可重试，取消后丢弃迟到回复。注脚、前情、人物海报和主动润色同受 §5 约束。
 
-### 6.3 Living Sanctuary Radio WebView Stage (`web/src/radio/`)
-- **"Same Window, Same Lamp" Motif**: Every Radio stage scene shares one exterior window backdrop (`pure` glass stage, dual-tone `fluid` light field, `station` artwork, or local `custom` image / H.264 `.mp4` streamed via 2 MiB Range chunks) and one interior lamp palette (`amber`, `ember`, `starry`, `rose`) with `#16110E` warm walnut ground and `#F4EBDD` parchment ink. The **default** backdrop is `pure` — a near-black pane with one soft lamp glow, a slow diagonal glass sheen and sub-pixel grain (`common.ts::pureGlassStage`); station art and uploaded media are shown as authored. The `fluid` backdrop is a **dark** light field (`common.ts::dualToneFluid`): the same two tones as low, wide washes over the pure stage's near-black floor with a thin specular seam — light behind smoked glass, never two opaque fills that would muddy the chrome in front.
-- **16 Shipped Scenes (design language analysed in `docs/MINERADIO_VISUAL_ANALYSIS.md`)**:
-  1. `rain_glass`: Rain on glass ported from the Shadertoy classic *Heartfelt* (BigWings) — lingering bead grid, two sliding-drop layers with tapered wiped trails, finite-difference refraction normal, mip-filtered drop interiors, continuous mip-LOD fog cut clean by drops / trails / the persistent `RG8` ping-pong wipe mask, and a thin meniscus + lamp glint for relief. Console labels in this scene are `雨势 / 雾气 / 折射率`.
-  2. **Point cloud stage** (`shaders/pointCloud.ts`, 36,864 instanced additive quads, 1-3px, preset morph on switch, pointer parallax + repulsion, driven by `uBass / uBeat / uMid / uTreble / uBands`): `dust_particles` 星尘 (sparse field + one slow dust current) · `cover_mosaic` 封面粒子 (backdrop rebuilt from points, stage dimmed to 7%) · `star_river` 星河 (five crisp ribbons) · `eclipse_halo` 月蚀圣环 · `neon_drizzle` 雨幕霓虹 · `prism_flock` 折光蝶群 · `abyssal_bloom` 深海绽放 · `sonic_topography` 音域回响 · `vinyl_orbit` 唱片 (grooves, bow-tie sheen, label, tonearm) · `tunnel_drum` 滚筒 (rings flying past) · `planet` 星球 (lamp-lit gas giant, gapped ring). Side-placed shapes (vinyl, planet) park themselves left of the lyric card (`uTextRect`) so their focal part is never hidden, and clamp to the frame. Console labels in these scenes are `星点亮度 / 光晕 / 色散`.
-  3. `pure_glass` 虚空: stage only, no particles.
-  4. `hearth_ember`: fine rising sparks with convective heat refraction, driven by native `uCracklePulse` / `uOnset` (no bokeh discs, glow confined to the lower quarter).
-  5. `moonlit_caustics`: 8-slot ring-buffer ripple pool driven by `uPianoPulse` / `uOnset` and thin caustic filaments. The fluted / reeded glass refraction is applied **only when a media backdrop exists** (`uBreathDim.z`); on the pure glass stage there is nothing to refract and fluting the lamp glow alone would read as dirty vertical bands.
-  - *Phase 3 Deferred*: `liquid_vinyl` (a GPUI-native turntable shell) is explicitly deferred; the point-cloud `vinyl_orbit` preset is the WebGL2 answer to the same motif. The GPUI fallback shell preserves the existing spinning vinyl turntable (`0.44 rad/s`) and damped tonearm.
-- **Glass Chrome (`glass.ts` + `radio.css`)**: lyric card, right toolbar, FM ribbon, top pills, console and hint share one glass recipe — `rgba(0,0,0,.10)` + `backdrop-filter: blur(12px) saturate(1.8) brightness(1.16)` + inset white rim + layered soft shadows — and, when `backdrop-filter: url(#id)` is supported, a per-surface inline SVG displacement filter with R/G/B channel separation (chromatic dispersion at the bevel). **Low-spec doctrine**: software rasterisers, `prefers-reduced-motion`, a struggling render governor (`renderScale < 0.8`) and the user's own choice all fall back to the plain frosted filter; while the doctrine holds, the dispersion toggle is disabled and `aria-pressed` always shows the mode that is really on screen.
-- **Shader Optical Glass Card (`uTextRect`)**: The central lyric card reports its normalized viewport bounds to `uTextRect` (zeroed in Pure Glow) so the WebGL2 composite pass renders a light warm tint, soft shadow and dispersion-aware bevel directly in shader space; the CSS glass above it supplies the refraction. Canvas2D fallback switches to a denser translucent card.
-- **Canvas-First Chrome & Interactions**:
-  - Auto-fading top bar (`4s` idle to `opacity: 0.16`, restores on hover/focus) with explicit **Freeze Frame** (WCAG 2.2.2) and **Pure Glow** toggles.
-  - Right vertical toolbar (`role="toolbar" aria-orientation="vertical" focusgroup="toolbar wrap block"` + roving-tabindex fallback) opening native `[popover]` consoles (`@starting-style`, `transition-behavior: allow-discrete`, `overlay`, `data-closing` fallback).
-  - Slim bottom FM ribbon (`88.0-108.0 MHz` pointer/wheel/keyboard dial committing `TuneMhz` on `pointerup`/`keyup`) paired with a native volume range slider.
-  - **Preset Card Grid**: the console opens with a 2-column grid of 16 scene cards (`auto` + 15 presets; name + one-line description, active state in the lamp accent); `[` / `]` cycle scenes and `G` toggles glass dispersion; particle density has three tiers (细腻 / 均衡 / 节能) stored in `localStorage`.
-  - **Time-Tension Presets**: `calm` (`uTimeScale 0.55`), `balanced` (`1.00`), and `expressive` (`1.35`).
-  - **3 Visual Preset Slots**: Up to 3 static recipe snapshots (`<= 40` char names, single-level elevation rows with zero nested bordered cards) applied one-way to active Radio settings.
-  - **First-Entry Ritual**: Once per session when `!reduced_motion`, `1.2s` ease-out FM needle sweep (`88.0 -> active`), `600ms` staggered toolbar entrance, and `3s` auto-dismiss bilingual hint.
-- **Safety, Contrast & Zero-Drain Floors**:
-  - **WCAG 2.3.1 Flash Limiter**: Global background/glow modulation is low-pass filtered (`<= 0.7 Hz`, `<= +-12%` amplitude), with transient pulses confined to `< 25%` viewport and `<= 20%` boost.
-  - **Zero Idle Drain & CSP**: `reduced_motion` renders 1 static frame (`uTimeScale = 0`) and stops RAF; `SetActive(false)` halts rendering (`0 FPS`); GPUI fallback canvas pauses whenever the WebView stage is ready and visible. `web/src/radio/index.html` enforces strict CSP (zero `'unsafe-inline'`), and `radio.css` / `RadioBridgeState.font_family` forbid bare `serif` fallbacks.
+#### 批注保存与重开
 
----
+- **关联原句**　先校验解锁状态、非空输入、活动书和有效范围 CFI。以书 ID 与完整范围 CFI 查找划线。未划线时新建一条，保存原文、范围、批注与默认 `amber` 墨色。已有划线时复用原 ID 和颜色，新批注另起一行追加，保留旧批注。写入本机成功后才同步页边标。仅打开纸条不建划线。
+- **追加草稿**　同次保存的第二步重新检查锁，读取手账最新草稿，在末尾追加本次批注与来源，非空稿用换行分隔。不得替换、清空、自动发布或影响原有编辑。保存中合并连点，按本次提交记录两步进度。第一步失败不动草稿，第二步失败原位注明「批注已保存，草稿待追加」，保留输入，仅重试未完成步骤。两步都成功才清输入，不弹 Toast。中途上锁按 §5 隐藏内容，解锁后再继续。
+- **重开验证**　关闭书籍再打开 → 工具 → 划线 → 找到该批注 → 回到原文，必须命中同书同一范围。此处可编辑保存、取消保留原值、改色、单独删除批注或确认删除划线和关联批注。编辑或删除不追改已追加的手账草稿。原生操作完成不抢焦点。
 
-## 7. Anti-Patterns (Strictly Banned — NEVER DO)
+### 4.3　合上书
 
-The following patterns are explicitly prohibited across GPUI Rust views, WebView HTML/CSS/TS, copywriting, and Stitch-generated screens:
+全书最后一个可读章节的末尾真实进入视口后，在正文末尾自然接出「合上书」纸签。章节末、跳到末章开头、百分数四舍五入到 100% 均不能触发。原生外壳把纸签排在正文视口之后，末行可见才分配空间，锚住末行并允许纸签内部滚动。离开末尾收起，重排造成的临时位置变化不重置编辑。书目更多和工具 → 更多 → 完读仪式可主动打开同一原生编辑区，不强制跳至结尾或改写进度。
 
-- **No AI Eyebrow Chrome**: Never place `STUDIO · XXX` dotted capsules, `ALL CAPS` English kickers (`MAKE YOURSELF AT HOME`, `LIVE RESONANCE`, `GLOW SPACE GALLERY`), or `中文 · ENGLISH` technical label hybrids (`正文字号 · FONT SIZE`) above headings or fields.
-- **No Emojis or Sparkle Spam**: Never use emojis anywhere in UI copy; never prefix badges with `✦`; never attach `Sparkles` / `WandSparkles` icons to non-AI utility actions (themes, database repair, motion toggles, toast icons); never use raw Unicode `✓` / `×` / `···` when Lucide vector icons exist.
-- **No Banned Fonts or Micro-Text**: Never use `Inter`, `SimSun`, `Times New Roman`, `Georgia`, `Garamond`, or `Palatino`; never use `< 12px` font sizes anywhere or `< 13px` text above the fold; never invent fractional `.5px` sizes outside the 3-step scale.
-- **No Pure Black or Neon Purple/Rainbow Aesthetics**: Never use `#000000`; never use high-saturation (`>= 80%`) accents, purple/cyan neon glows, rainbow border beams, custom mouse cursors, cursor stardust trails, or click ripple rings.
-- **No Fake Telemetry or Fabricated Metrics**: Never generate synthetic reader counts (`ambient_presence_count()`), fake FM frequencies on reading themes, decorative `"NO. 01"` cover serials, fake `"LIVE"` status dots, or animated audio waveforms on silent text views.
-- **No Decorative Capsules or Artwork Overlays**: Never float non-interactive pills/badges over book covers or theme illustrations; never place non-interactive count capsules (`1/1 本`, `共 2 篇`) inline beside interactive buttons.
-- **No Button Walls, Nested Card Cages, or Rigid 3-Col Grids**: Never stack clusters of separate bordered pill buttons for tabs/filters/switches; never nest bordered cards inside bordered cards; never use rigid 3-equal-column card rows that orphan on `1024px`.
-- **No Fake Sliders or Fragile Events**: Never draw non-interactive progress tracks that masquerade as sliders; never trigger button actions on `on_mouse_down`; never hardcode pixel fill widths (`280.0 * ratio`, `184.0 * progress`) inside fluid tracks.
-- **No Unlabeled Inputs, Plaintext Secrets, or Unconfirmed Deletes**: Never omit persistent labels above inputs; never display API keys/tokens/passphrases unmasked or log secrets to banners; never permanently delete user data without confirmation or Undo.
-- **No Layout-Shifting Banners or Hardcoded-Locale Leaks**: Never insert top error/notice bars in normal document flow; never show hardcoded Chinese demo prose as a book loader; never leave Chinese strings hardcoded in English mode (including Command Palette search keywords, Radio, Quote Cards, Timer modal, and WebView statuses); avoid em-dashes (`—` / `——`) and AI marketing clichés (*"seamless"*, *"elevate"*, *"reimagined"*, *"unleash"*) in generated UI copy.
+**同一时刻只放一张纸签**　未完读书在末页停留超过 72 小时后续读，先展示久别重逢。读者收起前情后，按稳定布局复核末行，仍可见才在页尾展开「合上书」单一入口。若已翻离，等下次读到末尾。此时静止可见项为正文、进度、合上书，点开才显示编辑操作。主动进入完读仪式可直接替换前情，前情仍可从工具重开。已有未保存编辑时先保留草稿，自动纸签不能替换编辑区。专注期间两张纸签均暂缓，退出后按上述顺序复核，禁止同时占据页首页尾。
+
+纸签列本书真实划线供亲选一句，可退回最近一条作为**候选**，须读者确认。也可手写一句告别，无划线仍能完成。展示摘录与离线完读信，允许编辑或主动请求 AI 润色。空选择且无手写内容不能提交。点「珍藏」生成仅含书名、所选句或告别、信与真实日期的纪念票根 PNG 并归档至手账，提供另存 PNG。生成或归档失败保留草稿可重试，另存失败不重复归档。已珍藏改为更新，旧票可重开重导，锁定时先解锁。全程无成功弹窗、编号、排行或庆祝动效。
+
+## 5　隐私、历史与防剧透
+
+**锁先于渲染和查询**　不论入口来自页面、命令面板、电台、快捷键还是已打开的抽屉，都在取数、显示、异步返回与写出前复查当前锁。上锁立即关闭敏感层、移除可访问树中的摘要和数量、丢弃相关缓存与待展示结果，取消未发请求和未提交导出。保护原草稿，解锁后再恢复。禁止从搜索、收藏、删除、回书、明信片、书摘卡、票根、AI、历史命中或备份绕过。回响仍可查非手账的跨书划线。锁态阻断写入手账、手账 Markdown、Vault、整包备份与恢复，单书 Markdown 传空手账切片，Notion CSV 仅用书目。同步不向界面泄露正文。
+
+**真实来源优先**　先识别 `entry.kind == "ticket"`，保留旧 `echo.quotes.first()` 书摘与 `echo.reply` 完读信。其他记录只投放读者原文、可核来源摘录与显式请求的真实模型回复。来源不明保留底层值，不代读者发言。`demo` 模板、单字硬配古诗与预写感悟一律不得进入即时回应、历史、索引结果、卡片、复制、导出和 PNG。不得为隐藏模板而清空整组回响或删除词典、原书诗文和用户引用。
+
+**已读边界**　每次预览、发出请求、命中缓存、显示回复或生成海报前按当前书、CFI、章节与进度重建可证的已读范围。同章也截到当前位置，只取所选本段的允许部分与已读前文，不附跨书命中、草稿、其他手账或未来目录。边界冲突取较早者，无法定位拒绝发送。换书、回退、锁定或撤销使不合范围的请求和缓存失效。用未读段独有词检查预览、请求、缓存与回复。心情回复另由已解锁读者主动选择本条并确认范围，绝不夹带其他记录。
+
+**兼容**　不改 SQLite 表、旧 JSON 键、枚举、默认值、同步快照、备份或移动接口。保留 `completion_ticket_no`、`next_ticket_no`、`already_archived` 与原有票根关联。仅隐藏系统生成的编号，覆盖命令描述、历史系统标题、通知、默认文件名和两条 PNG 路径，保留读者原文、书名、`#{tag}` 和旧文件。旧宠物偏好可读但无视觉效果，书籍伴读和移动伴侣不受影响。
+
+## 6　电台与时间预算
+
+### 6.1　进入、停帧与返回
+
+| 事件 | 目标行为 | 验收观察点 |
+|---|---|---|
+| 冷启动、停在三页 | 原生静态纸木面，电台首次进入才创建。禁止定时预热或隐藏挂载 | 冷启动超过 900ms 仍无电台实例。业务轮询不能请求帧 |
+| 左下角电台键、更多 → 电台或命令 | 先存来源页、书与 CFI、专注态、列表滚动、筛选、手账草稿与光标、焦点，再切 `Page::Radio`。就绪并可见才激活 | 全屏独占，失效或重复进入不能覆盖原返回点 |
+| 电台前台播放且可见 | 只允许当前舞台按需运转。显式静帧、暂停后静止、减动时取一帧并停止，交互改变才更新 | 停 RAF、视频帧、时钟及无意义遥测重绘。静帧仍可听、调台和操作 |
+| 遮挡、切后台、最小化、离开电台 | `SetActive(false)`，停止绘制与视频，隐藏并停放或卸载子视图，后台只留音频。重现时重新检查可见性与减动 | 无后台舞台或原生双绘。普通电台 `Esc` 一次原路返回，展开层按 §1.2 逐级退。书房、书页和手账分别验，返回时复查锁 |
+
+### 6.2　舞台限定在 `web/src/radio/`
+
+- Heartfelt `rain_glass` 保留珠滴、双层滑落、擦雾轨迹、折射与灯缘，控制雨势、雾气、折射率。Mineradio **纯黑**底仅限电台点云画布，36,864 点，保留音频响应、切场形变、避让歌词区。预设为 `dust_particles`、`cover_mosaic`、`star_river`、`eclipse_halo`、`neon_drizzle`、`prism_flock`、`abyssal_bloom`、`sonic_topography`、`vinyl_orbit`、`tunnel_drum`、`planet`。另有 `pure_glass`、`hearth_ember`、`moonlit_caustics`，共 15 场景加 `auto`，不启用 `liquid_vinyl`。
+- 背景 `pure` 默认，另有 `fluid`、`station`、`custom` 图片或 H.264 MP4（2 MiB Range）。灯色 `amber`、`ember`、`starry`、`rose`。电台专属胡桃底 `#16110E`、灯琥珀 `#D9944E`、纸字 `#F4EBDD`，只由电台令牌提供。歌词、调频带和控制台用玻璃表面。`uTextRect` 避开歌词，纯享置零。支持时开启 SVG 色散，软件渲染、减动、`renderScale < 0.8` 或用户关闭时回退普通磨砂并准确呈现开关状态。WebGL2 不可用降到电台内 Canvas2D，再失败由 GPUI 提供静态可操作电台，不复刻特效。
+- 顶栏可静帧或纯享，空闲 4s 后收敛，焦点或悬停恢复。右侧控制台含双列场景、三级密度、`calm / balanced / expressive` 时间倍率 0.55 / 1 / 1.35、三个独立预设槽。`[` / `]` 换场，`G` 切色散。底部 FM 支持拖动、滚轮与键盘，松开提交，音量为真滑块。严格 CSP，不用 `unsafe-inline` 或裸 `serif`。全场亮度调制 ≤ 0.7Hz、振幅 ≤ 12%，瞬态提亮 ≤ 20% 且面积 < 25%。
+
+### 6.3　统一时间线
+
+一般转场 140–200ms，`cubic-bezier(0.22,1,0.36,1)`，只动位移、透明度与裁切，几何一次提交，禁止逐帧改变宽高、边距或 `transition: all`。系统或应用任一开启减动时取消位移与缩放，只留 ≤ 100ms 淡入或立即呈现。加载骨架、纸纹、灯光、播放状态图标全部静态。
+
+**静止态严格 0 FPS**。仅可见且进行中的短转场、呼吸练习、前台动态电台或可见真实播放指示可以按需取帧。完成、失焦隐藏、收起、冻结即注销。倒计时、睡眠渐弱和文字节拍只在可见值变化时刷新，后台音频和轮询不驱动主界面。禁止持续指针追踪、装饰光标、呼吸式骨架或无条件自调度。倒计时与撤销用截止时间，不空转。
+
+验收在转场结束、无输入与可见值变化后连续观察 10 秒，`motion_frame_requests` 增量、实际应用重绘和子视图连续帧均为 0。另在非测试原生窗口记录子视图创建、激活、停放与帧时间线。覆盖冷启、读书、专注、锁态、收起混音与呼吸、退台继续听、遮挡和减动。不能以计数器代替实际帧，也不能把定时轮询频率当帧率。
+
+## 7　Rust ↔ WebView 契约
+
+### 7.1　冻结 v1
+
+**`BridgeCommand` 不扩展字段或变体，`BridgeEvent` 不扩展字段或变体。** `BRIDGE_PROTOCOL_VERSION = 1`，`BridgeTheme`、`BridgeHighlight`、`ZenAction` 与电台信封均不变。下表使用线上的 snake_case 名，`?` 表示可省略。信封平铺 `version`、`session`、`request_id`、`kind` 和该变体字段，禁止增加 `payload` 包装。`request_id` 是 u64，Web 限安全整数。切书换会话，拒收旧会话。不能假定每条事件都是上条命令的应答。
+
+| 用途 | Rust → 正文（11 种命令） | 正文 → Rust（15 种事件） |
+|---|---|---|
+| 初始化与定位 | `open(url,cfi?,highlights?,theme,mode?)`、`locate(cfi?,href?)`、`prev`、`next`、`restore` | `ready`、`opened`、`toc(entries)`、`location(cfi,chapter,progress?)`、`error(text)` |
+| 设置与边缘 | `configure(theme?,mode?)` | `edge(text)` 值为 `top/bottom/none`，`palette`、`escape`、`zen_action(action)` |
+| 选文与墨痕 | `highlight(highlight)`、`unhighlight(cfi)` | `selection(text,cfi)`、`echo(text,cfi)`、`footnote(text,cfi?)`、`copy(text,cfi?)`、`highlight(text,cfi,color?,open_note)` |
+| 全书检索 | `search(query,search_id?)` | `search(text?,results,search_id?,cancelled)`，按当前查询 ID 接受结果，取消或过期不回填 |
+| 听书 | `tts_highlight(text,chapter?)`、`tts_clear` | 无专用听书回执。逐句提示与永久墨痕分层 |
+
+`BridgeTheme` 必含 `paper,text,accent,font,font_size,line_height,width,reduced_motion`，可带 `id,font_url,warm_filter,locale,focus_mode,book_title`。正文缺少的 `muted` 和语义色按 §2 同源令牌与极性在本地解析，自定义主题按对比门槛派生。`BridgeHighlight` 为 `id,cfi,text?,color?`，无批注字段。模式仅 `scrolled / paginated`。`ZenAction` 仅 `exit_focus,toc,typography,prev,next,search`。正文 `Ctrl/Cmd+K` 转 `palette`，全书搜索转 `zen_action(search)`，`Esc` 先处理本地层再转 `escape`。其他宿主快捷键在原生窗口快捷键路由处理，同一按键只执行一次。不得编造听书、菜单或图谱的 Zen 动作。
+
+### 7.2　跨边界交互的落点
+
+| 问题 | 决策与验证 |
+|---|---|
+| 选区坐标、词典结果 | DOM Range、矩形、微墨条、可见边标及释义签都留在 EPUB 阅读面。构建时从同一离线词源生成只读 112 词条资源，逐词校验归一化与释义一致，缺资源禁造词。`selection` 仅同步文本和位置。第一阶查词在本地完成，第二阶 `footnote` 语义对应原生本地查词，可由原生直接用已收选文调用同一查询。禁止借 `error` 或 `configure` 回传释义 |
+| 选区写入与旧墨痕 | Web 乐观显影，普通 `highlight` 事件明确 `open_note=false`，Rust 按会话、本书和范围 CFI 幂等写入，再用 `highlight` 命令带持久 ID 校正，按范围替换避免重复。失败用 `unhighlight` 撤临时痕迹，原有记录用 `highlight` 复原。按同一范围串行提交，错误在宿主原位可重试。成功只用礼貌读屏反馈。既有 `open_note=true` 只接受显式编辑意图，不能借此自动打开回响 |
+| 页边回响与纸条 | 只在主动激活时发送 `echo`，已有边标从本地 `BridgeHighlight` 或正文范围取得真实原句。Rust 管理查询、锁、草稿、批注和模型，结果不进 EPUB。WebView 尺寸变化时正文用暂存 CFI 重定位活动端，无需选区坐标字段 |
+| 回响新建批注 | 原生用 `echo` 已提供的 `text,cfi` 与会话绑定的书 ID 按 §4.2 持久化。只用现有 `highlight` 命令投递墨痕，重开随 `open.highlights` 恢复。批注正文由原生按划线 ID 读取，禁止塞进 `BridgeHighlight.text` 或另加字段 |
+| 续读、重逢、完读 | Rust 按已存位置与本地书内容提供切片、前情和票根，原生纸签与正文相邻。正文只在末 spine 的最后可读内容实际可见时报告全书 `location.progress=1`，同时提供有效 CFI，非末尾不得因舍入报 1。宿主以同会话末章位置交叉核对。缺证据只允许主动完读。无 `is_end`、`resume_days` 或自定义消息 |
+| 键盘与辅助功能 | 分别在 GPUI、正文 iframe 和输入框测试命令、全书搜索、复制与返回。iframe 有本地化标题，成功走 polite live region，加载错误用 alert。保留 `pre/code/blockquote` 的可读背景，滚动条滑块 ≥ 3:1，正文与 iframe 同步 `color-scheme`，拒绝主题切换闪白 |
+
+**排版零闪白**　拖动字号、行距、版心时，记录稳定可见句 EPUB CFI、视口内相对位置和活动选区，Rust 用 `configure` 下发完整新 `theme`，同一绘制周期合并到最后值。正文与 iframe 原地更新 CSS 变量，保留 DOM、墨痕和旧帧底色，布局完成按原 CFI 调整滚动或分页，必要时用 `locate(cfi)` 校准。字体现身、插图解码和抽屉开合后同验。重排中的临时位置不可写入历史，仅最终稳定 `location` 可提交。定位失败回退上次稳定设置及位置，保留可读正文。禁止重新 `open`、清空容器、销毁 iframe 或另建正文。逐帧检查无空白，原句仍可见，重启回同一段。
+
+### 7.3　校验与同步门禁
+
+- `parse_event` 限 128 KiB，拒绝错版本、错会话、缺信封字段、未知类型及跨变体字段。文本 ≤ 16,384 字节，CFI ≤ 4,096 字节，非空必须合法。解析允许部分空默认值，写入和跳转另要求有效非空位置。`progress` 在 `[0,1]`，章节 ≤ 300 字节，目录 ≤ 2,000 项，标签 ≤ 1,024 字节，href ≤ 2,048 字节、无冒号且不以 `/` 开头。搜索 ≤ 100 条，每项合法 CFI，摘录 ≤ 1,024 字节。`TocEntry`、`SearchHit` 禁额外键。超限给可操作错误，禁截断后错写。
+- 电台独立 `RadioBridgeCommand` 使用 `sync_stations`、`sync_state(state_rev,state)`、`set_active(active)`、`toast`。`RadioBridgeEvent` 由 `parse_radio_event` 单独校验，≤ 32 KiB。退出用 `action(escape)` 交还原生返回栈，不新增回手账事件。调频 88.0–108.0 MHz，音量 0.05–1.0，槽位 0–2，非空名称 ≤ 40 字符。`update_visual` 仅接受现有参数白名单。遥测固定 35 位，索引 8–31 为 24 频带，32–34 为呼吸、调暗与播放位，禁止并入正文协议。
+- **同步流程**　Rust 是唯一定义。v2.3 不改生成物。未来若确需扩展，先另行评审版本兼容性，破坏性变更须升版并成对发布。同步修改 Rust 枚举、serde 默认与可选性、`ts_rs` 导出、解析白名单、长度和取值校验、双方分派与测试。执行 `cargo run -p glow-core --example export_bridge -- web/src/bridge.generated.ts`，禁止手写生成文件。`render_typescript_bindings()` 与签入内容统一换行后必须相等。
+- **放行**　后续执行 `cargo test -p glow-core bridge`，核对 `generated_typescript_bindings_are_up_to_date`、11 命令与 15 事件往返、六个 Zen 动作、检索取消、电台往返、非法字段及边界拒收。再做 TS 类型检查与双端端到端回放，涵盖错会话、乱序、断网与旧版本。不允许以类型通过代替运行时校验。
+
+## 8　34 项能力入口与完成条件
+
+按[留存契约](docs/UI_TRIAGE_CONTRACT.md)原编号逐项执行。「设置」均从菜单 → 偏好设置进入，「更多」随所在页面变化。自动处理验真实输入与结果，跨端能力从宿主调用。下表是验收指令，未标作已实现。
+
+| 编号 | 功能域 | 进入与执行 | 必须验证 |
+|---|---|---|---|
+| 01 | EPUB / TXT / GB18030 / MD / HTML / DOCX / PDF 导入 | 书房 → 导入 → 选文件，或拖入窗口 / `Ctrl+O`。TXT → 工具 → 更多 → 文本编码 → UTF-8 / GB18030 | 逐格式核实净化、转换、入库、编码切换及重开。失败可重选，原书不丢 |
+| 02 | PDF 双栏、CMap、UTF-16BE 元数据、页眉页脚处理 | 书房 → 导入文本型学术 PDF → 自动重排 → 打开 → 工具 → 目录 | 验双栏顺序、FlateDecode、ToUnicode CMap、UTF-16BE 书名、重复页眉页脚剔除与标题分章。纯扫描件明确提示 |
+| 03 | 内置公版馆与分类筛选 | 书房 → 找书 → 微光公版馆 → 分类 / 心情排序 → 收入并翻开、仅收入或继续阅读 | 保留原有 10 部和全部分类，可回全部，排序不增删书，不重复入库 |
+| 04 | OPDS 1.2 与 Calibre / Komga / Kavita | 书房 → 找书 → OPDS 书源 → 预设或添加名称与地址 → 拉取 → 分类 → 下载收入书架 / 移除源 | OPDS 1.2 在三类服务分别验 EPUB 实际入库、空目录和失败重试 |
+| 05 | 书架状态、标签、编辑元数据、更换封面 | 书房 → 书目更多或右击 → 打开 / 切换状态 / 编辑书目与标签 → 保存 / 更换封面 / 移出 | 在读、想读、完读、搁置均可从搜索筛出，标签可检索，移出前确认 |
+| 06 | 网页剪藏、RSS / Atom、离线慢读流、周末小报 | 书房 → 找书 → 慢读箱 → 网址剪藏，或添加 RSS / Atom → 拉取、移除源或试阅离线示范流 → 单篇收入或勾选合订周末小报 | 验提纯、取消勾选、真实 EPUB 与离线阅读，未勾选时取前 6 篇以内 |
+| 07 | 九套官方主题与经典空间 | 设置 → 阅读空间 → 完整画廊 → 选空间，或菜单 → 阅读空间 → 快切 / `Ctrl+K` 搜主题名 | §2 九个 ID 均可应用。16∶10 预览下放完整名称，整项可点，选中内描边与单个勾选图标。重开一致 |
+| 08 | 自定义主题、DIY 预览、主题包导入导出 | 设置 → 阅读空间 → 我的私藏 → 新建 / 编辑 → 实时预览 → WCAG 检查 → 保存 / 导出 / 删除。导入 `.glowtheme` → 安全预检 → 确认启用或取消 | 侧抽屉含色样与十六进制校验、字体与排版滑块、素材和正文实景。失败不覆盖现用空间，保留未保存编辑，官方及自定义均可导出 |
+| 09 | 昼夜随动、暖光滤镜、减少动态 | 设置 → 阅读空间 → 昼夜随动 / 暖光 / 减少动态。菜单 → 阅读空间 → 昼夜随动。工具 → 排版 → 护眼暖光 | 验系统与应用减动、昼夜切换、正文与外壳同步，无白帧 |
+| 10 | 目录、全书搜索、滚动/翻页、书签、阅读位置 | 书页 → 工具 → 目录 / 全书搜索 → 结果跳转。更多 → 阅读方式 / 全部书签 → 留下、定位、移除。书房 → 接着读 | 图文 EPUB 切滚动与分页、上下页、调排版和重启仍停在同一 CFI。空书签可直接添加 |
+| 11 | 多色划线、批注、删除、回到原文 | 选文 → 四色墨点，或未划线原句 → 页边回响 → 保存批注并追加草稿 → 重开 → 工具 → 划线 → 改色、编辑保存 / 取消、回原文、书摘卡、删除 | 新建或复用同书同范围划线，重开批注可读且 CFI 回跳准确。四色持久化，取消保留原值，失败重试不重复追加，成功无 Toast |
+| 12 | 112 词条离线词典与纸边注脚 | 选词 → 纸边注脚，或选文 → 页边回响 → 纸边注脚 → 本地释义 / 自愿请求 AI | 离线验 112 词条、命中和未命中，二次确认才外发 |
+| 13 | 久别重逢、防剧透前情唤醒 | 书房 → 接着读 → 久别重逢纸签 → 前情唤醒 / 收起。工具 → 更多 → 伴读 → 前情提要 | 验 §3.2 时间边界、收起再开、关键句和人物状态。不丢上次位置 |
+| 14 | 防剧透人物关系图谱、段落共读 | 工具 → 更多 → 伴读 → 人物图谱 → 选人物 / 更新分析 / 海报。选文 → 页边回响 → 旧记忆或问问微光 → 范围确认 → 发送 / 取消 | 只取一条真实匹配。验跨书回跳、无匹配、断网、锁态和取消。更换人物不主动发请求 |
+| 15 | BYOK、本地模型与各 AI Provider | 设置 → AI 共读 → 提供方 → 地址、模型、自备密钥 → 测试连接 / 发现模型 → 保存 | 支持 DeepSeek、通义千问、硅基流动、OpenAI、Ollama、LM Studio、llama.cpp 与自定义兼容 URL。密钥只存本机，回到共读再主动发起 |
+| 16 | 严格按进度截断未来章节 | 工具 → 更多 → 伴读 → 本地预览 / 更新分析。前情、注脚、段落共读同路校验 | 用未来章节与同章未读句测试回退、失效缓存、请求和展示。定位失败不得放宽 |
+| 17 | 双轨 TTS、分段缓存、逐句高亮 | 设置 → 听书语音 → 自动 / 系统离线 / 兼容语音接口 → 保存。工具 → 更多 → 听书 → 播放、暂停、上下段、音色、语速、停止、清缓存 | 验云端和本地 Kokoro、分段 `tts_cache/`、逐句高亮。停止清临时高亮，原墨痕保留 |
+| 18 | 智能压低声景、睡前 60 秒渐弱熄灯 | 工具 → 更多 → 听书 → 智能压低 / 随静读计时停播 → 更多 → 静读计时 → 开始 | 菜单 → 静读计时也可选预设、自定义 1–180 分钟、随计时开声景、停止。验暂停恢复声景，末 60 秒渐弱，归零停播熄灯 |
+| 19 | 六轨自然声景混音台 | 菜单 → 声音 → 开关 / 调音 → 配方或单轨 → 总音量 | 细雨 Rain、壁炉 Fireplace、微风 Breeze、星穹 Cosmos、海轨 Train、琴韵 Piano 独立调节、可叠加。收起续播且静止停帧 |
+| 20 | 完整电台、收藏、睡眠定时、夜话段落 | 菜单 → 深夜电台 → 频段 → 搜索 / 调频 / 上下台 / 收藏与筛选。更多 → 睡眠定时 / 夜话下一段 / 主播音色 / 存入手账 / 舞台设置 | 验全台库、播放暂停、音量、场景与背景、纯享、静帧、离线降级、睡眠到期和原路返回。空收藏可回全部 |
+| 21 | 本地私藏音频目录与自定义流 URL | 深夜电台 → 更多 → 私藏音频 → 选择本地目录，或自定义流 → 输入 URL → 添加 → 选台播放 / 移除 | 验真实目录、可播放流、连接失败反馈、移除确认与取消 |
+| 22 | 心情随笔、回响、搜索、收藏、删除/撤销 | 手账 → 直接书写 → 可选心情 → 保存 → 可选请求心情回复 / 停止 / 重试。选文 → 回响 → 存入手账。更多 → 搜索与筛选 → 全部 / 收藏 / 心情 / 阅读回响 / 票根 | 展开 → 收藏 / 书摘卡 / 回书 / 删除 → 确认 → 5 秒内撤销。验关联恢复。更多 → 心情回顾 → 近期情绪光谱。无预写感悟 |
+| 23 | 4-7-8 呼吸室 | 手账 → 更多 → 呼吸室图标 → 开始 1 分钟呼吸，或 `Ctrl+K` 搜呼吸 | 吸 4 秒、停 7 秒、呼 8 秒，循环至 60 秒即止，可提前结束。减动只用文字节拍，退出停帧 |
+| 24 | 月度静读日历与阅读记录 | 手账 → 更多 → 阅读记录图标 → 月度静读日历 | 逐日核对分钟、活跃日与月总时长，分开标明全库完读数。空月和零分钟可读，切页不清零 |
+| 25 | 跨时空重逢明信片 | 手账 → 更多 → 重逢明信片 → 换一封 → 回到书中这一段 | 只用真实历史，缺位置无跳转，无记录显示留白说明，锁态不泄露 |
+| 26 | 完读票根与完读信 | 末页 → 合上书，或书目更多 / 工具 → 更多 → 完读仪式 → 自选摘录或手写告别 → 查看信 / 主动润色 → 珍藏或更新 → 保存 PNG。手账 → 更多 → 搜索与筛选 → 票根 → 展开 → 重导 PNG | 验 §4.3 与 §5，覆盖无划线、最近一条候选、已有信、离线信、旧票重导、无编号及重复提交 |
+| 27 | 手账隐私锁及搜索/导出隔离 | 手账 → 更多 → 私密锁，或 `Ctrl+K` → 切换手账私密遮罩 → 解锁 | 空库和有记录均验 §5。锁前已开的抽屉、命令、查询、导出、缓存与 AI 均无旁路 |
+| 28 | Obsidian Vault、单书 Markdown、Notion CSV | 手账 → 更多 → 导出 → 手账 Markdown / Obsidian Vault / Notion 书单 CSV。书房 → 书目更多 → 导出单书 Markdown | 打开实际文件验引用与内容。锁态阻断前两项，书单仅书目，单书不传手账。导出失败可重试 |
+| 29 | ZH-CN / EN-US 全界面双语 | 设置 → 通用与快捷键 → 语言 → 简体中文 / English | 切页、引导、命令词、输入提示、选文、错误、确认、预检、票根、读屏和电台全部复验，无硬编码串语 |
+| 30 | GitHub 私有仓库与本地同步盘 E2EE | 设置 → 同步与备份 → GitHub 私有仓库 / 本地同步盘目录 → 配置 → 启用 E2EE → 填写或生成并备存密钥 → 测试、保存、立即同步 | 保留同步原书、退出同步、三向合并、墓碑及防降级。两端复验。令牌和密钥仅存本机 `secrets.json` |
+| 31 | SQLite 健康检查、FTS 重建、VACUUM、清理 | 设置 → 同步与备份 → 健康诊断 → 刷新检查 → 修复与优化 → 再检查 | 用可恢复副本验 `quick_check`、FTS5 重建、`VACUUM` 和冗余目录清理，前后有效数据及检索一致 |
+| 32 | `.glowbackup` 备份恢复与脱敏诊断 | 设置 → 同步与备份 → 备份恢复 → 导出完整 `.glowbackup` / 选择包恢复。健康诊断 → 导出脱敏报告 | 明示包含手账并受锁保护。有密钥时整包加密，旧包合并保留新笔记，报告无正文与凭证 |
+| 33 | 快捷命令、快捷键、更新检查 | 菜单 → 快捷指令或 `Ctrl+K`。设置 → 通用与快捷键 → 快捷键速查 / 检查更新 → 有新版时打开下载 | 验 `F1`、`Ctrl+/`、导入、搜索、翻页、筛选、跨页、焦点恢复与更新失败重试 |
+| 34 | 移动端 C-ABI 与伴侣内核 | iOS Swift / Android Kotlin-JNI / Flutter `dart:ffi` 宿主 → `include/glow_mobile.h` 的 C-ABI → `crates/mobile-ffi` → JSON 信封 | 用宿主调用验书架进度、听书分段、离线注脚、手账检索、重逢组件、E2EE 合并、错误与 panic 隔离。无虚构桌面入口 |
+
+## 9　实现交付时的否决条件
+
+1. 按 §8 每项记录前置数据、输入方式、入口、操作结果、重开后数据与证据。覆盖宽窄窗、两种语言、键盘 / 指针 / 触控、锁定 / 解锁、离线 / 已配置模型、减动和九套主题。不以按钮存在或选择器消失代替操作证据。
+2. 分别测一书、空书架、筛空、旧库和旧 JSON、无命中、真实模型回复、旧票与备份恢复。查「月」和显式心情都不应触发模板。按 §4 逐帧量选区松开、墨痕完成、窄窗遮挡和重排空白。模拟持久化失败、连点和并发追加，旧内容一字不丢。
+3. 实现阶段分别验 core、mobile-ffi、GPUI、Web 阅读面、桥接、端到端和非测试原生窗口。任一入口不可完成、隐私泄露、历史失真、原生越界绘制、静止仍取帧、主路径出现装饰噪音或桥接漂移均拒绝放行。规格审查通过不能替代这些实测。

@@ -415,7 +415,8 @@ fn search_results_and_progress_update_native_reader_state(cx: &mut TestAppContex
         cx.notify();
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(cx.debug_bounds("continue-reading-strip").is_none());
+    assert!(cx.debug_bounds("continue-reading-strip").is_some());
+    assert!(cx.debug_bounds("book-open-0").is_none());
 }
 
 #[gpui::test]
@@ -975,11 +976,17 @@ fn focus_timer_modal_renders_and_closes_on_escape_and_book_cover_opens(cx: &mut 
     store.state.privacy_seen = true;
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
 
-    // Clicking the sidebar Quiet Reading Timer card opens the custom duration modal
+    // Clicking the sidebar Ambient Capsule opens the unified popover; clicking Quiet Timer inside opens focus-timer-dialog
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let capsule_bounds = cx
+        .debug_bounds("mixer-trigger")
+        .expect("sidebar ambient capsule trigger laid out");
+    cx.simulate_click(capsule_bounds.center(), Modifiers::default());
+    app.read_with(cx, |app, _| assert!(app.is_mixer_open()));
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let timer_bounds = cx
         .debug_bounds("vial-trigger")
-        .expect("sidebar quiet timer trigger laid out");
+        .expect("quiet timer trigger laid out inside ambient popover");
     cx.simulate_click(timer_bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| assert!(app.is_timer_picker_open()));
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -989,12 +996,13 @@ fn focus_timer_modal_renders_and_closes_on_escape_and_book_cover_opens(cx: &mut 
     cx.simulate_keystrokes("escape");
     app.read_with(cx, |app, _| assert!(!app.is_timer_picker_open()));
 
-    // Clicking directly on the book cover/body area triggers Action::Open
+    // Clicking directly on the compact book spine row triggers Action::Open
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let book_bounds = cx
         .debug_bounds("book-open-0")
-        .expect("clickable book cover body laid out");
-    assert!(book_bounds.size.height > px(180.));
+        .expect("clickable compact book row laid out");
+    assert!(book_bounds.size.height >= px(44.));
+    assert!(book_bounds.size.width >= px(200.));
 }
 
 #[gpui::test]
@@ -1181,13 +1189,20 @@ fn late_night_fm_radio_renders_tunes_pure_glow_custom_stream_and_background_stri
     cx.simulate_keystrokes("escape");
     app.read_with(cx, |app, _| assert!(!app.is_radio_drawer_open()));
 
-    // 5. Switch back to Shelf while radio keeps playing in background -> sidebar mini strip appears
+    // 5. Switch back to Shelf while radio keeps playing in background -> compact ambient capsule reflects active radio & popover hosts live mini strip
     app.update_in(cx, |app, window, cx| {
         app.act(Action::Page(Page::Shelf), window, cx);
         assert!(app.radio_status.playing);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("sidebar-ambient-capsule").is_some());
+    let capsule_btn = cx
+        .debug_bounds("mixer-trigger")
+        .expect("sidebar ambient capsule laid out");
+    cx.simulate_click(capsule_btn.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("sidebar-radio-mini").is_some());
+    cx.simulate_keystrokes("escape");
 
     // 6. Turning on reading soundscape smoothly stops background FM radio (mutual exclusion)
     app.update_in(cx, |app, window, cx| {
@@ -1393,7 +1408,8 @@ fn radio_station_switching_has_zero_layout_jitter_and_dial_is_continuously_dragg
         assert_eq!(app.page, Page::Shelf);
         assert!(app.radio_status.playing);
     });
-    assert!(cx.debug_bounds("sidebar-radio-mini").is_some());
+    assert!(cx.debug_bounds("sidebar-ambient-capsule").is_some());
+    assert!(cx.debug_bounds("深夜电台").is_some());
 }
 
 #[gpui::test]
@@ -2200,14 +2216,14 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
-    let keys_bounds = cx
-        .debug_bounds("shortcuts-help-pill")
-        .expect("shortcuts pill laid out");
+    let sidebar_btn_bounds = cx
+        .debug_bounds("palette-trigger")
+        .expect("sidebar brand palette trigger laid out");
     let heading_before = cx
         .debug_bounds("themes-scroll-heading")
         .expect("themes heading laid out");
 
-    // 1. Open Theme Switcher modal and exercise right-click, wheel, dialog click, and backdrop click over `Keys ?`
+    // 1. Open Theme Switcher modal and exercise right-click, wheel, dialog click, and backdrop click over sidebar trigger
     app.update_in(cx, |app, window, cx| {
         app.act(Action::ToggleThemePopover, window, cx);
         assert!(app.is_theme_popover_open());
@@ -2216,7 +2232,7 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
 
     // Scroll over the darkened backdrop must NOT scroll the underlying Themes page
     cx.simulate_event(ScrollEvent {
-        position: keys_bounds.center(),
+        position: sidebar_btn_bounds.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
         ..Default::default()
     });
@@ -2228,18 +2244,18 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
 
     // Right-click on backdrop must NOT close or activate underlying controls
     cx.simulate_mouse_down(
-        keys_bounds.center(),
+        sidebar_btn_bounds.center(),
         MouseButton::Right,
         Modifiers::default(),
     );
     cx.simulate_mouse_up(
-        keys_bounds.center(),
+        sidebar_btn_bounds.center(),
         MouseButton::Right,
         Modifiers::default(),
     );
     app.read_with(cx, |app, _| {
         assert!(app.is_theme_popover_open());
-        assert!(!app.is_shortcuts_open());
+        assert!(!app.is_palette_open());
     });
 
     // Clicking inside the dialog picks a theme without leaking to underlying UI
@@ -2250,20 +2266,20 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
     app.read_with(cx, |app, _| {
         assert!(app.is_theme_popover_open());
         assert_eq!(app.store.state.theme.id, "paper");
-        assert!(!app.is_shortcuts_open());
+        assert!(!app.is_palette_open());
     });
 
-    // Left-clicking the backdrop directly over `Keys ?` closes the modal WITHOUT opening Shortcuts
-    cx.simulate_click(keys_bounds.center(), Modifiers::default());
+    // Left-clicking the backdrop directly over sidebar trigger closes the modal WITHOUT opening Command Palette
+    cx.simulate_click(sidebar_btn_bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
         assert!(!app.is_theme_popover_open());
         assert!(
-            !app.is_shortcuts_open(),
-            "closing theme switcher backdrop must not click through to Keys ?"
+            !app.is_palette_open(),
+            "closing theme switcher backdrop must not click through to palette-trigger"
         );
     });
 
-    // 2. Same check for Book Action Menu modal backdrop over `Keys ?`
+    // 2. Same check for Book Action Menu modal backdrop over sidebar trigger
     app.update_in(cx, |app, window, cx| {
         app.act(Action::OpenBookMenu(book_id.clone()), window, cx);
         assert!(app.active_book_menu_id().is_some());
@@ -2271,7 +2287,7 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
     cx.simulate_event(ScrollEvent {
-        position: keys_bounds.center(),
+        position: sidebar_btn_bounds.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
         ..Default::default()
     });
@@ -2281,12 +2297,12 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
         heading_before.origin.y
     );
 
-    cx.simulate_click(keys_bounds.center(), Modifiers::default());
+    cx.simulate_click(sidebar_btn_bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
         assert!(app.active_book_menu_id().is_none());
         assert!(
-            !app.is_shortcuts_open(),
-            "closing book menu backdrop must not click through to Keys ?"
+            !app.is_palette_open(),
+            "closing book menu backdrop must not click through to palette-trigger"
         );
     });
 }
@@ -2952,18 +2968,22 @@ fn phase2_theme_cards_click_directly_and_shelf_continue_strip_threshold(cx: &mut
 
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
 
-    // 1. With books.len() == 1, compact continue-reading strip stays hidden
+    // 1. Even with books.len() == 1, an actively reading book mounts the Paper-Page Continue Card and deduplicates the book list
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(cx.debug_bounds("continue-reading-strip").is_none());
+    assert!(cx.debug_bounds("continue-reading-strip").is_some());
+    assert!(cx.debug_bounds("接着读").is_some());
+    assert!(cx.debug_bounds("book-open-0").is_none());
+    assert!(cx.debug_bounds("book-more-0").is_some());
     assert!(cx.debug_bounds("shelf-pet").is_none());
 
-    // 2. Adding a second book reveals the compact single-row continue-reading strip
+    // 2. Adding a second book keeps the Paper-Page Continue Card and shows the second book in the compact list below
     app.update_in(cx, |app, _, _| {
         app.store.install_catalog_book("chibi-sushi").unwrap();
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("continue-reading-strip").is_some());
-    assert!(cx.debug_bounds("继续阅读").is_some());
+    assert!(cx.debug_bounds("接着读").is_some());
+    assert!(cx.debug_bounds("book-open-1").is_some());
 
     // 3. Theme cards switch directly on whole-card click with zero ambient presence toggle
     app.update_in(cx, |app, window, cx| {
@@ -3039,13 +3059,38 @@ fn phase3_sidebar_three_axes_and_five_settings_tabs_work(cx: &mut TestAppContext
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
-    // Only 3 primary axes exist in sidebar; removed Mood nav item must never mount
+    // Only 3 primary axes exist in 184px sidebar; removed Mood nav item must never mount
+    let sidebar_bounds = cx
+        .debug_bounds("app-sidebar")
+        .expect("converged 184px sidebar laid out");
+    assert_eq!(sidebar_bounds.size.width, px(184.));
     assert!(cx.debug_bounds("我的书架").is_some());
     assert!(cx.debug_bounds("回到阅读").is_some());
     assert!(cx.debug_bounds("私人日记").is_some());
     assert!(cx.debug_bounds("此刻心情").is_none());
-    assert!(cx.debug_bounds("theme-switcher-trigger").is_some());
+    assert!(cx.debug_bounds("sidebar-ambient-capsule").is_some());
+    assert!(cx.debug_bounds("mixer-trigger").is_some());
+    assert!(cx.debug_bounds("深夜电台").is_some());
     assert!(cx.debug_bounds("主题与设置").is_some());
+
+    // Ambient capsule opens unified Sound + Reading Spaces popover cleanly
+    let capsule_center = cx.debug_bounds("mixer-trigger").unwrap().center();
+    cx.simulate_click(capsule_center, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let spaces_tab = cx
+        .debug_bounds("ambient-tab-spaces")
+        .expect("reading spaces tab inside ambient popover");
+    cx.simulate_click(spaces_tab.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let prism_tile = cx
+        .debug_bounds("ambient-theme-3")
+        .expect("prism reading space tile inside ambient popover");
+    cx.simulate_click(prism_tile.center(), Modifiers::default());
+    app.read_with(cx, |app, _| assert_eq!(app.theme().id, "prism"));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::CloseMixer, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
 
     // Breathing room opens cleanly inside Journal axis
     app.update_in(cx, |app, window, cx| {
@@ -4141,4 +4186,138 @@ fn radio_webview_ready_suppresses_gpui_motion_frames(cx: &mut gpui::TestAppConte
             "ready Radio WebView stage must suppress GPUI motion frames"
         );
     });
+}
+
+#[gpui::test]
+fn slice3a_sidebar_auto_collapses_on_reader_and_study_paper_hero_and_catalog_sort_work(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    store.state.reading_minutes_date = Some(today_ymd());
+    store.state.reading_minutes_today = 42;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Empty Study falls back seamlessly to built-in short essay preview card with one-click start
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(cx.debug_bounds("app-sidebar").unwrap().size.width, px(184.));
+    assert!(cx.debug_bounds("shelf-empty-state").is_some());
+    assert!(cx.debug_bounds("study-demo-preview-card").is_some());
+    assert!(cx.debug_bounds("翻开试读").is_some());
+
+    // 2. One-click demo open installs the built-in short read; entering Page::Reader auto-collapses sidebar with edge trigger
+    let start_btn = cx.debug_bounds("翻开试读").unwrap().center();
+    cx.simulate_click(start_btn, Modifiers::default());
+    app.update_in(cx, |app, window, cx| {
+        assert_eq!(app.store.state.books.len(), 1);
+        assert_eq!(app.store.state.books[0].title, "在林间，慢慢来");
+        let book_id = app.store.state.books[0].id.clone();
+        app.active_book = Some(book_id);
+        app.act(Action::Page(Page::Reader), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.page, Page::Reader);
+        assert!(!app.is_sidebar_visible());
+    });
+    assert!(cx.debug_bounds("app-sidebar").is_none());
+    let edge_trigger = cx
+        .debug_bounds("sidebar-edge-trigger")
+        .expect("lightweight left-edge sidebar trigger laid out on Reader");
+    assert!(edge_trigger.size.width >= px(32.));
+    assert!(edge_trigger.size.height >= px(32.));
+
+    // 3. Clicking edge trigger expands 184px sidebar; Escape collapses it cleanly; Alt+M toggles it
+    cx.simulate_click(edge_trigger.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(cx.debug_bounds("app-sidebar").unwrap().size.width, px(184.));
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("app-sidebar").is_none());
+
+    app.update_in(cx, |app, window, cx| {
+        window.focus(&app.focus, cx);
+    });
+    cx.simulate_keystrokes("alt-m");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("app-sidebar").is_some());
+    cx.simulate_keystrokes("alt-m");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("app-sidebar").is_none());
+
+    // 4. Returning to Study with reading position shows Paper-Page Continue Card with cached real chapter excerpt
+    app.update_in(cx, |app, window, cx| {
+        let book_id = app.store.state.books[0].id.clone();
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_id) {
+            b.location = Some(Location {
+                book_id: book_id.clone(),
+                cfi: "epubcfi(/6/2!/4/2/1:0)".into(),
+            });
+            b.progress = Some(0.32);
+            b.chapter = Some("一　把今天放在门外".into());
+        }
+        // Add a finished book with completion_ticket_no to verify #001 is never rendered on Study
+        let second_id = app.store.install_catalog_book("taohuayuan").unwrap();
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == second_id) {
+            b.shelf_status = Some("finished".into());
+            b.completion_ticket_no = Some(1);
+        }
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::PickTheme(3), window, cx); // prism space
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("continue-reading-strip").is_some());
+    assert!(cx.debug_bounds("接着读").is_some());
+    assert!(cx.debug_bounds("book-open-0").is_none());
+    assert!(cx.debug_bounds("book-open-1").is_some());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.theme().id, "prism");
+        assert_eq!(
+            app.motion_frame_requests, 0,
+            "idle Study in prism must remain 0 FPS"
+        );
+        let cached = app
+            .shelf_excerpt_cache
+            .as_ref()
+            .and_then(|entry| entry.excerpt.as_deref())
+            .expect("real chapter excerpt should be cached for active reading book");
+        assert!(!cached.is_empty());
+    });
+
+    // 5. Public Library mood buttons ONLY stably re-order the single catalog list without duplicating cards
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ShelfTab(ShelfTab::Catalog), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("catalog-book-list").is_some());
+    let first_before = cx.debug_bounds("catalog-row-taohuayuan").unwrap().origin.y;
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ShelfMoodPick("迷茫".into()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let after_mood = cx.debug_bounds("catalog-row-taohuayuan").unwrap().origin.y;
+    assert!(
+        after_mood < first_before,
+        "selecting 迷茫 mood should bubble matching classic higher in the single catalog list"
+    );
+    // Toggling the same mood clears sort and restores original order
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ShelfMoodPick("迷茫".into()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(
+        cx.debug_bounds("catalog-row-taohuayuan").unwrap().origin.y,
+        first_before
+    );
+
+    // Source-level anti-regression guard: no #001 completion numbering or today_mins counter in shelf.rs
+    let shelf_src = include_str!("shelf.rs");
+    assert!(!shelf_src.contains("#{no:03}"));
+    assert!(!shelf_src.contains("今日静读"));
 }

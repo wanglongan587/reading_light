@@ -520,6 +520,8 @@ impl ReadingApp {
                     self.highlight_note_target = None;
                 } else if !self.drawer.is_empty() {
                     self.drawer.clear();
+                } else if self.page == Page::Reader && self.reader_sidebar_open {
+                    self.reader_sidebar_open = false;
                 } else {
                     self.focus_mode = false;
                     self.zen_reveal_top = false;
@@ -580,6 +582,8 @@ impl ReadingApp {
                 | Action::ClosePalette
                 | Action::ToggleShortcuts
                 | Action::CloseShortcuts
+                | Action::ToggleSidebar
+                | Action::AmbientPopoverTab(_)
                 | Action::ToggleThemePopover
                 | Action::CloseThemePopover
                 | Action::OpenBookMenu(_)
@@ -687,6 +691,9 @@ impl ReadingApp {
                 let entering_radio = page == Page::Radio && self.page != Page::Radio;
                 let changed_page = self.page != page;
                 self.page = page.clone();
+                if page == Page::Reader {
+                    self.reader_sidebar_open = false;
+                }
                 if leaving_radio {
                     self.park_radio_webview(cx);
                     self.radio_webview_was_visible = false;
@@ -1733,6 +1740,32 @@ impl ReadingApp {
             Action::OpenSettingsTab(tab) => {
                 self.settings_tab = tab;
                 return self.perform(Action::Page(Page::Themes), window, cx);
+            }
+            Action::ToggleSidebar => match self.page {
+                Page::Reader => {
+                    if self.focus_mode {
+                        self.focus_mode = false;
+                        self.zen_reveal_top = false;
+                        self.zen_reveal_bottom = false;
+                        self.zen_revealed_at = None;
+                        self.reader_sidebar_open = true;
+                        if self.opened {
+                            self.configure(cx);
+                        }
+                    } else {
+                        self.reader_sidebar_open = !self.reader_sidebar_open;
+                    }
+                }
+                Page::Radio => {
+                    self.radio_pure_glow = false;
+                    self.radio_hide_sidebar = !self.radio_hide_sidebar;
+                }
+                _ => {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                }
+            },
+            Action::AmbientPopoverTab(tab) => {
+                self.ambient_popover_tab = tab.min(1);
             }
             Action::PreviewTheme => {
                 let t = self.read_fields(cx)?;

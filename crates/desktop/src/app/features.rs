@@ -874,7 +874,11 @@ impl ReadingApp {
                 self.editing_book_id = None;
             }
             Action::ShelfMoodPick(mood) => {
-                self.shelf_mood_pick = mood;
+                if self.shelf_mood_pick == mood {
+                    self.shelf_mood_pick.clear();
+                } else {
+                    self.shelf_mood_pick = mood;
+                }
             }
             Action::InstallCatalogBook(catalog_id, open_now) => {
                 let book_id = self.store.install_catalog_book(&catalog_id)?;
@@ -3065,7 +3069,7 @@ impl ReadingApp {
         panel.into_any_element()
     }
 
-    // ================= UI: 6-Track Soundscape Mixer Modal =================
+    // ================= UI: Unified Ambient Popover (Sound Mixer + Reading Spaces) =================
     #[inline(never)]
     pub(super) fn soundscape_mixer_modal(
         &self,
@@ -3076,151 +3080,393 @@ impl ReadingApp {
         let t = self.theme();
         let dark = self.is_dark();
         let en = self.locale().is_english();
+        let active_tab = self.ambient_popover_tab;
         let mix = self.store.state.soundscape_mix.clamped();
         let vol_pct = (t.volume.clamp(0.05, 1.0) * 100.0).round() as u32;
+        let focus_status = self.focus_timer_progress();
 
-        let mut recipe_row = h_flex().gap_2().flex_wrap();
-        for &(rid, name_zh, desc_zh) in MIXER_RECIPES {
-            let (name, desc) = crate::soundscape::mixer_recipe_text(rid, name_zh, desc_zh, en);
-            let selected = mix.recipe.as_deref() == Some(rid);
-            recipe_row = recipe_row.child(
-                v_flex()
-                    .id(SharedString::from(format!("mix-recipe-{rid}")))
-                    .cursor_pointer()
-                    .min_h(px(36.))
-                    .px_3()
-                    .py_2()
-                    .gap_0p5()
-                    .rounded_xl()
-                    .bg(if selected {
-                        rgb(hex(&t.accent)).opacity(0.18)
-                    } else {
-                        rgb(hex(&t.background)).opacity(if dark { 0.62 } else { 0.72 })
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        Hsla::from(rgb(hex(&t.accent)).opacity(0.72))
-                    } else {
-                        self.border_subtle()
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.act(Action::ApplyMixRecipe(rid), window, cx);
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(if selected {
-                                rgb(hex(&t.accent))
-                            } else {
-                                rgb(hex(&t.text))
-                            })
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(hex(&t.muted)))
-                            .child(desc),
-                    ),
-            );
-        }
+        let tab_bar = self.render_segmented_control(
+            "ambient-popover-tab",
+            vec![
+                (self.tr("声音", "Sound"), "ambient-tab-sound", 0u8),
+                (
+                    self.tr("阅读空间", "Reading Spaces"),
+                    "ambient-tab-spaces",
+                    1u8,
+                ),
+            ],
+            &active_tab,
+            Action::AmbientPopoverTab,
+            cx,
+        );
 
-        let mut tracks_col = v_flex().gap_2p5();
-        for preset in SoundscapePreset::ALL {
-            let val = preset.mix_value(&mix);
-            let pct = (val * 100.0).round() as u32;
-            let active = val >= 0.01;
-            let toggle_target = if active { 0.0 } else { 0.65 };
-            let slider_id = match preset {
-                SoundscapePreset::Rain => "mix-slider-rain",
-                SoundscapePreset::Fireplace => "mix-slider-fire",
-                SoundscapePreset::Breeze => "mix-slider-breeze",
-                SoundscapePreset::Cosmos => "mix-slider-cosmos",
-                SoundscapePreset::Train => "mix-slider-train",
-                SoundscapePreset::Piano => "mix-slider-piano",
-            };
-            tracks_col = tracks_col.child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .px_3()
-                    .py_2()
-                    .rounded_xl()
-                    .bg(rgb(hex(&t.background)).opacity(if dark { 0.62 } else { 0.68 }))
-                    .border_1()
-                    .border_color(if active {
-                        Hsla::from(rgb(hex(&t.accent)).opacity(0.45))
-                    } else {
-                        self.border_subtle()
-                    })
-                    .child(
-                        h_flex()
-                            .id(SharedString::from(format!("mix-toggle-{}", preset.id())))
-                            .cursor_pointer()
-                            .w(px(156.))
-                            .min_h(px(36.))
-                            .gap_2()
-                            .items_center()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.act(Action::SetMixTrack(preset, toggle_target), window, cx);
-                            }))
-                            .child(div().size(px(8.)).rounded_full().bg(if active {
-                                rgb(self.success_hex())
-                            } else {
-                                rgb(hex(&t.muted)).opacity(0.35)
-                            }))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(if active {
-                                                rgb(hex(&t.text))
-                                            } else {
-                                                rgb(hex(&t.muted))
-                                            })
-                                            .child(preset.label_for(en)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.muted)))
-                                            .child(preset.subtitle_for(en)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(120.))
-                            .child(self.render_interactive_slider(
+        let sound_body = {
+            let mut recipe_row = h_flex().gap_2().flex_wrap();
+            for &(rid, name_zh, desc_zh) in MIXER_RECIPES {
+                let (name, desc) = crate::soundscape::mixer_recipe_text(rid, name_zh, desc_zh, en);
+                let selected = mix.recipe.as_deref() == Some(rid);
+                recipe_row = recipe_row.child(
+                    v_flex()
+                        .id(SharedString::from(format!("mix-recipe-{rid}")))
+                        .cursor_pointer()
+                        .min_h(px(36.))
+                        .px_3()
+                        .py_2()
+                        .gap_0p5()
+                        .rounded(px(8.))
+                        .bg(if selected {
+                            rgb(hex(&t.accent)).opacity(0.18)
+                        } else {
+                            rgb(hex(&t.background)).opacity(if dark { 0.62 } else { 0.72 })
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            Hsla::from(rgb(hex(&t.accent)).opacity(0.72))
+                        } else {
+                            self.border_subtle()
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.act(Action::ApplyMixRecipe(rid), window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(if selected {
+                                    rgb(hex(&t.accent))
+                                } else {
+                                    rgb(hex(&t.text))
+                                })
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(desc),
+                        ),
+                );
+            }
+
+            let mut tracks_col = v_flex().gap_2();
+            for preset in SoundscapePreset::ALL {
+                let val = preset.mix_value(&mix);
+                let pct = (val * 100.0).round() as u32;
+                let active = val >= 0.01;
+                let toggle_target = if active { 0.0 } else { 0.65 };
+                let slider_id = match preset {
+                    SoundscapePreset::Rain => "mix-slider-rain",
+                    SoundscapePreset::Fireplace => "mix-slider-fire",
+                    SoundscapePreset::Breeze => "mix-slider-breeze",
+                    SoundscapePreset::Cosmos => "mix-slider-cosmos",
+                    SoundscapePreset::Train => "mix-slider-train",
+                    SoundscapePreset::Piano => "mix-slider-piano",
+                };
+                tracks_col = tracks_col.child(
+                    h_flex()
+                        .gap_3()
+                        .items_center()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .bg(rgb(hex(&t.background)).opacity(if dark { 0.62 } else { 0.68 }))
+                        .border_1()
+                        .border_color(if active {
+                            Hsla::from(rgb(hex(&t.accent)).opacity(0.45))
+                        } else {
+                            self.border_subtle()
+                        })
+                        .child(
+                            h_flex()
+                                .id(SharedString::from(format!("mix-toggle-{}", preset.id())))
+                                .cursor_pointer()
+                                .w(px(156.))
+                                .min_h(px(36.))
+                                .gap_2()
+                                .items_center()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.act(
+                                        Action::SetMixTrack(preset, toggle_target),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(div().size(px(8.)).rounded_full().bg(if active {
+                                    rgb(self.success_hex())
+                                } else {
+                                    rgb(hex(&t.muted)).opacity(0.35)
+                                }))
+                                .child(
+                                    v_flex()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(TEXT_SM))
+                                                .font_family(self.ui_font())
+                                                .text_color(if active {
+                                                    rgb(hex(&t.text))
+                                                } else {
+                                                    rgb(hex(&t.muted))
+                                                })
+                                                .child(preset.label_for(en)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(TEXT_SM))
+                                                .font_family(self.ui_font())
+                                                .text_color(rgb(hex(&t.muted)))
+                                                .child(preset.subtitle_for(en)),
+                                        ),
+                                ),
+                        )
+                        .child(div().flex_1().min_w(px(120.)).child(
+                            self.render_interactive_slider(
                                 slider_id,
                                 SliderTarget::MixTrack(preset),
                                 val,
                                 preset.label_for(en),
                                 window,
                                 cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w(px(40.))
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(if active {
-                                rgb(hex(&t.accent))
-                            } else {
-                                rgb(hex(&t.muted))
-                            })
-                            .child(format!("{pct}%")),
+                            ),
+                        ))
+                        .child(
+                            div()
+                                .w(px(40.))
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(if active {
+                                    rgb(hex(&t.accent))
+                                } else {
+                                    rgb(hex(&t.muted))
+                                })
+                                .child(format!("{pct}%")),
+                        ),
+                );
+            }
+
+            v_flex()
+                .gap_4()
+                .when(
+                    self.radio_status.playing && self.page != Page::Radio,
+                    |col| col.child(self.render_sidebar_radio_mini(t, cx)),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(self.tr("一键声景配方", "Sound recipes")),
+                        )
+                        .child(recipe_row),
+                )
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(self.tr("六轨自然声景", "6 ambient tracks")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.accent)))
+                                        .child(if en {
+                                            format!("Blend: {}", mix.summary_label())
+                                        } else {
+                                            format!("当前配方：{}", mix.summary_label())
+                                        }),
+                                ),
+                        )
+                        .child(tracks_col),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_3()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(self.border_subtle())
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w(px(220.))
+                                .gap_2p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(if en {
+                                            format!("Volume {vol_pct}%")
+                                        } else {
+                                            format!("总音量 {vol_pct}%")
+                                        }),
+                                )
+                                .child(div().flex_1().min_w(px(120.)).child(
+                                    self.render_interactive_slider(
+                                        "mix-slider-master",
+                                        SliderTarget::MasterVolume,
+                                        t.volume.clamp(0.05, 1.0),
+                                        self.tr("总输出音量", "Master Volume"),
+                                        window,
+                                        cx,
+                                    ),
+                                )),
+                        )
+                        .child(
+                            self.button_with_icon(
+                                if self.audio.is_some() {
+                                    self.tr("停止声景", "Mute Sound")
+                                } else {
+                                    self.tr("开启声景", "Play Sound")
+                                },
+                                if self.audio.is_some() {
+                                    IconName::VolumeX
+                                } else {
+                                    IconName::AudioLines
+                                },
+                                Action::Audio,
+                                cx,
+                            )
+                            .primary(),
+                        ),
+                )
+        };
+
+        let spaces_body = {
+            let all = self.all_themes();
+            let mut grid = h_flex().gap_2p5().flex_wrap().items_stretch();
+            for (idx, preset) in all.iter().enumerate() {
+                let selected = t.id == preset.id;
+                let dot_hex = hex(&preset.accent);
+                let note = Self::theme_card_meta(&preset.id, self.locale());
+                let display_name = Self::theme_display_name(preset, self.locale());
+                grid = grid.child(
+                    div()
+                        .id(SharedString::from(format!("ambient-theme-{idx}")))
+                        .debug_selector(move || format!("ambient-theme-{idx}"))
+                        .cursor_pointer()
+                        .w(px(280.))
+                        .px_3()
+                        .py_2p5()
+                        .rounded(px(8.))
+                        .bg(if selected {
+                            rgb(hex(&t.accent)).opacity(if dark { 0.22 } else { 0.12 })
+                        } else {
+                            rgb(hex(&t.background)).opacity(if dark { 0.80 } else { 0.72 })
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            Hsla::from(rgb(hex(&t.accent)).opacity(0.85))
+                        } else {
+                            self.border_subtle()
+                        })
+                        .hover(|s| {
+                            s.bg(self.hover_surface())
+                                .border_color(rgb(hex(&t.accent)).opacity(0.55))
+                        })
+                        .active(|s| s.bg(self.active_surface()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.act(Action::PickTheme(idx), window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .gap_2p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .size(px(22.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(hex(&preset.paper)))
+                                        .border_2()
+                                        .border_color(rgb(dot_hex))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(div().size(px(8.)).rounded_full().bg(rgb(dot_hex))),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            h_flex()
+                                                .justify_between()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(TEXT_BODY))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .font_family(self.ui_font())
+                                                        .text_color(rgb(hex(&t.text)))
+                                                        .text_ellipsis()
+                                                        .child(display_name),
+                                                )
+                                                .when(selected, |row| {
+                                                    row.child(
+                                                        Icon::new(IconName::Check)
+                                                            .size(px(13.))
+                                                            .text_color(rgb(hex(&t.accent))),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(TEXT_SM))
+                                                .font_family(self.ui_font())
+                                                .text_color(rgb(hex(&t.muted)))
+                                                .text_ellipsis()
+                                                .child(note),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+
+            v_flex()
+                .gap_3p5()
+                .child(grid)
+                .child(self.render_switch_setting_row(
+                    "daylight-auto-pill",
+                    self.tr("昼夜护眼随动", "Circadian daylight auto"),
+                    self.tr(
+                        "傍晚与深夜自动柔化色温，白天保持清透纸面",
+                        "Softens paper warmth at dusk and night automatically",
                     ),
-            );
-        }
+                    self.store.state.daylight_auto,
+                    Action::ToggleDaylightAuto,
+                    cx,
+                ))
+                .child(
+                    h_flex().justify_end().pt_1().child(
+                        self.button_with_icon(
+                            self.tr("打开完整空间设置", "Open Space Settings"),
+                            IconName::Settings2,
+                            Action::OpenSettingsTab(SettingsTab::Spaces),
+                            cx,
+                        )
+                        .outline(),
+                    ),
+                )
+        };
 
         div()
             .id("soundscape-mixer-overlay")
@@ -3272,7 +3518,7 @@ impl ReadingApp {
                     .overflow_y_scroll()
                     .p_6()
                     .gap_4()
-                    .rounded_2xl()
+                    .rounded(px(10.))
                     .bg(rgb(hex(&t.paper)).opacity(0.98))
                     .border_1()
                     .border_color(self.border_strong())
@@ -3294,135 +3540,79 @@ impl ReadingApp {
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .child(
-                                v_flex()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.accent)))
-                                            .child(self.tr("自然声景", "Soundscape mixer")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_HEADING))
-                                            .font_family(self.display_font())
-                                            .child(self.tr(
-                                                "多轨治愈声景混音台",
-                                                "6-Track Ambient Soundscape Mixer",
-                                            )),
-                                    ),
-                            )
-                            .child(self.button_with_icon(
-                                self.tr("关闭", "Close"),
-                                IconName::X,
-                                Action::CloseMixer,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(self.tr(
-                                        "一键治愈配方（点击即时融合）",
-                                        "Curated Sound Recipes (click to blend)",
-                                    )),
-                            )
-                            .child(recipe_row),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.muted)))
-                                            .child(self.tr(
-                                                "独立 6 轨自由叠加（点击名称开关 · 拖拽滑块调节比例）",
-                                                "6 Independent Tracks (click title to toggle · drag sliders to blend)",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.accent)))
-                                            .child(if self.locale().is_english() {
-                                                format!("Current blend: {}", mix.summary_label())
-                                            } else {
-                                                format!("当前配方：{}", mix.summary_label())
-                                            }),
-                                    ),
-                            )
-                            .child(tracks_col),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
                             .flex_wrap()
-                            .gap_3()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(self.border_subtle())
+                            .gap_2()
+                            .child(tab_bar)
                             .child(
                                 h_flex()
-                                    .flex_1()
-                                    .min_w(px(240.))
-                                    .gap_2p5()
+                                    .gap_1p5()
                                     .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.muted)))
-                                            .child(if self.locale().is_english() {
-                                                format!("Master Volume {vol_pct}%")
+                                            .id("vial-trigger")
+                                            .debug_selector(|| "vial-trigger".into())
+                                            .cursor_pointer()
+                                            .min_h(px(32.))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(8.))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .bg(if focus_status.is_some() {
+                                                Hsla::from(rgb(hex(&t.accent)).opacity(if dark {
+                                                    0.20
+                                                } else {
+                                                    0.12
+                                                }))
                                             } else {
-                                                format!("总输出音量 {vol_pct}%")
-                                            }),
+                                                self.subtle_surface()
+                                            })
+                                            .border_1()
+                                            .border_color(self.border_subtle())
+                                            .hover(|s| s.bg(self.hover_surface()))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.act(Action::ToggleTimerPicker, window, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::Timer)
+                                                    .size(px(13.))
+                                                    .text_color(if focus_status.is_some() {
+                                                        rgb(hex(&t.accent))
+                                                    } else {
+                                                        rgb(hex(&t.muted))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(TEXT_SM))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .font_family(self.ui_font())
+                                                    .text_color(if focus_status.is_some() {
+                                                        rgb(hex(&t.accent))
+                                                    } else {
+                                                        rgb(hex(&t.text))
+                                                    })
+                                                    .child(if let Some((_, rem)) = focus_status {
+                                                        format!("{:02}:{:02}", rem / 60, rem % 60)
+                                                    } else {
+                                                        self.tr("静读计时", "Timer").to_owned()
+                                                    }),
+                                            ),
                                     )
-                                    .child(div().flex_1().min_w(px(120.)).child(
-                                        self.render_interactive_slider(
-                                            "mix-slider-master",
-                                            SliderTarget::MasterVolume,
-                                            t.volume.clamp(0.05, 1.0),
-                                            self.tr("总输出音量", "Master Volume"),
-                                            window,
-                                            cx,
-                                        ),
+                                    .child(self.button_with_icon(
+                                        self.tr("关闭", "Close"),
+                                        IconName::X,
+                                        Action::CloseMixer,
+                                        cx,
                                     )),
-                            )
-                            .child(
-                                self.button_with_icon(
-                                    if self.audio.is_some() {
-                                        self.tr("停止声景播放", "Stop Soundscape")
-                                    } else {
-                                        self.tr("立即开启混音声景", "Start Ambient Mix")
-                                    },
-                                    if self.audio.is_some() {
-                                        IconName::VolumeX
-                                    } else {
-                                        IconName::AudioLines
-                                    },
-                                    Action::Audio,
-                                    cx,
-                                )
-                                .primary(),
                             ),
-                    ),
+                    )
+                    .child(if active_tab == 0 {
+                        sound_body.into_any_element()
+                    } else {
+                        spaces_body.into_any_element()
+                    }),
             )
             .into_any_element()
     }

@@ -65,13 +65,29 @@ use std::{
 
 actions!(
     glow,
-    [Escape, Import, Previous, Next, Search, Palette, Shortcuts]
+    [
+        Escape,
+        Import,
+        Previous,
+        Next,
+        Search,
+        Palette,
+        Shortcuts,
+        ToggleSidebar
+    ]
 );
 
 type RediscoveryTarget = (String, String);
 type RediscoveryItem = (String, String, Option<RediscoveryTarget>);
 type DailyRediscovery = (String, String, Option<RediscoveryTarget>, usize);
 type ClipResult = anyhow::Result<(Vec<u8>, bool)>;
+
+pub(super) struct ShelfExcerptCache {
+    pub(super) book_id: String,
+    pub(super) cfi: Option<String>,
+    pub(super) progress_permille: Option<u32>,
+    pub(super) excerpt: Option<String>,
+}
 
 pub(super) const TEXT_DISPLAY: f32 = 24.0;
 pub(super) const TEXT_HEADING: f32 = 17.0;
@@ -425,6 +441,7 @@ enum Action {
     CheckForUpdates,
     OpenUpdateDownload,
     // Visual & Ergonomics Redesign: Quick Theme Switcher, Book Card Menu, Reader Tools Drawer, Optional Companions
+    #[allow(dead_code)]
     ToggleThemePopover,
     CloseThemePopover,
     OpenBookMenu(String),
@@ -434,6 +451,8 @@ enum Action {
     ExitFocus,
     SettingsTab(SettingsTab),
     OpenSettingsTab(SettingsTab),
+    ToggleSidebar,
+    AmbientPopoverTab(u8),
 }
 
 struct PassageGenerated {
@@ -495,6 +514,7 @@ pub struct ReadingApp {
     shelf_filter: ShelfFilter,
     shelf_tab: ShelfTab,
     shelf_mood_pick: String,
+    shelf_excerpt_cache: Option<ShelfExcerptCache>,
     catalog_category: String,
     editing_book_id: Option<String>,
     book_meta_title_input: Entity<InputState>,
@@ -532,6 +552,9 @@ pub struct ReadingApp {
     active_modal: Option<ActiveModal>,
     modal_error: Option<String>,
     settings_tab: SettingsTab,
+    reader_sidebar_open: bool,
+    sidebar_collapsed: bool,
+    ambient_popover_tab: u8,
     page_transition_at: Instant,
     drawer_opened_at: Instant,
     error: Option<String>,
@@ -1074,7 +1097,8 @@ impl ReadingApp {
             shelf_search,
             shelf_filter: ShelfFilter::All,
             shelf_tab: ShelfTab::Library,
-            shelf_mood_pick: "睡前".into(),
+            shelf_mood_pick: String::new(),
+            shelf_excerpt_cache: None,
             catalog_category: "全部".into(),
             editing_book_id: None,
             book_meta_title_input,
@@ -1112,6 +1136,9 @@ impl ReadingApp {
             active_modal: None,
             modal_error: None,
             settings_tab: SettingsTab::Spaces,
+            reader_sidebar_open: false,
+            sidebar_collapsed: false,
+            ambient_popover_tab: 0,
             page_transition_at: Instant::now() - Duration::from_secs(1),
             drawer_opened_at: Instant::now() - Duration::from_secs(1),
             error: None,
@@ -1845,9 +1872,149 @@ impl ReadingApp {
             _ => point(px((w - 92.0).max(160.0)), px(44.0)),
         }
     }
+    pub(super) fn is_sidebar_visible(&self) -> bool {
+        match self.page {
+            Page::Reader => !self.focus_mode && self.reader_sidebar_open,
+            Page::Radio => !self.radio_pure_glow && !self.radio_hide_sidebar,
+            _ => !self.sidebar_collapsed,
+        }
+    }
+    pub(super) fn show_sidebar_edge_trigger(&self) -> bool {
+        match self.page {
+            Page::Reader => !self.focus_mode && !self.reader_sidebar_open,
+            Page::Radio => false,
+            _ => self.sidebar_collapsed,
+        }
+    }
+    pub(super) fn current_study_resume_book(&self) -> Option<(usize, &glow_core::Book)> {
+        let is_active_reading = |book: &glow_core::Book| {
+            book.location.is_some()
+                || book.effective_status() == "reading"
+                || book.progress.is_some_and(|p| p > 0.0)
+        };
+        if let Some(last_id) = self.store.state.last_book.as_ref()
+            && let Some((idx, book)) = self
+                .store
+                .state
+                .books
+                .iter()
+                .enumerate()
+                .find(|(_, b)| &b.id == last_id)
+            && is_active_reading(book)
+        {
+            return Some((idx, book));
+        }
+        self.store
+            .state
+            .books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| is_active_reading(b))
+            .max_by(|(idx_a, a), (idx_b, b)| {
+                a.updated_at
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.updated_at.as_deref().unwrap_or(""))
+                    .then_with(|| idx_b.cmp(idx_a))
+            })
+    }
+    fn ensure_shelf_resume_excerpt(&mut self) {
+        let Some((_, book)) = self.current_study_resume_book() else {
+            self.shelf_excerpt_cache = None;
+            return;
+        };
+        let book_id = book.id.clone();
+        let cfi = book.location.as_ref().map(|loc| loc.cfi.clone());
+        let chapter = book.chapter.clone();
+        let progress = book.progress.map(|p| p.clamp(0.0, 1.0));
+        let permille = progress.map(|p| (p * 1000.0).round() as u32);
+        if let Some(cached) = &self.shelf_excerpt_cache
+            && cached.book_id == book_id
+            && cached.cfi == cfi
+            && cached.progress_permille == permille
+        {
+            return;
+        }
+        let epub_path = self
+            .store
+            .root
+            .join("books")
+            .join(&book_id)
+            .join("book.epub");
+        let excerpt = fs::read(epub_path)
+            .ok()
+            .and_then(|bytes| glow_core::book_context::extract_epub_chapters(&bytes).ok())
+            .and_then(|chapters| {
+                let target_idx = chapter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                    .and_then(|target| {
+                        chapters.iter().position(|ch| {
+                            ch.title == target
+                                || ch.title.contains(target)
+                                || target.contains(&ch.title)
+                        })
+                    })
+                    .or_else(|| {
+                        cfi.as_deref()
+                            .and_then(glow_core::book_context::spine_index_from_cfi)
+                            .filter(|&idx| idx < chapters.len())
+                    })
+                    .or_else(|| {
+                        progress.map(|p| {
+                            let idx =
+                                ((chapters.len().saturating_sub(1)) as f32 * p).round() as usize;
+                            idx.min(chapters.len().saturating_sub(1))
+                        })
+                    })
+                    .unwrap_or(0);
+                let ch = chapters.get(target_idx)?;
+                let mut picked = Vec::new();
+                for para in &ch.paragraphs {
+                    let clean = para.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if picked.is_empty() && clean == ch.title.trim() && ch.paragraphs.len() > 1 {
+                        continue;
+                    }
+                    picked.push(clean);
+                    if picked.iter().map(|p| p.chars().count()).sum::<usize>() >= 120
+                        || picked.len() >= 2
+                    {
+                        break;
+                    }
+                }
+                let joined = picked.join(" ");
+                let trimmed = joined.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.chars().count() > 176 {
+                    Some(format!(
+                        "{}…",
+                        trimmed.chars().take(176).collect::<String>().trim_end()
+                    ))
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            });
+        self.shelf_excerpt_cache = Some(ShelfExcerptCache {
+            book_id,
+            cfi,
+            progress_permille: permille,
+            excerpt,
+        });
+    }
     fn is_narrow_reader(&self, window: &Window) -> bool {
-        f32::from(window.viewport_size().width) - if self.focus_mode { 0. } else { 228. } - 364.
-            < 480.
+        let chrome_w = if self.is_sidebar_visible() {
+            184.
+        } else if self.show_sidebar_edge_trigger() {
+            36.
+        } else {
+            0.
+        };
+        f32::from(window.viewport_size().width) - chrome_w - 364. < 640.
     }
     fn is_palette_open(&self) -> bool {
         matches!(self.active_modal, Some(ActiveModal::CommandPalette))
@@ -1991,6 +2158,10 @@ impl ReadingApp {
         } else if !self.drawer.is_empty() {
             self.act(Action::CloseEcho, window, cx);
             window.focus(&self.focus, cx);
+        } else if self.page == Page::Reader && self.reader_sidebar_open {
+            self.reader_sidebar_open = false;
+            window.focus(&self.focus, cx);
+            cx.notify();
         } else if self.page == Page::Reader && self.focus_mode {
             self.act(Action::ExitFocus, window, cx);
         } else if self.page == Page::Radio && self.radio_pure_glow {
@@ -2126,6 +2297,7 @@ impl ReadingApp {
         self.reader_retry_used = false;
         self.active_book = Some(id.into());
         self.page = Page::Reader;
+        self.reader_sidebar_open = false;
         self.drawer.clear();
         self.search_results.clear();
         self.searching = false;
@@ -2246,6 +2418,9 @@ impl Render for ReadingApp {
         } else if !radio_wv_visible {
             self.park_radio_webview(cx);
         }
+        if self.page == Page::Shelf && self.shelf_tab == ShelfTab::Library {
+            self.ensure_shelf_resume_excerpt();
+        }
         let page = match self.page {
             Page::Shelf => self.shelf(window, cx),
             Page::Reader => self.reader(window, cx),
@@ -2345,6 +2520,9 @@ impl Render for ReadingApp {
             .on_action(
                 cx.listener(|this, _: &Search, window, cx| this.act(Action::Search, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.act(Action::ToggleSidebar, window, cx);
+            }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if !this.busy {
                     this.begin_import(paths.paths().to_vec(), cx);
@@ -2376,10 +2554,10 @@ impl Render for ReadingApp {
                     .opacity(if dark { 0.05 } else { 0.035 }),
             );
         }
-        let hide_sidebar = (self.focus_mode && self.page == Page::Reader)
-            || (self.page == Page::Radio && (self.radio_pure_glow || self.radio_hide_sidebar));
-        if !hide_sidebar {
+        if self.is_sidebar_visible() {
             root = root.child(self.render_sidebar(&t, snap.clone(), cx).relative());
+        } else if self.show_sidebar_edge_trigger() {
+            root = root.child(self.render_sidebar_edge_trigger(&t, cx).relative());
         }
         root = root.child(main.relative());
         // Unified floating non-shifting Toast overlay (zero layout shift; WebView2-safe band on Reader)
@@ -2462,6 +2640,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-f", Search, Some("GlowReading")),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-f", Search, Some("GlowReading")),
+        KeyBinding::new("alt-m", ToggleSidebar, Some("GlowReading")),
         KeyBinding::new("pageup", Previous, Some("GlowReading")),
         KeyBinding::new("pagedown", Next, Some("GlowReading")),
         KeyBinding::new("left", Previous, Some("GlowReading")),
