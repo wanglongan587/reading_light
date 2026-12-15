@@ -28,18 +28,37 @@ enum TtsCommand {
     SetVolume(f32),
 }
 
+struct SharedTtsStatus {
+    inner: Mutex<TtsStatus>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl SharedTtsStatus {
+    fn new(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self {
+            inner: Mutex::new(TtsStatus::default()),
+            on_change,
+        }
+    }
+}
+
 pub struct TtsPlayer {
     cmd_tx: mpsc::Sender<TtsCommand>,
-    status: Arc<Mutex<TtsStatus>>,
+    status: Arc<SharedTtsStatus>,
     generation: Arc<AtomicU64>,
     stop_signal: Arc<AtomicBool>,
 }
 
 impl TtsPlayer {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::new_with_notifier(None)
+    }
+
+    pub fn new_with_notifier(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let (cmd_tx, cmd_rx) = mpsc::channel::<TtsCommand>();
-        let status = Arc::new(Mutex::new(TtsStatus::default()));
+        let status = Arc::new(SharedTtsStatus::new(on_change));
         let generation = Arc::new(AtomicU64::new(0));
         let stop_signal = Arc::new(AtomicBool::new(false));
 
@@ -64,6 +83,7 @@ impl TtsPlayer {
 
     pub fn status(&self) -> TtsStatus {
         self.status
+            .inner
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
@@ -124,15 +144,18 @@ impl Drop for TtsPlayer {
     }
 }
 
-fn update_status(status: &Arc<Mutex<TtsStatus>>, edit: impl FnOnce(&mut TtsStatus)) {
-    if let Ok(mut guard) = status.lock() {
+fn update_status(status: &Arc<SharedTtsStatus>, edit: impl FnOnce(&mut TtsStatus)) {
+    if let Ok(mut guard) = status.inner.lock() {
         edit(&mut guard);
+    }
+    if let Some(cb) = &status.on_change {
+        cb();
     }
 }
 
 fn tts_worker_loop(
     cmd_rx: mpsc::Receiver<TtsCommand>,
-    status: Arc<Mutex<TtsStatus>>,
+    status: Arc<SharedTtsStatus>,
     generation: Arc<AtomicU64>,
     stop_signal: Arc<AtomicBool>,
 ) {

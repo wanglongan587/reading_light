@@ -1174,11 +1174,11 @@ mod tests {
         if fixture.is_file() {
             return fs::read(&fixture).unwrap();
         }
-        // Fallback for clean CI without pre-generated target/fixtures: build a real >1.5 MB valid EPUB
-        let mut big_chapter = String::with_capacity(2_200_000);
+        // Fallback for clean CI without pre-generated target/fixtures: build a real >1.1 MB valid EPUB
+        let mut big_chapter = String::with_capacity(3_800_000);
         big_chapter.push_str("第一章 远方来信\n");
         let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
-        for i in 0..24_000 {
+        for i in 0..42_000 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             big_chapter.push_str(&format!(
                 "段落{i:05}：微光夜读测试正文 {:016x} {:016x} {:016x}。\n",

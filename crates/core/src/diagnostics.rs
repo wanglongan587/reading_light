@@ -249,7 +249,15 @@ impl Store {
         dest: &Path,
         passphrase: Option<&str>,
     ) -> Result<BackupReport> {
+        ensure!(
+            !self.state.journal_locked,
+            "手账私密锁已开启，已拒绝导出包含手账的完整备份包；请先解锁手账后再试。"
+        );
         let pass = passphrase.map(str::trim).filter(|s| !s.is_empty());
+        ensure!(
+            !(self.state.sync.e2ee_enabled && pass.is_none()),
+            "已开启端到端加密但未提供同步密钥，已中止完整备份导出。"
+        );
         let encrypted = pass.is_some();
 
         let snapshot = SyncSnapshot::from_state(&self.state, "GlowBackup".into());
@@ -364,6 +372,10 @@ impl Store {
         src: &Path,
         passphrase: Option<&str>,
     ) -> Result<RestoreReport> {
+        ensure!(
+            !self.state.journal_locked,
+            "手账私密锁已开启，已拒绝恢复完整备份包；请先解锁手账后再试。"
+        );
         let raw = fs::read(src).context("无法读取备份文件")?;
         ensure!(
             raw.len() as u64 <= MAX_BACKUP_TOTAL_BYTES,
@@ -776,5 +788,207 @@ mod tests {
         }
         assert!(names.contains(&BACKUP_MANIFEST_FILE.to_string()));
         assert!(names.contains(&BACKUP_SNAPSHOT_PLAIN.to_string()));
+    }
+
+    #[test]
+    fn privacy_lock_blocks_full_backup_export_restore_and_requires_passphrase_when_e2ee_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("device-a");
+        let dir_src = tmp.path().join("restore-source");
+        let dir_fresh = tmp.path().join("fresh-device");
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let mut store_a = Store::open(dir_a).unwrap();
+        let book_id = store_a.install_catalog_book("taohuayuan").unwrap();
+        store_a
+            .add_highlight_styled(
+                &book_id,
+                "HL_CORE_MARKER_P001".into(),
+                "epubcfi(/6/2!/4/2,/1:0,/1:8)".into(),
+                Some("amber".into()),
+                Some("HL_NOTE_P001".into()),
+            )
+            .unwrap();
+        store_a
+            .record(
+                "mood",
+                "JRN_CORE_SECRET_P001".into(),
+                Some("安静".into()),
+                EchoResult {
+                    quotes: vec![],
+                    reply: "JRN_CORE_REPLY_P001".into(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+
+        // Build a valid external backup containing a restore-only marker
+        let restore_pkg = tmp.path().join("external.glowbackup");
+        let mut store_src = Store::open(dir_src).unwrap();
+        store_src
+            .record(
+                "mood",
+                "RESTORE_ONLY_CORE_P001".into(),
+                None,
+                EchoResult {
+                    quotes: vec![],
+                    reply: String::new(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+        store_src.export_full_backup(&restore_pkg, None).unwrap();
+
+        // Lock store_a and place a sentinel target file
+        store_a.state.journal_locked = true;
+        store_a.save().unwrap();
+        let sentinel_target = out_dir.join("existing.glowbackup");
+        fs::write(&sentinel_target, b"SENTINEL_BYTES_UNCHANGED").unwrap();
+        let fresh_target = out_dir.join("should-not-exist.glowbackup");
+
+        let before_ids: Vec<String> = store_a.state.journal.iter().map(|e| e.id.clone()).collect();
+        let before_books: Vec<String> = store_a.state.books.iter().map(|b| b.id.clone()).collect();
+        let synth_pass = e2ee::generate_recovery_passphrase();
+
+        // Locked: reject export (plain AND with passphrase) and never touch target or output dir
+        assert!(store_a.export_full_backup(&fresh_target, None).is_err());
+        assert!(
+            store_a
+                .export_full_backup(&fresh_target, Some(&synth_pass))
+                .is_err()
+        );
+        assert!(store_a.export_full_backup(&sentinel_target, None).is_err());
+        assert!(!fresh_target.exists());
+        assert_eq!(
+            fs::read(&sentinel_target).unwrap(),
+            b"SENTINEL_BYTES_UNCHANGED"
+        );
+        let out_entries: Vec<_> = fs::read_dir(&out_dir).unwrap().flatten().collect();
+        assert_eq!(
+            out_entries.len(),
+            1,
+            "no new archive or temporary plaintext files may be left in output dir"
+        );
+
+        // Locked: reject restore (plain AND with passphrase) and leave store untouched
+        assert!(store_a.restore_backup(&restore_pkg, None).is_err());
+        assert!(
+            store_a
+                .restore_backup(&restore_pkg, Some(&synth_pass))
+                .is_err()
+        );
+        assert_eq!(
+            store_a
+                .state
+                .journal
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>(),
+            before_ids
+        );
+        assert_eq!(
+            store_a
+                .state
+                .books
+                .iter()
+                .map(|b| b.id.clone())
+                .collect::<Vec<_>>(),
+            before_books
+        );
+        assert!(
+            !store_a
+                .state
+                .journal
+                .iter()
+                .any(|e| e.input.contains("RESTORE_ONLY_CORE_P001"))
+        );
+
+        // Unlock, enable E2EE without passphrase -> MUST abort plaintext export
+        store_a.state.journal_locked = false;
+        store_a.state.sync.e2ee_enabled = true;
+        store_a.save().unwrap();
+        let e2ee_no_pass_target = out_dir.join("e2ee-no-pass.glowbackup");
+        assert!(
+            store_a
+                .export_full_backup(&e2ee_no_pass_target, None)
+                .is_err()
+        );
+        assert!(
+            store_a
+                .export_full_backup(&e2ee_no_pass_target, Some("   "))
+                .is_err()
+        );
+        assert!(!e2ee_no_pass_target.exists());
+
+        // Unlocked with passphrase -> encrypted archive hides plaintext marker
+        let enc_pkg = out_dir.join("unlocked-enc.glowbackup");
+        let enc_report = store_a
+            .export_full_backup(&enc_pkg, Some(&synth_pass))
+            .unwrap();
+        assert!(enc_report.encrypted);
+        let raw_enc = fs::read(&enc_pkg).unwrap();
+        assert!(
+            !raw_enc
+                .windows(b"JRN_CORE_SECRET_P001".len())
+                .any(|w| w == b"JRN_CORE_SECRET_P001"),
+            "encrypted backup bytes must not contain plaintext journal marker"
+        );
+        let mut zip = ZipArchive::new(Cursor::new(&raw_enc)).unwrap();
+        assert!(zip.by_name(BACKUP_SNAPSHOT_ENC).is_ok());
+        assert!(zip.by_name(BACKUP_SNAPSHOT_PLAIN).is_err());
+
+        // Restore encrypted archive into isolated fresh store preserving local notes across reopen
+        let mut fresh = Store::open(dir_fresh.clone()).unwrap();
+        fresh
+            .record(
+                "mood",
+                "FRESH_LOCAL_NOTE_P001".into(),
+                None,
+                EchoResult {
+                    quotes: vec![],
+                    reply: String::new(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(fresh.restore_backup(&enc_pkg, Some("WRONG-PASS")).is_err());
+        assert_eq!(fresh.state.journal.len(), 1);
+        fresh.restore_backup(&enc_pkg, Some(&synth_pass)).unwrap();
+        assert_eq!(fresh.state.journal.len(), 2);
+        drop(fresh);
+        let reopened = Store::open(dir_fresh).unwrap();
+        assert!(
+            reopened
+                .state
+                .journal
+                .iter()
+                .any(|e| e.input == "FRESH_LOCAL_NOTE_P001")
+        );
+        assert!(
+            reopened
+                .state
+                .journal
+                .iter()
+                .any(|e| e.input == "JRN_CORE_SECRET_P001")
+        );
+
+        // Unlocked plain backup (e2ee_enabled = false) includes snapshot.json with marker
+        store_a.state.sync.e2ee_enabled = false;
+        store_a.save().unwrap();
+        let plain_pkg = out_dir.join("unlocked-plain.glowbackup");
+        let plain_report = store_a.export_full_backup(&plain_pkg, None).unwrap();
+        assert!(!plain_report.encrypted);
+        let mut plain_zip = ZipArchive::new(Cursor::new(fs::read(&plain_pkg).unwrap())).unwrap();
+        let mut snap = String::new();
+        plain_zip
+            .by_name(BACKUP_SNAPSHOT_PLAIN)
+            .unwrap()
+            .read_to_string(&mut snap)
+            .unwrap();
+        assert!(snap.contains("JRN_CORE_SECRET_P001"));
     }
 }

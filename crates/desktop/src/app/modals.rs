@@ -387,7 +387,7 @@ impl ReadingApp {
             .p_6()
             .items_center()
             .justify_center()
-            .bg(rgb(0x090b10).opacity(if self.is_dark() { 0.72 } else { 0.48 }))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
@@ -439,13 +439,14 @@ impl ReadingApp {
         confirm: &ConfirmAction,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let (title, body, danger_verb) = match confirm {
+        let (title, body, danger_verb): (&'static str, String, &'static str) = match confirm {
             ConfirmAction::ClearJournal => (
                 self.tr("清空全部私人手账？", "Clear all journal entries?"),
                 self.tr(
                     "清空后 5 秒内可撤销。你的书籍与阅读进度不会受到影响。",
                     "You can undo within 5 seconds. Your books and reading progress stay safe.",
-                ),
+                )
+                .to_owned(),
                 self.tr("清空全部手账", "Clear All Journal"),
             ),
             ConfirmAction::RemoveBook(_) => (
@@ -453,7 +454,8 @@ impl ReadingApp {
                 self.tr(
                     "原磁盘文件不会被删除，已经留下的手账笔记仍会保留。",
                     "Your original file on disk will not be deleted, and journal notes remain intact.",
-                ),
+                )
+                .to_owned(),
                 self.tr("移出书架", "Remove Book"),
             ),
             ConfirmAction::DeleteJournalEntry(_) => (
@@ -461,15 +463,51 @@ impl ReadingApp {
                 self.tr(
                     "删除后 5 秒内可撤销，其余手账与划线不受影响。",
                     "You can undo within 5 seconds. Other notes and highlights stay intact.",
-                ),
+                )
+                .to_owned(),
                 self.tr("删除这篇手账", "Delete Entry"),
             ),
+            ConfirmAction::DeleteHighlight { excerpt, note, .. } => {
+                let snippet: String = excerpt.trim().chars().take(64).collect();
+                let en = self.locale().is_english();
+                let scope_body = match note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                    Some(n) => {
+                        let note_preview: String = n.chars().take(48).collect();
+                        if en {
+                            format!(
+                                "Original line: “{snippet}”\nAssociated margin note (“{note_preview}”) will also be removed from this book and sync. Previously appended journal drafts stay untouched."
+                            )
+                        } else {
+                            format!(
+                                "原文：「{snippet}」\n将一并删除这条划线及其关联批注（“{note_preview}”）并同步移除；此前已追加到手账草稿的内容不会被追改。"
+                            )
+                        }
+                    }
+                    None => {
+                        if en {
+                            format!(
+                                "Original line: “{snippet}”\nThis highlight will be removed from the book and synced. Previously appended journal drafts stay untouched."
+                            )
+                        } else {
+                            format!(
+                                "原文：「{snippet}」\n将删除这条划线并同步移除，书页原文与已追加的手账草稿不受影响。"
+                            )
+                        }
+                    }
+                };
+                (
+                    self.tr("删除这条划线？", "Delete this highlight?"),
+                    scope_body,
+                    self.tr("删除这条划线", "Delete Highlight"),
+                )
+            }
             ConfirmAction::DeleteCustomTheme(_) => (
                 self.tr("删除这个自定义阅读空间？", "Delete this custom reading space?"),
                 self.tr(
                     "主题配置与随附本地素材将被移除；如果当前正在使用，将切回默认「晴空旧书房」。",
                     "This theme and its local assets will be removed. If active, Glow switches back to Sunlit Study.",
-                ),
+                )
+                .to_owned(),
                 self.tr("删除这个主题", "Delete Theme"),
             ),
             ConfirmAction::RemoveCustomRadioStation(_) => (
@@ -477,7 +515,8 @@ impl ReadingApp {
                 self.tr(
                     "该电台将从你的刻度尺与收藏列表中移出，随时可以重新添加。",
                     "This station will be removed from your dial and favorites. You can re-add it anytime.",
-                ),
+                )
+                .to_owned(),
                 self.tr("移除这个电台", "Remove Station"),
             ),
         };
@@ -492,7 +531,7 @@ impl ReadingApp {
             .p_6()
             .items_center()
             .justify_center()
-            .bg(rgb(0x090b10).opacity(if self.is_dark() { 0.68 } else { 0.42 }))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -574,43 +613,20 @@ impl ReadingApp {
                                         .disabled(self.busy)
                                         .debug_selector(|| "confirm-destructive-btn".into())
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            let res = match &confirm_clone {
-                                                ConfirmAction::DeleteJournalEntry(id) => {
-                                                    let snapshot: Vec<(usize, JournalEntry)> = this
-                                                        .store
-                                                        .state
-                                                        .journal
-                                                        .iter()
-                                                        .enumerate()
-                                                        .filter(|(_, e)| &e.id == id)
-                                                        .map(|(idx, e)| (idx, e.clone()))
-                                                        .collect();
-                                                    let r = this.store.edit_journal(|entries| {
-                                                        entries.retain(|entry| &entry.id != id)
-                                                    });
-                                                    if r.is_ok() {
-                                                        this.push_journal_undo(snapshot);
-                                                    }
-                                                    r
-                                                }
-                                                ConfirmAction::ClearJournal => {
-                                                    let snapshot: Vec<(usize, JournalEntry)> = this
-                                                        .store
-                                                        .state
-                                                        .journal
-                                                        .iter()
-                                                        .enumerate()
-                                                        .map(|(idx, e)| (idx, e.clone()))
-                                                        .collect();
-                                                    let r = this.store.edit_journal(Vec::clear);
-                                                    if r.is_ok() {
-                                                        this.push_journal_undo(snapshot);
-                                                    }
-                                                    r
-                                                }
-                                                _ => Ok(()),
-                                            };
-                                            match res {
+                                            if this.store.state.journal_locked {
+                                                this.set_error(this.tr(
+                                                    "手账私密锁已开启，请先解锁手账后再删除。",
+                                                    "Journal Privacy Lock is active. Unlock your journal first.",
+                                                ));
+                                                this.close_modal(window, cx);
+                                                cx.notify();
+                                                return;
+                                            }
+                                            match this.confirm_journal_delete_action(
+                                                &confirm_clone,
+                                                window,
+                                                cx,
+                                            ) {
                                                 Ok(()) => this.close_modal(window, cx),
                                                 Err(err) => this.set_error(err.to_string()),
                                             }
@@ -634,73 +650,21 @@ impl ReadingApp {
     ) -> AnyElement {
         let t = self.theme();
         let en = self.locale().is_english();
-        let (bg_hex, card_hex, text_hex, muted_hex, accent_hex, tag_text) = match draft.style {
-            QuoteCardStyle::Sky => (
-                0x8ecbf6u32,
-                0xf9fdffu32,
-                0x1a324cu32,
-                0x4f6e8eu32,
-                0x2573b8u32,
-                self.tr("晴空旧书房 · 书摘", "Sunlit Study · Excerpt"),
-            ),
-            QuoteCardStyle::Totoro => (
-                0xb7d9b8u32,
-                0xf9fcf6u32,
-                0x1f3626u32,
-                0x4e6b56u32,
-                0x3d7a52u32,
-                self.tr("夏风樟树下 · 书摘", "Camphor Shade · Excerpt"),
-            ),
-            QuoteCardStyle::Spirited => (
-                0xeec4b8u32,
-                0xfff9f5u32,
-                0x3b2427u32,
-                0x745458u32,
-                0xb84b42u32,
-                self.tr("浅海晚风号 · 书摘", "Evening Tide · Excerpt"),
-            ),
-            QuoteCardStyle::Howl => (
-                0xc8c2efu32,
-                0xfcfbf7u32,
-                0x2b2740u32,
-                0x5f5a7au32,
-                0x63549eu32,
-                self.tr("山谷秘密花园 · 书摘", "Meadow Breeze · Excerpt"),
-            ),
-            QuoteCardStyle::Kiki => (
-                0xead4b7u32,
-                0xfffdf7u32,
-                0x3b2a1eu32,
-                0x755d4au32,
-                0xae572au32,
-                self.tr("海港烘焙屋 · 书摘", "Harbor Bakery · Excerpt"),
-            ),
-            QuoteCardStyle::Lantern => (
-                0x17141fu32,
-                0x201b26u32,
-                0xf5e9d6u32,
-                0xbca895u32,
-                0xe69f52u32,
-                self.tr("雨夜灯笼巷 · 书摘", "Lantern Alley · Excerpt"),
-            ),
-            QuoteCardStyle::Prism => (
-                0x0f151eu32,
-                0x161f2bu32,
-                0xe7edf5u32,
-                0x9ba9bcu32,
-                0x7fa9ceu32,
-                self.tr("月夜星砂 · 书摘", "Moonlit Slate · Excerpt"),
-            ),
-            QuoteCardStyle::Paper => (
-                0xede5d4u32,
-                0xfffcf5u32,
-                0x2e2923u32,
-                0x70665au32,
-                0x8a5e3bu32,
-                self.tr("素纸晨光 · 书摘", "Morning Paper · Excerpt"),
-            ),
-        };
+        let palette = draft.resolved_palette();
+        let bg_hex = palette.bg_hex;
+        let card_hex = palette.paper_hex;
+        let text_hex = palette.text_hex;
+        let muted_hex = palette.muted_hex;
+        let accent_hex = palette.accent_hex;
+        let tag_text = palette.header_tag(en);
         let mut style_row = h_flex().gap_2().flex_wrap();
+        style_row = style_row.child(self.pill_button(
+            QuoteCardStyle::Active.label_for(en),
+            None,
+            draft.style == QuoteCardStyle::Active,
+            Action::QuoteCardStyle(QuoteCardStyle::Active),
+            cx,
+        ));
         for style in QuoteCardStyle::ALL {
             style_row = style_row.child(self.pill_button(
                 style.label_for(en),
@@ -815,7 +779,7 @@ impl ReadingApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(rgb(0x060910).opacity(0.58))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -1556,7 +1520,7 @@ impl ReadingApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(rgb(0x060910).opacity(0.56))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -1896,7 +1860,7 @@ impl ReadingApp {
             .pt(px(64.))
             .pb_6()
             .px_6()
-            .bg(rgb(0x060910).opacity(0.52))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -2013,7 +1977,45 @@ impl ReadingApp {
         let author = book
             .map(|b| b.author.as_str())
             .unwrap_or_else(|| self.tr("佚名", "Unknown"));
-        let already_archived = book.and_then(|b| b.completion_ticket_no).is_some();
+        let locked = self.store.state.journal_locked;
+        if locked {
+            return v_flex()
+                .id("completion-ceremony-locked-card")
+                .debug_selector(|| "completion-ceremony-locked-card".into())
+                .w_full()
+                .gap(px(12.))
+                .p(if inline { px(16.) } else { px(24.) })
+                .rounded_lg()
+                .bg(rgb(hex(&t.paper)))
+                .border_1()
+                .border_color(self.border_subtle())
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.text)))
+                                .child(self.tr(
+                                    "手账私密锁已开启，请先解锁手账后再查看、更新或导出完读纸签。",
+                                    "Journal Privacy Lock is active. Unlock your journal to view, update, or export closing slips.",
+                                )),
+                        )
+                        .child(self.button_with_icon_id(
+                            "completion-close-btn",
+                            self.tr("收起", "Close"),
+                            IconName::X,
+                            Action::CloseCompletionModal,
+                            cx,
+                        )),
+                )
+                .into_any_element();
+        }
+        let already_archived = book.and_then(|b| b.completion_ticket_no).is_some()
+            || self.store.find_ticket_for_book(book_id).is_some();
         let highlights: Vec<(String, String)> = book
             .map(|b| {
                 b.highlights
@@ -2026,8 +2028,7 @@ impl ReadingApp {
         let has_highlights = !highlights.is_empty();
         let ui = self.completion_ui_state(book_id);
         let chosen_quote = self.resolve_completion_quote(book_id, cx);
-        let locked = self.store.state.journal_locked;
-        let date = today_ymd();
+        let date = self.resolve_completion_date(book_id);
         let book_id_owned = book_id.to_owned();
 
         let quote_picker_section: AnyElement = if has_highlights && !ui.custom_mode {
@@ -2063,11 +2064,10 @@ impl ReadingApp {
                             self.border_subtle()
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_completion_ui_state(super::features::CompletionUiState {
-                                book_id: bid.clone(),
-                                selected_highlight_id: Some(hid.clone()),
-                                custom_mode: false,
-                            });
+                            let mut next = this.completion_ui_state(&bid);
+                            next.selected_highlight_id = Some(hid.clone());
+                            next.custom_mode = false;
+                            this.set_completion_ui_state(next);
                             cx.notify();
                         }))
                         .child(
@@ -2339,7 +2339,7 @@ impl ReadingApp {
                             cx,
                         )
                         .debug_selector(|| "completion-save-png-btn".into())
-                        .disabled(chosen_quote.is_none()),
+                        .disabled(chosen_quote.is_none() || locked),
                     )
                     .child(
                         self.button_with_icon_id(
@@ -2354,7 +2354,7 @@ impl ReadingApp {
                             cx,
                         )
                         .debug_selector(|| "completion-ai-polish-btn".into())
-                        .disabled(self.completion_letter_rx.is_some()),
+                        .disabled(self.completion_letter_rx.is_some() || locked),
                     ),
             )
             .into_any_element()
@@ -2375,7 +2375,7 @@ impl ReadingApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(rgb(0x0b101b).opacity(0.54))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -2513,7 +2513,7 @@ impl ReadingApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(rgb(0x060910).opacity(0.58))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -2880,7 +2880,7 @@ impl ReadingApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(rgb(0x060910).opacity(0.52))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -2986,223 +2986,6 @@ impl ReadingApp {
             .into_any_element()
     }
 
-    /// Clean quick theme switcher modal opened from the compact sidebar capsule.
-    pub(super) fn theme_switcher_modal(&self, cx: &Context<Self>) -> AnyElement {
-        let t = self.theme();
-        let all = self.all_themes();
-        let mut grid = h_flex().gap_2p5().flex_wrap().items_stretch();
-        for (idx, preset) in all.iter().enumerate() {
-            let selected = t.id == preset.id;
-            let dot_hex = hex(&preset.accent);
-            let note = Self::theme_card_meta(&preset.id, self.locale());
-            let display_name = Self::theme_display_name(preset, self.locale());
-            grid = grid.child(
-                div()
-                    .id(SharedString::from(format!("quick-theme-{idx}")))
-                    .debug_selector(move || format!("quick-theme-{idx}"))
-                    .cursor_pointer()
-                    .w(px(212.))
-                    .px_3()
-                    .py_2p5()
-                    .rounded_xl()
-                    .bg(if selected {
-                        rgb(hex(&t.accent)).opacity(if self.is_dark() { 0.22 } else { 0.12 })
-                    } else {
-                        rgb(hex(&t.background)).opacity(if self.is_dark() { 0.85 } else { 0.72 })
-                    })
-                    .border_1()
-                    .border_color(if selected {
-                        Hsla::from(rgb(hex(&t.accent)).opacity(0.85))
-                    } else {
-                        self.border_subtle()
-                    })
-                    .hover(|s| {
-                        s.bg(self.hover_surface())
-                            .border_color(rgb(hex(&t.accent)).opacity(0.60))
-                    })
-                    .active(|s| s.bg(self.active_surface()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.act(Action::PickTheme(idx), window, cx);
-                    }))
-                    .child(
-                        h_flex()
-                            .gap_2p5()
-                            .items_center()
-                            .child(
-                                div()
-                                    .size(px(22.))
-                                    .flex_shrink_0()
-                                    .rounded_full()
-                                    .bg(rgb(hex(&preset.paper)))
-                                    .border_2()
-                                    .border_color(rgb(dot_hex))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(div().size(px(8.)).rounded_full().bg(rgb(dot_hex))),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_size(px(TEXT_BODY))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .font_family(self.ui_font())
-                                                    .text_color(rgb(hex(&t.text)))
-                                                    .text_ellipsis()
-                                                    .child(display_name),
-                                            )
-                                            .when(selected, |row| {
-                                                row.child(
-                                                    Icon::new(IconName::Check)
-                                                        .size(px(13.))
-                                                        .text_color(rgb(hex(&t.accent))),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.muted)))
-                                            .text_ellipsis()
-                                            .child(note),
-                                    ),
-                            ),
-                    ),
-            );
-        }
-
-        div()
-            .id("theme-switcher-backdrop")
-            .debug_selector(|| "theme-switcher-backdrop".into())
-            .occlude()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .bg(rgb(0x090b10).opacity(if self.is_dark() { 0.62 } else { 0.36 }))
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, window, cx| {
-                cx.stop_propagation();
-                this.act(Action::CloseThemePopover, window, cx);
-            }))
-            .child(
-                v_flex()
-                    .id("theme-switcher-dialog")
-                    .debug_selector(|| "theme-switcher-dialog".into())
-                    .occlude()
-                    .w(px(484.))
-                    .max_w_full()
-                    .max_h_full()
-                    .overflow_hidden()
-                    .p_5()
-                    .gap_4()
-                    .rounded_2xl()
-                    .bg(self.card_surface())
-                    .border_1()
-                    .border_color(self.border_strong())
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(|_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_HEADING))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.text)))
-                                            .child(self.tr("切换阅读空间", "Switch Reading Space")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.muted)))
-                                            .child(self.tr(
-                                                "点击即刻预览九套护眼空间，全部通过 WCAG AA 清晰度校验",
-                                                "Preview all 9 high-contrast reading spaces instantly",
-                                            )),
-                                    ),
-                            )
-                            .child(self.button_with_icon(
-                                self.tr("完成", "Done"),
-                                IconName::X,
-                                Action::CloseThemePopover,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("theme-switcher-scroll")
-                            .debug_selector(|| "theme-switcher-scroll".into())
-                            .flex_shrink(1.)
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .pr_1()
-                            .child(grid),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(self.border_subtle())
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(self.tr(
-                                        "需要 DIY 配色、导入主题包或配置同步？",
-                                        "Want custom colors, themes or sync?",
-                                    )),
-                            )
-                            .child(
-                                self.button_with_icon(
-                                    self.tr("打开空间设置", "Space Settings"),
-                                    IconName::Settings2,
-                                    Action::OpenSettingsTab(SettingsTab::Spaces),
-                                    cx,
-                                )
-                                .outline(),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     /// Clean book action context menu modal (triggered via card `···` button or right-click).
     pub(super) fn book_action_menu_modal(&self, book_id: &str, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
@@ -3273,7 +3056,7 @@ impl ReadingApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(rgb(0x090b10).opacity(if self.is_dark() { 0.56 } else { 0.30 }))
+            .bg(self.modal_scrim())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())

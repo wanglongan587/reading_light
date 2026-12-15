@@ -60,9 +60,40 @@ fn highlight_callout_kind(color: Option<&str>) -> (&'static str, &'static str) {
     }
 }
 
+/// Scope of a single-book Markdown render.
+///
+/// DESIGN.md §5（D180「锁先于渲染和查询」）requires the journal privacy lock to be re-checked
+/// before rendering and writing, and explicitly forbids bypassing the lock through the completion
+/// ticket or export paths. The completion letter (`Book::finish_letter`) is authored in the closing
+/// ritual and mirrored verbatim into the `kind == "ticket"` journal entry's `echo.reply`, so it
+/// inherits the journal's lock protection even though it is redundantly stored on the book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookMarkdownScope {
+    /// Journal unlocked: full document (completion letter + linked journal entries).
+    Unlocked,
+    /// Journal privacy lock active: completion letter omitted and journal entries ignored.
+    JournalLocked,
+}
+
 /// Renders a single book's highlights, notes, bookmarks, completion letter, and related journal
 /// entries into an Obsidian & Notion friendly Markdown document with YAML frontmatter.
+///
+/// Equivalent to [`render_book_markdown_scoped`] with [`BookMarkdownScope::Unlocked`].
 pub fn render_book_markdown(book: &Book, journal: &[JournalEntry]) -> String {
+    render_book_markdown_scoped(book, journal, BookMarkdownScope::Unlocked)
+}
+
+/// Renders a single book's Markdown under an explicit privacy-lock scope.
+///
+/// Under [`BookMarkdownScope::JournalLocked`] the completion letter section is omitted entirely
+/// (no `## 完读纪念信` heading and no letter body) and the journal slice is ignored, so a locked
+/// single-book export can never re-expose ticket/journal content through the book record.
+pub fn render_book_markdown_scoped(
+    book: &Book,
+    journal: &[JournalEntry],
+    scope: BookMarkdownScope,
+) -> String {
+    let locked = scope == BookMarkdownScope::JournalLocked;
     let mut out = String::new();
     let status = book.effective_status();
     let status_label = Book::status_label(status);
@@ -84,9 +115,6 @@ pub fn render_book_markdown(book: &Book, journal: &[JournalEntry]) -> String {
             yaml_escape(finished.get(..10).unwrap_or(finished))
         ));
     }
-    if let Some(ticket) = book.completion_ticket_no {
-        out.push_str(&format!("ticket_no: \"NO.{ticket:04}\"\n"));
-    }
     out.push_str("source: glow-reading\n");
     out.push_str("tags:\n  - 微光阅读\n");
     for tag in &book.tags {
@@ -100,17 +128,14 @@ pub fn render_book_markdown(book: &Book, journal: &[JournalEntry]) -> String {
         book.author, status_label, progress_pct, book.total_reading_minutes
     ));
 
-    if let Some(letter) = book
-        .finish_letter
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if !locked
+        && let Some(letter) = book
+            .finish_letter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
-        let ticket_title = book
-            .completion_ticket_no
-            .map(|n| format!("完读纪念信 · 票根 NO.{n:04}"))
-            .unwrap_or_else(|| "完读纪念信".into());
-        out.push_str(&format!("## {ticket_title}\n\n"));
+        out.push_str("## 完读纪念信\n\n");
         out.push_str("> [!abstract] 合上书页的余韵\n");
         for line in letter.lines() {
             out.push_str(&format!("> {}\n", line.trim()));
@@ -146,14 +171,18 @@ pub fn render_book_markdown(book: &Book, journal: &[JournalEntry]) -> String {
         out.push('\n');
     }
 
-    let linked_entries: Vec<&JournalEntry> = journal
-        .iter()
-        .filter(|e| {
-            e.location
-                .as_ref()
-                .is_some_and(|loc| loc.book_id == book.id)
-        })
-        .collect();
+    let linked_entries: Vec<&JournalEntry> = if locked {
+        Vec::new()
+    } else {
+        journal
+            .iter()
+            .filter(|e| {
+                e.location
+                    .as_ref()
+                    .is_some_and(|loc| loc.book_id == book.id)
+            })
+            .collect()
+    };
     if !linked_entries.is_empty() {
         out.push_str(&format!(
             "## 关联手账与回响（{} 篇）\n\n",
@@ -161,8 +190,28 @@ pub fn render_book_markdown(book: &Book, journal: &[JournalEntry]) -> String {
         ));
         for entry in linked_entries {
             let date = entry.created_at.get(..10).unwrap_or(&entry.created_at);
-            out.push_str(&format!("### {date} · {}\n\n", entry.input.trim()));
-            out.push_str(&format!("{}\n\n", entry.echo.reply.trim()));
+            if entry.kind == "ticket" {
+                let (clean_title, clean_author) =
+                    crate::echo::clean_ticket_title_parts(entry, false);
+                let heading = match clean_author {
+                    Some(author) => format!("{clean_title} · {author}"),
+                    None => clean_title,
+                };
+                out.push_str(&format!("### {date} · {heading}\n\n"));
+                if let Some(excerpt) = crate::echo::ticket_primary_excerpt(entry) {
+                    out.push_str(&format!("> {}\n\n", excerpt.replace('\n', "\n> ")));
+                }
+            } else {
+                let trimmed_input = entry.input.trim();
+                if !trimmed_input.is_empty() {
+                    out.push_str(&format!("### {date} · {trimmed_input}\n\n"));
+                } else {
+                    out.push_str(&format!("### {date}\n\n"));
+                }
+            }
+            if let Some(reply) = crate::echo::real_journal_reply(entry) {
+                out.push_str(&format!("{reply}\n\n"));
+            }
         }
     }
 
@@ -174,6 +223,10 @@ pub fn render_book_markdown(book: &Book, journal: &[JournalEntry]) -> String {
 /// - `书籍/<书名>.md` (per-book YAML frontmatter + callouts + completion letter)
 /// - `手账/<YYYY-MM>.md` (monthly grouped journal archives)
 pub fn export_obsidian_vault(state: &State, target_dir: &Path) -> Result<ObsidianExportReport> {
+    ensure!(
+        !state.journal_locked,
+        "手账私密锁已开启，已拒绝导出 Obsidian 笔记库；请先解锁手账后再试。"
+    );
     let books_dir = target_dir.join("书籍");
     let journal_dir = target_dir.join("手账");
     fs::create_dir_all(&books_dir)?;
@@ -246,20 +299,44 @@ pub fn export_obsidian_vault(state: &State, target_dir: &Path) -> Result<Obsidia
             if let Some(m) = entry.mood.as_deref().filter(|s| !s.is_empty()) {
                 month_md.push_str(&format!("- 情绪波段：`{m}`\n"));
             }
-            if !entry.input.trim().is_empty() {
-                month_md.push_str(&format!(
-                    "\n> {}\n",
-                    entry.input.trim().replace('\n', "\n> ")
-                ));
-            }
-            month_md.push_str(&format!("\n{}\n\n", entry.echo.reply.trim()));
-            for q in &entry.echo.quotes {
-                month_md.push_str(&format!(
-                    "> [!quote] 《{}》 · {}\n> {}\n\n",
-                    q.work,
-                    q.author,
-                    q.text.trim()
-                ));
+            if entry.kind == "ticket" {
+                let (clean_title, clean_author) =
+                    crate::echo::clean_ticket_title_parts(entry, false);
+                let heading = match clean_author {
+                    Some(author) => format!("{clean_title} · {author}"),
+                    None => clean_title,
+                };
+                if !heading.trim().is_empty() {
+                    month_md.push_str(&format!("\n> {heading}\n"));
+                }
+                if let Some(excerpt) = crate::echo::ticket_primary_excerpt(entry) {
+                    month_md.push_str(&format!("\n> {}\n", excerpt.replace('\n', "\n> ")));
+                }
+                if let Some(letter) = crate::echo::real_journal_reply(entry) {
+                    month_md.push_str(&format!("\n{letter}\n\n"));
+                } else {
+                    month_md.push('\n');
+                }
+            } else {
+                if !entry.input.trim().is_empty() {
+                    month_md.push_str(&format!(
+                        "\n> {}\n",
+                        entry.input.trim().replace('\n', "\n> ")
+                    ));
+                }
+                if let Some(reply) = crate::echo::real_journal_reply(entry) {
+                    month_md.push_str(&format!("\n{reply}\n\n"));
+                } else {
+                    month_md.push('\n');
+                }
+                for q in crate::echo::real_journal_quotes(entry) {
+                    month_md.push_str(&format!(
+                        "> [!quote] 《{}》 · {}\n> {}\n\n",
+                        q.work,
+                        q.author,
+                        q.text.trim()
+                    ));
+                }
             }
             month_md.push_str("---\n\n");
         }
@@ -348,11 +425,191 @@ mod tests {
         assert!(book_md.contains("source: glow-reading"));
         assert!(book_md.contains("> [!tip] 青苔绿"));
         assert!(book_md.contains("读到这句忽然松弛下来"));
-        assert!(book_md.contains("完读纪念信 · 票根 NO.0001"));
+        // Per DESIGN.md §5 (D186) & Stage 06 P1-07: system ticket numbers (NO.0001) are hidden in readable exports
+        // while preserving completion letter, underlying `completion_ticket_no`, and archive fields.
+        assert!(book_md.contains("## 完读纪念信"));
+        assert!(book_md.contains("今晚与慢邮局一起安稳入眠。"));
+        assert!(!book_md.contains("NO.0001"));
+        assert!(!book_md.contains("ticket_no:"));
+        assert_eq!(store.state.books[0].completion_ticket_no, Some(1));
 
         let csv = render_notion_csv(&store.state.books).unwrap();
         assert!(csv.contains("Title,Author,Format,Status"));
         assert!(csv.contains("星灯与慢邮局"));
         assert!(csv.contains(Book::status_label("finished")));
+    }
+
+    #[test]
+    fn stage06_p1_07_exports_filter_system_ticket_no_and_demo_templates_while_preserving_user_text()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("data")).unwrap();
+        let book_id = store.install_catalog_book("starlight-post").unwrap();
+        store
+            .complete_book(
+                &book_id,
+                "真实完读旧信：合上书页仍有微光。".into(),
+                Some("灯光不必照亮整片原野".into()),
+            )
+            .unwrap();
+        // Legacy demo entry with pre-written reflection + bundled poem (quotes.json)
+        let demo_echo = crate::echo::respond("月", Some("疲惫"));
+        assert!(demo_echo.demo);
+        assert!(!demo_echo.quotes.is_empty());
+        let demo_poem_text = demo_echo.quotes[0].text.clone();
+        let demo_reply_text = demo_echo.reply.clone();
+        store
+            .record(
+                "mood",
+                "今天窗外有月光".into(),
+                Some("疲惫".into()),
+                demo_echo,
+                None,
+            )
+            .unwrap();
+        // User-written note intentionally containing NO.0001, #tag, and a real poem + explicitly authorized AI reply
+        store
+            .record(
+                "mood",
+                "笔记编号 NO.0001 #读书摘录 床前明月光，疑是地上霜。".into(),
+                None,
+                crate::EchoResult {
+                    quotes: vec![],
+                    reply: "明确授权模型回复：月光与霜影映出静夜心境。".into(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+
+        let vault = dir.path().join("vault");
+        export_obsidian_vault(&store.state, &vault).unwrap();
+        let book_md = fs::read_to_string(vault.join("书籍/星灯与慢邮局.md")).unwrap();
+        assert!(!book_md.contains("完读纪念票根 NO.0001"));
+        assert!(!book_md.contains("ticket_no:"));
+        assert!(book_md.contains("真实完读旧信：合上书页仍有微光。"));
+        assert!(book_md.contains("灯光不必照亮整片原野"));
+
+        let ym = &store.state.journal[0].created_at[..7];
+        let month_md = fs::read_to_string(vault.join(format!("手账/{ym}.md"))).unwrap();
+        // System ticket number & demo template/poem must NOT leak into readable Obsidian export
+        assert!(!month_md.contains("完读纪念票根 NO.0001"));
+        assert!(!month_md.contains(&demo_reply_text));
+        assert!(!month_md.contains(&demo_poem_text));
+        // Real user text (including user-typed NO.0001, #tag, user poem), real AI reply, and real ticket excerpt/letter ARE preserved
+        assert!(month_md.contains("笔记编号 NO.0001 #读书摘录 床前明月光，疑是地上霜。"));
+        assert!(month_md.contains("明确授权模型回复：月光与霜影映出静夜心境。"));
+        assert!(month_md.contains("真实完读旧信：合上书页仍有微光。"));
+        assert!(month_md.contains("灯光不必照亮整片原野"));
+        // Underlying persisted store fields remain 100% untouched for archive/backup compatibility
+        assert_eq!(store.state.books[0].completion_ticket_no, Some(1));
+        assert!(
+            store
+                .state
+                .journal
+                .iter()
+                .any(|e| e.kind == "ticket" && e.input.contains("NO.0001"))
+        );
+    }
+
+    /// N-01（阶段 10 终审退回项，责任阶段 01 会签 06）：锁态单书 Markdown 导出不得包含完读纪念信。
+    ///
+    /// 完读信由完读仪式（票根流程）生成，并逐字镜像于 `kind == "ticket"` 手账条目的 `echo.reply`；
+    /// 依 DESIGN §5（D180）禁止经「票根 / 导出」绕过隐私锁，锁态导出必须过滤该字段。
+    #[test]
+    fn stage01_n01_locked_book_markdown_omits_finish_letter_while_unlocked_export_keeps_it() {
+        const LETTER_MARKER: &str = "S01_N01_FINISH_LETTER_UNIQUE_F16";
+        const HL_MARKER: &str = "S01_N01_HL_ALLOWED_G17";
+        const NOTE_MARKER: &str = "S01_N01_HL_NOTE_H18";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("data")).unwrap();
+        let book_id = store.install_catalog_book("starlight-post").unwrap();
+        store
+            .add_highlight_styled(
+                &book_id,
+                format!("{HL_MARKER} 灯光不必照亮整片原野。"),
+                "epubcfi(/6/2!/4/2,/1:0,/1:18)".into(),
+                Some("sage".into()),
+                Some(NOTE_MARKER.into()),
+            )
+            .unwrap();
+        store
+            .complete_book(
+                &book_id,
+                format!("{LETTER_MARKER} 合上书页仍有微光。"),
+                None,
+            )
+            .unwrap();
+
+        // Fixture proof: the letter is redundantly stored on the book AND mirrored in the ticket entry.
+        let book = store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .unwrap()
+            .clone();
+        assert!(
+            book.finish_letter
+                .as_deref()
+                .is_some_and(|l| l.contains(LETTER_MARKER))
+        );
+        let ticket = store.find_ticket_for_book(&book_id).unwrap().clone();
+        assert_eq!(ticket.kind, "ticket");
+        assert!(ticket.echo.reply.contains(LETTER_MARKER));
+
+        // 1) Locked counter-example: no letter body, no letter heading, no journal/ticket section.
+        let locked = render_book_markdown_scoped(
+            &book,
+            &store.state.journal,
+            BookMarkdownScope::JournalLocked,
+        );
+        assert!(!locked.contains(LETTER_MARKER));
+        assert!(!locked.contains("完读纪念信"));
+        assert!(!locked.contains("关联手账与回响"));
+        assert!(!locked.contains("完读纪念票根"));
+        // Reader-owned highlights/notes and bibliographic frontmatter stay available while locked.
+        assert!(locked.contains(HL_MARKER));
+        assert!(locked.contains(NOTE_MARKER));
+        assert!(locked.contains("source: glow-reading"));
+        assert!(locked.contains("finished_at:"));
+
+        // 2) Unlocked positive case: letter and linked journal/ticket entries are still rendered.
+        let unlocked =
+            render_book_markdown_scoped(&book, &store.state.journal, BookMarkdownScope::Unlocked);
+        assert!(unlocked.contains("## 完读纪念信"));
+        assert!(unlocked.contains(LETTER_MARKER));
+        assert!(unlocked.contains("关联手账与回响"));
+        assert_eq!(render_book_markdown(&book, &store.state.journal), unlocked);
+
+        // 3) Vault export remains blocked while locked and keeps the letter once unlocked.
+        let vault = dir.path().join("vault");
+        let mut locked_state = store.state.clone();
+        locked_state.journal_locked = true;
+        assert!(export_obsidian_vault(&locked_state, &vault).is_err());
+        assert!(!vault.exists());
+        export_obsidian_vault(&store.state, &vault).unwrap();
+        let book_md = fs::read_to_string(vault.join("书籍/星灯与慢邮局.md")).unwrap();
+        assert!(book_md.contains("## 完读纪念信"));
+        assert!(book_md.contains(LETTER_MARKER));
+
+        // 4) Rendering never mutates persisted data (compatibility red line).
+        let persisted = store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .unwrap()
+            .finish_letter
+            .clone();
+        assert!(persisted.is_some_and(|l| l.contains(LETTER_MARKER)));
+        assert!(
+            store
+                .state
+                .journal
+                .iter()
+                .any(|e| e.kind == "ticket" && e.echo.reply.contains(LETTER_MARKER))
+        );
     }
 }

@@ -468,10 +468,10 @@ fn large_book_sync_plaintext_and_e2ee_over_github_api() {
     let big_bytes = if fixture_big.is_file() {
         fs::read(&fixture_big).unwrap()
     } else {
-        let mut text = String::with_capacity(2_200_000);
+        let mut text = String::with_capacity(3_300_000);
         text.push_str("第一章 远航\n");
         let mut seed: u64 = 0x1234_5678_9ABC_DEF0;
-        for i in 0..24_000 {
+        for i in 0..36_000 {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             text.push_str(&format!(
                 "段落{i:05}：夜读同步样本 {:016x} {:016x} {:016x}。\n",

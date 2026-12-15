@@ -19,7 +19,7 @@ use theme_meta::*;
 use crate::{
     platform,
     prism::{self, MotionEngine, MotionSnapshot, ThemeAtmosphere},
-    quotecard::{self, CompletionTicketDraft, QuoteCardDraft, QuoteCardStyle},
+    quotecard::{self, CompletionTicketDraft, QuoteCardDraft, QuoteCardPalette, QuoteCardStyle},
     radio,
     soundscape::{ChimeSource, SoundscapeHandle, SoundscapePreset, SoundscapeSource},
     tts,
@@ -52,7 +52,7 @@ use gpui_kit::*;
 use gpui_webview::WebView;
 use rodio::Source;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::{
@@ -112,7 +112,7 @@ enum ShelfTab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum JournalFilter {
+pub(super) enum JournalFilter {
     All,
     Favorite,
     Mood,
@@ -168,9 +168,12 @@ impl SliderTarget {
 
     pub(super) fn spec(self) -> (f32, f32, f32) {
         match self {
-            Self::ReaderFontSize | Self::DraftFontSize => (14.0, 36.0, 1.0),
-            Self::ReaderLineHeight | Self::DraftLineHeight => (1.3, 2.6, 0.1),
-            Self::ReaderWidth | Self::DraftWidth => (400.0, 1100.0, 20.0),
+            Self::ReaderFontSize => (16.0, 32.0, 1.0),
+            Self::ReaderLineHeight => (1.5, 2.2, 0.1),
+            Self::ReaderWidth => (540.0, 820.0, 20.0),
+            Self::DraftFontSize => (14.0, 36.0, 1.0),
+            Self::DraftLineHeight => (1.3, 2.6, 0.1),
+            Self::DraftWidth => (400.0, 1100.0, 20.0),
             Self::MixTrack(_) | Self::DraftOverlay => (0.0, 1.0, 0.05),
             Self::MasterVolume | Self::DraftVolume => (0.05, 1.0, 0.05),
         }
@@ -178,7 +181,7 @@ impl SliderTarget {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum Page {
+pub(super) enum Page {
     Shelf,
     Reader,
     Radio,
@@ -191,6 +194,12 @@ enum ConfirmAction {
     RemoveBook(String),
     ClearJournal,
     DeleteJournalEntry(String),
+    DeleteHighlight {
+        book_id: String,
+        highlight_id: String,
+        excerpt: String,
+        note: Option<String>,
+    },
     DeleteCustomTheme(String),
     RemoveCustomRadioStation(String),
 }
@@ -211,7 +220,6 @@ enum ActiveModal {
     RadioDrawer,
     CommandPalette,
     Shortcuts,
-    ThemeSwitcher,
     ThemeEditor,
     BookMenu(String),
 }
@@ -305,7 +313,7 @@ enum Action {
     AudioVolume(i8),
     ReducedMotion,
     ToggleFlow,
-    PetInteract(Point<Pixels>),
+    // PetInteract and ToggleShowCompanions formally retired in Stage 08 (P1-10 / T64-65 / D186).
     RevealSpoiler(String),
     Privacy,
     Encoding(String),
@@ -440,26 +448,361 @@ enum Action {
     CloseShortcuts,
     CheckForUpdates,
     OpenUpdateDownload,
-    // Visual & Ergonomics Redesign: Quick Theme Switcher, Book Card Menu, Reader Tools Drawer, Optional Companions
-    #[allow(dead_code)]
-    ToggleThemePopover,
-    CloseThemePopover,
+    // Visual & Ergonomics Redesign: Book Card Menu, Reader Tools Drawer, Optional Companions
+    // Note: Former ToggleThemePopover / CloseThemePopover merged into SoundscapeMixer (ToggleMixer + AmbientPopoverTab(1) + CloseMixer)
     OpenBookMenu(String),
     CloseBookMenu,
     ToggleReaderTools,
-    ToggleShowCompanions,
     ExitFocus,
     SettingsTab(SettingsTab),
     OpenSettingsTab(SettingsTab),
     ToggleSidebar,
     AmbientPopoverTab(u8),
+    // Stage 06: Journal jump-by-ID & return, FTS retry, per-entry post-save mood AI, separate highlight note clear
+    OpenJournalEntry(String),
+    ReturnFromJournalEntry,
+    RetryEchoMemoryLookup,
+    OpenJournalEntryAiPreview(String),
+    CloseJournalEntryAiPreview,
+    ConfirmJournalEntryAiReply(String),
+    CancelJournalEntryAiReply,
+    ClearHighlightNote(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum EchoMemoryLookupState {
+    Idle,
+    Matched,
+    ZeroHits,
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+struct RadioReturnPoint {
+    origin_page: Page,
+    book_id: Option<String>,
+    book_cfi: Option<String>,
+    focus_mode: bool,
+    shelf_tab: ShelfTab,
+    shelf_filter: ShelfFilter,
+    shelf_search_open: bool,
+    shelf_discover_open: bool,
+    journal_filter: JournalFilter,
+    journal_search_open: bool,
+    journal_scroll_offset: Point<Pixels>,
+    return_focus: Option<FocusHandle>,
+}
+
+/// Zero-polling thread-safe async wakeup primitive backed by std `AtomicBool` + `Waker`.
+#[derive(Clone, Default)]
+pub(super) struct EventWakeup {
+    inner: Arc<EventWakeupInner>,
+}
+
+#[derive(Default)]
+struct EventWakeupInner {
+    pending: AtomicBool,
+    waker: Mutex<Option<std::task::Waker>>,
+}
+
+impl EventWakeup {
+    pub(super) fn signal(&self) {
+        self.inner.pending.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.inner.waker.lock()
+            && let Some(waker) = guard.take()
+        {
+            waker.wake();
+        }
+    }
+
+    pub(super) fn notified(&self) -> EventWakeupFuture<'_> {
+        EventWakeupFuture { wakeup: self }
+    }
+
+    pub(super) fn notifier_fn(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let clone = self.clone();
+        Arc::new(move || clone.signal())
+    }
+}
+
+pub(super) struct EventWakeupFuture<'a> {
+    wakeup: &'a EventWakeup,
+}
+
+impl std::future::Future for EventWakeupFuture<'_> {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if self.wakeup.inner.pending.swap(false, Ordering::AcqRel) {
+            return std::task::Poll::Ready(());
+        }
+        if let Ok(mut guard) = self.wakeup.inner.waker.lock() {
+            *guard = Some(cx.waker().clone());
+        }
+        if self.wakeup.inner.pending.swap(false, Ordering::AcqRel) {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
+/// Thin `mpsc::Sender` wrapper that signals `EventWakeup` whenever a background task delivers a result.
+pub(super) struct NotifyingSender<T> {
+    tx: mpsc::Sender<T>,
+    wakeup: EventWakeup,
+}
+
+impl<T> NotifyingSender<T> {
+    pub(super) fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
+        let res = self.tx.send(value);
+        self.wakeup.signal();
+        res
+    }
+}
+
+/// Opt-in zero-overhead JSONL performance tracer activated only when `GLOW_PERF_TRACE_FILE` is set.
+pub(super) struct PerfTracer {
+    started: Instant,
+    file: Mutex<std::fs::File>,
+}
+
+impl PerfTracer {
+    pub(super) fn from_env() -> Option<Self> {
+        let path = std::env::var("GLOW_PERF_TRACE_FILE").ok()?;
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let pb = PathBuf::from(trimmed);
+        if let Some(parent) = pb.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&pb)
+            .ok()?;
+        Some(Self {
+            started: Instant::now(),
+            file: Mutex::new(file),
+        })
+    }
+
+    pub(super) fn log(&self, line: serde_json::Value) {
+        use std::io::Write as _;
+        if let Ok(mut f) = self.file.lock() {
+            let _ = writeln!(f, "{line}");
+            let _ = f.flush();
+        }
+    }
+
+    pub(super) fn ts_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct JournalEntryJumpReturn {
+    pub(super) target_entry_id: String,
+    pub(super) return_page: Page,
+    pub(super) return_book_id: Option<String>,
+    pub(super) return_cfi: Option<String>,
+    pub(super) return_drawer: String,
+    pub(super) prev_filter: JournalFilter,
+    pub(super) prev_search: String,
+    pub(super) prev_scroll_offset: Point<Pixels>,
+    pub(super) lifted_filter: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct JournalEntryAiPreview {
+    pub(super) entry_id: String,
+    pub(super) entry_input: String,
+    pub(super) entry_mood: String,
+    pub(super) lock_epoch: u64,
+}
+
+pub(super) type JournalEntryAiResult = (String, u64, u64, anyhow::Result<EchoResult>);
+
+#[derive(Clone, Debug)]
+pub(super) struct JournalEntryAiPending {
+    pub(super) entry_id: String,
+    pub(super) req_gen: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingEchoNoteSave {
+    pub(super) book_id: String,
+    pub(super) cfi: String,
+    pub(super) excerpt: String,
+    pub(super) note_text: String,
+    pub(super) step1_highlight_id: Option<String>,
+    pub(super) step2_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ReadPositionKey {
+    pub(super) book_id: String,
+    pub(super) cutoff_chapter_index: usize,
+    pub(super) cutoff_char_offset: usize,
+    pub(super) total_read_chars: usize,
+    pub(super) skipped_future_chapters: usize,
+    pub(super) progress_percent: u8,
+    pub(super) cfi: Option<String>,
+    pub(super) chapter: Option<String>,
+    pub(super) progress_permille: Option<u32>,
+}
+
+impl ReadPositionKey {
+    pub(super) fn from_book_and_ctx(
+        book: &glow_core::Book,
+        ctx: &glow_core::book_context::SpoilerSafeContext,
+    ) -> Self {
+        Self {
+            book_id: book.id.clone(),
+            cutoff_chapter_index: ctx.cutoff_chapter_index,
+            cutoff_char_offset: ctx.cutoff_char_offset,
+            total_read_chars: ctx.total_read_chars,
+            skipped_future_chapters: ctx.skipped_future_chapters,
+            progress_percent: ctx.progress_percent,
+            cfi: book.location.as_ref().map(|l| l.cfi.clone()),
+            chapter: book.chapter.clone(),
+            progress_permille: book
+                .progress
+                .map(|p| (p.clamp(0.0, 1.0) * 1000.0).round() as u32),
+        }
+    }
+
+    pub(super) fn is_within(&self, current: &Self) -> bool {
+        self.book_id == current.book_id
+            && (self.cutoff_chapter_index, self.cutoff_char_offset)
+                <= (current.cutoff_chapter_index, current.cutoff_char_offset)
+    }
+
+    pub(super) fn matches_boundary(&self, current: &Self) -> bool {
+        self.book_id == current.book_id
+            && self.cutoff_chapter_index == current.cutoff_chapter_index
+            && self.cutoff_char_offset == current.cutoff_char_offset
+            && self.total_read_chars == current.total_read_chars
+            && self.cfi == current.cfi
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AuthorizedPassageScope {
+    pub(super) session: String,
+    pub(super) lock_epoch: u64,
+    pub(super) selection_gen: u64,
+    pub(super) book_id: String,
+    pub(super) cfi: String,
+    pub(super) original_input: String,
+    pub(super) boundary: ReadPositionKey,
+    pub(super) scope: glow_core::book_context::VerifiedPassageScope,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum EchoAiPreviewState {
+    Authorized(Box<AuthorizedPassageScope>),
+    Blocked(String),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AuthorizedFootnoteScope {
+    pub(super) session: String,
+    pub(super) lock_epoch: u64,
+    pub(super) selection_gen: u64,
+    pub(super) book_id: String,
+    pub(super) cfi: String,
+    pub(super) term: String,
+    pub(super) boundary: ReadPositionKey,
+    pub(super) scope: glow_core::book_context::VerifiedPassageScope,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum FootnoteAiPreviewState {
+    Authorized(Box<AuthorizedFootnoteScope>),
+    Blocked(String),
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AuthorizedCompanionScope {
+    pub(super) session: String,
+    pub(super) lock_epoch: u64,
+    pub(super) book_id: String,
+    pub(super) boundary: ReadPositionKey,
+    pub(super) ctx: glow_core::book_context::SpoilerSafeContext,
+}
+
+pub(super) struct CompanionAsyncResult {
+    pub(super) req_gen: u64,
+    pub(super) session: String,
+    pub(super) lock_epoch: u64,
+    pub(super) book_id: String,
+    pub(super) boundary: ReadPositionKey,
+    pub(super) result: anyhow::Result<BookCompanionCache>,
+}
+
+pub(super) struct FootnoteAsyncResult {
+    pub(super) req_gen: u64,
+    pub(super) session: String,
+    pub(super) lock_epoch: u64,
+    pub(super) selection_gen: u64,
+    pub(super) book_id: String,
+    pub(super) cfi: String,
+    pub(super) term: String,
+    pub(super) boundary: ReadPositionKey,
+    pub(super) result: anyhow::Result<String>,
+}
+
+pub(super) struct CompletionLetterAsyncResult {
+    pub(super) req_gen: u64,
+    pub(super) lock_epoch: u64,
+    pub(super) book_id: String,
+    pub(super) boundary: Option<ReadPositionKey>,
+    pub(super) result: anyhow::Result<String>,
 }
 
 struct PassageGenerated {
+    req_gen: u64,
+    session: String,
+    lock_epoch: u64,
+    selection_gen: u64,
     book_id: Option<String>,
     passage: String,
+    original_input: String,
     cfi: String,
+    boundary: ReadPositionKey,
     result: EchoResult,
+}
+
+#[derive(Clone)]
+pub(super) struct SegmentedOption<'a, T> {
+    pub label: &'a str,
+    pub selector: &'static str,
+    pub value: T,
+}
+
+#[derive(Clone)]
+pub(super) enum GalleryImageState {
+    Loading,
+    Ready(Arc<RenderImage>),
+    Failed(#[allow(dead_code)] String),
+}
+
+pub(super) fn decode_png_to_render_image(bytes: &[u8]) -> anyhow::Result<Arc<RenderImage>> {
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+        .map_err(|e| anyhow::anyhow!("PNG decode failed: {e}"))?;
+    let mut rgba = img.to_rgba8();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Ok(Arc::new(RenderImage::new(smallvec::smallvec![
+        image::Frame::new(rgba)
+    ])))
 }
 
 pub struct ReadingApp {
@@ -467,6 +810,7 @@ pub struct ReadingApp {
     page: Page,
     webview: Option<Entity<WebView>>,
     session: String,
+    session_seq: u64,
     active_book: Option<String>,
     request: u64,
     last_event: u64,
@@ -475,8 +819,18 @@ pub struct ReadingApp {
     last_sent_reader_config: Option<(BridgeTheme, ReaderMode)>,
     #[cfg(all(test, feature = "ui-test"))]
     sent_commands: Vec<BridgeCommand>,
-    #[cfg(all(test, feature = "ui-test"))]
     motion_frame_requests: usize,
+    perf_render_count: u64,
+    perf_tracer: Option<PerfTracer>,
+    event_wakeup: EventWakeup,
+    deadline_wakeup_gen: u64,
+    last_breathing_sec: Option<u32>,
+    window_visible: bool,
+    window_active: bool,
+    _window_subscriptions: Vec<Subscription>,
+    radio_return_point: Option<RadioReturnPoint>,
+    radio_frozen: bool,
+    last_radio_sleep_min: Option<u32>,
     toc: Vec<TocEntry>,
     drawer: String,
     focus_mode: bool,
@@ -491,15 +845,49 @@ pub struct ReadingApp {
     echo_input: String,
     echo_cfi: String,
     echo_saved: bool,
+    echo_selection_gen: u64,
+    echo_ai_req_gen: u64,
+    echo_ai_preview: Option<EchoAiPreviewState>,
     echo_ai_rx: Option<mpsc::Receiver<anyhow::Result<PassageGenerated>>>,
+    echo_ai_rx_lock_epoch: u64,
     echo_ai_worker: fn(&str, &str) -> anyhow::Result<EchoResult>,
     echo_memories: Vec<MemoryHit>,
+    echo_memory_state: EchoMemoryLookupState,
+    journal_jump_return: Option<JournalEntryJumpReturn>,
+    focused_journal_entry_id: Option<String>,
     highlight_note_target: Option<String>,
     highlight_note_input: Entity<TextareaState>,
+    pending_echo_note_save: Option<PendingEchoNoteSave>,
     mood_reply: Option<(String, EchoResult)>,
     mood_rx: Option<mpsc::Receiver<anyhow::Result<mood::Generated>>>,
+    mood_rx_lock_epoch: u64,
     mood_unsaved: Option<mood::Generated>,
     mood_worker: fn(&str, &str) -> anyhow::Result<EchoResult>,
+    journal_entry_ai_preview: Option<JournalEntryAiPreview>,
+    journal_entry_ai_req_gen: u64,
+    journal_entry_ai_pending: Option<JournalEntryAiPending>,
+    journal_entry_ai_rx: Option<mpsc::Receiver<JournalEntryAiResult>>,
+    journal_entry_ai_error: Option<(String, String)>,
+    journal_lock_epoch: u64,
+    completion_letter_req_gen: u64,
+    completion_letter_rx_lock_epoch: u64,
+    completion_letter_rx_book_id: Option<String>,
+    completion_ui_state: Option<features::CompletionUiState>,
+    pending_journal_deletes: Vec<mood_journal::PendingJournalDelete>,
+    pending_journal_delete_seq: u64,
+    last_undo_countdown_snapshot: Vec<(String, u64)>,
+    undo_wakeup_gen: u64,
+    gallery_images: HashMap<String, GalleryImageState>,
+    shelf_discover_open: bool,
+    shelf_search_open: bool,
+    journal_search_open: bool,
+    #[cfg(any(test, feature = "ui-test"))]
+    test_clock_now: Option<Instant>,
+    #[cfg(any(test, feature = "ui-test"))]
+    test_utc_now: Option<time::OffsetDateTime>,
+    quote_card_from_journal: bool,
+    quote_card_companion_bound: Option<ReadPositionKey>,
+    last_discarded_ai_reason: Option<String>,
     mood_scroll: ScrollHandle,
     journal_breathing_open: bool,
     mood: String,
@@ -538,11 +926,15 @@ pub struct ReadingApp {
     onboarding_step: u8,
     reunion_dismissed: bool,
     footnote_term: String,
+    footnote_cfi: String,
+    footnote_selection_gen: u64,
+    footnote_ai_req_gen: u64,
+    footnote_ai_preview: Option<FootnoteAiPreviewState>,
     footnote_dict: Option<dictionary::DictEntry>,
     footnote_ai_reply: Option<String>,
-    footnote_ai_rx: Option<mpsc::Receiver<anyhow::Result<String>>>,
+    footnote_ai_rx: Option<mpsc::Receiver<FootnoteAsyncResult>>,
     completion_draft_letter: String,
-    completion_letter_rx: Option<mpsc::Receiver<anyhow::Result<String>>>,
+    completion_letter_rx: Option<mpsc::Receiver<CompletionLetterAsyncResult>>,
     rediscovery_offset: usize,
     journal_search: Entity<InputState>,
     journal_filter: JournalFilter,
@@ -550,6 +942,8 @@ pub struct ReadingApp {
     palette_scroll: ScrollHandle,
     palette_input: Entity<InputState>,
     active_modal: Option<ActiveModal>,
+    modal_return_focus: Option<FocusHandle>,
+    mixer_trigger_focus: FocusHandle,
     modal_error: Option<String>,
     settings_tab: SettingsTab,
     reader_sidebar_open: bool,
@@ -577,6 +971,8 @@ pub struct ReadingApp {
     last_save: Instant,
     reader_load_started: Option<Instant>,
     reader_retry_used: bool,
+    session_location_confirmed: bool,
+    session_end_reached_book: Option<String>,
     #[cfg(feature = "smoke-test")]
     smoke: bool,
     #[cfg(feature = "smoke-test")]
@@ -607,6 +1003,16 @@ pub struct ReadingApp {
     smoke_restore_probe: Arc<Mutex<Option<(String, String)>>>,
     #[cfg(feature = "smoke-test")]
     smoke_last_reader_error: Option<(u8, String)>,
+    #[cfg(feature = "smoke-test")]
+    smoke_last_command: String,
+    #[cfg(feature = "smoke-test")]
+    smoke_step40_drawer_before: String,
+    #[cfg(feature = "smoke-test")]
+    smoke_step40_cmd_sent: String,
+    #[cfg(feature = "smoke-test")]
+    smoke_step40_req_id: u64,
+    #[cfg(feature = "smoke-test")]
+    smoke_step40_pre_cfi: String,
     busy: bool,
     editorial_font_family: SharedString,
     motion: MotionEngine,
@@ -614,7 +1020,10 @@ pub struct ReadingApp {
     // Feature pillars state
     companion_tab: u8,
     companion_selected_char: usize,
-    companion_rx: Option<mpsc::Receiver<anyhow::Result<(String, BookCompanionCache)>>>,
+    companion_req_gen: u64,
+    companion_preview: Option<AuthorizedCompanionScope>,
+    companion_runtime_bounds: std::collections::HashMap<String, (String, ReadPositionKey)>,
+    companion_rx: Option<mpsc::Receiver<CompanionAsyncResult>>,
     tts_player: Option<tts::TtsPlayer>,
     tts_status: tts::TtsStatus,
     tts_ducking_applied: bool,
@@ -1046,11 +1455,12 @@ impl ReadingApp {
             .copied()
             .unwrap_or(editorial_fallback)
             .into();
-        let app = Self {
+        let mut app = Self {
             store,
             page: Page::Shelf,
             webview: None,
             session: String::new(),
+            session_seq: 0,
             active_book: None,
             request: 0,
             last_event: 0,
@@ -1059,8 +1469,18 @@ impl ReadingApp {
             last_sent_reader_config: None,
             #[cfg(all(test, feature = "ui-test"))]
             sent_commands: vec![],
-            #[cfg(all(test, feature = "ui-test"))]
             motion_frame_requests: 0,
+            perf_render_count: 0,
+            perf_tracer: PerfTracer::from_env(),
+            event_wakeup: EventWakeup::default(),
+            deadline_wakeup_gen: 0,
+            last_breathing_sec: None,
+            window_visible: true,
+            window_active: true,
+            _window_subscriptions: Vec::new(),
+            radio_return_point: None,
+            radio_frozen: false,
+            last_radio_sleep_min: None,
             toc: vec![],
             drawer: String::new(),
             focus_mode: false,
@@ -1075,18 +1495,52 @@ impl ReadingApp {
             echo_input: String::new(),
             echo_cfi: String::new(),
             echo_saved: false,
+            echo_selection_gen: 0,
+            echo_ai_req_gen: 0,
+            echo_ai_preview: None,
             echo_ai_rx: None,
+            echo_ai_rx_lock_epoch: 0,
             echo_ai_worker: mood::generate_passage,
             echo_memories: vec![],
+            echo_memory_state: EchoMemoryLookupState::Idle,
+            journal_jump_return: None,
+            focused_journal_entry_id: None,
             highlight_note_target: None,
             highlight_note_input,
+            pending_echo_note_save: None,
             mood_reply: None,
             mood_rx: None,
+            mood_rx_lock_epoch: 0,
             mood_unsaved: None,
             mood_worker: mood::generate,
+            journal_entry_ai_preview: None,
+            journal_entry_ai_req_gen: 0,
+            journal_entry_ai_pending: None,
+            journal_entry_ai_rx: None,
+            journal_entry_ai_error: None,
+            journal_lock_epoch: 0,
+            completion_letter_req_gen: 0,
+            completion_letter_rx_lock_epoch: 0,
+            completion_letter_rx_book_id: None,
+            completion_ui_state: None,
+            pending_journal_deletes: vec![],
+            pending_journal_delete_seq: 0,
+            last_undo_countdown_snapshot: vec![],
+            undo_wakeup_gen: 0,
+            gallery_images: HashMap::new(),
+            shelf_discover_open: false,
+            shelf_search_open: false,
+            journal_search_open: false,
+            #[cfg(any(test, feature = "ui-test"))]
+            test_clock_now: None,
+            #[cfg(any(test, feature = "ui-test"))]
+            test_utc_now: None,
+            quote_card_from_journal: false,
+            quote_card_companion_bound: None,
+            last_discarded_ai_reason: None,
             mood_scroll: ScrollHandle::new(),
             journal_breathing_open: false,
-            mood: "疲惫".into(),
+            mood: String::new(),
             mood_input,
             breathing_started: None,
             focus_timer_started: None,
@@ -1122,6 +1576,10 @@ impl ReadingApp {
             onboarding_step: 0,
             reunion_dismissed: false,
             footnote_term: String::new(),
+            footnote_cfi: String::new(),
+            footnote_selection_gen: 0,
+            footnote_ai_req_gen: 0,
+            footnote_ai_preview: None,
             footnote_dict: None,
             footnote_ai_reply: None,
             footnote_ai_rx: None,
@@ -1134,10 +1592,12 @@ impl ReadingApp {
             palette_scroll: ScrollHandle::new(),
             palette_input,
             active_modal: None,
+            modal_return_focus: None,
+            mixer_trigger_focus: cx.focus_handle(),
             modal_error: None,
             settings_tab: SettingsTab::Spaces,
             reader_sidebar_open: false,
-            sidebar_collapsed: false,
+            sidebar_collapsed: true,
             ambient_popover_tab: 0,
             page_transition_at: Instant::now() - Duration::from_secs(1),
             drawer_opened_at: Instant::now() - Duration::from_secs(1),
@@ -1165,6 +1625,8 @@ impl ReadingApp {
             last_save: Instant::now(),
             reader_load_started: None,
             reader_retry_used: false,
+            session_location_confirmed: false,
+            session_end_reached_book: None,
             #[cfg(feature = "smoke-test")]
             smoke,
             #[cfg(feature = "smoke-test")]
@@ -1195,12 +1657,25 @@ impl ReadingApp {
             smoke_restore_probe: Arc::new(Mutex::new(None)),
             #[cfg(feature = "smoke-test")]
             smoke_last_reader_error: None,
+            #[cfg(feature = "smoke-test")]
+            smoke_last_command: String::new(),
+            #[cfg(feature = "smoke-test")]
+            smoke_step40_drawer_before: String::new(),
+            #[cfg(feature = "smoke-test")]
+            smoke_step40_cmd_sent: String::new(),
+            #[cfg(feature = "smoke-test")]
+            smoke_step40_req_id: 0,
+            #[cfg(feature = "smoke-test")]
+            smoke_step40_pre_cfi: String::new(),
             busy: false,
             editorial_font_family,
             motion: MotionEngine::new(),
             frame_scheduled: false,
             companion_tab: 0,
             companion_selected_char: 0,
+            companion_req_gen: 0,
+            companion_preview: None,
+            companion_runtime_bounds: std::collections::HashMap::new(),
             companion_rx: None,
             tts_player: None,
             tts_status: tts::TtsStatus::default(),
@@ -1289,35 +1764,80 @@ impl ReadingApp {
         );
         app.install_native_theme(cx);
         window.focus(&app.focus, cx);
+        if let Some(tracer) = &app.perf_tracer {
+            let features = if cfg!(feature = "smoke-test") {
+                "smoke-test"
+            } else if cfg!(feature = "ui-test") {
+                "ui-test"
+            } else {
+                "default"
+            };
+            tracer.log(serde_json::json!({
+                "ts_ms": tracer.ts_ms(),
+                "kind": "boot",
+                "features": features,
+                "backend": if cfg!(target_os = "windows") { "gpui-windows-d3d11" } else { "gpui" },
+                "window_visible": app.window_visible,
+                "window_active": app.window_active,
+                "clock_base": "std::time::Instant",
+            }));
+        }
         if !cfg!(test) {
-            // Pre-warm the Radio WebView stage shortly after launch so that the very first
-            // click on 电台 lands on the new stage instead of a boot screen (or the legacy page).
-            let warm_handle = window.window_handle();
-            let warm_view = cx.weak_entity();
-            cx.spawn(async move |_, cx| {
-                futures_timer::Delay::new(Duration::from_millis(900)).await;
-                let Some(view) = warm_view.upgrade() else {
-                    return;
-                };
-                let _ = warm_handle.update(cx, |_, window, cx| {
-                    view.update(cx, |app, cx| app.ensure_radio_webview(window, cx));
-                });
-            })
-            .detach();
+            let vis_sub = cx.observe_window_visibility(window, |this, vis, window, cx| {
+                let next_visible = vis.is_visible();
+                if this.window_visible != next_visible {
+                    this.window_visible = next_visible;
+                    this.on_window_visibility_or_activation_changed(window, cx);
+                }
+            });
+            let act_sub = cx.observe_window_activation(window, |this, window, cx| {
+                let next_active = window.is_window_active();
+                if this.window_active != next_active {
+                    this.window_active = next_active;
+                    this.on_window_visibility_or_activation_changed(window, cx);
+                }
+            });
+            app._window_subscriptions.push(vis_sub);
+            app._window_subscriptions.push(act_sub);
+
+            // Event-driven wakeup loop: zero timer wakeups when idle (replaces legacy 80ms poll & 900ms radio prewarm).
+            let wakeup = app.event_wakeup.clone();
             let window_handle = window.window_handle();
             let view = cx.weak_entity();
             cx.spawn(async move |_, cx| {
                 loop {
-                    futures_timer::Delay::new(Duration::from_millis(80)).await;
+                    wakeup.notified().await;
                     let Some(view) = view.upgrade() else {
                         break;
                     };
                     let _ = window_handle.update(cx, |_, window, cx| {
-                        view.update(cx, |app, cx| app.tick(window, cx));
+                        view.update(cx, |app, cx| {
+                            app.record_perf_wakeup("event_signal", false);
+                            app.tick(window, cx);
+                        });
                     });
                 }
             })
             .detach();
+
+            // Smoke-test harness driver runs ONLY when explicitly launched with --smoke-test.
+            #[cfg(feature = "smoke-test")]
+            if app.smoke {
+                let smoke_handle = window.window_handle();
+                let smoke_view = cx.weak_entity();
+                cx.spawn(async move |_, cx| {
+                    loop {
+                        futures_timer::Delay::new(Duration::from_millis(80)).await;
+                        let Some(view) = smoke_view.upgrade() else {
+                            break;
+                        };
+                        let _ = smoke_handle.update(cx, |_, window, cx| {
+                            view.update(cx, |app, cx| app.tick(window, cx));
+                        });
+                    }
+                })
+                .detach();
+            }
         }
         app
     }
@@ -1435,6 +1955,23 @@ impl ReadingApp {
     fn send(&mut self, command: BridgeCommand, cx: &App) {
         #[cfg(all(test, feature = "ui-test"))]
         self.sent_commands.push(command.clone());
+        #[cfg(feature = "smoke-test")]
+        {
+            self.smoke_last_command = match &command {
+                BridgeCommand::Open { .. } => "open",
+                BridgeCommand::Configure { .. } => "configure",
+                BridgeCommand::Locate { .. } => "locate",
+                BridgeCommand::Prev {} => "prev",
+                BridgeCommand::Next {} => "next",
+                BridgeCommand::Restore {} => "restore",
+                BridgeCommand::Search { .. } => "search",
+                BridgeCommand::Highlight { .. } => "highlight",
+                BridgeCommand::Unhighlight { .. } => "unhighlight",
+                BridgeCommand::TtsHighlight { .. } => "tts_highlight",
+                BridgeCommand::TtsClear {} => "tts_clear",
+            }
+            .into();
+        }
         self.request += 1;
         let envelope = BridgeCommandEnvelope {
             version: BRIDGE_PROTOCOL_VERSION,
@@ -1726,6 +2263,29 @@ impl ReadingApp {
             );
         });
     }
+    pub(super) fn effective_reader_font_size(&self) -> f32 {
+        self.store
+            .state
+            .reader_font_size
+            .unwrap_or_else(|| self.theme().font_size)
+            .clamp(16.0, 32.0)
+    }
+    pub(super) fn effective_reader_line_height(&self) -> f32 {
+        let clamped = self
+            .store
+            .state
+            .reader_line_height
+            .unwrap_or_else(|| self.theme().line_height)
+            .clamp(1.5, 2.2);
+        (clamped * 100.0).round() / 100.0
+    }
+    pub(super) fn effective_reader_width(&self) -> u32 {
+        self.store
+            .state
+            .reader_width
+            .unwrap_or_else(|| self.theme().width)
+            .clamp(540, 820)
+    }
     fn bridge_theme(&self) -> BridgeTheme {
         let t = self.theme();
         let book_title = self
@@ -1741,9 +2301,9 @@ impl ReadingApp {
             text: t.text.clone(),
             accent: t.accent.clone(),
             font: t.font.clone(),
-            font_size: self.store.state.reader_font_size.unwrap_or(t.font_size),
-            line_height: self.store.state.reader_line_height.unwrap_or(t.line_height),
-            width: self.store.state.reader_width.unwrap_or(t.width),
+            font_size: self.effective_reader_font_size(),
+            line_height: self.effective_reader_line_height(),
+            width: self.effective_reader_width(),
             font_url: t
                 .font_asset
                 .as_ref()
@@ -1862,16 +2422,6 @@ impl ReadingApp {
             self.chime_audio = Some((stream, sink));
         }
     }
-    fn pet_celebration_origin(&self, window: &Window) -> Point<Pixels> {
-        let sz = window.viewport_size();
-        let w = f32::from(sz.width).max(320.0);
-        let h = f32::from(sz.height).max(240.0);
-        match self.page {
-            Page::Reader => point(px((w - 220.0).max(160.0)), px((h - 32.0).max(80.0))),
-            Page::Journal => point(px(580.0_f32.min(w - 80.0)), px(150.0)),
-            _ => point(px((w - 92.0).max(160.0)), px(44.0)),
-        }
-    }
     pub(super) fn is_sidebar_visible(&self) -> bool {
         match self.page {
             Page::Reader => !self.focus_mode && self.reader_sidebar_open,
@@ -1886,11 +2436,126 @@ impl ReadingApp {
             _ => self.sidebar_collapsed,
         }
     }
+    pub(super) fn gallery_image_key_for_theme(t: &ReadingTheme) -> Option<String> {
+        if let Some(scene) = Self::scene_asset_for(&t.id) {
+            Some(format!("asset:{scene}"))
+        } else {
+            t.image.as_ref().map(|file| format!("file:{}/{file}", t.id))
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn all_builtin_gallery_images_ready(&self) -> bool {
+        let keys = [
+            "asset:scene.png",
+            "asset:scene-totoro.png",
+            "asset:scene-spirited.png",
+            "asset:scene-howl.png",
+            "asset:scene-kiki.png",
+            "asset:scene-lantern.png",
+            "asset:scene-night.png",
+            "asset:scene-prism.png",
+        ];
+        keys.iter().all(|k| {
+            matches!(
+                self.gallery_images.get(*k),
+                Some(GalleryImageState::Ready(_))
+            )
+        })
+    }
+
+    pub(super) fn ensure_gallery_images_loaded(&mut self, cx: &mut Context<Self>) {
+        let themes = self.all_themes();
+        for theme in themes {
+            if let Some(scene) = Self::scene_asset_for(&theme.id) {
+                let key = format!("asset:{scene}");
+                if self.gallery_images.contains_key(&key) {
+                    continue;
+                }
+                self.gallery_images
+                    .insert(key.clone(), GalleryImageState::Loading);
+                let task = cx.background_executor().spawn(async move {
+                    let bytes = AssetSource::load(&platform::Assets, scene)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("missing scene asset: {scene}"))?;
+                    decode_png_to_render_image(&bytes).map_err(|e| e.to_string())
+                });
+                cx.spawn(async move |this, cx| {
+                    let decoded = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        let next = match decoded {
+                            Ok(render_img) => GalleryImageState::Ready(render_img),
+                            Err(err) => GalleryImageState::Failed(err),
+                        };
+                        this.gallery_images.insert(key, next);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            } else if let Some(image_file) = &theme.image {
+                let key = format!("file:{}/{image_file}", theme.id);
+                if self.gallery_images.contains_key(&key) {
+                    continue;
+                }
+                let path = self
+                    .store
+                    .root
+                    .join("themes")
+                    .join(&theme.id)
+                    .join(image_file);
+                let is_png = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                if is_png {
+                    self.gallery_images
+                        .insert(key.clone(), GalleryImageState::Loading);
+                    let task = cx.background_executor().spawn(async move {
+                        let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                        decode_png_to_render_image(&bytes).map_err(|e| e.to_string())
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let decoded = task.await;
+                        let _ = this.update(cx, |this, cx| {
+                            let next = match decoded {
+                                Ok(render_img) => GalleryImageState::Ready(render_img),
+                                Err(err) => GalleryImageState::Failed(err),
+                            };
+                            this.gallery_images.insert(key, next);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else if !path.exists() {
+                    self.gallery_images.insert(
+                        key,
+                        GalleryImageState::Failed("image file not found".into()),
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn retry_gallery_image(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.gallery_images.remove(key);
+        self.ensure_gallery_images_loaded(cx);
+        cx.notify();
+    }
+
     pub(super) fn current_study_resume_book(&self) -> Option<(usize, &glow_core::Book)> {
-        let is_active_reading = |book: &glow_core::Book| {
-            book.location.is_some()
-                || book.effective_status() == "reading"
-                || book.progress.is_some_and(|p| p > 0.0)
+        let has_valid_resume = |book: &glow_core::Book| {
+            let valid_loc = book
+                .location
+                .as_ref()
+                .is_some_and(|l| glow_core::model::valid_cfi(&l.cfi));
+            let invalid_loc = book
+                .location
+                .as_ref()
+                .is_some_and(|l| !glow_core::model::valid_cfi(&l.cfi));
+            if invalid_loc {
+                return false;
+            }
+            valid_loc || book.progress.is_some_and(|p| p > 0.0)
         };
         if let Some(last_id) = self.store.state.last_book.as_ref()
             && let Some((idx, book)) = self
@@ -1900,7 +2565,7 @@ impl ReadingApp {
                 .iter()
                 .enumerate()
                 .find(|(_, b)| &b.id == last_id)
-            && is_active_reading(book)
+            && has_valid_resume(book)
         {
             return Some((idx, book));
         }
@@ -1909,7 +2574,7 @@ impl ReadingApp {
             .books
             .iter()
             .enumerate()
-            .filter(|(_, b)| is_active_reading(b))
+            .filter(|(_, b)| has_valid_resume(b))
             .max_by(|(idx_a, a), (idx_b, b)| {
                 a.updated_at
                     .as_deref()
@@ -1917,6 +2582,31 @@ impl ReadingApp {
                     .cmp(b.updated_at.as_deref().unwrap_or(""))
                     .then_with(|| idx_b.cmp(idx_a))
             })
+    }
+
+    /// Detects a book whose saved resume location has a corrupted/invalid CFI so Study can show
+    /// a non-destructive recovery prompt (Retry / Open TOC) without losing the old location (D115).
+    pub(super) fn invalid_study_resume_book(&self) -> Option<(usize, &glow_core::Book)> {
+        if let Some(last_id) = self.store.state.last_book.as_ref()
+            && let Some((idx, book)) = self
+                .store
+                .state
+                .books
+                .iter()
+                .enumerate()
+                .find(|(_, b)| &b.id == last_id)
+            && book
+                .location
+                .as_ref()
+                .is_some_and(|l| !glow_core::model::valid_cfi(&l.cfi))
+        {
+            return Some((idx, book));
+        }
+        self.store.state.books.iter().enumerate().find(|(_, b)| {
+            b.location
+                .as_ref()
+                .is_some_and(|l| !glow_core::model::valid_cfi(&l.cfi))
+        })
     }
     fn ensure_shelf_resume_excerpt(&mut self) {
         let Some((_, book)) = self.current_study_resume_book() else {
@@ -1943,40 +2633,23 @@ impl ReadingApp {
             .join("book.epub");
         let excerpt = fs::read(epub_path)
             .ok()
-            .and_then(|bytes| glow_core::book_context::extract_epub_chapters(&bytes).ok())
-            .and_then(|chapters| {
-                let target_idx = chapter
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                    .and_then(|target| {
-                        chapters.iter().position(|ch| {
-                            ch.title == target
-                                || ch.title.contains(target)
-                                || target.contains(&ch.title)
-                        })
-                    })
-                    .or_else(|| {
-                        cfi.as_deref()
-                            .and_then(glow_core::book_context::spine_index_from_cfi)
-                            .filter(|&idx| idx < chapters.len())
-                    })
-                    .or_else(|| {
-                        progress.map(|p| {
-                            let idx =
-                                ((chapters.len().saturating_sub(1)) as f32 * p).round() as usize;
-                            idx.min(chapters.len().saturating_sub(1))
-                        })
-                    })
-                    .unwrap_or(0);
-                let ch = chapters.get(target_idx)?;
+            .and_then(|bytes| {
+                glow_core::book_context::build_spoiler_safe_context(
+                    &bytes,
+                    &book.title,
+                    &book.author,
+                    cfi.as_deref(),
+                    chapter.as_deref(),
+                    progress,
+                )
+                .ok()
+            })
+            .filter(|ctx| ctx.total_read_chars > 0 && !ctx.recent_tail.trim().is_empty())
+            .and_then(|ctx| {
                 let mut picked = Vec::new();
-                for para in &ch.paragraphs {
+                for para in ctx.recent_tail.lines().rev() {
                     let clean = para.trim();
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    if picked.is_empty() && clean == ch.title.trim() && ch.paragraphs.len() > 1 {
+                    if clean.is_empty() || clean == ctx.cutoff_chapter_title.trim() {
                         continue;
                     }
                     picked.push(clean);
@@ -1986,6 +2659,7 @@ impl ReadingApp {
                         break;
                     }
                 }
+                picked.reverse();
                 let joined = picked.join(" ");
                 let trimmed = joined.trim();
                 if trimmed.is_empty() {
@@ -2006,7 +2680,7 @@ impl ReadingApp {
             excerpt,
         });
     }
-    fn is_narrow_reader(&self, window: &Window) -> bool {
+    pub(super) fn reader_available_width(&self, window: &Window) -> f32 {
         let chrome_w = if self.is_sidebar_visible() {
             184.
         } else if self.show_sidebar_edge_trigger() {
@@ -2014,7 +2688,13 @@ impl ReadingApp {
         } else {
             0.
         };
-        f32::from(window.viewport_size().width) - chrome_w - 364. < 640.
+        (f32::from(window.viewport_size().width) - chrome_w).max(0.0)
+    }
+    pub(super) fn echo_side_by_side(&self, window: &Window) -> bool {
+        self.reader_available_width(window) >= 916.0
+    }
+    fn is_narrow_reader(&self, window: &Window) -> bool {
+        self.reader_available_width(window) - 364. < 640.
     }
     fn is_palette_open(&self) -> bool {
         matches!(self.active_modal, Some(ActiveModal::CommandPalette))
@@ -2030,9 +2710,6 @@ impl ReadingApp {
     }
     fn is_shortcuts_open(&self) -> bool {
         matches!(self.active_modal, Some(ActiveModal::Shortcuts))
-    }
-    fn is_theme_popover_open(&self) -> bool {
-        matches!(self.active_modal, Some(ActiveModal::ThemeSwitcher))
     }
     fn is_theme_editor_open(&self) -> bool {
         matches!(self.active_modal, Some(ActiveModal::ThemeEditor))
@@ -2079,7 +2756,32 @@ impl ReadingApp {
         }
         self.error = Some(msg);
     }
+    fn capture_current_focus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        let candidates = [
+            self.mood_input.read(cx).focus_handle(cx),
+            self.search_input.read(cx).focus_handle(cx),
+            self.shelf_search.read(cx).focus_handle(cx),
+            self.journal_search.read(cx).focus_handle(cx),
+            self.highlight_note_input.read(cx).focus_handle(cx),
+            self.mixer_trigger_focus.clone(),
+            self.focus.clone(),
+        ];
+        for handle in candidates {
+            if handle.is_focused(window) {
+                return Some(handle);
+            }
+        }
+        for handle in &self.slider_focuses {
+            if handle.is_focused(window) {
+                return Some(handle.clone());
+            }
+        }
+        None
+    }
     fn open_modal(&mut self, modal: ActiveModal, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_modal.is_none() {
+            self.modal_return_focus = self.capture_current_focus(window, cx);
+        }
         if matches!(self.active_modal, Some(ActiveModal::Completion { .. })) {
             self.completion_letter_rx = None;
         }
@@ -2124,22 +2826,492 @@ impl ReadingApp {
         if matches!(self.active_modal, Some(ActiveModal::Completion { .. })) {
             self.completion_letter_rx = None;
         }
+        if matches!(self.active_modal, Some(ActiveModal::QuoteCard(_))) {
+            self.quote_card_from_journal = false;
+            self.quote_card_companion_bound = None;
+        }
         if let Some(modal_err) = self.modal_error.take()
             && self.error.as_deref() == Some(modal_err.as_str())
         {
             self.error = None;
         }
         self.active_modal = None;
-        window.focus(&self.focus, cx);
+        if let Some(prev_focus) = self.modal_return_focus.take() {
+            window.focus(&prev_focus, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
     }
-    pub(super) fn has_visible_companion(&self) -> bool {
-        self.store.state.show_companions
-            && self.store.state.privacy_seen
+    pub(super) fn app_now(&self) -> Instant {
+        #[cfg(any(test, feature = "ui-test"))]
+        if let Some(fixed) = self.test_clock_now {
+            return fixed;
+        }
+        Instant::now()
+    }
+    pub(super) fn app_utc_now(&self) -> time::OffsetDateTime {
+        #[cfg(any(test, feature = "ui-test"))]
+        if let Some(fixed) = self.test_utc_now {
+            return fixed;
+        }
+        time::OffsetDateTime::now_utc()
+    }
+    pub(super) fn invalidate_sensitive_state_on_lock(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.journal_lock_epoch = self.journal_lock_epoch.wrapping_add(1);
+        self.echo_ai_req_gen = self.echo_ai_req_gen.wrapping_add(1);
+        self.footnote_ai_req_gen = self.footnote_ai_req_gen.wrapping_add(1);
+        self.companion_req_gen = self.companion_req_gen.wrapping_add(1);
+        self.completion_letter_req_gen = self.completion_letter_req_gen.wrapping_add(1);
+        self.close_journal_secondary_layers();
+        self.clear_journal_undo();
+        self.mood_rx = None;
+        self.mood_reply = None;
+        self.mood_unsaved = None;
+        self.echo_ai_rx = None;
+        self.echo_ai_preview = None;
+        self.echo_memories.clear();
+        self.echo_memory_state = EchoMemoryLookupState::Idle;
+        self.focused_journal_entry_id = None;
+        self.journal_jump_return = None;
+        self.journal_entry_ai_req_gen = self.journal_entry_ai_req_gen.wrapping_add(1);
+        self.journal_entry_ai_preview = None;
+        self.journal_entry_ai_pending = None;
+        self.journal_entry_ai_rx = None;
+        self.journal_entry_ai_error = None;
+        self.echo = None;
+        self.echo_saved = false;
+        self.footnote_ai_rx = None;
+        self.footnote_ai_preview = None;
+        self.footnote_ai_reply = None;
+        self.companion_rx = None;
+        self.companion_preview = None;
+        self.spoilers.remove("__echo_ai_preview");
+        self.spoilers.remove("__echo_footnote_open");
+        self.spoilers.remove("__footnote_ai_preview");
+        if self.drawer == "echo" {
+            self.drawer.clear();
+        }
+        if self.completion_ui_state.is_some() && self.highlight_note_target.is_none() {
+            self.highlight_note_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.completion_letter_rx_book_id = None;
+        self.completion_draft_letter.clear();
+        self.close_completion_session(window, cx);
+        let should_close_modal = matches!(
+            self.active_modal,
+            Some(ActiveModal::Confirm(
+                ConfirmAction::DeleteJournalEntry(_) | ConfirmAction::ClearJournal
+            ))
+        ) || (self.quote_card_from_journal
+            && matches!(self.active_modal, Some(ActiveModal::QuoteCard(_))));
+        if should_close_modal {
+            self.close_modal(window, cx);
+        }
+        self.quote_card_from_journal = false;
+        self.last_diagnostics_note = None;
+    }
+    pub(super) fn notifying_channel<T>(&self) -> (NotifyingSender<T>, mpsc::Receiver<T>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            NotifyingSender {
+                tx,
+                wakeup: self.event_wakeup.clone(),
+            },
+            rx,
+        )
+    }
+
+    pub(super) fn is_window_foreground_visible(&self) -> bool {
+        self.window_visible && self.window_active
+    }
+
+    pub(super) fn record_perf_wakeup(&self, source: &'static str, notified: bool) {
+        if let Some(tracer) = &self.perf_tracer {
+            tracer.log(serde_json::json!({
+                "ts_ms": tracer.ts_ms(),
+                "kind": "wakeup",
+                "source": source,
+                "notified": notified,
+                "page": format!("{:?}", self.page),
+            }));
+        }
+    }
+
+    pub(super) fn record_perf_radio_webview(&self, event: &'static str) {
+        if let Some(tracer) = &self.perf_tracer {
+            tracer.log(serde_json::json!({
+                "ts_ms": tracer.ts_ms(),
+                "kind": "radio_webview",
+                "event": event,
+                "page": format!("{:?}", self.page),
+                "radio_wv_created": self.radio_webview.is_some() || self.radio_webview_creating,
+                "radio_wv_ready": self.radio_webview_ready,
+                "window_visible": self.window_visible,
+                "window_active": self.window_active,
+            }));
+        }
+    }
+
+    pub(super) fn record_perf_motion_frame(&self, reason: &'static str) {
+        if let Some(tracer) = &self.perf_tracer {
+            tracer.log(serde_json::json!({
+                "ts_ms": tracer.ts_ms(),
+                "kind": "motion_frame_request",
+                "count": self.motion_frame_requests,
+                "reason": reason,
+                "page": format!("{:?}", self.page),
+            }));
+        }
+    }
+
+    pub(super) fn on_window_visibility_or_activation_changed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tracer) = &self.perf_tracer {
+            tracer.log(serde_json::json!({
+                "ts_ms": tracer.ts_ms(),
+                "kind": "window_state",
+                "visible": self.window_visible,
+                "active": self.window_active,
+                "page": format!("{:?}", self.page),
+            }));
+        }
+        let fg = self.is_window_foreground_visible();
+        if self.page == Page::Radio {
+            if !fg {
+                self.park_radio_webview(cx);
+                self.radio_webview_was_visible = false;
+                if self.radio_webview_ready {
+                    self.record_perf_radio_webview("set_active_false");
+                    self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
+                }
+            } else {
+                let ready_vis = self.is_radio_webview_ready_visible();
+                self.radio_webview_was_visible = ready_vis;
+                if ready_vis {
+                    if let Some(view) = &self.radio_webview {
+                        view.update(cx, |v, _| v.show());
+                    }
+                    self.record_perf_radio_webview("show");
+                    self.record_perf_radio_webview("set_active_true");
+                    self.sync_radio_state_if_changed(cx);
+                    self.send_radio(RadioBridgeCommand::SetActive { active: true }, cx);
+                    self.ensure_radio_telemetry_loop(window, cx);
+                }
+            }
+        }
+        self.schedule_next_deadline_wakeup(window, cx);
+        cx.notify();
+    }
+
+    /// Computes the earliest genuine business deadline requiring a future wakeup.
+    /// Returns `None` when the app is idle so zero background timer wakeups occur.
+    pub(super) fn next_deadline_wakeup(&self) -> Option<(Duration, &'static str)> {
+        let mut best: Option<(Duration, &'static str)> = None;
+        let mut consider = |delay: Duration, source: &'static str| {
+            let clamped = delay.max(Duration::from_millis(16));
+            if best.is_none_or(|(cur, _)| clamped < cur) {
+                best = Some((clamped, source));
+            }
+        };
+
+        let fg = self.is_window_foreground_visible();
+
+        if self.notice.is_some()
+            && let Some(set_at) = self.notice_set_at
+        {
+            let rem = Duration::from_millis(3500).saturating_sub(set_at.elapsed());
+            consider(rem, "notice_dismiss");
+        }
+        if self.page == Page::Radio
+            && self.error.is_none()
+            && let Some(set_at) = self.radio_toast_at
+        {
+            let rem = Duration::from_millis(2800).saturating_sub(set_at.elapsed());
+            consider(rem, "radio_toast_dismiss");
+        }
+        if self.dirty {
+            let rem = Duration::from_millis(800).saturating_sub(self.last_save.elapsed());
+            consider(rem, "debounced_save");
+        }
+        if let Some(until) = self.radio_tune_debounce_until {
+            let rem = until.saturating_duration_since(Instant::now());
+            consider(rem, "radio_tune_debounce");
+        }
+        if self.page == Page::Reader
+            && !self.opened
+            && !self.reader_retry_used
+            && !self.busy
             && self.active_modal.is_none()
-            && self.page == Page::Journal
+            && let Some(started) = self.reader_load_started
+        {
+            let rem = Duration::from_secs(20).saturating_sub(started.elapsed());
+            consider(rem, "reader_stall_recovery");
+        }
+        if !self.fading_audio.is_empty() || self.chime_audio.is_some() {
+            consider(Duration::from_millis(900), "audio_sink_cleanup");
+        }
+        if let Some(started) = self.breathing_started {
+            let elapsed = started.elapsed();
+            let total = Duration::from_secs(60);
+            if elapsed >= total {
+                consider(Duration::ZERO, "breathing_complete");
+            } else {
+                let rem = total.saturating_sub(elapsed);
+                consider(rem, "breathing_complete");
+                // In reduced-motion mode on visible Journal, wake only at visible second boundary.
+                // In full-motion mode on visible Journal, on_next_frame already drives the orb;
+                // off-page or backgrounded, only the single completion deadline wakes the app.
+                if fg && self.page == Page::Journal && self.theme().reduced_motion {
+                    let sub_ms = (elapsed.as_millis() % 1000) as u64;
+                    let to_next_sec = Duration::from_millis((1000 - sub_ms).max(16));
+                    consider(to_next_sec.min(rem), "breathing_visible_sec");
+                }
+            }
+        }
+        if let Some(started) = self.focus_timer_started {
+            let elapsed = started.elapsed();
+            let total = Duration::from_secs(self.focus_timer_total_secs as u64);
+            if elapsed >= total {
+                consider(Duration::ZERO, "focus_timer_complete");
+            } else {
+                let rem = total.saturating_sub(elapsed);
+                consider(rem, "focus_timer_complete");
+                let modal_visible =
+                    fg && matches!(self.active_modal, Some(ActiveModal::FocusTimer));
+                if modal_visible {
+                    let sub_ms = (elapsed.as_millis() % 1000) as u64;
+                    let to_next_sec = Duration::from_millis((1000 - sub_ms).max(16));
+                    consider(to_next_sec.min(rem), "focus_timer_visible_sec");
+                } else if self.store.state.tts.sleep_with_timer {
+                    if rem > Duration::from_secs(60) {
+                        consider(
+                            rem.saturating_sub(Duration::from_secs(60)),
+                            "focus_timer_fade_start",
+                        );
+                    } else {
+                        let sub_ms = (elapsed.as_millis() % 1000) as u64;
+                        let to_next_sec = Duration::from_millis((1000 - sub_ms).max(16));
+                        consider(to_next_sec.min(rem), "focus_timer_fade_step");
+                    }
+                }
+            }
+        }
+        if let Some(started) = self.radio_sleep_started {
+            let elapsed = started.elapsed();
+            let total = Duration::from_secs(self.radio_sleep_total_secs as u64);
+            if elapsed >= total {
+                consider(Duration::ZERO, "radio_sleep_complete");
+            } else {
+                let rem = total.saturating_sub(elapsed);
+                consider(rem, "radio_sleep_complete");
+                if rem <= Duration::from_secs(60) {
+                    let sub_ms = (elapsed.as_millis() % 1000) as u64;
+                    let to_next_sec = Duration::from_millis((1000 - sub_ms).max(16));
+                    consider(to_next_sec.min(rem), "radio_sleep_fade_step");
+                } else {
+                    consider(
+                        rem.saturating_sub(Duration::from_secs(60)),
+                        "radio_sleep_fade_start",
+                    );
+                    if fg && self.page == Page::Radio {
+                        if self.is_radio_webview_ready_visible() {
+                            // WebView radio displays remaining minutes (ceil(rem/60))
+                            let rem_ms = rem.as_millis() as u64;
+                            let mod_min = rem_ms % 60_000;
+                            let to_next_min = if mod_min == 0 { 60_000 } else { mod_min };
+                            consider(
+                                Duration::from_millis(to_next_min),
+                                "radio_sleep_visible_min",
+                            );
+                        } else {
+                            let sub_ms = (elapsed.as_millis() % 1000) as u64;
+                            let to_next_sec = Duration::from_millis((1000 - sub_ms).max(16));
+                            consider(to_next_sec.min(rem), "radio_sleep_visible_sec");
+                        }
+                    }
+                }
+            }
+        }
+        best
     }
+
+    pub(super) fn schedule_next_deadline_wakeup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.deadline_wakeup_gen = self.deadline_wakeup_gen.wrapping_add(1);
+        if cfg!(test) {
+            return;
+        }
+        let Some((delay, source)) = self.next_deadline_wakeup() else {
+            return;
+        };
+        let expected_gen = self.deadline_wakeup_gen;
+        let window_handle = window.window_handle();
+        let view = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            futures_timer::Delay::new(delay).await;
+            let Some(view) = view.upgrade() else {
+                return;
+            };
+            let _ = window_handle.update(cx, |_, window, cx| {
+                view.update(cx, |app, cx| {
+                    if app.deadline_wakeup_gen != expected_gen {
+                        return;
+                    }
+                    app.record_perf_wakeup(source, false);
+                    app.tick(window, cx);
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_radio_return_point(&mut self, window: &Window, cx: &Context<Self>) {
+        if self.page == Page::Radio || self.radio_return_point.is_some() {
+            return;
+        }
+        let book_id = self.active_book.clone();
+        let book_cfi = book_id.as_deref().and_then(|bid| {
+            self.store
+                .state
+                .books
+                .iter()
+                .find(|b| b.id == bid)
+                .and_then(|b| b.location.as_ref().map(|loc| loc.cfi.clone()))
+        });
+        self.radio_return_point = Some(RadioReturnPoint {
+            origin_page: self.page.clone(),
+            book_id,
+            book_cfi,
+            focus_mode: self.focus_mode,
+            shelf_tab: self.shelf_tab,
+            shelf_filter: self.shelf_filter,
+            shelf_search_open: self.shelf_search_open,
+            shelf_discover_open: self.shelf_discover_open,
+            journal_filter: self.journal_filter,
+            journal_search_open: self.journal_search_open,
+            journal_scroll_offset: self.mood_scroll.offset(),
+            return_focus: window.focused(cx),
+        });
+    }
+
+    pub(super) fn return_from_radio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ret = self.radio_return_point.take();
+        self.park_radio_webview(cx);
+        self.radio_webview_was_visible = false;
+        if self.radio_webview_ready {
+            self.record_perf_radio_webview("set_active_false");
+            self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
+        }
+        self.radio_pure_glow = false;
+        self.radio_dial_dragging = false;
+        self.radio_drag_mhz = None;
+        self.radio_vol_dragging = false;
+
+        let Some(ret) = ret else {
+            self.page = Page::Shelf;
+            self.page_transition_at = Instant::now();
+            self.install_native_theme(cx);
+            window.focus(&self.focus, cx);
+            self.schedule_next_deadline_wakeup(window, cx);
+            cx.notify();
+            return;
+        };
+
+        match ret.origin_page {
+            Page::Reader => {
+                let target_book = ret
+                    .book_id
+                    .as_deref()
+                    .filter(|bid| self.store.state.books.iter().any(|b| b.id == *bid))
+                    .map(str::to_owned);
+                if let Some(bid) = target_book {
+                    self.focus_mode = ret.focus_mode;
+                    if self.active_book.as_deref() == Some(bid.as_str()) {
+                        self.page = Page::Reader;
+                        if let Some(cfi) = ret.book_cfi.as_deref().filter(|c| !c.is_empty())
+                            && let Some(b) = self.store.state.books.iter_mut().find(|b| b.id == bid)
+                            && b.location.as_ref().map(|l| l.cfi.as_str()) != Some(cfi)
+                        {
+                            b.location = Some(Location {
+                                book_id: bid.clone(),
+                                cfi: cfi.to_owned(),
+                            });
+                        }
+                    } else {
+                        if let Some(cfi) = ret.book_cfi.as_deref().filter(|c| !c.is_empty())
+                            && let Some(b) = self.store.state.books.iter_mut().find(|b| b.id == bid)
+                        {
+                            b.location = Some(Location {
+                                book_id: bid.clone(),
+                                cfi: cfi.to_owned(),
+                            });
+                        }
+                        if self.open(&bid, window, cx).is_err() {
+                            self.page = Page::Shelf;
+                        }
+                    }
+                } else {
+                    self.page = Page::Shelf;
+                }
+            }
+            Page::Journal => {
+                self.page = Page::Journal;
+                // Re-check privacy lock on return; never leak entries when locked while preserving draft.
+                if self.store.state.journal_locked {
+                    self.invalidate_sensitive_state_on_lock(window, cx);
+                } else {
+                    self.journal_filter = ret.journal_filter;
+                    self.journal_search_open = ret.journal_search_open;
+                    self.mood_scroll.set_offset(ret.journal_scroll_offset);
+                }
+            }
+            Page::Shelf => {
+                self.page = Page::Shelf;
+                self.shelf_tab = ret.shelf_tab;
+                self.shelf_filter = ret.shelf_filter;
+                self.shelf_search_open = ret.shelf_search_open;
+                self.shelf_discover_open = ret.shelf_discover_open;
+            }
+            Page::Themes => {
+                self.page = Page::Themes;
+                self.ensure_gallery_images_loaded(cx);
+            }
+            Page::Radio => {
+                self.page = Page::Shelf;
+            }
+        }
+        self.page_transition_at = Instant::now();
+        self.install_native_theme(cx);
+        if let Some(focus) = ret.return_focus {
+            window.focus(&focus, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        if !self.pending_journal_deletes.is_empty() {
+            self.schedule_next_undo_wakeup(window, cx);
+        }
+        self.schedule_next_deadline_wakeup(window, cx);
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn has_visible_companion(&self) -> bool {
+        false
+    }
+    #[allow(dead_code)]
     pub(super) fn should_track_pointer(&self) -> bool {
-        !self.theme().reduced_motion && self.has_visible_companion()
+        false
     }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_theme_editor_open() {
@@ -2162,6 +3334,35 @@ impl ReadingApp {
             self.reader_sidebar_open = false;
             window.focus(&self.focus, cx);
             cx.notify();
+        } else if self.page == Page::Journal && self.spoilers.remove("__journal_more_open") {
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else if self.page == Page::Journal
+            && (self.journal_breathing_open
+                || self.spoilers.contains("__journal_drawer_calendar")
+                || self.spoilers.contains("__journal_drawer_postcard")
+                || self.journal_search_open)
+        {
+            self.close_journal_secondary_layers();
+            self.journal_search_open = false;
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else if self.page == Page::Shelf && (self.shelf_search_open || self.shelf_discover_open) {
+            if self.shelf_search_open {
+                self.shelf_search_open = false;
+                self.shelf_filter = ShelfFilter::All;
+                self.shelf_search
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+            } else {
+                self.shelf_discover_open = false;
+                self.shelf_tab = ShelfTab::Library;
+            }
+            window.focus(&self.focus, cx);
+            cx.notify();
+        } else if !matches!(self.page, Page::Reader | Page::Radio) && !self.sidebar_collapsed {
+            self.sidebar_collapsed = true;
+            window.focus(&self.focus, cx);
+            cx.notify();
         } else if self.page == Page::Reader && self.focus_mode {
             self.act(Action::ExitFocus, window, cx);
         } else if self.page == Page::Radio && self.radio_pure_glow {
@@ -2170,12 +3371,8 @@ impl ReadingApp {
                 self.sync_radio_state_if_changed(cx);
             }
             cx.notify();
-        } else if self.page == Page::Radio && self.radio_hide_sidebar {
-            self.radio_hide_sidebar = false;
-            if self.radio_webview_ready {
-                self.sync_radio_state_if_changed(cx);
-            }
-            cx.notify();
+        } else if self.page == Page::Radio {
+            self.return_from_radio(window, cx);
         } else {
             self.act(Action::CloseEcho, window, cx);
         }
@@ -2228,13 +3425,21 @@ impl ReadingApp {
                 self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
             }
         }
+        self.session_seq = self.session_seq.wrapping_add(1);
         let session = format!(
-            "{}-{}",
+            "{}-{}-{}",
             id,
-            glow_core::model::now().replace([':', '.'], "-")
+            glow_core::model::now().replace([':', '.'], "-"),
+            self.session_seq
         );
         self.session = session.clone();
         let (tx, rx) = mpsc::sync_channel(128);
+        let boot_theme = platform::ReaderBootTheme {
+            paper_hex: self.theme().paper.clone(),
+            text_hex: self.theme().text.clone(),
+            dark: self.is_dark(),
+        };
+        let on_ipc = self.event_wakeup.notifier_fn();
         #[cfg(all(target_os = "windows", not(test)))]
         {
             let raw_handle = wry::raw_window_handle::HasWindowHandle::window_handle(window)
@@ -2255,8 +3460,15 @@ impl ReadingApp {
                 if !should_build {
                     return;
                 }
-                let built =
-                    platform::build_reader_raw(raw_handle, async_session.clone(), bytes, root, tx);
+                let built = platform::build_reader_raw(
+                    raw_handle,
+                    async_session.clone(),
+                    bytes,
+                    root,
+                    boot_theme,
+                    tx,
+                    on_ipc,
+                );
                 let _ = this.update_in(cx, |app, window, cx| {
                     if app.session != async_session || app.active_book.is_none() {
                         return;
@@ -2265,6 +3477,7 @@ impl ReadingApp {
                         Ok(raw_webview) => {
                             let view = cx.new(|cx| WebView::new(raw_webview, window, cx));
                             app.webview = Some(view);
+                            app.schedule_next_deadline_wakeup(window, cx);
                             cx.notify();
                         }
                         Err(err) => {
@@ -2285,13 +3498,38 @@ impl ReadingApp {
                 session,
                 bytes,
                 self.store.root.clone(),
+                boot_theme,
                 tx,
+                on_ipc,
             )?);
         }
         self.rx = Some(rx);
+        self.activate_book_session(id, false, window, cx);
+        self.save();
+        Ok(())
+    }
+
+    pub(super) fn activate_book_session(
+        &mut self,
+        id: &str,
+        bump_session: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if bump_session {
+            self.session_seq = self.session_seq.wrapping_add(1);
+            self.session = format!(
+                "{}-{}-{}",
+                id,
+                glow_core::model::now().replace([':', '.'], "-"),
+                self.session_seq
+            );
+        }
         self.request = 0;
         self.last_event = 0;
         self.opened = false;
+        self.session_location_confirmed = false;
+        self.session_end_reached_book = None;
         self.last_sent_reader_config = None;
         self.reader_load_started = Some(Instant::now());
         self.reader_retry_used = false;
@@ -2305,13 +3543,42 @@ impl ReadingApp {
         self.echo_input.clear();
         self.echo_cfi.clear();
         self.echo_saved = false;
+        self.echo_selection_gen = self.echo_selection_gen.wrapping_add(1);
+        self.echo_ai_req_gen = self.echo_ai_req_gen.wrapping_add(1);
+        self.echo_ai_preview = None;
         self.echo_ai_rx = None;
         self.echo_memories.clear();
         self.reunion_dismissed = false;
         self.footnote_term.clear();
+        self.footnote_cfi.clear();
+        self.footnote_selection_gen = self.footnote_selection_gen.wrapping_add(1);
+        self.footnote_ai_req_gen = self.footnote_ai_req_gen.wrapping_add(1);
+        self.footnote_ai_preview = None;
         self.footnote_dict = None;
         self.footnote_ai_reply = None;
         self.footnote_ai_rx = None;
+        self.companion_req_gen = self.companion_req_gen.wrapping_add(1);
+        self.companion_preview = None;
+        self.companion_rx = None;
+        self.completion_letter_req_gen = self.completion_letter_req_gen.wrapping_add(1);
+        self.completion_letter_rx = None;
+        self.completion_letter_rx_book_id = None;
+        self.spoilers.retain(|flag| {
+            !flag.starts_with("__reunion_")
+                && flag != "__echo_ai_preview"
+                && flag != "__echo_footnote_open"
+                && flag != "__footnote_ai_preview"
+        });
+        let now_utc = self.app_utc_now();
+        if let Some(opened_book) = self.store.state.books.iter().find(|b| b.id == id) {
+            self.spoilers
+                .insert(format!("__reunion_checked:{}", opened_book.id));
+            if Self::book_away_over_72h_at(opened_book, now_utc) {
+                self.spoilers
+                    .insert(format!("__reunion_eligible:{}", opened_book.id));
+            }
+        }
+        self.invalidate_stale_spoiler_state_for_book(id, cx);
         self.tts_last_synced_segment = None;
         self.highlight_note_target = None;
         self.zen_reveal_top = false;
@@ -2321,13 +3588,12 @@ impl ReadingApp {
         self.search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.store.state.last_book = Some(id.into());
-        self.save();
-        Ok(())
     }
 }
 
 impl Render for ReadingApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.perf_render_count = self.perf_render_count.wrapping_add(1);
         #[cfg(all(test, feature = "ui-test"))]
         self.rendered_button_ids.borrow_mut().clear();
         #[cfg(feature = "smoke-test")]
@@ -2336,26 +3602,26 @@ impl Render for ReadingApp {
         }
         let t = self.theme().clone();
         let dark = self.is_dark();
+        let fg_visible = self.is_window_foreground_visible();
         let radio_wv_visible = self.is_radio_webview_visible();
         let radio_wv_ready_visible = self.is_radio_webview_ready_visible();
-        let radio_live_on_stage = !radio_wv_ready_visible
+        let radio_live_on_stage = fg_visible
+            && !radio_wv_ready_visible
             && self.page == Page::Radio
+            && !self.radio_frozen
             && ((self.radio_status.playing && !self.radio_status.paused)
                 || self.store.state.radio.lamp_mode == "breathe_478");
-        let tts_meter_visible = self.page == Page::Reader
+        let tts_meter_visible = fg_visible
+            && self.page == Page::Reader
             && self.drawer == "tts"
             && self.tts_status.active
             && !self.tts_status.paused
             && !self.tts_status.loading;
-        let breathing_visible = self.page == Page::Journal && self.breathing_started.is_some();
-        let focus_vial_visible = matches!(self.active_modal, Some(ActiveModal::FocusTimer))
-            && self.focus_timer_started.is_some();
-        let continuous_flow = !t.reduced_motion
-            && (radio_live_on_stage
-                || tts_meter_visible
-                || breathing_visible
-                || focus_vial_visible);
-        let track_pointer = self.should_track_pointer();
+        let breathing_visible =
+            fg_visible && self.page == Page::Journal && self.breathing_started.is_some();
+        // Focus timer modal updates on visible second boundary via deadline wakeup (zero 60fps polling).
+        let continuous_flow =
+            !t.reduced_motion && (radio_live_on_stage || tts_meter_visible || breathing_visible);
         let page_fade_progress = if t.reduced_motion || cfg!(test) || self.is_smoke() {
             1.0
         } else {
@@ -2370,16 +3636,30 @@ impl Render for ReadingApp {
             let raw = (elapsed / 0.15).clamp(0.0, 1.0);
             1.0 - (1.0 - raw).powi(3)
         };
-        let transition_active = !t.reduced_motion
+        let transition_active = fg_visible
+            && !t.reduced_motion
             && !cfg!(test)
             && !self.is_smoke()
             && (page_fade_progress < 0.999 || drawer_fade_progress < 0.999);
-        let needs_frame = self
-            .motion
-            .step(t.reduced_motion, continuous_flow, track_pointer);
-        let radio_needs_frame = self.step_radio_motion(t.reduced_motion);
+        let needs_frame = self.motion.step(t.reduced_motion, continuous_flow, false);
+        let radio_needs_frame = fg_visible && self.step_radio_motion(t.reduced_motion);
         if needs_frame || radio_needs_frame || transition_active {
             self.schedule_motion_frame(window, cx);
+        }
+        if let Some(tracer) = &self.perf_tracer {
+            tracer.log(serde_json::json!({
+                "ts_ms": tracer.ts_ms(),
+                "kind": "render",
+                "page": format!("{:?}", self.page),
+                "render_count": self.perf_render_count,
+                "motion_frame_requests": self.motion_frame_requests,
+                "window_visible": self.window_visible,
+                "window_active": self.window_active,
+                "radio_wv_created": self.radio_webview.is_some() || self.radio_webview_creating,
+                "radio_wv_ready": self.radio_webview_ready,
+                "radio_wv_visible": radio_wv_ready_visible,
+                "reduced_motion": t.reduced_motion,
+            }));
         }
         let snap = self.motion_snapshot();
         let narrow = self.is_narrow_reader(window);
@@ -2387,7 +3667,10 @@ impl Render for ReadingApp {
             && !self.busy
             && self.active_modal.is_none()
             && self.store.state.privacy_seen
-            && (self.drawer.is_empty() || !narrow || self.drawer == "type");
+            && (self.drawer.is_empty()
+                || !narrow
+                || self.drawer == "type"
+                || self.drawer == "echo");
         if let Some(view) = &self.webview {
             if visible {
                 view.update(cx, |v, _| v.show());
@@ -2395,31 +3678,30 @@ impl Render for ReadingApp {
                 view.update(cx, |v, _| v.hide());
             }
         }
-        if self.radio_webview_was_visible != radio_wv_visible {
-            self.radio_webview_was_visible = radio_wv_visible;
+        if self.radio_webview_was_visible != radio_wv_ready_visible {
+            self.radio_webview_was_visible = radio_wv_ready_visible;
             if radio_wv_ready_visible {
-                // Only reveal the child WebView once its page is ready: until then the new
-                // boot stage stays on screen instead of a blank WebView background.
                 if let Some(view) = &self.radio_webview {
                     view.update(cx, |v, _| v.show());
                     let _ = view.read(cx).raw().focus();
                 }
+                self.record_perf_radio_webview("show");
+                self.record_perf_radio_webview("set_active_true");
+                self.send_radio(RadioBridgeCommand::SetActive { active: true }, cx);
+                self.ensure_radio_telemetry_loop(window, cx);
             } else {
                 self.park_radio_webview(cx);
+                if self.radio_webview_ready {
+                    self.record_perf_radio_webview("set_active_false");
+                    self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
+                }
             }
-            if self.radio_webview_ready {
-                self.send_radio(
-                    RadioBridgeCommand::SetActive {
-                        active: radio_wv_visible,
-                    },
-                    cx,
-                );
-            }
-        } else if !radio_wv_visible {
-            self.park_radio_webview(cx);
         }
         if self.page == Page::Shelf && self.shelf_tab == ShelfTab::Library {
             self.ensure_shelf_resume_excerpt();
+        }
+        if self.page == Page::Themes && self.settings_tab == SettingsTab::Spaces {
+            self.ensure_gallery_images_loaded(cx);
         }
         let page = match self.page {
             Page::Shelf => self.shelf(window, cx),
@@ -2448,7 +3730,6 @@ impl Render for ReadingApp {
             .bg(rgb(hex(&t.background)))
             .text_color(rgb(hex(&t.text)))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                let reduced = this.theme().reduced_motion;
                 let mut should_notify = false;
                 if this.radio_dial_dragging {
                     if event.pressed_button == Some(MouseButton::Left) {
@@ -2472,12 +3753,6 @@ impl Render for ReadingApp {
                     } else {
                         this.finish_slider_drag(window, cx);
                     }
-                    should_notify = true;
-                }
-                let track_pointer = this.should_track_pointer();
-                if track_pointer {
-                    this.motion.on_mouse_move(event.position, reduced, false);
-                    this.schedule_motion_frame(window, cx);
                     should_notify = true;
                 }
                 if should_notify {
@@ -2584,14 +3859,10 @@ impl Render for ReadingApp {
                 ActiveModal::RadioDrawer => self.radio_drawer_modal(cx),
                 ActiveModal::CommandPalette => self.command_palette_modal(snap.clone(), cx),
                 ActiveModal::Shortcuts => self.shortcuts_modal(snap.clone(), cx),
-                ActiveModal::ThemeSwitcher => self.theme_switcher_modal(cx),
                 ActiveModal::ThemeEditor => self.theme_editor_modal(window, cx),
                 ActiveModal::BookMenu(book_id) => self.book_action_menu_modal(book_id, cx),
             };
             root = root.child(modal_el);
-        }
-        if !snap.pet_sparks.is_empty() {
-            root = root.child(prism::cursor_fx_overlay_canvas(snap));
         }
         root
     }

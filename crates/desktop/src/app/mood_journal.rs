@@ -1,108 +1,297 @@
 use super::*;
-use std::collections::HashMap;
-use std::sync::OnceLock;
 
-#[derive(Clone)]
-pub(super) struct DeletedJournalUndo {
-    pub entries: Vec<(usize, JournalEntry)>,
-    pub deleted_at: Instant,
+#[derive(Clone, Debug)]
+pub(super) struct PendingJournalDelete {
+    pub token: String,
+    pub entry_ids: Vec<String>,
+    pub is_clear_batch: bool,
+    pub deadline: Instant,
+    pub commit_error: Option<String>,
+    pub lock_epoch: u64,
 }
 
-fn journal_undo_map() -> &'static Mutex<HashMap<PathBuf, DeletedJournalUndo>> {
-    static MAP: OnceLock<Mutex<HashMap<PathBuf, DeletedJournalUndo>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
+pub(super) const JOURNAL_UNDO_WINDOW: Duration = Duration::from_secs(5);
 
-const JOURNAL_UNDO_WINDOW: Duration = Duration::from_secs(5);
+/// Returns visible countdown seconds `1..=5` while `now < deadline`, or `None` once expired.
+/// Uses ceiling milliseconds so t=0..999ms displays 5, t=1000..1999ms displays 4, ..., t=4999ms displays 1.
+pub(super) fn pending_delete_visible_secs(deadline: Instant, now: Instant) -> Option<u64> {
+    if now >= deadline {
+        return None;
+    }
+    let rem_ms = deadline.saturating_duration_since(now).as_millis();
+    Some(rem_ms.div_ceil(1000).clamp(1, 5) as u64)
+}
 
 pub(super) fn clean_ticket_display_title(
     entry: &JournalEntry,
     en: bool,
 ) -> (String, Option<String>) {
-    if let Some(q) = entry.echo.quotes.first() {
-        let title = if en {
-            q.work.clone()
-        } else {
-            format!("《{}》", q.work)
-        };
-        let author = (!q.author.trim().is_empty()).then(|| q.author.clone());
-        return (title, author);
-    }
-    let raw = entry.input.trim();
-    if let Some((prefix, _)) = raw.split_once(" · 完读纪念票根") {
-        let cleaned = prefix.trim();
-        if let Some((book, author)) = cleaned.split_once('·') {
-            let author_clean = author.trim();
-            return (
-                book.trim().to_owned(),
-                (!author_clean.is_empty()).then(|| author_clean.to_owned()),
-            );
-        }
-        return (cleaned.to_owned(), None);
-    }
-    (raw.to_owned(), None)
+    echo::clean_ticket_title_parts(entry, en)
 }
 
 fn real_entry_reply(entry: &JournalEntry) -> Option<&str> {
-    if entry.kind == "ticket" || !entry.echo.demo {
-        let reply = entry.echo.reply.trim();
-        if !reply.is_empty() {
-            return Some(reply);
-        }
-    }
-    None
+    echo::real_journal_reply(entry)
 }
 
 impl ReadingApp {
-    pub(super) fn push_journal_undo(&self, entries: Vec<(usize, JournalEntry)>) {
-        if entries.is_empty() {
+    pub(super) fn is_journal_entry_pending_delete(&self, entry_id: &str) -> bool {
+        self.pending_journal_deletes
+            .iter()
+            .any(|pending| pending.entry_ids.iter().any(|id| id == entry_id))
+    }
+
+    pub(super) fn has_visible_journal_entries(&self) -> bool {
+        self.store
+            .state
+            .journal
+            .iter()
+            .any(|entry| !self.is_journal_entry_pending_delete(&entry.id))
+    }
+
+    fn undo_countdown_snapshot(&self, now: Instant) -> Vec<(String, u64)> {
+        self.pending_journal_deletes
+            .iter()
+            .map(|item| {
+                let secs = if item.commit_error.is_some() {
+                    0
+                } else {
+                    pending_delete_visible_secs(item.deadline, now).unwrap_or(0)
+                };
+                (item.token.clone(), secs)
+            })
+            .collect()
+    }
+
+    /// Computes exact delay until the next visible second change (when Journal banner is visible)
+    /// or until the earliest expiry deadline (when Journal is hidden — zero intermediate wakeups).
+    pub(super) fn next_undo_wakeup_delay(&self, now: Instant) -> Option<Duration> {
+        if self.store.state.journal_locked || self.pending_journal_deletes.is_empty() {
+            return None;
+        }
+        let banner_visible = self.page == Page::Journal;
+        let mut min_wait: Option<Duration> = None;
+        for item in &self.pending_journal_deletes {
+            if item.commit_error.is_some() {
+                continue;
+            }
+            let wait = if now >= item.deadline {
+                Duration::ZERO
+            } else if banner_visible {
+                let rem_ms = item.deadline.saturating_duration_since(now).as_millis() as u64;
+                let secs = rem_ms.div_ceil(1000).clamp(1, 5);
+                let next_boundary_rem_ms = (secs - 1) * 1000;
+                let delta_ms = rem_ms.saturating_sub(next_boundary_rem_ms);
+                Duration::from_millis(delta_ms.max(1))
+            } else {
+                item.deadline.saturating_duration_since(now)
+            };
+            min_wait = Some(match min_wait {
+                Some(prev) => prev.min(wait),
+                None => wait,
+            });
+        }
+        min_wait
+    }
+
+    pub(super) fn schedule_next_undo_wakeup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.undo_wakeup_gen = self.undo_wakeup_gen.wrapping_add(1);
+        let wakeup_gen = self.undo_wakeup_gen;
+        if cfg!(test) {
             return;
         }
-        if let Ok(mut map) = journal_undo_map().lock() {
-            map.insert(
-                self.store.root.clone(),
-                DeletedJournalUndo {
-                    entries,
-                    deleted_at: Instant::now(),
-                },
-            );
-        }
+        let now = self.app_now();
+        let Some(wait) = self.next_undo_wakeup_delay(now) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            futures_timer::Delay::new(wait).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.undo_wakeup_gen != wakeup_gen {
+                    return;
+                }
+                if this.commit_due_journal_deletes() {
+                    cx.notify();
+                }
+                if !this.pending_journal_deletes.is_empty() && !this.store.state.journal_locked {
+                    this.schedule_next_undo_wakeup(window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
-    pub(super) fn active_journal_undo(&self) -> Option<DeletedJournalUndo> {
-        if self.store.state.journal_locked {
-            return None;
-        }
-        let mut map = journal_undo_map().lock().ok()?;
-        let remove = map
-            .get(&self.store.root)
-            .is_some_and(|u| u.deleted_at.elapsed() >= JOURNAL_UNDO_WINDOW);
-        if remove {
-            map.remove(&self.store.root);
-            return None;
-        }
-        map.get(&self.store.root).cloned()
-    }
-
-    pub(super) fn clear_journal_undo(&self) {
-        if let Ok(mut map) = journal_undo_map().lock() {
-            map.remove(&self.store.root);
-        }
-    }
-
-    pub(super) fn expire_journal_undo_if_needed(&self) -> bool {
-        if let Ok(mut map) = journal_undo_map().lock()
-            && map
-                .get(&self.store.root)
-                .is_some_and(|u| u.deleted_at.elapsed() >= JOURNAL_UNDO_WINDOW)
+    pub(super) fn queue_journal_delete_entry(
+        &mut self,
+        entry_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked,
+            "{}",
+            self.tr(
+                "手账私密锁已开启，请先解锁手账后再删除。",
+                "Journal Privacy Lock is active. Unlock your journal first."
+            )
+        );
+        if self.is_journal_entry_pending_delete(&entry_id)
+            || !self.store.state.journal.iter().any(|e| e.id == entry_id)
         {
-            map.remove(&self.store.root);
+            return Ok(false);
+        }
+        let now = self.app_now();
+        self.spoilers
+            .remove(&format!("__journal_entry_expanded:{entry_id}"));
+        self.pending_journal_deletes.push(PendingJournalDelete {
+            token: entry_id.clone(),
+            entry_ids: vec![entry_id],
+            is_clear_batch: false,
+            deadline: now + JOURNAL_UNDO_WINDOW,
+            commit_error: None,
+            lock_epoch: self.journal_lock_epoch,
+        });
+        self.last_undo_countdown_snapshot = self.undo_countdown_snapshot(now);
+        self.schedule_next_undo_wakeup(window, cx);
+        Ok(true)
+    }
+
+    pub(super) fn queue_journal_clear_all(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked,
+            "{}",
+            self.tr(
+                "手账私密锁已开启，请先解锁手账后再删除。",
+                "Journal Privacy Lock is active. Unlock your journal first."
+            )
+        );
+        let ids: Vec<String> = self
+            .store
+            .state
+            .journal
+            .iter()
+            .filter(|e| !self.is_journal_entry_pending_delete(&e.id))
+            .map(|e| e.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let now = self.app_now();
+        self.pending_journal_delete_seq = self.pending_journal_delete_seq.wrapping_add(1);
+        for id in &ids {
+            self.spoilers
+                .remove(&format!("__journal_entry_expanded:{id}"));
+        }
+        self.pending_journal_deletes.push(PendingJournalDelete {
+            token: format!("clear-{}", self.pending_journal_delete_seq),
+            entry_ids: ids,
+            is_clear_batch: true,
+            deadline: now + JOURNAL_UNDO_WINDOW,
+            commit_error: None,
+            lock_epoch: self.journal_lock_epoch,
+        });
+        self.last_undo_countdown_snapshot = self.undo_countdown_snapshot(now);
+        self.schedule_next_undo_wakeup(window, cx);
+        Ok(true)
+    }
+
+    pub(super) fn confirm_journal_delete_action(
+        &mut self,
+        confirm: &ConfirmAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        match confirm {
+            ConfirmAction::DeleteJournalEntry(id) => {
+                self.queue_journal_delete_entry(id.clone(), window, cx)?;
+            }
+            ConfirmAction::ClearJournal => {
+                self.queue_journal_clear_all(window, cx)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_journal_undo(&mut self) {
+        self.pending_journal_deletes.clear();
+        self.last_undo_countdown_snapshot.clear();
+        self.undo_wakeup_gen = self.undo_wakeup_gen.wrapping_add(1);
+    }
+
+    pub(super) fn prune_pending_journal_deletes_after_sync(&mut self) {
+        if self.pending_journal_deletes.is_empty() {
+            return;
+        }
+        let existing_ids: std::collections::HashSet<&str> = self
+            .store
+            .state
+            .journal
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        for item in &mut self.pending_journal_deletes {
+            item.entry_ids
+                .retain(|id| existing_ids.contains(id.as_str()));
+        }
+        self.pending_journal_deletes
+            .retain(|item| !item.entry_ids.is_empty());
+        let now = self.app_now();
+        self.last_undo_countdown_snapshot = self.undo_countdown_snapshot(now);
+    }
+
+    /// Commits any pending journal deletions whose 5-second undo deadline has elapsed.
+    /// Returns `true` when state or visible countdown seconds changed and UI should redraw.
+    pub(super) fn commit_due_journal_deletes(&mut self) -> bool {
+        if self.pending_journal_deletes.is_empty() {
+            return false;
+        }
+        if self.store.state.journal_locked {
+            self.clear_journal_undo();
             return true;
         }
-        false
+        let now = self.app_now();
+        let mut changed = false;
+        let mut remaining = Vec::with_capacity(self.pending_journal_deletes.len());
+        let pending = std::mem::take(&mut self.pending_journal_deletes);
+        for mut item in pending {
+            if item.lock_epoch != self.journal_lock_epoch {
+                changed = true;
+                continue;
+            }
+            if item.commit_error.is_none() && now >= item.deadline {
+                match self.store.delete_journal_entries(&item.entry_ids) {
+                    Ok(_) => {
+                        changed = true;
+                        continue;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        item.commit_error = Some(msg.clone());
+                        self.set_error(msg);
+                        changed = true;
+                    }
+                }
+            }
+            remaining.push(item);
+        }
+        self.pending_journal_deletes = remaining;
+        let next_snapshot = self.undo_countdown_snapshot(now);
+        if next_snapshot != self.last_undo_countdown_snapshot {
+            self.last_undo_countdown_snapshot = next_snapshot;
+            changed = true;
+        }
+        changed
     }
 
-    pub(super) fn restore_journal_undo(&mut self) -> anyhow::Result<bool> {
+    pub(super) fn undo_pending_journal_delete(&mut self, token: &str) -> anyhow::Result<bool> {
         anyhow::ensure!(
             !self.store.state.journal_locked,
             "{}",
@@ -111,33 +300,58 @@ impl ReadingApp {
                 "Journal Privacy Lock is active. Unlock your journal first."
             )
         );
-        let pending = {
-            let mut map = journal_undo_map()
-                .lock()
-                .map_err(|_| anyhow::anyhow!("undo state unavailable"))?;
-            let expired = map
-                .get(&self.store.root)
-                .is_some_and(|u| u.deleted_at.elapsed() >= JOURNAL_UNDO_WINDOW);
-            if expired {
-                map.remove(&self.store.root);
-                None
-            } else {
-                map.remove(&self.store.root)
-            }
-        };
-        let Some(mut undo) = pending else {
+        // First settle any already-expired items so an expired item cannot be undone past 5.000s.
+        self.commit_due_journal_deletes();
+        let now = self.app_now();
+        let Some(pos) = self
+            .pending_journal_deletes
+            .iter()
+            .position(|item| item.token == token)
+        else {
             return Ok(false);
         };
-        undo.entries.sort_by_key(|(idx, _)| *idx);
-        self.store.edit_journal(|entries| {
-            for (orig_idx, entry) in undo.entries {
-                if !entries.iter().any(|existing| existing.id == entry.id) {
-                    let pos = orig_idx.min(entries.len());
-                    entries.insert(pos, entry);
-                }
-            }
-        })?;
+        let item = &self.pending_journal_deletes[pos];
+        if item.commit_error.is_none() && now >= item.deadline {
+            self.commit_due_journal_deletes();
+            return Ok(false);
+        }
+        self.pending_journal_deletes.remove(pos);
+        self.last_undo_countdown_snapshot = self.undo_countdown_snapshot(now);
         Ok(true)
+    }
+
+    pub(super) fn retry_failed_journal_delete(&mut self, token: &str) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked,
+            "{}",
+            self.tr(
+                "手账私密锁已开启，请先解锁手账。",
+                "Journal Privacy Lock is active. Unlock your journal first."
+            )
+        );
+        let Some(pos) = self
+            .pending_journal_deletes
+            .iter()
+            .position(|item| item.token == token)
+        else {
+            return Ok(false);
+        };
+        let ids = self.pending_journal_deletes[pos].entry_ids.clone();
+        match self.store.delete_journal_entries(&ids) {
+            Ok(_) => {
+                self.pending_journal_deletes.remove(pos);
+                let now = self.app_now();
+                self.last_undo_countdown_snapshot = self.undo_countdown_snapshot(now);
+                self.error = None;
+                Ok(true)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.pending_journal_deletes[pos].commit_error = Some(msg.clone());
+                self.set_error(msg);
+                Err(err)
+            }
+        }
     }
 
     pub(super) fn close_journal_secondary_layers(&mut self) {
@@ -677,6 +891,9 @@ impl ReadingApp {
     fn render_journal_more_menu(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let locked = self.store.state.journal_locked;
+        let calendar_open = self.spoilers.contains("__journal_drawer_calendar");
+        let postcard_open = self.spoilers.contains("__journal_drawer_postcard");
+        let breathing_open = self.breathing_started.is_some() || self.journal_breathing_open;
         let export_book_id = self
             .active_book
             .clone()
@@ -689,6 +906,107 @@ impl ReadingApp {
                     .filter(|id| self.store.state.books.iter().any(|b| &b.id == id))
             })
             .or_else(|| self.store.state.books.first().map(|b| b.id.clone()));
+
+        // D135 Row 1: Strictly two labeled linear-icon entries (Reading Log / Calendar & 4-7-8 Breathing)
+        let primary_drawers_row = h_flex()
+            .id("journal-more-primary-row")
+            .debug_selector(|| "journal-more-primary-row".into())
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(
+                self.journal_inline_button(
+                    "journal-toggle-calendar",
+                    "journal-toggle-calendar",
+                    self.tr("阅读记录", "Reading Log"),
+                    Some(IconName::Sun),
+                    |this, _, _, cx| {
+                        let open = !this.spoilers.remove("__journal_drawer_calendar");
+                        this.spoilers.remove("__journal_more_open");
+                        if open {
+                            this.spoilers.remove("__journal_drawer_postcard");
+                            this.journal_breathing_open = false;
+                            this.spoilers.insert("__journal_drawer_calendar".into());
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .toggled(calendar_open),
+            )
+            .child(
+                self.journal_inline_button(
+                    "journal-header-breathing",
+                    "journal-header-breathing",
+                    if self.breathing_started.is_some() {
+                        self.tr("结束呼吸", "End Breathing")
+                    } else {
+                        self.tr("呼吸室", "Breathing Room")
+                    },
+                    Some(IconName::Wind),
+                    |this, _, window, cx| {
+                        this.spoilers.remove("__journal_more_open");
+                        if this.breathing_started.is_some() {
+                            this.act(Action::ToggleBreathing, window, cx);
+                        } else if this.journal_breathing_open {
+                            this.journal_breathing_open = false;
+                            cx.notify();
+                        } else {
+                            this.spoilers.remove("__journal_drawer_calendar");
+                            this.spoilers.remove("__journal_drawer_postcard");
+                            this.journal_breathing_open = true;
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                )
+                .toggled(breathing_open),
+            );
+
+        // D135 Row 2: Search & Filter, Rediscovery Postcard
+        let discovery_row = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(
+                self.journal_inline_button(
+                    "journal-toggle-search-filter",
+                    "journal-toggle-search-filter",
+                    self.tr("搜索与筛选", "Search & Filter"),
+                    Some(IconName::Search),
+                    |this, _, window, cx| {
+                        this.journal_search_open = !this.journal_search_open;
+                        this.spoilers.remove("__journal_more_open");
+                        if this.journal_search_open {
+                            let focus = this.journal_search.read(cx).focus_handle(cx).clone();
+                            window.focus(&focus, cx);
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .toggled(self.journal_search_open),
+            )
+            .child(
+                self.journal_inline_button(
+                    "journal-toggle-postcard",
+                    "journal-toggle-postcard",
+                    self.tr("重逢明信片", "Postcard"),
+                    Some(IconName::Feather),
+                    |this, _, _, cx| {
+                        let open = !this.spoilers.remove("__journal_drawer_postcard");
+                        this.spoilers.remove("__journal_more_open");
+                        if open {
+                            this.spoilers.remove("__journal_drawer_calendar");
+                            this.journal_breathing_open = false;
+                            this.spoilers.insert("__journal_drawer_postcard".into());
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .toggled(postcard_open),
+            );
 
         let mut actions = h_flex()
             .gap_2()
@@ -755,7 +1073,7 @@ impl ReadingApp {
                     Action::ClearJournal,
                     cx,
                 )
-                .disabled(locked || self.store.state.journal.is_empty()),
+                .disabled(locked || !self.has_visible_journal_entries()),
             );
 
         v_flex()
@@ -763,7 +1081,7 @@ impl ReadingApp {
             .debug_selector(|| "journal-more-menu".into())
             .w_full()
             .p_4()
-            .gap_2p5()
+            .gap_3()
             .rounded_lg()
             .bg(rgb(hex(&t.paper)))
             .border_1()
@@ -778,7 +1096,7 @@ impl ReadingApp {
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
-                            .child(self.tr("隐私、导出与管理", "Privacy, Export & Manage")),
+                            .child(self.tr("更多工具与管理", "More Tools & Management")),
                     )
                     .child(self.journal_inline_button(
                         "journal-more-close",
@@ -792,7 +1110,21 @@ impl ReadingApp {
                         cx,
                     )),
             )
-            .child(actions)
+            .child(primary_drawers_row)
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(self.border_subtle())
+                    .child(discovery_row),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(self.border_subtle())
+                    .child(actions),
+            )
             .into_any_element()
     }
 
@@ -878,9 +1210,8 @@ impl ReadingApp {
         let calendar_open = self.spoilers.contains("__journal_drawer_calendar");
         let postcard_open = self.spoilers.contains("__journal_drawer_postcard");
         let more_open = self.spoilers.contains("__journal_more_open");
-        let breathing_open = self.breathing_started.is_some() || self.journal_breathing_open;
 
-        // Top quiet header: title + 4 secondary entry buttons (zero stats, zero FM capsule)
+        // Top quiet header: title + single "More" button (strictly within D §1.2 <= 5 budget)
         let header = h_flex()
             .w_full()
             .justify_between()
@@ -896,95 +1227,21 @@ impl ReadingApp {
                     .child(self.tr("手账", "Journal")),
             )
             .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        self.journal_inline_button(
-                            "journal-toggle-calendar",
-                            "journal-toggle-calendar",
-                            self.tr("静读月历", "Reading Log"),
-                            Some(IconName::Sun),
-                            |this, _, _, cx| {
-                                let open = !this.spoilers.remove("__journal_drawer_calendar");
-                                if open {
-                                    this.spoilers.remove("__journal_drawer_postcard");
-                                    this.spoilers.remove("__journal_more_open");
-                                    this.journal_breathing_open = false;
-                                    this.spoilers.insert("__journal_drawer_calendar".into());
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        )
-                        .toggled(calendar_open),
-                    )
-                    .child(
-                        self.journal_inline_button(
-                            "journal-header-breathing",
-                            "journal-header-breathing",
-                            if self.breathing_started.is_some() {
-                                self.tr("结束呼吸", "End Breathing")
-                            } else {
-                                self.tr("4-7-8 呼吸室", "4-7-8 Breathing")
-                            },
-                            Some(IconName::Wind),
-                            |this, _, window, cx| {
-                                if this.breathing_started.is_some() {
-                                    this.act(Action::ToggleBreathing, window, cx);
-                                } else if this.journal_breathing_open {
-                                    this.journal_breathing_open = false;
-                                    cx.notify();
-                                } else {
-                                    this.spoilers.remove("__journal_drawer_calendar");
-                                    this.spoilers.remove("__journal_drawer_postcard");
-                                    this.spoilers.remove("__journal_more_open");
-                                    this.journal_breathing_open = true;
-                                    cx.notify();
-                                }
-                            },
-                            cx,
-                        )
-                        .toggled(breathing_open),
-                    )
-                    .child(
-                        self.journal_inline_button(
-                            "journal-toggle-postcard",
-                            "journal-toggle-postcard",
-                            self.tr("重逢明信片", "Postcard"),
-                            Some(IconName::Feather),
-                            |this, _, _, cx| {
-                                let open = !this.spoilers.remove("__journal_drawer_postcard");
-                                if open {
-                                    this.spoilers.remove("__journal_drawer_calendar");
-                                    this.spoilers.remove("__journal_more_open");
-                                    this.journal_breathing_open = false;
-                                    this.spoilers.insert("__journal_drawer_postcard".into());
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        )
-                        .toggled(postcard_open),
-                    )
-                    .child(
-                        self.journal_inline_button(
-                            "journal-more-trigger",
-                            "journal-more-trigger",
-                            self.tr("更多", "More"),
-                            Some(IconName::Ellipsis),
-                            |this, _, _, cx| {
-                                let open = !this.spoilers.remove("__journal_more_open");
-                                if open {
-                                    this.spoilers.insert("__journal_more_open".into());
-                                }
-                                cx.notify();
-                            },
-                            cx,
-                        )
-                        .toggled(more_open),
-                    ),
+                self.journal_inline_button(
+                    "journal-more-trigger",
+                    "journal-more-trigger",
+                    self.tr("更多", "More"),
+                    Some(IconName::Ellipsis),
+                    |this, _, _, cx| {
+                        let open = !this.spoilers.remove("__journal_more_open");
+                        if open {
+                            this.spoilers.insert("__journal_more_open".into());
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .toggled(more_open),
             );
 
         // Left Pane: Uncoated-Paper Direct Writer (zero mandatory mood wall, zero pet)
@@ -993,13 +1250,13 @@ impl ReadingApp {
         let input_count = trimmed_draft.chars().count();
         let is_editing = input_count > 0;
         let mood_picker_open = self.spoilers.contains("__journal_mood_picker_open");
-        let mood_chosen = self.spoilers.contains("__journal_mood_chosen");
+        let mood_chosen = !self.mood.trim().is_empty();
         let retry_pending = self
             .mood_unsaved
             .as_ref()
             .is_some_and(|pending| pending.input == trimmed_draft && pending.mood == self.mood);
 
-        let mood_micro_label = if mood_chosen && !self.mood.trim().is_empty() {
+        let mood_micro_label = if mood_chosen {
             i18n::mood_name(self.locale(), &self.mood).to_owned()
         } else {
             self.tr("心境（可选）", "Mood (optional)").to_owned()
@@ -1044,6 +1301,7 @@ impl ReadingApp {
                                 self.tr("不标记", "None"),
                                 None,
                                 |this, _, _, cx| {
+                                    this.mood.clear();
                                     this.spoilers.remove("__journal_mood_chosen");
                                     this.spoilers.remove("__journal_mood_picker_open");
                                     cx.notify();
@@ -1092,26 +1350,29 @@ impl ReadingApp {
                                     .gap_2()
                                     .items_center()
                                     .flex_wrap()
-                                    .child(
-                                        self.journal_inline_button(
-                                            "journal-mood-toggle",
-                                            "journal-mood-toggle",
-                                            mood_micro_label,
-                                            Some(IconName::Feather),
-                                            |this, _, _, cx| {
-                                                if !this
-                                                    .spoilers
-                                                    .remove("__journal_mood_picker_open")
-                                                {
-                                                    this.spoilers
-                                                        .insert("__journal_mood_picker_open".into());
-                                                }
-                                                cx.notify();
-                                            },
-                                            cx,
+                                    .when(is_editing || mood_chosen || mood_picker_open, |el| {
+                                        el.child(
+                                            self.journal_inline_button(
+                                                "journal-mood-toggle",
+                                                "journal-mood-toggle",
+                                                mood_micro_label,
+                                                Some(IconName::Feather),
+                                                |this, _, _, cx| {
+                                                    if !this
+                                                        .spoilers
+                                                        .remove("__journal_mood_picker_open")
+                                                    {
+                                                        this.spoilers.insert(
+                                                            "__journal_mood_picker_open".into(),
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            )
+                                            .toggled(mood_chosen || mood_picker_open),
                                         )
-                                        .toggled(mood_chosen || mood_picker_open),
-                                    )
+                                    })
                                     .when(is_editing, |el| {
                                         el.child(
                                             div()
@@ -1129,6 +1390,7 @@ impl ReadingApp {
                                                 this.mood_input.update(cx, |s, cx| {
                                                     s.set_value("", window, cx)
                                                 });
+                                                this.mood.clear();
                                                 this.spoilers.remove("__journal_mood_chosen");
                                                 this.spoilers.remove("__journal_mood_picker_open");
                                                 cx.notify();
@@ -1142,16 +1404,14 @@ impl ReadingApp {
                                     .gap_1p5()
                                     .items_center()
                                     .flex_wrap()
-                                    .when(is_editing || retry_pending || self.mood_rx.is_some(), |el| {
+                                    .when(retry_pending || self.mood_rx.is_some(), |el| {
                                         el.child(
                                             self.button_with_icon_id(
                                                 "journal-ask-ai-reply",
                                                 if self.mood_rx.is_some() {
                                                     self.tr("正在回应…", "Listening…")
-                                                } else if retry_pending {
-                                                    self.tr("重试保存回答", "Retry Save")
                                                 } else {
-                                                    self.tr("请求心情回复", "Ask AI Reply")
+                                                    self.tr("重试保存回答", "Retry Save")
                                                 },
                                                 IconName::WandSparkles,
                                                 Action::SubmitMood,
@@ -1200,15 +1460,8 @@ impl ReadingApp {
                                                     cx.notify();
                                                     return;
                                                 }
-                                                let optional_mood = if this
-                                                    .spoilers
-                                                    .contains("__journal_mood_chosen")
-                                                    && !this.mood.trim().is_empty()
-                                                {
-                                                    Some(this.mood.clone())
-                                                } else {
-                                                    None
-                                                };
+                                                let optional_mood = (!this.mood.trim().is_empty())
+                                                    .then(|| this.mood.clone());
                                                 let pure_echo = EchoResult {
                                                     quotes: vec![],
                                                     reply: String::new(),
@@ -1225,6 +1478,7 @@ impl ReadingApp {
                                                         this.mood_input.update(cx, |s, cx| {
                                                             s.set_value("", window, cx)
                                                         });
+                                                        this.mood.clear();
                                                         this.spoilers
                                                             .remove("__journal_mood_chosen");
                                                         this.spoilers
@@ -1281,6 +1535,9 @@ impl ReadingApp {
             .journal
             .iter()
             .filter(|entry| {
+                if self.is_journal_entry_pending_delete(&entry.id) {
+                    return false;
+                }
                 let kind_ok = match self.journal_filter {
                     JournalFilter::All => true,
                     JournalFilter::Favorite => entry.favorite,
@@ -1319,10 +1576,26 @@ impl ReadingApp {
         let filter_bar = self.render_segmented_control(
             "journal-filter",
             vec![
-                ("all", self.tr("全部", "All"), JournalFilter::All),
-                ("echo", self.tr("句子", "Quotes"), JournalFilter::Selection),
-                ("mood", self.tr("随笔", "Notes"), JournalFilter::Mood),
-                ("ticket", self.tr("完读", "Finished"), JournalFilter::Ticket),
+                SegmentedOption {
+                    label: self.tr("全部", "All"),
+                    selector: "journal-filter-all",
+                    value: JournalFilter::All,
+                },
+                SegmentedOption {
+                    label: self.tr("句子", "Quotes"),
+                    selector: "journal-filter-echo",
+                    value: JournalFilter::Selection,
+                },
+                SegmentedOption {
+                    label: self.tr("随笔", "Notes"),
+                    selector: "journal-filter-mood",
+                    value: JournalFilter::Mood,
+                },
+                SegmentedOption {
+                    label: self.tr("完读", "Finished"),
+                    selector: "journal-filter-ticket",
+                    value: JournalFilter::Ticket,
+                },
             ],
             &self.journal_filter,
             Action::JournalFilter,
@@ -1330,7 +1603,12 @@ impl ReadingApp {
         );
 
         let fav_active = self.journal_filter == JournalFilter::Favorite;
+        let show_timeline_toolbar = self.journal_search_open
+            || self.journal_filter != JournalFilter::All
+            || !query.is_empty();
         let timeline_toolbar = h_flex()
+            .id("journal-search-filter-bar")
+            .debug_selector(|| "journal-search-filter-bar".into())
             .w_full()
             .justify_between()
             .items_center()
@@ -1362,10 +1640,30 @@ impl ReadingApp {
                     ),
             )
             .child(
-                div()
-                    .w(px(200.))
-                    .min_w(px(160.))
-                    .child(Input::new(&self.journal_search).w_full()),
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .min_w(px(160.))
+                            .child(Input::new(&self.journal_search).w_full()),
+                    )
+                    .child(self.journal_inline_button(
+                        "journal-search-filter-close",
+                        "journal-search-filter-close",
+                        self.tr("收起", "Close"),
+                        Some(IconName::X),
+                        |this, _, window, cx| {
+                            this.journal_search_open = false;
+                            this.journal_filter = JournalFilter::All;
+                            this.journal_search
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        },
+                        cx,
+                    )),
             );
 
         let mut timeline_pane = v_flex()
@@ -1374,30 +1672,25 @@ impl ReadingApp {
             .flex_1()
             .min_w(px(460.))
             .gap_3p5()
-            .child(timeline_toolbar);
+            .when(show_timeline_toolbar, |pane| pane.child(timeline_toolbar));
 
-        // In-place 5-second Undo Delete banner
-        if let Some(undo) = self.active_journal_undo() {
-            let secs_left = JOURNAL_UNDO_WINDOW
-                .saturating_sub(undo.deleted_at.elapsed())
-                .as_secs()
-                .max(1);
-            let count = undo.entries.len();
-            let undo_msg = if en {
-                if count == 1 {
-                    format!("Entry deleted · Undo available for {secs_left}s")
-                } else {
-                    format!("{count} entries cleared · Undo available for {secs_left}s")
-                }
-            } else if count == 1 {
-                format!("已删除这篇手账 · {secs_left} 秒内可撤销")
+        // Return banner when arrived via Echo "View in Journal" jump (restores filter, scroll, and reader anchor)
+        if let Some(jump_ret) = self.journal_jump_return.as_ref() {
+            let banner_msg = if jump_ret.lifted_filter {
+                self.tr(
+                    "已临时解除冲突筛选以定位原条目，返回后将自动恢复原筛选与书页位置。",
+                    "Temporarily lifted conflicting filter to show this entry. Returning restores your filter and reading spot.",
+                )
             } else {
-                format!("已清空 {count} 篇手账 · {secs_left} 秒内可撤销")
+                self.tr(
+                    "已定位到原手账条目，可随时返回阅读位置。",
+                    "Located the original journal entry. Return to your reading spot anytime.",
+                )
             };
             timeline_pane = timeline_pane.child(
                 h_flex()
-                    .id("journal-undo-bar")
-                    .debug_selector(|| "journal-undo-bar".into())
+                    .id("journal-return-banner")
+                    .debug_selector(|| "journal-return-banner".into())
                     .w_full()
                     .px_4()
                     .py_2p5()
@@ -1405,29 +1698,93 @@ impl ReadingApp {
                     .items_center()
                     .gap_3()
                     .rounded_lg()
-                    .bg(rgb(hex(&t.paper)))
+                    .bg(rgb(hex(&t.accent)).opacity(if is_dark { 0.16 } else { 0.10 }))
                     .border_1()
                     .border_color(rgb(hex(&t.accent)).opacity(0.45))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.text)))
-                            .child(undo_msg),
+                            .child(banner_msg),
                     )
                     .child(
+                        self.button_with_icon_id(
+                            "journal-return-btn",
+                            self.tr("返回并恢复", "Return & Restore"),
+                            IconName::ChevronLeft,
+                            Action::ReturnFromJournalEntry,
+                            cx,
+                        )
+                        .primary()
+                        .debug_selector(|| "journal-return-btn".into()),
+                    ),
+            );
+        }
+
+        // In-place per-item 5-second deferred-delete Undo banners (each entry has an independent deadline)
+        if !self.store.state.journal_locked && !self.pending_journal_deletes.is_empty() {
+            let now = self.app_now();
+            let mut undo_stack = v_flex()
+                .id("journal-undo-bar")
+                .debug_selector(|| "journal-undo-bar".into())
+                .w_full()
+                .gap_2();
+            for (idx, item) in self.pending_journal_deletes.iter().enumerate() {
+                let count = item.entry_ids.len();
+                let token = item.token.clone();
+                let token_for_undo = token.clone();
+                let token_for_retry = token.clone();
+                let token_sel = token.clone();
+                let is_failed = item.commit_error.is_some();
+                let undo_msg = if is_failed {
+                    if en {
+                        if !item.is_clear_batch && count == 1 {
+                            "Could not save deletion · Retry or undo to keep this entry".into()
+                        } else {
+                            format!("Could not save deletion of {count} entries · Retry or undo")
+                        }
+                    } else if !item.is_clear_batch && count == 1 {
+                        "删除未能保存 · 可重试或撤销以保留这篇手账".into()
+                    } else {
+                        format!("清空 {count} 篇手账未能保存 · 可重试或撤销")
+                    }
+                } else {
+                    let secs_left = pending_delete_visible_secs(item.deadline, now).unwrap_or(1);
+                    if en {
+                        if !item.is_clear_batch && count == 1 {
+                            format!("Entry deleted · Undo available for {secs_left}s")
+                        } else {
+                            format!("{count} entries cleared · Undo available for {secs_left}s")
+                        }
+                    } else if !item.is_clear_batch && count == 1 {
+                        format!("已删除这篇手账 · {secs_left} 秒内可撤销")
+                    } else {
+                        format!("已清空 {count} 篇手账 · {secs_left} 秒内可撤销")
+                    }
+                };
+                let primary_undo_selector = if idx == 0 {
+                    "journal-undo-delete".to_owned()
+                } else {
+                    format!("journal-undo-delete-{token}")
+                };
+                let mut actions_box = h_flex().gap_2().items_center();
+                if is_failed {
+                    let retry_sel = format!("journal-retry-delete-{token}");
+                    actions_box = actions_box.child(
                         self.journal_inline_button(
-                            "journal-undo-delete",
-                            "journal-undo-delete",
-                            self.tr("撤销", "Undo"),
-                            Some(IconName::RefreshCw),
-                            |this, _, _, cx| {
-                                match this.restore_journal_undo() {
+                            format!("journal-retry-delete-{token}"),
+                            retry_sel,
+                            self.tr("重试删除", "Retry Delete"),
+                            Some(IconName::Trash),
+                            move |this, _, _, cx| {
+                                match this.retry_failed_journal_delete(&token_for_retry) {
                                     Ok(true) => {
-                                        this.set_notice(this.tr(
-                                            "已恢复刚才删除的手账。",
-                                            "Restored deleted journal entry.",
-                                        ));
+                                        this.set_notice(
+                                            this.tr("已完成手账删除。", "Deleted journal entry."),
+                                        );
                                     }
                                     Ok(false) => {}
                                     Err(err) => this.set_error(err.to_string()),
@@ -1436,12 +1793,65 @@ impl ReadingApp {
                             },
                             cx,
                         )
-                        .primary(),
-                    ),
-            );
+                        .danger(),
+                    );
+                }
+                let undo_btn_wrap_sel = format!("journal-undo-btn-{token}");
+                actions_box = actions_box.child(
+                    div()
+                        .debug_selector(move || undo_btn_wrap_sel.clone())
+                        .child(
+                            self.journal_inline_button(
+                                format!("journal-undo-delete-{token}"),
+                                primary_undo_selector,
+                                self.tr("撤销", "Undo"),
+                                Some(IconName::RefreshCw),
+                                move |this, _, _, cx| {
+                                    match this.undo_pending_journal_delete(&token_for_undo) {
+                                        Ok(true) => {
+                                            this.set_notice(this.tr(
+                                                "已恢复刚才删除的手账。",
+                                                "Restored deleted journal entry.",
+                                            ));
+                                        }
+                                        Ok(false) => {}
+                                        Err(err) => this.set_error(err.to_string()),
+                                    }
+                                    cx.notify();
+                                },
+                                cx,
+                            )
+                            .primary(),
+                        ),
+                );
+                undo_stack = undo_stack.child(
+                    h_flex()
+                        .id(SharedString::from(format!("journal-undo-item-{token}")))
+                        .debug_selector(move || format!("journal-undo-item-{token_sel}"))
+                        .w_full()
+                        .px_4()
+                        .py_2p5()
+                        .justify_between()
+                        .items_center()
+                        .gap_3()
+                        .rounded_lg()
+                        .bg(rgb(hex(&t.paper)))
+                        .border_1()
+                        .border_color(rgb(hex(&t.accent)).opacity(0.45))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.text)))
+                                .child(undo_msg),
+                        )
+                        .child(actions_box),
+                );
+            }
+            timeline_pane = timeline_pane.child(undo_stack);
         }
 
-        if self.store.state.journal.is_empty() {
+        if !self.has_visible_journal_entries() {
             timeline_pane = timeline_pane.child(
                 v_flex()
                     .id("journal-empty-state")
@@ -1696,13 +2106,14 @@ impl ReadingApp {
                     self.tr("随笔", "Note").to_owned()
                 };
 
-                // QuoteCardDraft NEVER includes demo templates
-                let card_draft = QuoteCardDraft {
-                    text: quote_text,
-                    attribution: quote_attribution,
-                    note: real_reply.map(str::to_owned),
-                    style: QuoteCardStyle::from_theme_id(&t.id),
-                };
+                // QuoteCardDraft NEVER includes demo templates and inherits active reading space by default
+                let card_draft = QuoteCardDraft::from_active_theme(
+                    t,
+                    quote_text,
+                    quote_attribution,
+                    real_reply.map(str::to_owned),
+                    en,
+                );
 
                 let entry_id_for_toggle = entry.id.clone();
                 let meta_row = h_flex()
@@ -1767,19 +2178,32 @@ impl ReadingApp {
                         cx,
                     ));
 
+                let is_focused_jump =
+                    self.focused_journal_entry_id.as_deref() == Some(entry.id.as_str());
                 let mut entry_card = v_flex()
                     .id(SharedString::from(format!("journal-entry-{}", entry.id)))
                     .debug_selector({
                         let eid = entry.id.clone();
-                        move || format!("journal-entry-{eid}")
+                        let focused = is_focused_jump;
+                        move || {
+                            if focused {
+                                "journal-entry-focused".to_owned()
+                            } else {
+                                format!("journal-entry-{eid}")
+                            }
+                        }
                     })
                     .w_full()
                     .p_5()
                     .gap_3()
                     .rounded_lg()
                     .bg(rgb(hex(&t.paper)))
-                    .border_1()
-                    .border_color(self.border_subtle())
+                    .when(is_focused_jump, |card| {
+                        card.border_2().border_color(rgb(hex(&t.accent)))
+                    })
+                    .when(!is_focused_jump, |card| {
+                        card.border_1().border_color(self.border_subtle())
+                    })
                     .child(body_el);
 
                 if is_expanded {
@@ -1795,6 +2219,56 @@ impl ReadingApp {
                         Action::Favorite(entry.id.clone()),
                         cx,
                     ));
+                    if entry.kind == "mood" && !entry.input.trim().is_empty() {
+                        let this_pending = self
+                            .journal_entry_ai_pending
+                            .as_ref()
+                            .is_some_and(|p| p.entry_id == entry.id);
+                        let this_has_error = self
+                            .journal_entry_ai_error
+                            .as_ref()
+                            .is_some_and(|(eid, _)| eid == &entry.id);
+                        if this_pending {
+                            actions_row = actions_row
+                                .child(
+                                    self.button_with_icon_id(
+                                        format!("journal-entry-ask-ai-{}", entry.id),
+                                        self.tr("正在回应…", "Listening…"),
+                                        IconName::WandSparkles,
+                                        Action::OpenJournalEntryAiPreview(entry.id.clone()),
+                                        cx,
+                                    )
+                                    .disabled(true),
+                                )
+                                .child(
+                                    self.button_with_id(
+                                        format!("journal-entry-cancel-ai-{}", entry.id),
+                                        self.tr("停止等待", "Stop"),
+                                        Action::CancelJournalEntryAiReply,
+                                        cx,
+                                    )
+                                    .debug_selector(|| "journal-entry-cancel-ai".into()),
+                                );
+                        } else {
+                            actions_row = actions_row.child(
+                                self.button_with_icon_id(
+                                    format!("journal-entry-ask-ai-{}", entry.id),
+                                    if this_has_error {
+                                        self.tr("重试心情回复", "Retry AI Reply")
+                                    } else {
+                                        self.tr("请求心情回复", "Ask AI Reply")
+                                    },
+                                    IconName::WandSparkles,
+                                    Action::OpenJournalEntryAiPreview(entry.id.clone()),
+                                    cx,
+                                )
+                                .disabled(self.journal_entry_ai_pending.is_some())
+                                .debug_selector(move || {
+                                    format!("journal-entry-ask-ai-{entry_idx}")
+                                }),
+                            );
+                        }
+                    }
                     if let Some(loc) = &entry.location
                         && glow_core::model::valid_cfi(&loc.cfi)
                         && self.store.state.books.iter().any(|b| b.id == loc.book_id)
@@ -1812,6 +2286,14 @@ impl ReadingApp {
                                 .text_color(rgb(hex(&t.accent)))
                                 .label(self.tr("回到书中", "Return to Book"))
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.store.state.journal_locked {
+                                        this.set_error(this.tr(
+                                            "手账私密锁已开启，请先解锁手账后再跳转。",
+                                            "Journal Privacy Lock is active. Unlock your journal first.",
+                                        ));
+                                        cx.notify();
+                                        return;
+                                    }
                                     if let Some(book) = this
                                         .store
                                         .state
@@ -1850,6 +2332,124 @@ impl ReadingApp {
                             cx,
                         ));
                     entry_card = entry_card.child(meta_row).child(actions_row);
+                    if let Some(preview) = self
+                        .journal_entry_ai_preview
+                        .as_ref()
+                        .filter(|p| p.entry_id == entry.id)
+                    {
+                        let mood_display = if preview.entry_mood.trim().is_empty() {
+                            self.tr("未选心情（空）", "No mood selected (empty)")
+                                .to_owned()
+                        } else {
+                            i18n::mood_name(self.locale(), &preview.entry_mood).to_owned()
+                        };
+                        let preview_snippet: String =
+                            preview.entry_input.chars().take(120).collect();
+                        entry_card = entry_card.child(
+                            v_flex()
+                                .id(SharedString::from(format!(
+                                    "journal-entry-ai-preview-{}",
+                                    entry.id
+                                )))
+                                .debug_selector(|| "journal-entry-ai-scope-preview".into())
+                                .p_3()
+                                .gap_2()
+                                .rounded_lg()
+                                .bg(rgb(hex(&t.background)).opacity(if is_dark { 0.56 } else { 0.62 }))
+                                .border_1()
+                                .border_color(rgb(hex(&t.accent)).opacity(0.45))
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.accent)))
+                                        .child(self.tr(
+                                            "确认仅发送此条手账（不夹带其他记录、书籍或草稿）",
+                                            "Confirm sending only this entry (no other notes, books, or drafts)",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(if en {
+                                            format!("Mood: {mood_display} · Text: “{preview_snippet}”")
+                                        } else {
+                                            format!("心情：{mood_display} · 正文：「{preview_snippet}」")
+                                        }),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            self.button_with_icon_id(
+                                                format!("journal-entry-confirm-ai-{}", entry.id),
+                                                self.tr("确认发送此条", "Confirm & Send"),
+                                                IconName::WandSparkles,
+                                                Action::ConfirmJournalEntryAiReply(
+                                                    entry.id.clone(),
+                                                ),
+                                                cx,
+                                            )
+                                            .primary()
+                                            .debug_selector(|| "journal-entry-confirm-ai".into()),
+                                        )
+                                        .child(
+                                            self.button_with_id(
+                                                format!("journal-entry-cancel-preview-{}", entry.id),
+                                                self.tr("取消", "Cancel"),
+                                                Action::CloseJournalEntryAiPreview,
+                                                cx,
+                                            )
+                                            .debug_selector(|| "journal-entry-cancel-preview".into()),
+                                        ),
+                                ),
+                        );
+                    }
+                    if let Some((_, err_msg)) = self
+                        .journal_entry_ai_error
+                        .as_ref()
+                        .filter(|(eid, _)| eid == &entry.id)
+                    {
+                        entry_card = entry_card.child(
+                            h_flex()
+                                .id(SharedString::from(format!(
+                                    "journal-entry-ai-err-{}",
+                                    entry.id
+                                )))
+                                .debug_selector(|| "journal-entry-ai-error".into())
+                                .p_2p5()
+                                .gap_2()
+                                .justify_between()
+                                .items_center()
+                                .rounded_lg()
+                                .bg(rgb(self.danger_hex()).opacity(0.10))
+                                .border_1()
+                                .border_color(rgb(self.danger_hex()).opacity(0.42))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.text)))
+                                        .child(err_msg.clone()),
+                                )
+                                .child(
+                                    self.button_with_icon_id(
+                                        format!("journal-entry-retry-ai-{}", entry.id),
+                                        self.tr("重试", "Retry"),
+                                        IconName::RefreshCw,
+                                        Action::OpenJournalEntryAiPreview(entry.id.clone()),
+                                        cx,
+                                    )
+                                    .debug_selector(|| "journal-entry-retry-ai".into()),
+                                ),
+                        );
+                    }
                 } else {
                     entry_card = entry_card.child(meta_row);
                 }

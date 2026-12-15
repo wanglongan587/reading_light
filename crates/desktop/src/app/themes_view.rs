@@ -13,31 +13,45 @@ impl ReadingApp {
         let active = active_theme.id == t.id;
         let mood_note = Self::theme_card_meta(&t.id, self.locale());
         let preview_h = px(162.);
-        let preview_inner = if let Some(scene) = Self::scene_asset_for(&t.id) {
-            img(scene)
-                .w_full()
-                .h(preview_h)
-                .object_fit(ObjectFit::Cover)
-                .into_any_element()
-        } else if let Some(image) = &t.image {
-            img(self.store.root.join("themes").join(&t.id).join(image))
-                .w_full()
-                .h(preview_h)
-                .object_fit(ObjectFit::Cover)
-                .into_any_element()
-        } else {
+        let en = self.locale().is_english();
+        let display_name = Self::theme_display_name(t, self.locale());
+        let gallery_key = Self::gallery_image_key_for_theme(t);
+        let gallery_state = gallery_key
+            .as_deref()
+            .and_then(|k| self.gallery_images.get(k));
+
+        let paper_placeholder = |status_hint: Option<&str>| -> AnyElement {
             v_flex()
                 .w_full()
                 .h(preview_h)
                 .p_4()
                 .justify_between()
-                .bg(rgb(hex(&t.background)))
+                .bg(rgb(hex(&t.paper)))
+                .border_b_1()
+                .border_color(rgb(hex(&t.text)).opacity(0.10))
                 .child(
-                    div()
-                        .w(px(32.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgb(hex(&t.accent))),
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(rgb(hex(&t.accent))),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(rgb(hex(&t.background)))
+                                .text_size(px(12.))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(status_hint.unwrap_or(&display_name).to_owned()),
+                        ),
                 )
                 .child(
                     div()
@@ -51,6 +65,126 @@ impl ReadingApp {
                         )),
                 )
                 .into_any_element()
+        };
+
+        let preview_inner = match (&gallery_key, gallery_state) {
+            (Some(_), Some(GalleryImageState::Ready(render_img))) => div()
+                .relative()
+                .w_full()
+                .h(preview_h)
+                .bg(rgb(hex(&t.paper)))
+                .debug_selector(move || format!("theme-card-image-ready-{i}"))
+                .child(
+                    img(render_img.clone())
+                        .w_full()
+                        .h(preview_h)
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element(),
+            (Some(key), Some(GalleryImageState::Failed(_))) => {
+                let retry_key = key.clone();
+                let danger = if glow_core::theme::is_dark_hex(&t.paper) {
+                    0xe68a82u32
+                } else {
+                    0xb43d2cu32
+                };
+                v_flex()
+                    .w_full()
+                    .h(preview_h)
+                    .p_4()
+                    .justify_between()
+                    .bg(rgb(hex(&t.paper)))
+                    .border_1()
+                    .border_color(rgb(danger).opacity(0.45))
+                    .debug_selector(move || format!("theme-card-image-failed-{i}"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(IconName::CircleAlert).size(px(15.)).text_color(rgb(danger)))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(danger))
+                                    .child(self.tr("预览图加载失败", "Preview failed to load")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(
+                                "已保留当前主题纸色预览，仍可直接切换空间或重试加载。",
+                                "Paper color preview preserved. You can still select this space or retry.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("theme-card-retry-{i}")))
+                            .debug_selector(move || format!("theme-card-retry-{i}"))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.retry_gallery_image(&retry_key, cx);
+                            }))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_lg()
+                            .bg(rgb(hex(&t.background)))
+                            .border_1()
+                            .border_color(rgb(hex(&t.accent)).opacity(0.55))
+                            .text_size(px(12.))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.accent)))
+                            .child(if en { "Retry preview" } else { "重试加载预览" }),
+                    )
+                    .into_any_element()
+            }
+            (Some(_), Some(GalleryImageState::Loading)) => div()
+                .w_full()
+                .h(preview_h)
+                .debug_selector(move || format!("theme-card-placeholder-{i}"))
+                .child(paper_placeholder(Some(if en {
+                    "Preparing preview…"
+                } else {
+                    "正在铺开预览…"
+                })))
+                .into_any_element(),
+            (Some(_), None) => {
+                if let Some(image) = &t.image {
+                    let path = self.store.root.join("themes").join(&t.id).join(image);
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(preview_h)
+                        .bg(rgb(hex(&t.paper)))
+                        .debug_selector(move || format!("theme-card-placeholder-{i}"))
+                        .child(paper_placeholder(None))
+                        .child(
+                            div().absolute().inset_0().child(
+                                img(path).w_full().h(preview_h).object_fit(ObjectFit::Cover),
+                            ),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .h(preview_h)
+                        .debug_selector(move || format!("theme-card-placeholder-{i}"))
+                        .child(paper_placeholder(None))
+                        .into_any_element()
+                }
+            }
+            (None, _) => div()
+                .w_full()
+                .h(preview_h)
+                .debug_selector(move || format!("theme-card-paper-preview-{i}"))
+                .child(paper_placeholder(None))
+                .into_any_element(),
         };
 
         let swatches = h_flex()
@@ -195,8 +329,8 @@ impl ReadingApp {
     fn draft_font_preset_family(raw: &str) -> &'static str {
         if raw.contains("LXGW WenKai") {
             "LXGW WenKai"
-        } else if raw.contains("Georgia") {
-            "Georgia"
+        } else if raw.contains("Newsreader") {
+            "Newsreader"
         } else if raw.contains("Noto Sans") || raw.contains("Microsoft YaHei UI") {
             if cfg!(target_os = "windows") {
                 "Microsoft YaHei UI"
@@ -343,14 +477,12 @@ impl ReadingApp {
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&active_theme.accent)))
                                     .child({
-                                        let ratio = glow_core::theme::contrast(
-                                            &active_theme.text,
-                                            &active_theme.paper,
-                                        );
+                                        let report = glow_core::theme::audit_theme(active_theme);
+                                        let ratio = report.text_on_paper;
                                         if en {
-                                            format!("Text contrast {ratio:.1}:1 · Min 4.5:1")
+                                            format!("Text contrast {ratio:.1}:1 · AAA ≥ 7.0:1")
                                         } else {
-                                            format!("当前正文对比度 {ratio:.1}:1 · 最低要求 4.5:1")
+                                            format!("当前正文对比度 {ratio:.1}:1 · AAA 标准 ≥ 7.0:1")
                                         }
                                     }),
                             ),
@@ -676,21 +808,10 @@ impl ReadingApp {
                         self.tr("减少动态与粒子", "Reduced Motion"),
                         self.tr(
                             "关闭呼吸光环与微光动效，所有页面静止零帧率消耗。",
-                            "Disables animated breathing rings and sparkles for pure still-paper focus.",
+                            "Disables animated breathing rings and motion effects for pure still-paper focus.",
                         ),
                         active_theme.reduced_motion,
                         Action::ToggleFlow,
-                        cx,
-                    ))
-                    .child(self.render_switch_setting_row(
-                        "toggle-companions",
-                        self.tr("陪伴小宠", "Studio Companions"),
-                        self.tr(
-                            "在书房与手账角落展示安静的墨水小宠物装饰。",
-                            "Shows gentle ink companions in the study and journal corners.",
-                        ),
-                        self.store.state.show_companions,
-                        Action::ToggleShowCompanions,
                         cx,
                     )),
             )
@@ -882,8 +1003,23 @@ impl ReadingApp {
             .unwrap_or(draft.volume)
             .clamp(0.05, 1.0);
 
-        let live_contrast = glow_core::theme::contrast(&live_text, &live_paper);
-        let live_pass = live_contrast >= 4.5;
+        let live_probe_theme = ReadingTheme {
+            background: live_bg.clone(),
+            paper: live_paper.clone(),
+            text: live_text.clone(),
+            muted: live_muted.clone(),
+            accent: live_accent.clone(),
+            ..draft.clone()
+        };
+        let live_report = glow_core::theme::audit_theme(&live_probe_theme);
+        let live_contrast = live_report.text_on_paper;
+        let live_failures = live_report.failing_pairs(en);
+        let live_pass = live_report.is_passing()
+            && bg_valid
+            && paper_valid
+            && text_valid
+            && muted_valid
+            && accent_valid;
         let preview_paper_w = ((live_width - 400.0) / 700.0 * 240.0 + 280.0).clamp(260.0, 560.0);
 
         type ColorSpec<'a> = (usize, &'a str, &'a str, &'a str, bool, &'a [&'a str]);
@@ -1054,10 +1190,10 @@ impl ReadingApp {
                 "Microsoft YaHei UI, PingFang SC, Noto Sans CJK SC, sans-serif",
             ),
             (
-                "georgia",
-                "Georgia 西文",
-                "Georgia Serif",
-                "Georgia, Noto Serif SC, serif",
+                "newsreader",
+                "Newsreader 衬线",
+                "Newsreader Serif",
+                "Newsreader, Source Han Serif SC, Noto Serif SC, serif",
             ),
         ];
         let mut font_chips = h_flex().gap_2().flex_wrap().items_center();
@@ -1196,7 +1332,7 @@ impl ReadingApp {
             .occlude()
             .absolute()
             .inset_0()
-            .bg(rgb(0x090d11).opacity(0.62))
+            .bg(self.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -1294,20 +1430,18 @@ impl ReadingApp {
                                             } else {
                                                 rgb(self.danger_hex())
                                             })
-                                            .child(if en {
-                                                if live_contrast >= 7.0 {
-                                                    format!("Live contrast {live_contrast:.1}:1 · AAA Comfort")
-                                                } else if live_pass {
-                                                    format!("Live contrast {live_contrast:.1}:1 · AA Pass")
+                                            .child(if live_pass {
+                                                if en {
+                                                    format!("Contrast {live_contrast:.1}:1 · AAA Pass")
                                                 } else {
-                                                    format!("Live contrast {live_contrast:.1}:1 · Below 4.5:1")
+                                                    format!("对比度 {live_contrast:.1}:1 · 全部达标")
                                                 }
-                                            } else if live_contrast >= 7.0 {
-                                                format!("实时对比度 {live_contrast:.1}:1 · AAA 护眼级")
-                                            } else if live_pass {
-                                                format!("实时对比度 {live_contrast:.1}:1 · AA 达标")
+                                            } else if !live_failures.is_empty() {
+                                                live_failures[0].clone()
+                                            } else if en {
+                                                "Invalid #RRGGBB color".to_owned()
                                             } else {
-                                                format!("实时对比度 {live_contrast:.1}:1 · 低于 4.5:1")
+                                                "存在无效 #RRGGBB 颜色".to_owned()
                                             }),
                                     )
                                     .child(

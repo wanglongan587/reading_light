@@ -54,6 +54,206 @@ function buildOrientationProbePng(width = 320, height = 180) {
 }
 
 const orientationProbePng = buildOrientationProbePng();
+const lateTallProbePng = buildOrientationProbePng(320, 960);
+
+// Minimal valid TrueType font with tall/wide metrics (unitsPerEm=1000, ascent=2800, descent=-800, advanceWidth=2200)
+// covering ASCII + CJK ranges so delayed webfont arrival triggers a deterministic real layout shift in Chromium.
+function buildSyntheticTallTtf() {
+  const pad4 = (buf) => {
+    const rem = buf.length % 4;
+    return rem === 0 ? buf : Buffer.concat([buf, Buffer.alloc(4 - rem)]);
+  };
+  const checksum = (buf) => {
+    const p = pad4(buf);
+    let sum = 0;
+    for (let i = 0; i < p.length; i += 4) sum = (sum + p.readUInt32BE(i)) >>> 0;
+    return sum;
+  };
+  const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16BE(v & 0xffff, 0); return b; };
+  const s16 = (v) => { const b = Buffer.alloc(2); b.writeInt16BE(v, 0); return b; };
+  const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32BE(v >>> 0, 0); return b; };
+
+  // 1. glyf: glyph 0 empty (.notdef), glyph 1 simple 4-point rectangle (100,0)-(2000,2000)
+  const g1 = pad4(Buffer.concat([
+    s16(1), s16(100), s16(0), s16(2000), s16(2000), // numberOfContours=1, bbox
+    u16(3), // endPtsOfContours[0]=3
+    u16(0), // instructionLength=0
+    Buffer.from([0x01, 0x01, 0x01, 0x01]), // flags: all on-curve, 16-bit deltas
+    s16(100), s16(1900), s16(0), s16(-1900), // x deltas: 100, 2000, 2000, 100
+    s16(0), s16(0), s16(2000), s16(0), // y deltas: 0, 0, 2000, 2000
+  ]));
+  const glyf = g1;
+  const loca = Buffer.concat([u32(0), u32(0), u32(g1.length)]);
+
+  // 2. head (54 bytes, checkSumAdjustment patched later)
+  const head = Buffer.alloc(54);
+  head.writeUInt32BE(0x00010000, 0); // version
+  head.writeUInt32BE(0x00010000, 4); // fontRevision
+  head.writeUInt32BE(0, 8); // checkSumAdjustment
+  head.writeUInt32BE(0x5f0f3cf5, 12); // magicNumber
+  head.writeUInt16BE(0x000b, 16); // flags
+  head.writeUInt16BE(1000, 18); // unitsPerEm
+  head.writeInt16BE(0, 36); // xMin
+  head.writeInt16BE(0, 38); // yMin
+  head.writeInt16BE(2000, 40); // xMax
+  head.writeInt16BE(2000, 42); // yMax
+  head.writeUInt16BE(0, 44); // macStyle
+  head.writeUInt16BE(8, 46); // lowestRecPPEM
+  head.writeInt16BE(2, 48); // fontDirectionHint
+  head.writeInt16BE(1, 50); // indexToLocFormat (long)
+  head.writeInt16BE(0, 52); // glyphDataFormat
+
+  // 3. hhea (36 bytes)
+  const hhea = Buffer.alloc(36);
+  hhea.writeUInt32BE(0x00010000, 0);
+  hhea.writeInt16BE(2800, 4); // ascender
+  hhea.writeInt16BE(-800, 6); // descender
+  hhea.writeInt16BE(0, 8); // lineGap
+  hhea.writeUInt16BE(2200, 10); // advanceWidthMax
+  hhea.writeInt16BE(0, 12); // minLeftSideBearing
+  hhea.writeInt16BE(0, 14); // minRightSideBearing
+  hhea.writeInt16BE(2000, 16); // xMaxExtent
+  hhea.writeInt16BE(1, 18); // caretSlopeRise
+  hhea.writeUInt16BE(2, 34); // numberOfHMetrics
+
+  // 4. hmtx (2 glyphs * 4 bytes)
+  const hmtx = Buffer.concat([u16(600), s16(0), u16(2200), s16(100)]);
+
+  // 5. maxp (32 bytes)
+  const maxp = Buffer.alloc(32);
+  maxp.writeUInt32BE(0x00010000, 0);
+  maxp.writeUInt16BE(2, 4); // numGlyphs
+  maxp.writeUInt16BE(4, 6); // maxPoints
+  maxp.writeUInt16BE(1, 8); // maxContours
+  maxp.writeUInt16BE(2, 14); // maxZones
+
+  // 6. OS/2 (version 4, 96 bytes)
+  const os2 = Buffer.alloc(96);
+  os2.writeUInt16BE(4, 0); // version
+  os2.writeInt16BE(2200, 2); // xAvgCharWidth
+  os2.writeUInt16BE(400, 4); // usWeightClass
+  os2.writeUInt16BE(5, 6); // usWidthClass
+  os2.writeInt16BE(650, 10);
+  os2.writeInt16BE(600, 12);
+  os2.writeInt16BE(0, 14);
+  os2.writeInt16BE(75, 16);
+  os2.writeInt16BE(650, 18);
+  os2.writeInt16BE(600, 20);
+  os2.writeInt16BE(0, 22);
+  os2.writeInt16BE(350, 24);
+  os2.writeInt16BE(50, 26);
+  os2.writeInt16BE(300, 28);
+  os2.write('GLOW', 58, 4, 'ascii');
+  os2.writeUInt16BE(0x0040, 62); // fsSelection REGULAR
+  os2.writeUInt16BE(0x0020, 64); // usFirstCharIndex
+  os2.writeUInt16BE(0xffef, 66); // usLastCharIndex
+  os2.writeInt16BE(2800, 68); // sTypoAscender
+  os2.writeInt16BE(-800, 70); // sTypoDescender
+  os2.writeInt16BE(0, 72); // sTypoLineGap
+  os2.writeUInt16BE(2800, 74); // usWinAscent
+  os2.writeUInt16BE(800, 76); // usWinDescent
+  os2.writeUInt32BE(1, 78); // ulCodePageRange1
+  os2.writeInt16BE(1400, 86); // sxHeight
+  os2.writeInt16BE(2000, 88); // sCapHeight
+  os2.writeUInt16BE(0, 90); // usDefaultChar
+  os2.writeUInt16BE(0x0020, 92); // usBreakChar
+  os2.writeUInt16BE(0, 94); // usMaxContext
+
+  // 7. cmap: format 4 (Windows BMP, ASCII 0x0020..0x007E -> glyph 1) + format 13 (Windows Full, ASCII + CJK -> glyph 1)
+  const fmt4GlyphIds = Buffer.alloc((0x007e - 0x0020 + 1) * 2);
+  for (let i = 0; i < fmt4GlyphIds.length; i += 2) fmt4GlyphIds.writeUInt16BE(1, i);
+  const f4Len = 14 + 4 + 2 + 4 + 4 + 4 + fmt4GlyphIds.length;
+  const f4 = Buffer.concat([
+    u16(4), u16(f4Len), u16(0),
+    u16(4), u16(4), u16(1), u16(0),
+    u16(0x007e), u16(0xffff),
+    u16(0),
+    u16(0x0020), u16(0xffff),
+    s16(0), s16(1),
+    u16(4), u16(0),
+    fmt4GlyphIds,
+  ]);
+  const f13Groups = [
+    [0x0020, 0x007e, 1],
+    [0x3000, 0x303f, 1],
+    [0x4e00, 0x9fff, 1],
+    [0xff00, 0xffef, 1],
+  ];
+  const f13 = Buffer.concat([
+    u16(13), u16(0), u32(16 + f13Groups.length * 12), u32(0), u32(f13Groups.length),
+    ...f13Groups.flatMap(([s, e, g]) => [u32(s), u32(e), u32(g)]),
+  ]);
+  const cmapHeaderLen = 4 + 2 * 8;
+  const cmap = Buffer.concat([
+    u16(0), u16(2),
+    u16(3), u16(1), u32(cmapHeaderLen),
+    u16(3), u16(10), u32(cmapHeaderLen + f4.length),
+    f4, f13,
+  ]);
+
+  // 8. name (minimal UTF-16BE Windows English records)
+  const utf16be = (str) => {
+    const b = Buffer.alloc(str.length * 2);
+    for (let i = 0; i < str.length; i++) b.writeUInt16BE(str.charCodeAt(i), i * 2);
+    return b;
+  };
+  const nameEntries = [
+    [1, 'GlowLateFont'],
+    [2, 'Regular'],
+    [4, 'GlowLateFont Regular'],
+    [6, 'GlowLateFont-Regular'],
+  ];
+  let strOff = 0;
+  const strBufs = [];
+  const recBufs = [];
+  for (const [id, text] of nameEntries) {
+    const sb = utf16be(text);
+    recBufs.push(Buffer.concat([u16(3), u16(1), u16(0x0409), u16(id), u16(sb.length), u16(strOff)]));
+    strBufs.push(sb);
+    strOff += sb.length;
+  }
+  const name = Buffer.concat([u16(0), u16(nameEntries.length), u16(6 + nameEntries.length * 12), ...recBufs, ...strBufs]);
+
+  // 9. post (format 3.0, 32 bytes)
+  const post = Buffer.alloc(32);
+  post.writeUInt32BE(0x00030000, 0);
+
+  const tables = [
+    ['OS/2', os2],
+    ['cmap', cmap],
+    ['glyf', glyf],
+    ['head', head],
+    ['hhea', hhea],
+    ['hmtx', hmtx],
+    ['loca', loca],
+    ['maxp', maxp],
+    ['name', name],
+    ['post', post],
+  ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  const numTables = tables.length;
+  const entrySel = Math.floor(Math.log2(numTables));
+  const sr = (1 << entrySel) * 16;
+  const rs = numTables * 16 - sr;
+  const dirHeader = Buffer.concat([u32(0x00010000), u16(numTables), u16(sr), u16(entrySel), u16(rs)]);
+  let offset = 12 + numTables * 16;
+  const dirEntries = [];
+  const tableBodies = [];
+  let headOffset = 0;
+  for (const [tag, raw] of tables) {
+    const padded = pad4(raw);
+    if (tag === 'head') headOffset = offset;
+    dirEntries.push(Buffer.concat([Buffer.from(tag, 'ascii'), u32(checksum(raw)), u32(offset), u32(raw.length)]));
+    tableBodies.push(padded);
+    offset += padded.length;
+  }
+  const fontBuf = Buffer.concat([dirHeader, ...dirEntries, ...tableBodies]);
+  const wholeCheck = (0xb1b0afba - checksum(fontBuf)) >>> 0;
+  fontBuf.writeUInt32BE(wholeCheck, headOffset + 8);
+  return fontBuf;
+}
+
+const syntheticLateFontTtf = buildSyntheticTallTtf();
 
 const routes = {
   '/index.html': ['dist/index.html', 'text/html; charset=utf-8'],
@@ -132,11 +332,144 @@ const brokenChapterZip = await JSZip.loadAsync(frontmatterBook);
 brokenChapterZip.remove('OEBPS/text/chapter1.xhtml');
 const brokenChapterBook = await brokenChapterZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 
+async function buildTextEpubFromMarkdown(rawText, title, id, extraChapter2Img = false) {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip.file(
+    'META-INF/container.xml',
+    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+  );
+  const chapters = [];
+  let cur = null;
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('# ')) {
+      if (cur) chapters.push(cur);
+      cur = { title: line.slice(2).trim(), paras: [] };
+    } else {
+      if (!cur) cur = { title, paras: [] };
+      cur.paras.push(line);
+    }
+  }
+  if (cur) chapters.push(cur);
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const manifestItems = [
+    '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+  ];
+  if (extraChapter2Img) {
+    zip.file('probe.png', orientationProbePng);
+    manifestItems.push('<item id="img0" href="probe.png" media-type="image/png"/>');
+  }
+  const spineItems = [];
+  const navItems = [];
+  chapters.forEach((ch, idx) => {
+    const href = `c${idx}.xhtml`;
+    manifestItems.push(`<item id="c${idx}" href="${href}" media-type="application/xhtml+xml"/>`);
+    spineItems.push(`<itemref idref="c${idx}"/>`);
+    navItems.push(`<li><a href="${href}">${esc(ch.title)}</a></li>`);
+    const bodyParas = ch.paras
+      .map((p, pi) => `<p id="p${pi}">${esc(p)}</p>`)
+      .join('');
+    const imgHtml = extraChapter2Img && idx === 1 ? '<p id="pimg"><img src="probe.png" alt="probe" width="320" height="180"/></p>' : '';
+    zip.file(
+      href,
+      `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>${esc(ch.title)}</title></head><body><h1>${esc(ch.title)}</h1>${imgHtml}${bodyParas}</body></html>`,
+    );
+  });
+  zip.file(
+    'nav.xhtml',
+    `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>目录</title></head><body><nav epub:type="toc"><ol>${navItems.join('')}</ol></nav></body></html>`,
+  );
+  zip.file(
+    'book.opf',
+    `<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">${esc(id)}</dc:identifier><dc:title>${esc(title)}</dc:title><dc:language>zh-CN</dc:language></metadata><manifest>${manifestItems.join('')}</manifest><spine>${spineItems.join('')}</spine></package>`,
+  );
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', mimeType: 'application/epub+zip' });
+}
+
+const sampleShortText = await readFile(fileURLToPath(new URL('../assets/sample.txt', import.meta.url)), 'utf8');
+const sampleShortBook = await buildTextEpubFromMarkdown(sampleShortText, '在林间，慢慢来', 'glow-sample-short');
+
+const longChapterSource = [
+  '# 第一章　窗边的长夜',
+  ...Array.from({ length: 18 }, (_, i) => `第一章第${i + 1}段：窗外的细雨落在青石阶上，台灯照着慢慢展开的书页，微光让人想起孤独也可以被温柔安放。`),
+  '# 第二章　山谷里的回声',
+  ...Array.from({ length: 22 }, (_, i) => `第二章第${i + 1}段：沿着松林小路往前走，风吹过枝叶发出沙沙轻响，中段锚点句S2P${i}清晰地记录着此刻的步调与呼吸。`),
+  '# 第三章　抵达海边的清晨',
+  ...Array.from({ length: 20 }, (_, i) =>
+    i === 19
+      ? '第三章终章末行：天光彻底亮起，海面归于平静，这一卷漫长的旅途终于在此刻轻轻合上书页。'
+      : `第三章第${i + 1}段：潮水沿着岸线缓缓退去，远处的灯塔还在闪烁，晨雾里浮现出清晰而安静的轮廓，留待读者慢慢走完最后几页。`,
+  ),
+].join('\n');
+const sampleLongBook = await buildTextEpubFromMarkdown(longChapterSource, '漫长山海录', 'glow-sample-long', true);
+
 const rawPort = process.env.GLOW_E2E_PORT?.trim();
 const port = rawPort ? Number(rawPort) : 4178;
 if (!Number.isInteger(port) || port <= 0 || port > 65535) {
   throw new Error(`Invalid GLOW_E2E_PORT: ${process.env.GLOW_E2E_PORT}`);
 }
+
+async function buildLateAssetLongBook() {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip.file(
+    'META-INF/container.xml',
+    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+  );
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const chapters = [
+    {
+      title: '第一章　窗边的长夜',
+      paras: Array.from({ length: 18 }, (_, i) => `第一章第${i + 1}段：窗外的细雨落在青石阶上，台灯照着慢慢展开的书页，微光让人想起孤独也可以被温柔安放。`),
+    },
+    {
+      title: '第二章　迟到资源与锚点',
+      paras: Array.from({ length: 22 }, (_, i) => `第二章第${i + 1}段：沿着松林小路往前走，风吹过枝叶发出沙沙轻响，中段锚点句S2P${i}清晰地记录着此刻的步调与呼吸。`),
+    },
+    {
+      title: '第三章　抵达海边的清晨',
+      paras: Array.from({ length: 20 }, (_, i) =>
+        i === 19
+          ? '第三章终章末行：天光彻底亮起，海面归于平静，这一卷漫长的旅途终于在此刻轻轻合上书页。'
+          : `第三章第${i + 1}段：潮水沿着岸线缓缓退去，远处的灯塔还在闪烁，晨雾里浮现出清晰而安静的轮廓，留待读者慢慢走完最后几页。`,
+      ),
+    },
+  ];
+  const manifestItems = [
+    '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>',
+  ];
+  const spineItems = [];
+  const navItems = [];
+  chapters.forEach((ch, idx) => {
+    const href = `c${idx}.xhtml`;
+    manifestItems.push(`<item id="c${idx}" href="${href}" media-type="application/xhtml+xml"/>`);
+    spineItems.push(`<itemref idref="c${idx}"/>`);
+    navItems.push(`<li><a href="${href}">${esc(ch.title)}</a></li>`);
+    const bodyParas = ch.paras.map((p, pi) => `<p id="p${pi}">${esc(p)}</p>`).join('');
+    // Chapter 2 includes an unsized late-loading upstream image hydrated after initial settle so iframe.onload does not block
+    const lateImgHtml =
+      idx === 1
+        ? `<p id="pimg"><img id="late-img" data-late-src="http://127.0.0.1:${port}/late-tall.png" alt="late-probe"/></p>`
+        : '';
+    zip.file(
+      href,
+      `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>${esc(ch.title)}</title></head><body><h1>${esc(ch.title)}</h1>${lateImgHtml}${bodyParas}</body></html>`,
+    );
+  });
+  zip.file(
+    'nav.xhtml',
+    `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>目录</title></head><body><nav epub:type="toc"><ol>${navItems.join('')}</ol></nav></body></html>`,
+  );
+  zip.file(
+    'book.opf',
+    `<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">glow-sample-long-late</dc:identifier><dc:title>迟到资源长章样本</dc:title><dc:language>zh-CN</dc:language></metadata><manifest>${manifestItems.join('')}</manifest><spine>${spineItems.join('')}</spine></package>`,
+  );
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', mimeType: 'application/epub+zip' });
+}
+
+const sampleLongLateBook = await buildLateAssetLongBook();
 
 const assetsDir = fileURLToPath(new URL('../assets', import.meta.url));
 
@@ -471,9 +804,13 @@ http
       try {
         let bytes;
         let contentType;
-        if (name === 'mock.mp4') {
+        if (name === 'mock.mp4' || name === 'mock-alt.mp4') {
           bytes = syntheticMp4Bytes;
           contentType = 'video/mp4';
+        } else if (name === 'fail-500.mp4') {
+          res.writeHead(500, corsHeaders(req, 'text/plain'));
+          res.end('simulated upstream error');
+          return;
         } else if (name === 'bad.mp4') {
           bytes = Buffer.from('not-a-valid-mp4');
           contentType = 'video/mp4';
@@ -540,6 +877,31 @@ http
     if (pathname === '/broken-chapter.epub') {
       res.writeHead(200, { 'Content-Type': 'application/epub+zip' });
       res.end(brokenChapterBook);
+      return;
+    }
+    if (pathname === '/sample-short.epub') {
+      res.writeHead(200, { 'Content-Type': 'application/epub+zip' });
+      res.end(sampleShortBook);
+      return;
+    }
+    if (pathname === '/sample-long.epub') {
+      res.writeHead(200, { 'Content-Type': 'application/epub+zip' });
+      res.end(sampleLongBook);
+      return;
+    }
+    if (pathname === '/sample-long-late.epub') {
+      res.writeHead(200, { 'Content-Type': 'application/epub+zip' });
+      res.end(sampleLongLateBook);
+      return;
+    }
+    if (pathname === '/late-tall.png') {
+      res.writeHead(200, corsHeaders(req, 'image/png'));
+      res.end(lateTallProbePng);
+      return;
+    }
+    if (pathname === '/late-font.ttf') {
+      res.writeHead(200, corsHeaders(req, 'font/ttf'));
+      res.end(syntheticLateFontTtf);
       return;
     }
     if (!route) {

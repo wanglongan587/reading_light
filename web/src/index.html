@@ -27,6 +27,7 @@
 <div id="warm-filter" aria-hidden="true"></div>
 <div id="status" role="status" aria-live="polite">正在铺开这一页…</div>
 <div id="live-feedback" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+<span id="footnote-miss-desc" class="sr-only"></span>
 <div id="selection-pill" popover="manual" focusgroup="toolbar wrap" role="toolbar" aria-label="选区微墨条">
  <div class="hl-palette" role="group" aria-label="选择划线墨色">
   <button class="hl-dot" type="button" data-color="amber" title="琥珀暖黄划线" aria-label="琥珀暖黄划线"></button>
@@ -35,7 +36,7 @@
   <button class="hl-dot" type="button" data-color="prism" title="暮蓝青石划线" aria-label="暮蓝青石划线"></button>
  </div>
  <span class="pill-sep" role="separator" aria-orientation="vertical"></span>
- <button id="footnote-btn" class="pill-action" type="button" aria-disabled="true" aria-label="离线纸边注脚">
+ <button id="footnote-btn" class="pill-action" type="button" aria-disabled="true" aria-expanded="false" aria-label="离线纸边注脚">
   <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
   <span>注脚</span>
  </button>

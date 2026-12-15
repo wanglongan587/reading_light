@@ -49,7 +49,7 @@ export interface RadioDebugSnapshot {
   compileOk: boolean;
   linkOk: boolean;
   glError: number;
-  timeDelta: number; // elapsed animation uTime delta from previous step; 0 when reducedMotion || frozen || !active
+  timeDelta: number; // elapsed animation uTime delta from previous step; 0 when reducedMotion || frozen || !active || paused-idle
   displayRms: number;
   renderScale: number;
   contextLostCount: number;
@@ -60,6 +60,17 @@ export interface RadioDebugSnapshot {
   stateRev: number;
   /** True when WebGL runs on a software rasteriser (SwiftShader / llvmpipe): CSS glass stays in soft mode. */
   softwareGl: boolean;
+  /** Read-only Stage 08 diagnostics for zero-idle & video switching verification. */
+  rafCount: number;
+  videoState: 'idle' | 'loading' | 'ready' | 'error';
+  videoReadyState: number;
+  videoCommittedReadyState: number;
+  videoWidth: number;
+  videoHeight: number;
+  videoFramesPresented: number;
+  videoErrorCode: number;
+  videoLoadMs: number;
+  videoEvents: string[];
 }
 
 export interface RadioRendererOptions {
@@ -197,8 +208,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private governorSamples = 0;
   private fastStreak = 0;
 
-  // Lifecycle & state
-  private active = true;
+  // Lifecycle & state (starts inactive until host explicitly sends set_active(true))
+  private active = false;
   private frozen = false;
   private stateRev = 0;
   private state: RadioBridgeState | null = null;
@@ -211,7 +222,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private lastStepTimeDelta = 0;
   private lastRafAt = 0;
   private rafId: number | null = null;
+  private rafCount = 0;
   private scatterAmount = 0;
+  private readonly onVisibilityChange: () => void;
 
   // Telemetry & WCAG 2.3.1 low-pass filter
   private lastTelemetryAt = 0;
@@ -251,7 +264,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private prevOnset = 0;
   private lastRippleTime = -1;
 
-  // Backdrop state (image & MP4 video)
+  // Backdrop state (image & MP4 video) — unified monotonic backdropToken prevents ANY stale callback clobber
+  private backdropToken = 0;
   private backdropUrl: string | null = null;
   private backdropIsCustom = false;
   private backdropIsVideo = false;
@@ -262,13 +276,22 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private fetchAbort: AbortController | null = null;
 
   private videoEl: HTMLVideoElement | null = null;
+  private videoAbort: AbortController | null = null;
   private videoRvfcId: number | null = null;
   private videoProbeTimer: number | null = null;
   private videoReady = false;
+  private videoLoading = false;
   private videoHasRvfc = false;
   private videoHasNewFrame = false;
   private videoLastTime = -1;
   private videoToken = 0;
+  private videoState: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
+  private videoCommittedReadyState = 0;
+  private videoFramesPresented = 0;
+  private videoErrorCode = 0;
+  private videoLoadStartedAt = 0;
+  private videoLoadMs = 0;
+  private videoEvents: string[] = [];
 
   // Context loss recovery state machine
   private contextLost = false;
@@ -355,6 +378,14 @@ class WebGL2RadioRenderer implements RadioRenderer {
     };
     this.osReducedMotionQuery?.addEventListener('change', this.onReducedMotionChange);
 
+    this.onVisibilityChange = () => {
+      this.syncLoopState();
+      this.syncVideoPlayback();
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
+
     this.canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
     this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
 
@@ -395,6 +426,25 @@ class WebGL2RadioRenderer implements RadioRenderer {
     return Boolean(this.state?.reduced_motion || this.osReducedMotionQuery?.matches);
   }
 
+  private isPausedIdle(): boolean {
+    if (!this.state) return true;
+    const playing = Boolean(this.state.playing && !this.state.paused);
+    const breathe478 = this.state.lamp_mode === 'breathe_478';
+    const morphing = this.pointMorph > 0.001 || this.scatterAmount > 0.001;
+    return !playing && !breathe478 && !morphing;
+  }
+
+  private isPageHidden(): boolean {
+    return typeof document !== 'undefined' && Boolean(document.hidden);
+  }
+
+  private recordVideoEvent(tag: string): void {
+    this.videoEvents.push(tag);
+    if (this.videoEvents.length > 24) {
+      this.videoEvents.splice(0, this.videoEvents.length - 24);
+    }
+  }
+
   private getResolvedScene(): RadioSceneKind {
     return resolveRadioScene(
       this.state?.visual.scene ?? 'auto',
@@ -403,7 +453,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
   }
 
   private getTimeScale(): number {
-    if (this.isReducedMotion() || this.frozen || !this.active) return 0;
+    if (this.isReducedMotion() || this.frozen || !this.active || this.isPausedIdle() || this.isPageHidden()) {
+      return 0;
+    }
     const preset = this.state?.visual.mood_preset ?? 'balanced';
     if (preset === 'calm') return 0.55;
     if (preset === 'expressive') return 1.35;
@@ -447,15 +499,17 @@ class WebGL2RadioRenderer implements RadioRenderer {
         : this.backdropIsCustom
           ? 'custom_image'
           : 'station_image';
-    } else {
+    } else if (!this.videoLoading) {
       this.backdropKind = 'none';
     }
 
     this.syncLoopState();
     this.syncVideoPlayback();
-    if (this.isReducedMotion() || this.frozen) {
+    if (this.isReducedMotion() || this.frozen || this.isPausedIdle() || !this.active) {
       this.lastStepTimeDelta = 0;
-      this.renderFrame(0);
+      if (!this.isPageHidden()) {
+        this.renderFrame(0);
+      }
     }
   }
 
@@ -596,6 +650,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
   }
 
   async setBackdropImage(url: string | null, isCustom: boolean): Promise<void> {
+    const token = ++this.backdropToken;
     this.backdropUrl = url;
     this.backdropIsCustom = isCustom;
     this.backdropIsVideo = false;
@@ -616,6 +671,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.backdropKind = this.proceduralBackdrop() ?? 'none';
       this.uploadFallbackImagePixel();
       this.renderFrame(0);
+      this.syncLoopState();
       return;
     }
 
@@ -623,12 +679,18 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.fetchAbort = controller;
     try {
       const resp = await fetch(url, { mode: 'cors', signal: controller.signal });
+      if (token !== this.backdropToken || controller.signal.aborted || this.destroyed) {
+        return;
+      }
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const blob = await resp.blob();
+      if (token !== this.backdropToken || controller.signal.aborted || this.destroyed) {
+        return;
+      }
       const bmp = await decodeBackdropBitmap(blob);
-      if (controller.signal.aborted || this.destroyed) {
+      if (token !== this.backdropToken || controller.signal.aborted || this.destroyed) {
         bmp.close();
         return;
       }
@@ -645,8 +707,16 @@ class WebGL2RadioRenderer implements RadioRenderer {
         this.uploadBitmapToTexture(bmp);
         this.renderFrame(0);
       }
+      this.syncLoopState();
     } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') return;
+      if (
+        token !== this.backdropToken ||
+        controller.signal.aborted ||
+        this.destroyed ||
+        (err as { name?: string })?.name === 'AbortError'
+      ) {
+        return;
+      }
       this.currentBitmap?.close();
       this.currentBitmap = null;
       this.hasBackdropTex = false;
@@ -654,10 +724,12 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.uploadFallbackImagePixel();
       this.options.onBackdropError?.(err instanceof Error ? err.message : String(err));
       this.renderFrame(0);
+      this.syncLoopState();
     }
   }
 
   async setBackdropVideo(url: string | null): Promise<void> {
+    const bdToken = ++this.backdropToken;
     this.backdropUrl = url;
     this.backdropIsCustom = Boolean(url);
     this.backdropIsVideo = Boolean(url);
@@ -676,12 +748,20 @@ class WebGL2RadioRenderer implements RadioRenderer {
     if (!url) {
       this.hasBackdropTex = false;
       this.backdropKind = this.proceduralBackdrop() ?? 'none';
+      this.videoState = 'idle';
+      this.videoCommittedReadyState = 0;
+      this.videoErrorCode = 0;
       this.uploadFallbackImagePixel();
       this.renderFrame(0);
+      this.syncLoopState();
       return;
     }
 
     const token = ++this.videoToken;
+    const isCurrent = () =>
+      token === this.videoToken && bdToken === this.backdropToken && !this.destroyed;
+    const abort = new AbortController();
+    this.videoAbort = abort;
     const video = document.createElement('video');
     video.crossOrigin = 'anonymous';
     video.muted = true;
@@ -691,148 +771,212 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
     this.videoEl = video;
     this.videoReady = false;
+    this.videoLoading = true;
+    this.videoState = 'loading';
+    this.videoCommittedReadyState = 0;
+    this.videoErrorCode = 0;
+    this.videoLoadStartedAt = performance.now();
+    this.videoLoadMs = 0;
     this.videoHasNewFrame = false;
     this.videoLastTime = -1;
     this.videoHasRvfc = typeof video.requestVideoFrameCallback === 'function';
+    this.recordVideoEvent(`start:${token}`);
 
-    const failVideo = (reason: string) => {
-      if (token !== this.videoToken || this.destroyed) return;
+    // Pause heavy software-GL RAF while media pipeline decodes the first frame so SwiftShader
+    // cannot starve Chromium's H.264 decoder / texImage2D upload.
+    if (this.softwareGl) {
+      this.syncLoopState();
+    }
+
+    const failVideo = (reason: string, errCode = 0) => {
+      if (!isCurrent()) return;
+      this.recordVideoEvent(`error:${errCode}:${reason.slice(0, 48)}`);
       this.releaseVideoElement();
       this.backdropIsVideo = false;
       this.backdropIsCustom = false;
       this.hasBackdropTex = false;
       this.backdropKind = 'none';
+      this.videoState = 'error';
+      this.videoErrorCode = errCode;
+      this.videoLoadMs = Math.round(performance.now() - this.videoLoadStartedAt);
       this.uploadFallbackImagePixel();
       this.options.onBackdropError?.(reason);
       this.renderFrame(0);
+      this.syncLoopState();
     };
 
-    // 10-second readiness probe fallback (slow disks / software decoders need more than 3s)
+    // 10-second readiness probe fallback
     this.videoProbeTimer = window.setTimeout(() => {
-      if (!this.videoReady && token === this.videoToken) {
-        failVideo('Video backdrop readiness probe timed out after 10s');
+      if (!this.videoReady && isCurrent()) {
+        failVideo('Video backdrop readiness probe timed out after 10s', video.error?.code ?? 0);
       }
     }, 10000);
 
-    const scheduleRvfc = () => {
-      if (
-        token !== this.videoToken ||
-        this.destroyed ||
-        !this.videoEl ||
-        typeof this.videoEl.requestVideoFrameCallback !== 'function'
-      ) {
+    const tryCommitFirstFrame = (eventName: string) => {
+      if (!isCurrent() || this.videoReady) return;
+      if (video.readyState < 2) {
+        this.recordVideoEvent(`${eventName}:rs${video.readyState}`);
         return;
       }
-      this.videoRvfcId = this.videoEl.requestVideoFrameCallback(() => {
-        this.videoRvfcId = null;
-        if (token !== this.videoToken || this.destroyed || !this.videoEl) return;
-        this.videoHasNewFrame = true;
-        if (!this.contextLost && !this.fallback && this.rafId === null && this.videoReady) {
-          if (this.uploadVideoToTexture(this.videoEl)) {
-            this.renderFrame(0);
-          }
-        }
-        if (this.active && !this.frozen && !this.isReducedMotion()) {
-          scheduleRvfc();
-        }
-      });
-    };
-
-    video.addEventListener('error', () => {
-      failVideo('Video backdrop failed to load or decode');
-    });
-
-    video.addEventListener('loadeddata', () => {
-      if (token !== this.videoToken || this.destroyed) return;
-      if (this.videoProbeTimer !== null) {
-        clearTimeout(this.videoProbeTimer);
-        this.videoProbeTimer = null;
-      }
-
       const vw = video.videoWidth || 0;
       const vh = video.videoHeight || 0;
       // <= 1080p resolution guard (supports both landscape 1920x1080 and portrait 1080x1920)
       if (vw <= 0 || vh <= 0 || Math.max(vw, vh) > 1920 || Math.min(vw, vh) > 1080) {
-        failVideo(`Video backdrop resolution exceeds 1080p guard (${vw}x${vh})`);
+        failVideo(`Video backdrop resolution exceeds 1080p guard (${vw}x${vh})`, 0);
         return;
       }
-
-      this.videoReady = true;
-      this.backdropAspect = vw / Math.max(1, vh);
-      this.hasBackdropTex = true;
-      this.backdropKind =
-        this.proceduralBackdrop() ?? 'custom_video';
-
       if (!this.uploadVideoToTexture(video)) {
         return;
       }
+      if (this.videoProbeTimer !== null) {
+        clearTimeout(this.videoProbeTimer);
+        this.videoProbeTimer = null;
+      }
+      this.videoReady = true;
+      this.videoLoading = false;
+      this.videoState = 'ready';
+      this.videoCommittedReadyState = video.readyState;
+      this.videoErrorCode = 0;
+      this.videoLoadMs = Math.round(performance.now() - this.videoLoadStartedAt);
+      this.videoFramesPresented += 1;
+      this.backdropAspect = vw / Math.max(1, vh);
+      this.hasBackdropTex = true;
+      this.backdropKind = this.proceduralBackdrop() ?? 'custom_video';
       this.videoLastTime = video.currentTime;
       this.videoHasNewFrame = false;
+      this.recordVideoEvent(`ready:${eventName}:${vw}x${vh}:${this.videoLoadMs}ms`);
       this.renderFrame(0);
+      this.syncLoopState();
       this.syncVideoPlayback();
-      if (this.videoHasRvfc && this.active && !this.frozen && !this.isReducedMotion()) {
-        scheduleRvfc();
-      }
+    };
+
+    video.addEventListener(
+      'error',
+      () => {
+        const code = video.error?.code ?? 0;
+        failVideo(`Video backdrop failed to load or decode (code=${code})`, code);
+      },
+      { signal: abort.signal }
+    );
+
+    video.addEventListener(
+      'loadedmetadata',
+      () => {
+        if (!isCurrent()) return;
+        this.recordVideoEvent(`meta:${video.videoWidth}x${video.videoHeight}`);
+        if (video.readyState >= 2) {
+          tryCommitFirstFrame('loadedmetadata');
+        }
+      },
+      { signal: abort.signal }
+    );
+
+    video.addEventListener('loadeddata', () => tryCommitFirstFrame('loadeddata'), {
+      signal: abort.signal,
+    });
+    video.addEventListener('canplay', () => tryCommitFirstFrame('canplay'), {
+      signal: abort.signal,
+    });
+    video.addEventListener('canplaythrough', () => tryCommitFirstFrame('canplaythrough'), {
+      signal: abort.signal,
+    });
+    video.addEventListener('playing', () => tryCommitFirstFrame('playing'), {
+      signal: abort.signal,
     });
 
     video.src = url;
     video.load();
+    // Kick muted play() immediately so Chromium's media pipeline prioritizes decoding frame 0;
+    // tryCommitFirstFrame() immediately calls syncVideoPlayback() which pauses if reduced/frozen/paused/inactive.
+    void video.play().catch(() => {
+      // Autoplay/abort errors are harmless here; load/error listeners report real media failures.
+    });
+    if (video.readyState >= 2) {
+      tryCommitFirstFrame('sync');
+    }
+  }
+
+  private startVideoRvfc(): void {
+    const video = this.videoEl;
+    if (
+      !video ||
+      !this.videoReady ||
+      !this.videoHasRvfc ||
+      this.videoRvfcId !== null ||
+      typeof video.requestVideoFrameCallback !== 'function'
+    ) {
+      return;
+    }
+    const token = this.videoToken;
+    const stepRvfc = () => {
+      this.videoRvfcId = null;
+      if (token !== this.videoToken || this.destroyed || !this.videoEl) return;
+      this.videoHasNewFrame = true;
+      this.videoFramesPresented += 1;
+      if (!this.contextLost && !this.fallback && this.rafId === null && this.videoReady) {
+        if (this.uploadVideoToTexture(this.videoEl)) {
+          this.renderFrame(0);
+        }
+      }
+      if (this.shouldPlayVideo()) {
+        this.videoRvfcId = this.videoEl.requestVideoFrameCallback(stepRvfc);
+      }
+    };
+    this.videoRvfcId = video.requestVideoFrameCallback(stepRvfc);
+  }
+
+  private stopVideoRvfc(): void {
+    const video = this.videoEl;
+    if (
+      video &&
+      this.videoRvfcId !== null &&
+      typeof video.cancelVideoFrameCallback === 'function'
+    ) {
+      video.cancelVideoFrameCallback(this.videoRvfcId);
+    }
+    this.videoRvfcId = null;
+  }
+
+  private shouldPlayVideo(): boolean {
+    return (
+      this.active &&
+      !this.isPageHidden() &&
+      !this.frozen &&
+      !this.isReducedMotion() &&
+      !this.isPausedIdle()
+    );
   }
 
   private syncVideoPlayback(): void {
     const video = this.videoEl;
     if (!video || !this.videoReady) return;
-    if (this.active && !this.frozen && !this.isReducedMotion()) {
+    if (this.shouldPlayVideo()) {
       void video.play().catch(() => {
         // Ignored if headless/autoplay blocked; decoded frame remains on texture
       });
-      if (
-        this.videoHasRvfc &&
-        this.videoRvfcId === null &&
-        typeof video.requestVideoFrameCallback === 'function'
-      ) {
-        const token = this.videoToken;
-        const stepRvfc = () => {
-          this.videoRvfcId = null;
-          if (token !== this.videoToken || this.destroyed || !this.videoEl) return;
-          this.videoHasNewFrame = true;
-          if (this.active && !this.frozen && !this.isReducedMotion()) {
-            this.videoRvfcId = this.videoEl.requestVideoFrameCallback(stepRvfc);
-          }
-        };
-        this.videoRvfcId = video.requestVideoFrameCallback(stepRvfc);
-      }
+      this.startVideoRvfc();
     } else {
       video.pause();
-      if (
-        this.videoRvfcId !== null &&
-        typeof video.cancelVideoFrameCallback === 'function'
-      ) {
-        video.cancelVideoFrameCallback(this.videoRvfcId);
-        this.videoRvfcId = null;
-      }
+      this.stopVideoRvfc();
     }
   }
 
   private releaseVideoElement(): void {
     this.videoToken += 1;
+    this.videoLoading = false;
     if (this.videoProbeTimer !== null) {
       clearTimeout(this.videoProbeTimer);
       this.videoProbeTimer = null;
     }
+    this.stopVideoRvfc();
+    this.videoAbort?.abort();
+    this.videoAbort = null;
     const video = this.videoEl;
     this.videoEl = null;
     this.videoReady = false;
     this.videoHasNewFrame = false;
     this.videoLastTime = -1;
     if (video) {
-      if (
-        this.videoRvfcId !== null &&
-        typeof video.cancelVideoFrameCallback === 'function'
-      ) {
-        video.cancelVideoFrameCallback(this.videoRvfcId);
-      }
-      this.videoRvfcId = null;
       video.pause();
       video.removeAttribute('src');
       video.load();
@@ -840,6 +984,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
   }
 
   releaseMedia(): void {
+    this.backdropToken += 1;
     this.releaseVideoElement();
     this.fetchAbort?.abort();
     this.fetchAbort = null;
@@ -901,7 +1046,12 @@ class WebGL2RadioRenderer implements RadioRenderer {
         this.lastGlError = err;
       }
     }
-    const stopped = this.isReducedMotion() || this.frozen || !this.active;
+    const stopped =
+      this.isReducedMotion() ||
+      this.frozen ||
+      !this.active ||
+      this.isPausedIdle() ||
+      this.isPageHidden();
     return {
       renderer: 'webgl2',
       scene: this.getResolvedScene(),
@@ -918,6 +1068,16 @@ class WebGL2RadioRenderer implements RadioRenderer {
       backdropKind: this.backdropKind,
       stateRev: this.stateRev,
       softwareGl: this.softwareGl,
+      rafCount: this.rafCount,
+      videoState: this.videoState,
+      videoReadyState: this.videoEl?.readyState ?? 0,
+      videoCommittedReadyState: this.videoCommittedReadyState,
+      videoWidth: this.videoEl?.videoWidth ?? 0,
+      videoHeight: this.videoEl?.videoHeight ?? 0,
+      videoFramesPresented: this.videoFramesPresented,
+      videoErrorCode: this.videoErrorCode,
+      videoLoadMs: this.videoLoadMs,
+      videoEvents: this.videoEvents.slice(),
     };
   }
 
@@ -932,6 +1092,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.resizeDebounceId = null;
     }
     this.osReducedMotionQuery?.removeEventListener('change', this.onReducedMotionChange);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     this.canvas.removeEventListener('webglcontextlost', this.handleContextLost);
     this.canvas.removeEventListener('webglcontextrestored', this.handleContextRestored);
 
@@ -1481,14 +1644,23 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
   private syncLoopState(): void {
     if (this.destroyed || this.contextLost || this.fallback) return;
-    const shouldAnimate = this.active && !this.frozen && !this.isReducedMotion();
+    const videoStarvationGuard = this.softwareGl && this.videoLoading;
+    const shouldAnimate =
+      this.active &&
+      !this.isPageHidden() &&
+      !this.frozen &&
+      !this.isReducedMotion() &&
+      !this.isPausedIdle() &&
+      !videoStarvationGuard;
     if (!shouldAnimate) {
       this.lastStepTimeDelta = 0;
       if (this.rafId !== null) {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
       }
-      this.renderFrame(0);
+      if (!this.isPageHidden() && !videoStarvationGuard) {
+        this.renderFrame(0);
+      }
       return;
     }
     if (this.rafId === null) {
@@ -1500,11 +1672,20 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private onRaf = (now: number): void => {
     this.rafId = null;
     if (this.destroyed || this.contextLost || this.fallback) return;
-    if (!this.active || this.frozen || this.isReducedMotion()) {
+    const videoStarvationGuard = this.softwareGl && this.videoLoading;
+    if (
+      !this.active ||
+      this.isPageHidden() ||
+      this.frozen ||
+      this.isReducedMotion() ||
+      this.isPausedIdle() ||
+      videoStarvationGuard
+    ) {
       this.lastStepTimeDelta = 0;
       return;
     }
 
+    this.rafCount += 1;
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastRafAt) / 1000));
     this.lastRafAt = now;
 
@@ -1525,7 +1706,17 @@ class WebGL2RadioRenderer implements RadioRenderer {
     const frameCpuMs = performance.now() - t0;
     this.stepPerformanceGovernor(frameCpuMs);
 
-    this.rafId = requestAnimationFrame(this.onRaf);
+    if (
+      !this.destroyed &&
+      this.active &&
+      !this.isPageHidden() &&
+      !this.frozen &&
+      !this.isReducedMotion() &&
+      !this.isPausedIdle() &&
+      !(this.softwareGl && this.videoLoading)
+    ) {
+      this.rafId = requestAnimationFrame(this.onRaf);
+    }
   };
 
   private stepPerformanceGovernor(frameCpuMs: number): void {
@@ -1533,9 +1724,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.governorSamples += 1;
     this.ewmaFrameMs = this.ewmaFrameMs * (1 - EWMA_ALPHA) + frameCpuMs * EWMA_ALPHA;
 
-    if (this.governorSamples >= 20 && this.ewmaFrameMs > 22.0) {
+    if (this.ewmaFrameMs > 22.0) {
       // Extremely slow frames (software GL, overloaded GPU) converge in a few frames, not 20
-      const urgent = this.ewmaFrameMs > 80;
+      const urgent = this.ewmaFrameMs > 80 || this.softwareGl;
       const needed = urgent ? 3 : this.ewmaFrameMs > 40 ? 8 : 20;
       if (this.governorSamples < needed) {
         return;
@@ -2007,6 +2198,7 @@ export function createRadioRenderer(
     antialias: false,
     depth: false,
     stencil: false,
+    preserveDrawingBuffer: true,
     powerPreference: 'high-performance',
   });
 

@@ -99,6 +99,44 @@ impl ReadingApp {
     /// On failure, persist the raw reader context (current page/href/cfi,
     /// searching state, last WebView error) to stderr and the artifacts dir so
     /// CI failures can be traced back to the failing navigation (issue #15).
+    fn smoke_enter_step40(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawer_before = self.drawer.clone();
+        let pre_cfi = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| Some(&b.id) == self.active_book.as_ref())
+            .and_then(|b| b.location.as_ref())
+            .map(|l| l.cfi.clone())
+            .unwrap_or_default();
+        self.smoke_step40_drawer_before = drawer_before.clone();
+        self.smoke_step40_pre_cfi = pre_cfi.clone();
+        self.smoke_expected_mode = self.store.state.mode.clone();
+        self.smoke_target_location_seq = self.smoke_location_seq;
+        let req_before = self.request;
+        self.act(Action::CloseEcho, window, cx);
+        if self.request == req_before {
+            // Drawer was already empty so CloseEcho did not send Restore; explicitly
+            // request a same-session position sync using the frozen v1 Restore command (P1-12).
+            self.send(BridgeCommand::Restore {}, cx);
+            self.smoke_step40_cmd_sent = "explicit_restore".into();
+        } else {
+            self.smoke_step40_cmd_sent = "close_echo_restore".into();
+        }
+        self.smoke_step40_req_id = self.request;
+        println!(
+            "GLOW_SMOKE step40_enter drawer_before={:?} session={} cmd_sent={} req_id={} pre_loc_seq={} pre_cfi={:?}",
+            drawer_before,
+            self.session,
+            self.smoke_step40_cmd_sent,
+            self.smoke_step40_req_id,
+            self.smoke_target_location_seq,
+            pre_cfi,
+        );
+        self.smoke_advance(40, cx);
+    }
+
     fn smoke_dump_error_context(&mut self, window: &Window, cx: &Context<Self>, tag: &str) {
         let active = self
             .store
@@ -115,11 +153,19 @@ impl ReadingApp {
             .unwrap_or("");
         let vp = window.viewport_size();
         let context = format!(
-            "step={} page={:?} drawer={} opened={} searching={} search_results={} mode={} font_size={:?} viewport={:.0}x{:.0} narrow={} scale={} loc_seq={} target_loc_seq={} cfi={:?} chapter={:?} toc={} error={:?} last_reader_error={:?}",
+            "step={} page={:?} drawer={} opened={} session={} req_id={} last_event={} last_cmd={} confirmed={} step40_drawer={:?} step40_cmd={} step40_req_id={} searching={} search_results={} mode={} font_size={:?} viewport={:.0}x{:.0} narrow={} scale={} loc_seq={} target_loc_seq={} cfi={:?} chapter={:?} toc={} error={:?} last_reader_error={:?}",
             self.smoke_step,
             self.page,
             self.drawer,
             self.opened,
+            self.session,
+            self.request,
+            self.last_event,
+            self.smoke_last_command,
+            self.session_location_confirmed,
+            self.smoke_step40_drawer_before,
+            self.smoke_step40_cmd_sent,
+            self.smoke_step40_req_id,
             self.searching,
             self.search_results.len(),
             self.store.state.mode,
@@ -307,15 +353,15 @@ impl ReadingApp {
                 self.act(Action::Bookmark, window, cx);
                 self.act(Action::Mode, window, cx);
                 self.smoke_expected_mode = self.store.state.mode.clone();
-                self.act(Action::TypeSize(1), window, cx);
+                // Open real mounted Typography control first, then step via focused real slider in step 137 (P0-11)
                 self.act(Action::Typography, window, cx);
-                // On wide viewports the WebView remains visible beside the
-                // typography drawer, so step 38 waits for the live reflow
-                // location. On narrow viewports (e.g. 1024x720) opening the
-                // drawer hides the WebView and defers reflow until close; step
-                // 38 captures typography and step 53 verifies restore after
-                // closing the drawer (issue #15 / PR #16).
+                self.smoke_advance(137, cx);
+            }
+            137 if self.smoke_render_count > self.smoke_target_render && self.drawer == "type" => {
                 self.smoke_target_location_seq = self.smoke_location_seq;
+                let size_focus = self.slider_focuses[SliderTarget::ReaderFontSize.index()].clone();
+                window.focus(&size_focus, cx);
+                window.dispatch_action(Box::new(Next), cx);
                 self.smoke_advance(38, cx);
             }
             38 if self.smoke_render_count > self.smoke_target_render
@@ -485,7 +531,9 @@ impl ReadingApp {
             54 if self.smoke_render_count > self.smoke_target_render && self.drawer == "type" => {
                 self.smoke_target_location_seq = self.smoke_location_seq;
                 self.smoke_expected_mode = self.store.state.mode.clone();
-                self.act(Action::TypeSize(1), window, cx);
+                let size_focus = self.slider_focuses[SliderTarget::ReaderFontSize.index()].clone();
+                window.focus(&size_focus, cx);
+                window.dispatch_action(Box::new(Next), cx);
                 self.smoke_advance(56, cx);
             }
             56 if self.smoke_render_count > self.smoke_target_render
@@ -571,14 +619,17 @@ impl ReadingApp {
                     self.smoke_target_location_seq = self.smoke_location_seq;
                     self.act(Action::Mode, window, cx);
                     self.smoke_expected_mode = self.store.state.mode.clone();
-                    self.act(Action::TypeSize(1), window, cx);
                     self.act(Action::Typography, window, cx);
-                    self.smoke_advance(60, cx);
+                    self.smoke_advance(160, cx);
                 } else {
-                    self.smoke_target_location_seq = self.smoke_location_seq;
-                    self.act(Action::CloseEcho, window, cx);
-                    self.smoke_advance(40, cx);
+                    self.smoke_enter_step40(window, cx);
                 }
+            }
+            160 if self.smoke_render_count > self.smoke_target_render && self.drawer == "type" => {
+                let size_focus = self.slider_focuses[SliderTarget::ReaderFontSize.index()].clone();
+                window.focus(&size_focus, cx);
+                window.dispatch_action(Box::new(Next), cx);
+                self.smoke_advance(60, cx);
             }
             60 if self.smoke_render_count > self.smoke_target_render
                 && self.drawer == "type"
@@ -633,15 +684,69 @@ impl ReadingApp {
                             self.act(Action::ExitFocus, window, cx);
                             self.smoke_wide_used_focus = false;
                         }
-                        self.smoke_target_location_seq = self.smoke_location_seq;
-                        self.act(Action::CloseEcho, window, cx);
-                        self.smoke_advance(40, cx);
+                        self.smoke_enter_step40(window, cx);
                     }
                 }
             }
-            40 if self.smoke_location_seq > self.smoke_target_location_seq => {
-                self.act(Action::Page(Page::Shelf), window, cx);
-                self.smoke_advance(2, cx);
+            40 if self.smoke_location_seq > self.smoke_target_location_seq
+                && self.session_location_confirmed
+                && active_book
+                    .and_then(|b| b.location.as_ref())
+                    .is_some_and(|l| glow_core::model::valid_cfi(&l.cfi)) =>
+            {
+                self.smoke_request_restore_probe(
+                    cx,
+                    "step40_sync",
+                    &self.smoke_step40_pre_cfi,
+                    &self.smoke_expected_mode,
+                );
+                self.smoke_advance(62, cx);
+            }
+            62 => {
+                if let Some(probe) = self.smoke_take_restore_probe("step40_sync") {
+                    let settling = probe
+                        .get("settling")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let mode_matches = probe.get("mode").and_then(|v| v.as_str())
+                        == Some(self.smoke_expected_mode.as_str());
+                    let manager_matches = probe.get("manager").and_then(|v| v.as_str())
+                        == probe.get("expectedManager").and_then(|v| v.as_str());
+                    if (settling || !mode_matches || !manager_matches)
+                        && self.smoke_step_started.elapsed() < Duration::from_secs(12)
+                    {
+                        self.smoke_request_restore_probe(
+                            cx,
+                            "step40_sync",
+                            &self.smoke_step40_pre_cfi,
+                            &self.smoke_expected_mode,
+                        );
+                    } else if probe.get("ok").and_then(|v| v.as_bool()) != Some(true)
+                        || probe.get("sameChapter").and_then(|v| v.as_bool()) != Some(true)
+                        || probe.get("hidden").and_then(|v| v.as_bool()) != Some(false)
+                    {
+                        let msg = format!(
+                            "step40_sync_probe_failed drawer_before={:?} cmd={} req_id={} probe={probe}",
+                            self.smoke_step40_drawer_before,
+                            self.smoke_step40_cmd_sent,
+                            self.smoke_step40_req_id
+                        );
+                        self.smoke_fail(window, cx, "failure-step40-sync", &msg);
+                        return;
+                    } else {
+                        println!(
+                            "GLOW_SMOKE step40_synced drawer_before={:?} session={} cmd={} req_id={} loc_seq={} pre_cfi={:?} probe={probe}",
+                            self.smoke_step40_drawer_before,
+                            self.session,
+                            self.smoke_step40_cmd_sent,
+                            self.smoke_step40_req_id,
+                            self.smoke_location_seq,
+                            self.smoke_step40_pre_cfi,
+                        );
+                        self.act(Action::Page(Page::Shelf), window, cx);
+                        self.smoke_advance(2, cx);
+                    }
+                }
             }
             2 if self.smoke_render_count > self.smoke_target_render && self.page == Page::Shelf => {
                 self.smoke_capture(window, "shelf-resume");
@@ -668,6 +773,8 @@ impl ReadingApp {
                 && self.mood_reply.is_some() =>
             {
                 self.smoke_capture(window, "mood");
+                self.journal_breathing_open = false;
+                self.close_journal_secondary_layers();
                 self.smoke_advance(31, cx);
             }
             31 if self.smoke_render_count > self.smoke_target_render
@@ -680,15 +787,20 @@ impl ReadingApp {
             4 if self.smoke_render_count > self.smoke_target_render
                 && self.page == Page::Themes =>
             {
+                self.smoke_capture(window, "themes-first-frame");
+                self.smoke_advance(63, cx);
+            }
+            63 if self.page == Page::Themes
+                && (self.all_builtin_gallery_images_ready()
+                    || self.smoke_step_started.elapsed() > Duration::from_secs(6)) =>
+            {
+                println!(
+                    "GLOW_SMOKE gallery_ready={}",
+                    self.all_builtin_gallery_images_ready()
+                );
                 self.smoke_capture(window, "themes");
                 self.act(Action::PickTheme(3), window, cx);
                 self.act(Action::Page(Page::Shelf), window, cx);
-                self.motion
-                    .on_mouse_move(point(px(620.), px(190.)), false, true);
-                self.motion
-                    .on_mouse_move(point(px(690.), px(210.)), false, true);
-                self.motion.on_click(point(px(680.), px(230.)), false, true);
-                self.motion.step(false, true, true);
                 self.smoke_advance(41, cx);
             }
             41 if self.smoke_render_count > self.smoke_target_render
@@ -697,10 +809,6 @@ impl ReadingApp {
             {
                 self.smoke_capture(window, "prism-shelf");
                 self.act(Action::OpenBreathingRoom, window, cx);
-                self.motion
-                    .on_mouse_move(point(px(470.), px(260.)), false, true);
-                self.motion.on_click(point(px(470.), px(260.)), false, true);
-                self.motion.step(false, true, true);
                 self.smoke_advance(42, cx);
             }
             42 if self.smoke_render_count > self.smoke_target_render

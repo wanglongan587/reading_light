@@ -1,7 +1,10 @@
 use super::*;
 
 impl ReadingApp {
-    pub(super) fn book_away_over_72h(book: &glow_core::Book) -> bool {
+    pub(super) fn book_away_over_72h_at(
+        book: &glow_core::Book,
+        now_utc: time::OffsetDateTime,
+    ) -> bool {
         let Some(raw) = book
             .updated_at
             .as_deref()
@@ -15,21 +18,38 @@ impl ReadingApp {
         else {
             return false;
         };
-        let elapsed_secs = (time::OffsetDateTime::now_utc() - last_read).whole_seconds();
-        elapsed_secs > 72 * 3600
+        let elapsed = now_utc - last_read;
+        elapsed > time::Duration::hours(72)
     }
 
     pub(super) fn is_reunion_eligible(&self, book: &glow_core::Book) -> bool {
-        let resumable = book.location.is_some() || book.progress.unwrap_or(0.0) >= 0.02;
+        let resumable = book
+            .location
+            .as_ref()
+            .is_some_and(|l| !l.cfi.trim().is_empty())
+            || book.progress.unwrap_or(0.0) > 0.0;
         let unfinished = book.finished_at.is_none()
             && book.completion_ticket_no.is_none()
             && book.shelf_status.as_deref() != Some("finished");
         if !resumable || !unfinished {
             return false;
         }
-        self.spoilers
-            .contains(&format!("__reunion_eligible:{}", book.id))
-            || Self::book_away_over_72h(book)
+        if self
+            .spoilers
+            .contains(&format!("__reunion_manual:{}", book.id))
+            || self
+                .spoilers
+                .contains(&format!("__reunion_eligible:{}", book.id))
+        {
+            return true;
+        }
+        if self
+            .spoilers
+            .contains(&format!("__reunion_checked:{}", book.id))
+        {
+            return false;
+        }
+        Self::book_away_over_72h_at(book, self.app_utc_now())
     }
 
     pub(super) fn shared_memory_terms(
@@ -94,7 +114,7 @@ impl ReadingApp {
         found
     }
 
-    fn resolve_memory_jump_target(&self, hit: &MemoryHit) -> Option<(String, String)> {
+    pub(super) fn resolve_memory_jump_target(&self, hit: &MemoryHit) -> Option<(String, String)> {
         if hit.kind == "highlight" {
             let target_book_id = hit.book_id.as_deref()?;
             let book = self
@@ -246,7 +266,7 @@ impl ReadingApp {
             && (self.spoilers.contains("__reader_tools_open")
                 || self.zen_reveal_top
                 || (!self.drawer.is_empty() && self.drawer != "echo"));
-        let chrome_opacity = if echo_open { 0.72 } else { 1.0 };
+        let chrome_opacity = if echo_open { 0.84 } else { 1.0 };
 
         // Default quiet header: Return to Study + Book Title / Chapter + on-demand Tools trigger
         let header_meta = match chapter {
@@ -395,60 +415,109 @@ impl ReadingApp {
 
         let narrow = self.is_narrow_reader(window);
         let narrow_type_sheet = narrow && self.drawer == "type";
-        let mut body = h_flex().flex_1().min_h_0().w_full();
-        if self.drawer.is_empty() || !narrow || narrow_type_sheet {
+        let echo_side_by_side = echo_open && self.echo_side_by_side(window);
+        let echo_bottom = echo_open && !echo_side_by_side;
+        let show_stage = self.drawer.is_empty() || !narrow || narrow_type_sheet || echo_open;
+        let mut stage_wrap_opt = if show_stage {
             let mut stage_wrap = div()
+                .id("reader-stage-wrap")
+                .debug_selector(|| "reader-stage-wrap".into())
                 .relative()
                 .flex_1()
-                .h_full()
                 .min_w_0()
+                .min_h_0()
                 .child(self.reader_stage_backdrop());
+            if echo_bottom {
+                stage_wrap = stage_wrap.w_full();
+            } else {
+                stage_wrap = stage_wrap.h_full();
+            }
             if let Some(view) = &self.webview {
                 stage_wrap = stage_wrap.child(view.clone());
             }
-            body = body.child(stage_wrap);
-        }
-        if !self.drawer.is_empty() && !narrow_type_sheet {
-            let drawer_fade = if t.reduced_motion || cfg!(test) || self.is_smoke() {
-                1.0
-            } else {
-                let raw = (self.drawer_opened_at.elapsed().as_secs_f32() / 0.15).clamp(0.0, 1.0);
-                0.86 + 0.14 * (1.0 - (1.0 - raw).powi(3))
-            };
-            if echo_open {
-                // Tier 2: <= 300px uncoated-paper "Clipped Margin Slip"
-                let slip = div()
-                    .id("echo-margin-slip")
-                    .debug_selector(|| "echo-margin-slip".into())
-                    .h_full()
-                    .w(px(300.))
-                    .max_w_full()
-                    .flex_shrink_0()
-                    .opacity(drawer_fade)
-                    .bg(rgb(hex(&t.paper)))
-                    .border_l_1()
-                    .border_color(self.border_subtle())
-                    .child(self.reader_drawer(window, cx));
-                if narrow {
-                    body = body.justify_end().bg(rgb(hex(&t.paper))).child(slip);
-                } else {
-                    body = body.child(slip);
-                }
-            } else {
-                let panel = div().h_full().opacity(drawer_fade);
-                let panel = if narrow {
-                    panel.flex_1().min_w_0().bg(self.card_surface())
-                } else {
-                    panel
-                        .w(px(356.))
+            Some(stage_wrap)
+        } else {
+            None
+        };
+        let drawer_fade = if t.reduced_motion || cfg!(test) || self.is_smoke() {
+            1.0
+        } else {
+            let raw = (self.drawer_opened_at.elapsed().as_secs_f32() / 0.15).clamp(0.0, 1.0);
+            0.86 + 0.14 * (1.0 - (1.0 - raw).powi(3))
+        };
+        let body = if echo_bottom {
+            // Tier 2 narrow layout (W < 916px): keep reader stage visible above and dock
+            // right-aligned <=300px echo slip below with max 40% available height & independent scroll.
+            let slip = div()
+                .id("echo-margin-slip")
+                .debug_selector(|| "echo-margin-slip".into())
+                .h_full()
+                .min_h_0()
+                .w(px(300.))
+                .max_w_full()
+                .flex_shrink_0()
+                .opacity(drawer_fade)
+                .bg(rgb(hex(&t.paper)))
+                .border_l_1()
+                .border_t_1()
+                .border_color(self.border_subtle())
+                .child(self.reader_drawer(window, cx));
+            let slip_dock = h_flex()
+                .id("echo-bottom-dock")
+                .w_full()
+                .h(relative(0.40))
+                .min_h_0()
+                .flex_shrink_0()
+                .justify_end()
+                .bg(rgb(hex(&t.paper)))
+                .child(slip);
+            let mut col = v_flex().flex_1().min_h_0().w_full().bg(rgb(hex(&t.paper)));
+            if let Some(stage_wrap) = stage_wrap_opt.take() {
+                col = col.child(stage_wrap);
+            }
+            col.child(slip_dock)
+        } else {
+            let mut row = h_flex().flex_1().min_h_0().w_full().bg(rgb(hex(&t.paper)));
+            if echo_side_by_side {
+                row = row.gap(px(16.));
+            }
+            if let Some(stage_wrap) = stage_wrap_opt.take() {
+                row = row.child(stage_wrap);
+            }
+            if !self.drawer.is_empty() && !narrow_type_sheet {
+                if echo_side_by_side {
+                    // Tier 2 side-by-side (W >= 916px): reader >= 600px, 16px gap, 300px margin slip.
+                    let slip = div()
+                        .id("echo-margin-slip")
+                        .debug_selector(|| "echo-margin-slip".into())
+                        .h_full()
+                        .min_h_0()
+                        .w(px(300.))
+                        .max_w_full()
                         .flex_shrink_0()
-                        .bg(self.card_surface())
+                        .opacity(drawer_fade)
+                        .bg(rgb(hex(&t.paper)))
                         .border_l_1()
                         .border_color(self.border_subtle())
-                };
-                body = body.child(panel.child(self.reader_drawer(window, cx)));
+                        .child(self.reader_drawer(window, cx));
+                    row = row.child(slip);
+                } else {
+                    let panel = div().h_full().min_h_0().opacity(drawer_fade);
+                    let panel = if narrow {
+                        panel.flex_1().min_w_0().bg(self.card_surface())
+                    } else {
+                        panel
+                            .w(px(356.))
+                            .flex_shrink_0()
+                            .bg(self.card_surface())
+                            .border_l_1()
+                            .border_color(self.border_subtle())
+                    };
+                    row = row.child(panel.child(self.reader_drawer(window, cx)));
+                }
             }
-        }
+            row
+        };
         // Subtle borderless footer: Prev/Next + single tabular-nums percentage progress + quiet bookmark (NO pixel pet!)
         let mut bottom = h_flex()
             .id("reader-footer")
@@ -491,7 +560,11 @@ impl ReadingApp {
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(self.ui_font())
                     .text_color(rgb(hex(&t.muted)))
-                    .child(format!("{:.0}%", progress * 100.0)),
+                    .child(if progress >= 0.9999 {
+                        "100%".to_owned()
+                    } else {
+                        format!("{}%", (progress * 100.0).round().min(99.0) as u32)
+                    }),
             );
         }
         bottom = bottom.child(div().flex_1().min_w(px(8.)));
@@ -532,24 +605,44 @@ impl ReadingApp {
         }
         // Quiet, collapsible plain-paper spoiler-free reunion slip at top of chapter (away > 72h)
         if reunion_visible && let Some(active_book) = book {
-            let pct = (active_book.progress.unwrap_or(0.0) * 100.0).round() as u32;
-            let reunion_hint = active_book
-                .companion
+            let verified = self.build_book_spoiler_context_by_id(&active_book.id).ok();
+            let pct = verified
                 .as_ref()
-                .map(|c| c.resume_moment.clone())
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    active_book.highlights.last().map(|h| {
-                        let quote: String = h.text.chars().take(42).collect();
-                        if self.locale().is_english() {
-                            format!("Last highlight: “{quote}”")
-                        } else {
-                            format!("上次划下的句子：「{quote}」")
-                        }
-                    })
+                .map(|(_, ctx)| ctx.progress_percent as u32)
+                .unwrap_or_else(|| (active_book.progress.unwrap_or(0.0) * 100.0).floor() as u32);
+            let reunion_hint = verified
+                .as_ref()
+                .filter(|(_, ctx)| ctx.total_read_chars > 0)
+                .and_then(|(epub_bytes, ctx)| {
+                    self.validated_companion_cache_for_book(active_book, ctx)
+                        .map(|c| c.resume_moment.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            active_book
+                                .highlights
+                                .iter()
+                                .rev()
+                                .find(|h| {
+                                    glow_core::book_context::is_cfi_within_boundary(
+                                        epub_bytes, &h.cfi, ctx,
+                                    )
+                                })
+                                .map(|h| {
+                                    let quote: String = h.text.chars().take(42).collect();
+                                    if self.locale().is_english() {
+                                        format!("Last highlight: “{quote}”")
+                                    } else {
+                                        format!("上次划下的句子：「{quote}」")
+                                    }
+                                })
+                        })
                 })
                 .unwrap_or_else(|| {
-                    let ch = chapter.unwrap_or_else(|| self.tr("上次停下的页面", "your last page"));
+                    let ch = verified
+                        .as_ref()
+                        .map(|(_, ctx)| ctx.cutoff_chapter_title.as_str())
+                        .or(chapter)
+                        .unwrap_or_else(|| self.tr("上次停下的页面", "your last page"));
                     if self.locale().is_english() {
                         format!("Last read at {ch} ({pct}%). Spoiler-free recap available.")
                     } else {
@@ -621,7 +714,9 @@ impl ReadingApp {
         }
         // Inline End-of-Book Closing Paper Slip (strictly outside WebView rect; one slip at a time)
         if !self.focus_mode && !narrow_type_sheet {
-            if let Some(closing_book_id) = inline_completion_book {
+            if !self.store.state.journal_locked
+                && let Some(closing_book_id) = inline_completion_book
+            {
                 stage =
                     stage.child(
                         div()
@@ -642,8 +737,9 @@ impl ReadingApp {
                     );
             } else if !reunion_visible
                 && let Some(active_book) = book
+                && self.session_end_reached_book.as_deref() == Some(active_book.id.as_str())
                 && active_book.location.is_some()
-                && active_book.progress.is_some_and(|p| p >= 0.999)
+                && active_book.progress.is_some_and(|p| p >= 0.9999)
                 && !self
                     .spoilers
                     .contains(&format!("__closing_dismissed:{}", active_book.id))
@@ -733,21 +829,9 @@ impl ReadingApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let t = self.theme();
-        let size = self
-            .store
-            .state
-            .reader_font_size
-            .unwrap_or_else(|| self.theme().font_size);
-        let leading = self
-            .store
-            .state
-            .reader_line_height
-            .unwrap_or_else(|| self.theme().line_height);
-        let width = self
-            .store
-            .state
-            .reader_width
-            .unwrap_or_else(|| self.theme().width);
+        let size = self.effective_reader_font_size();
+        let leading = self.effective_reader_line_height();
+        let width = self.effective_reader_width();
         v_flex()
             .id("compact-typography-sheet")
             .debug_selector(|| "compact-typography-sheet".into())
@@ -1227,7 +1311,7 @@ impl ReadingApp {
                 );
             }
             let en = self.locale().is_english();
-            for highlight in book.highlights.iter().rev() {
+            for (idx, highlight) in book.highlights.iter().rev().enumerate() {
                 let excerpt = highlight.text.chars().take(180).collect::<String>();
                 let hl_hex = highlight_color_hex_for(
                     highlight.color.as_deref(),
@@ -1237,10 +1321,15 @@ impl ReadingApp {
                 let hl_label = highlight_color_name_for(highlight.color.as_deref(), en);
                 let is_editing =
                     self.highlight_note_target.as_deref() == Some(highlight.id.as_str());
-                let mut color_dots = h_flex().gap_1p5().items_center();
+                let mut color_dots = h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .items_center()
+                    .flex_shrink_0();
                 for cid in ["amber", "sage", "rose", "prism"] {
                     let chex = highlight_color_hex_for(Some(cid), hex(&t.accent), self.is_dark());
                     let selected = highlight.color.as_deref() == Some(cid);
+                    let dot_name = highlight_color_name_for(Some(cid), en);
                     let hid = highlight.id.clone();
                     color_dots = color_dots.child(
                         div()
@@ -1257,6 +1346,10 @@ impl ReadingApp {
                             } else {
                                 rgb(0x000000).opacity(0.0)
                             })
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(dot_name)
+                                    .build(window, cx)
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.act(
                                     Action::RecolorHighlight(Box::new((hid.clone(), cid.into()))),
@@ -1267,59 +1360,85 @@ impl ReadingApp {
                             .child(div().size(px(14.)).rounded_full().bg(rgb(chex))),
                     );
                 }
-                let card_draft = QuoteCardDraft {
-                    text: highlight.text.clone(),
-                    attribution: format!("《{}》 · {}", book.title, book.author),
-                    note: highlight.note.clone(),
-                    style: QuoteCardStyle::from_theme_id(&t.id),
-                };
-                let mut hl_card = v_flex()
-                    .w_full()
-                    .p_4()
-                    .gap_3()
-                    .rounded_xl()
-                    .bg(rgb(hex(&t.background)).opacity(0.62))
-                    .border_1()
-                    .border_color(self.border_subtle())
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_full()
-                                            .bg(rgb(hl_hex).opacity(0.18))
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hl_hex))
-                                            .child(hl_label),
-                                    )
-                                    .child(color_dots),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(display_time(&highlight.created_at)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pl_3()
-                            .border_l_3()
-                            .border_color(rgb(hl_hex))
-                            .text_size(px(TEXT_BODY))
-                            .font_family(self.display_font())
-                            .line_height(relative(1.6))
-                            .child(excerpt),
-                    );
+                let card_draft = QuoteCardDraft::from_active_theme(
+                    t,
+                    highlight.text.clone(),
+                    if self.locale().is_english() {
+                        format!("{} · {}", book.title, book.author)
+                    } else {
+                        format!("《{}》 · {}", book.title, book.author)
+                    },
+                    highlight.note.clone(),
+                    self.locale().is_english(),
+                );
+                let mut hl_card =
+                    v_flex()
+                        .id(SharedString::from(format!("highlight-card-{idx}")))
+                        .debug_selector(move || format!("highlight-card-{idx}"))
+                        .w_full()
+                        .min_w_0()
+                        .p_4()
+                        .gap_3()
+                        .rounded_xl()
+                        .bg(rgb(hex(&t.background)).opacity(0.62))
+                        .border_1()
+                        .border_color(self.border_subtle())
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .justify_between()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!("highlight-color-label-{idx}")
+                                                })
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(rgb(hl_hex).opacity(0.18))
+                                                .text_size(px(TEXT_SM))
+                                                .font_family(self.ui_font())
+                                                .text_color(rgb(hl_hex))
+                                                .child(hl_label),
+                                        )
+                                        .child(color_dots.debug_selector(move || {
+                                            format!("highlight-dots-{idx}")
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .debug_selector(move || format!("highlight-time-{idx}"))
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(display_time(&highlight.created_at)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .debug_selector(move || format!("highlight-excerpt-{idx}"))
+                                .w_full()
+                                .min_w_0()
+                                .pl_3()
+                                .border_l_3()
+                                .border_color(rgb(hl_hex))
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.display_font())
+                                .line_height(relative(1.6))
+                                .child(excerpt),
+                        );
                 if is_editing {
                     let note_chars = self
                         .highlight_note_input
@@ -1415,37 +1534,57 @@ impl ReadingApp {
                             ),
                     );
                 }
-                hl_card = hl_card.child(
-                    h_flex()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .child(self.button(
-                            self.tr("回到原文", "Go to Passage"),
-                            Action::Locate(highlight.cfi.clone()),
+                let has_note = highlight
+                    .note
+                    .as_deref()
+                    .is_some_and(|n| !n.trim().is_empty());
+                let mut actions_row = h_flex()
+                    .debug_selector(move || format!("highlight-actions-{idx}"))
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(self.button(
+                        self.tr("回到原文", "Go to Passage"),
+                        Action::Locate(highlight.cfi.clone()),
+                        cx,
+                    ))
+                    .child(self.button_with_icon(
+                        if has_note {
+                            self.tr("编辑批注", "Edit Note")
+                        } else {
+                            self.tr("批注", "Add Note")
+                        },
+                        IconName::PenLine,
+                        Action::EditHighlightNote(highlight.id.clone()),
+                        cx,
+                    ));
+                if has_note {
+                    actions_row = actions_row.child(
+                        self.button(
+                            self.tr("删除批注", "Delete Note"),
+                            Action::ClearHighlightNote(highlight.id.clone()),
                             cx,
-                        ))
-                        .child(self.button_with_icon(
-                            if highlight.note.is_some() {
-                                self.tr("编辑批注", "Edit Note")
-                            } else {
-                                self.tr("批注", "Add Note")
-                            },
-                            IconName::PenLine,
-                            Action::EditHighlightNote(highlight.id.clone()),
-                            cx,
-                        ))
-                        .child(self.button_with_icon(
-                            self.tr("书摘卡", "Quote Card"),
-                            IconName::ImageDown,
-                            Action::OpenQuoteCard(Box::new(card_draft)),
-                            cx,
-                        ))
-                        .child(self.button(
+                        )
+                        .debug_selector(move || format!("highlight-clear-note-{idx}")),
+                    );
+                }
+                actions_row = actions_row
+                    .child(self.button_with_icon(
+                        self.tr("书摘卡", "Quote Card"),
+                        IconName::ImageDown,
+                        Action::OpenQuoteCard(Box::new(card_draft)),
+                        cx,
+                    ))
+                    .child(
+                        self.button(
                             self.tr("删除", "Delete"),
                             Action::DeleteHighlight(highlight.id.clone()),
                             cx,
-                        )),
-                );
+                        )
+                        .debug_selector(move || format!("highlight-delete-{idx}")),
+                    );
+                hl_card = hl_card.child(actions_row);
                 list = list.child(hl_card);
             }
         }
@@ -1454,21 +1593,9 @@ impl ReadingApp {
     #[inline(never)]
     pub(super) fn drawer_type(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
-        let size = self
-            .store
-            .state
-            .reader_font_size
-            .unwrap_or_else(|| self.theme().font_size);
-        let leading = self
-            .store
-            .state
-            .reader_line_height
-            .unwrap_or_else(|| self.theme().line_height);
-        let width = self
-            .store
-            .state
-            .reader_width
-            .unwrap_or_else(|| self.theme().width);
+        let size = self.effective_reader_font_size();
+        let leading = self.effective_reader_line_height();
+        let width = self.effective_reader_width();
         v_flex()
             .gap_4()
             .child(
@@ -1627,12 +1754,13 @@ impl ReadingApp {
                     }
                 })
                 .unwrap_or_else(|| self.tr("微光阅读", "Glow Reading").to_owned());
-            let card_draft = QuoteCardDraft {
-                text: self.echo_input.clone(),
-                attribution: book_attr,
-                note: existing_hl.and_then(|h| h.note.clone()),
-                style: QuoteCardStyle::from_theme_id(&t.id),
-            };
+            let card_draft = QuoteCardDraft::from_active_theme(
+                t,
+                self.echo_input.clone(),
+                book_attr,
+                existing_hl.and_then(|h| h.note.clone()),
+                en,
+            );
             let excerpt_preview: String = self.echo_input.trim().chars().take(160).collect();
 
             // 1. Selected passage excerpt (calm uncoated paper rule)
@@ -1677,7 +1805,11 @@ impl ReadingApp {
             );
 
             // 2. Top-1 highest-relevance cross-book highlight/journal memory (zero FTS5 jargon, zero quotes.json)
-            if let Some(hit) = self.echo_memories.first() {
+            if let Some(hit) = self
+                .echo_memories
+                .iter()
+                .find(|hit| !(self.store.state.journal_locked && hit.kind == "journal"))
+            {
                 let date = hit.created_at.get(..10).unwrap_or(&hit.created_at);
                 let snippet: String = hit.excerpt.chars().take(78).collect();
                 let source_label = if hit.kind == "journal" {
@@ -1775,13 +1907,45 @@ impl ReadingApp {
                         self.button_with_icon(
                             self.tr("查看原条目", "View in Journal"),
                             IconName::NotebookPen,
-                            Action::Page(Page::Journal),
+                            Action::OpenJournalEntry(hit.entry_id.clone()),
                             cx,
                         )
                         .debug_selector(|| "echo-memory-jump".into()),
                     );
                 }
                 box_el = box_el.child(mem_card);
+            } else if let EchoMemoryLookupState::Failed(_) = &self.echo_memory_state {
+                box_el = box_el.child(
+                    v_flex()
+                        .id("echo-memory-error")
+                        .debug_selector(|| "echo-memory-error".into())
+                        .px_3()
+                        .py_2p5()
+                        .gap_2()
+                        .rounded_lg()
+                        .bg(rgb(hex(&t.background)).opacity(if is_dark { 0.45 } else { 0.52 }))
+                        .border_1()
+                        .border_color(rgb(self.danger_hex()).opacity(0.45))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.text)))
+                                .child(self.tr(
+                                    "暂时无法查找过往记忆，可离线重试；下方批注不受影响。",
+                                    "Unable to search past memories right now. Retry offline; margin notes still work.",
+                                )),
+                        )
+                        .child(
+                            self.button_with_icon(
+                                self.tr("重试查找", "Retry"),
+                                IconName::RefreshCw,
+                                Action::RetryEchoMemoryLookup,
+                                cx,
+                            )
+                            .debug_selector(|| "echo-memory-retry".into()),
+                        ),
+                );
             } else {
                 box_el = box_el.child(
                     div()
@@ -1850,6 +2014,45 @@ impl ReadingApp {
                         Textarea::new(&self.highlight_note_input)
                             .aria_label(self.tr("页边批注", "Margin note"))
                             .w_full(),
+                    )
+                    .when_some(
+                        self.pending_echo_note_save
+                            .as_ref()
+                            .filter(|p| p.cfi == self.echo_cfi && p.step2_error.is_some()),
+                        |this, _| {
+                            this.child(
+                                v_flex()
+                                    .id("echo-note-step2-pending")
+                                    .debug_selector(|| "echo-note-step2-pending".into())
+                                    .px_2p5()
+                                    .py_2()
+                                    .gap_1p5()
+                                    .rounded_lg()
+                                    .bg(rgb(hex(&t.accent)).opacity(0.10))
+                                    .border_1()
+                                    .border_color(rgb(hex(&t.accent)).opacity(0.35))
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.text)))
+                                            .child(self.tr(
+                                                "批注已保存，草稿待追加",
+                                                "Note saved; draft append pending",
+                                            )),
+                                    )
+                                    .child(
+                                        self.button_with_icon(
+                                            self.tr("重试追加草稿", "Retry Draft Append"),
+                                            IconName::RefreshCw,
+                                            Action::SaveHighlightNote,
+                                            cx,
+                                        )
+                                        .disabled(self.store.state.journal_locked)
+                                        .debug_selector(|| "echo-retry-draft-append".into()),
+                                    ),
+                            )
+                        },
                     )
                     .child(
                         h_flex()
@@ -2034,35 +2237,78 @@ impl ReadingApp {
                         .child(self.button(self.tr("停止", "Stop"), Action::CancelAiPassage, cx)),
                 );
             } else if ai_preview_open {
-                let cutoff_desc = match self.build_active_book_spoiler_context() {
-                    Ok((_, ctx)) => {
-                        if en {
+                let (cutoff_desc, can_send) = match self.echo_ai_preview.as_ref() {
+                    Some(EchoAiPreviewState::Authorized(auth)) => {
+                        let ctx = &auth.scope.context;
+                        let passage_chars = auth.scope.allowed_passage.chars().count();
+                        let ctx_chars = ctx.excerpt.chars().count().min(2400);
+                        let clip_note = if auth.scope.truncated_selection {
+                            self.tr("（选区越界部分已截断）", " (unread tail clipped)")
+                        } else {
+                            ""
+                        };
+                        let desc = if en {
                             format!(
-                                "Scope: up to “{}” ({}%), {} future chapters shielded.",
+                                "Scope: allowed passage ({passage_chars} chars){clip_note} + read context up to “{}” ({}%, {ctx_chars} chars), {} future chapters shielded. Cross-book memories & journal excluded.",
                                 ctx.cutoff_chapter_title,
                                 ctx.progress_percent,
                                 ctx.skipped_future_chapters
                             )
                         } else {
                             format!(
-                                "发送范围：仅含本段与已读至「{}」（{}%），已截断后续 {} 章。",
+                                "发送范围：仅含允许本段（{passage_chars} 字）{clip_note}与已读至「{}」（{}%，前文 {ctx_chars} 字），已截断后续 {} 章，不含跨书命中与手账。",
                                 ctx.cutoff_chapter_title,
                                 ctx.progress_percent,
                                 ctx.skipped_future_chapters
                             )
-                        }
+                        };
+                        (desc, true)
                     }
-                    Err(_) => self
-                        .tr(
-                            "发送范围：仅含当前选文与书名，不含未读章节与手账。",
-                            "Scope: selected passage and book title only.",
+                    Some(EchoAiPreviewState::Blocked(reason)) => (
+                        if en {
+                            format!("Cannot send: {reason}")
+                        } else {
+                            format!("无法发送：{reason}")
+                        },
+                        false,
+                    ),
+                    None => (
+                        self.tr(
+                            "发送范围已失效，请重新点击「问问微光」确认当前已读范围。",
+                            "Scope preview expired. Re-open Ask Glow to confirm the current read scope.",
                         )
                         .to_owned(),
+                        false,
+                    ),
                 };
                 let model_desc = format!(
                     "{} · {}",
                     self.store.state.ai.provider, self.store.state.ai.model
                 );
+                let mut preview_actions = h_flex().gap_1p5().flex_wrap();
+                if can_send {
+                    preview_actions = preview_actions.child(
+                        self.button_with_icon(
+                            self.tr("发送本段", "Send Passage"),
+                            IconName::WandSparkles,
+                            Action::AskAiPassage,
+                            cx,
+                        )
+                        .primary()
+                        .debug_selector(|| "echo-ai-confirm-send".into()),
+                    );
+                }
+                preview_actions = preview_actions
+                    .child(self.button(
+                        self.tr("取消", "Cancel"),
+                        Action::RevealSpoiler("__echo_ai_preview_close".into()),
+                        cx,
+                    ))
+                    .child(self.button(
+                        self.tr("模型设置", "AI Settings"),
+                        Action::OpenSettingsTab(SettingsTab::Ai),
+                        cx,
+                    ));
                 ai_section = ai_section.child(
                     v_flex()
                         .id("echo-ai-scope-preview")
@@ -2092,31 +2338,7 @@ impl ReadingApp {
                                     format!("当前模型：{model_desc}")
                                 }),
                         )
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .flex_wrap()
-                                .child(
-                                    self.button_with_icon(
-                                        self.tr("发送本段", "Send Passage"),
-                                        IconName::WandSparkles,
-                                        Action::AskAiPassage,
-                                        cx,
-                                    )
-                                    .primary()
-                                    .debug_selector(|| "echo-ai-confirm-send".into()),
-                                )
-                                .child(self.button(
-                                    self.tr("取消", "Cancel"),
-                                    Action::RevealSpoiler("__echo_ai_preview_close".into()),
-                                    cx,
-                                ))
-                                .child(self.button(
-                                    self.tr("模型设置", "AI Settings"),
-                                    Action::OpenSettingsTab(SettingsTab::Ai),
-                                    cx,
-                                )),
-                        ),
+                        .child(preview_actions),
                 );
             } else {
                 ai_section = ai_section.child(
@@ -2239,33 +2461,146 @@ impl ReadingApp {
         if let Some(reply) = &self.footnote_ai_reply {
             view = view.child(self.reply_card(reply));
         }
-        view.child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .flex_wrap()
-                .child(
+        let fn_preview_open = self.spoilers.contains("__footnote_ai_preview");
+        let en = self.locale().is_english();
+        if self.footnote_ai_rx.is_some() {
+            view = view.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.accent)))
+                            .child(self.tr("正在生成防剧透注脚…", "Generating spoiler-free note…")),
+                    )
+                    .child(self.button(
+                        self.tr("停止", "Stop"),
+                        Action::RevealSpoiler("__footnote_ai_cancel".into()),
+                        cx,
+                    ))
+                    .child(self.button_with_icon(
+                        self.tr("关闭注脚", "Close Footnote"),
+                        IconName::X,
+                        Action::CloseFootnote,
+                        cx,
+                    )),
+            );
+        } else if fn_preview_open {
+            let (fn_desc, can_send) = match self.footnote_ai_preview.as_ref() {
+                Some(FootnoteAiPreviewState::Authorized(auth)) => {
+                    let ctx = &auth.scope.context;
+                    let ctx_chars = ctx.recent_tail.chars().count().min(800);
+                    let desc = if en {
+                        format!(
+                            "Scope: term “{}” + read context up to “{}” ({}%, {ctx_chars} chars), {} future chapters shielded.",
+                            auth.term,
+                            ctx.cutoff_chapter_title,
+                            ctx.progress_percent,
+                            ctx.skipped_future_chapters
+                        )
+                    } else {
+                        format!(
+                            "发送范围：仅含词句「{}」与已读至「{}」（{}%，前文 {ctx_chars} 字），已截断后续 {} 章，不含手账与跨书命中。",
+                            auth.term,
+                            ctx.cutoff_chapter_title,
+                            ctx.progress_percent,
+                            ctx.skipped_future_chapters
+                        )
+                    };
+                    (desc, true)
+                }
+                Some(FootnoteAiPreviewState::Blocked(reason)) => (
+                    if en {
+                        format!("Cannot send: {reason}")
+                    } else {
+                        format!("无法发送：{reason}")
+                    },
+                    false,
+                ),
+                None => (
+                    self.tr(
+                        "范围预览已失效，请重新点击「请求 AI 释义」确认范围。",
+                        "Preview expired. Re-open AI Note to confirm scope.",
+                    )
+                    .to_owned(),
+                    false,
+                ),
+            };
+            let mut fn_actions = h_flex().gap_2().items_center().flex_wrap();
+            if can_send {
+                fn_actions = fn_actions.child(
                     self.button_with_icon(
-                        if self.footnote_ai_rx.is_some() {
-                            self.tr("正在生成注脚…", "Generating Footnote…")
-                        } else {
-                            self.tr("AI 防剧透释义", "Spoiler-Free AI Note")
-                        },
+                        self.tr("发送释义请求", "Send Footnote Request"),
                         IconName::WandSparkles,
                         Action::AskAiFootnote,
                         cx,
                     )
                     .primary()
-                    .disabled(self.footnote_ai_rx.is_some() || self.footnote_term.is_empty()),
-                )
+                    .debug_selector(|| "footnote-ai-confirm-send".into()),
+                );
+            }
+            fn_actions = fn_actions
+                .child(self.button(
+                    self.tr("取消", "Cancel"),
+                    Action::RevealSpoiler("__footnote_ai_preview_close".into()),
+                    cx,
+                ))
                 .child(self.button_with_icon(
                     self.tr("关闭注脚", "Close Footnote"),
                     IconName::X,
                     Action::CloseFootnote,
                     cx,
-                )),
-        )
-        .into_any_element()
+                ));
+            view = view.child(
+                v_flex()
+                    .id("footnote-ai-scope-preview")
+                    .debug_selector(|| "footnote-ai-scope-preview".into())
+                    .p_3()
+                    .gap_2()
+                    .rounded_lg()
+                    .bg(rgb(hex(&t.background)).opacity(if is_dark { 0.56 } else { 0.64 }))
+                    .border_1()
+                    .border_color(rgb(hex(&t.accent)).opacity(0.35))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .line_height(relative(1.5))
+                            .text_color(rgb(hex(&t.text)))
+                            .child(fn_desc),
+                    )
+                    .child(fn_actions),
+            );
+        } else {
+            view = view.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        self.button_with_icon(
+                            self.tr("请求 AI 释义", "Spoiler-Free AI Note"),
+                            IconName::WandSparkles,
+                            Action::RevealSpoiler("__footnote_ai_preview".into()),
+                            cx,
+                        )
+                        .primary()
+                        .debug_selector(|| "footnote-ai-preview-btn".into())
+                        .disabled(self.footnote_term.is_empty()),
+                    )
+                    .child(self.button_with_icon(
+                        self.tr("关闭注脚", "Close Footnote"),
+                        IconName::X,
+                        Action::CloseFootnote,
+                        cx,
+                    )),
+            );
+        }
+        view.into_any_element()
     }
     #[inline(never)]
     pub(super) fn echo_card(
@@ -2311,7 +2646,11 @@ impl ReadingApp {
         // reflections when `echo.demo == true`. Real AI replies and archived completion tickets
         // (`echo.demo == false`) continue to render cleanly.
         if !echo.demo {
-            for q in &echo.quotes {
+            for q in echo
+                .quotes
+                .iter()
+                .filter(|q| !q.text.trim().is_empty() && !echo::is_bundled_demo_quote(q))
+            {
                 let mut quote = v_flex()
                     .p_3p5()
                     .gap_2()
@@ -2344,7 +2683,7 @@ impl ReadingApp {
                 );
                 view = view.child(quote);
             }
-            if !echo.reply.trim().is_empty() {
+            if !echo.reply.trim().is_empty() && !echo::is_known_demo_template_reply(&echo.reply) {
                 view = view.child(self.reply_card(&echo.reply));
             }
         }
@@ -2503,6 +2842,19 @@ impl ReadingApp {
                         IconName::WandSparkles,
                         false,
                         Action::ToggleCompanion,
+                        cx,
+                    ))
+                    .child(tool_item(
+                        "reunion",
+                        self.tr("久别重逢", "Welcome Back Recap").to_owned(),
+                        self.tr(
+                            "重新展开页首前情纸签（本地安全预览，不自动请求 AI）",
+                            "Reopen top welcome-back paper slip locally without calling AI",
+                        )
+                        .to_owned(),
+                        IconName::BookOpen,
+                        false,
+                        Action::RevealSpoiler("__reunion_reopen".into()),
                         cx,
                     ))
                     .child(tool_item(

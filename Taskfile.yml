@@ -65,15 +65,13 @@ tasks:
     desc: Fail when web/src/bridge.generated.ts drifts from the Rust bridge contract
     cmds:
       - task: contracts:generate
-      - git diff --exit-code -- web/src/bridge.generated.ts
-      - test -z "$(git status --porcelain -- web/src/bridge.generated.ts)"
+      - node scripts/check-generated-sync.mjs -- web/src/bridge.generated.ts
 
   check:web-dist:
     desc: Fail when web/dist drifts from web/src
     cmds:
       - task: build:web
-      - git diff --exit-code -- web/dist
-      - test -z "$(git status --porcelain -- web/dist)"
+      - node scripts/check-generated-sync.mjs -- web/dist
 
   ###################################################
   ############## Quality gates ######################

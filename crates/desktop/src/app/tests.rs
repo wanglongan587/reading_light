@@ -121,6 +121,11 @@ fn navigation_mood_and_journal_use_real_controls(cx: &mut TestAppContext) {
     store.state.privacy_seen = true;
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    let menu_btn = cx
+        .debug_bounds("sidebar-edge-trigger")
+        .expect("collapsed sidebar menu trigger laid out");
+    cx.simulate_click(menu_btn.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
     let bounds = cx
         .debug_bounds("私人日记")
         .expect("journal navigation button laid out");
@@ -244,15 +249,34 @@ fn bookmark_and_journal_controls_update_persistent_state(cx: &mut TestAppContext
         ));
         assert_eq!(app.store.state.journal.len(), 1);
     });
+    let t0 = Instant::now();
+    app.update_in(cx, |app, _, _| {
+        app.test_clock_now = Some(t0);
+    });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let confirm_bounds = cx
         .debug_bounds("confirm-destructive-btn")
         .expect("journal entry delete confirm button laid out");
     cx.simulate_click(confirm_bounds.center(), Modifiers::default());
-    app.read_with(cx, |app, _| assert!(app.store.state.journal.is_empty()));
+    // Per DESIGN.md D137 (P0-03): during the 5-second undo window, entry is hidden in UI
+    // while final deletion and sync tombstone are deferred until the 5-second deadline expires.
+    app.read_with(cx, |app, _| {
+        assert!(!app.has_visible_journal_entries());
+        assert_eq!(app.store.state.journal.len(), 1);
+        assert!(app.store.state.deleted_journal_ids.is_empty());
+    });
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t0 + Duration::from_secs(5));
+        app.tick_features(window, cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert!(app.store.state.journal.is_empty());
+        assert_eq!(app.store.state.deleted_journal_ids.len(), 1);
+    });
     let persisted = Store::open(dir.path().join("data")).unwrap();
     assert_eq!(persisted.state.books[0].bookmarks.len(), 1);
     assert!(persisted.state.journal.is_empty());
+    assert_eq!(persisted.state.deleted_journal_ids.len(), 1);
 }
 
 #[gpui::test]
@@ -377,7 +401,26 @@ fn reader_can_keep_and_remove_a_highlight_from_the_echo_panel(cx: &mut TestAppCo
         app.act(Action::Highlight, window, cx);
         assert_eq!(app.store.state.books[0].highlights.len(), 1);
         let highlight_id = app.store.state.books[0].highlights[0].id.clone();
+        // Per DESIGN.md §4.2 (D168) & Stage 06 P0-13: DeleteHighlight opens confirmation modal first.
+        app.act(Action::DeleteHighlight(highlight_id.clone()), window, cx);
+        assert!(
+            matches!(
+                app.active_modal,
+                Some(ActiveModal::Confirm(ConfirmAction::DeleteHighlight { .. }))
+            ),
+            "DeleteHighlight must open destructive confirmation modal"
+        );
+        assert_eq!(
+            app.store.state.books[0].highlights.len(),
+            1,
+            "highlight must remain until confirmed"
+        );
+        // Cancel keeps highlight intact
+        app.act(Action::Cancel, window, cx);
+        assert_eq!(app.store.state.books[0].highlights.len(), 1);
+        // Confirming deletes highlight once
         app.act(Action::DeleteHighlight(highlight_id), window, cx);
+        app.act(Action::ConfirmDestructive, window, cx);
         assert!(app.store.state.books[0].highlights.is_empty());
     });
     assert!(
@@ -449,19 +492,20 @@ fn reader_typography_overrides_apply_and_persist(cx: &mut TestAppContext) {
     app.update_in(cx, |app, window, cx| {
         app.act(Action::TypeSize(2), window, cx);
         app.act(Action::TypeLeading(1), window, cx);
+        // Per DESIGN.md §2.3 (D97) & Stage 06 P0-11: TypeWidth shares the slider's 20px step within 540..=820
         app.act(Action::TypeWidth(1), window, cx);
         assert_eq!(app.store.state.reader_font_size, Some(22.0));
         assert_eq!(app.store.state.reader_line_height, Some(2.0));
-        assert_eq!(app.store.state.reader_width, Some(760));
+        assert_eq!(app.store.state.reader_width, Some(740));
         let theme = app.bridge_theme();
         assert_eq!(theme.font_size, 22.0);
         assert_eq!(theme.line_height, 2.0);
-        assert_eq!(theme.width, 760);
+        assert_eq!(theme.width, 740);
     });
     let reopened = Store::open(data).unwrap();
     assert_eq!(reopened.state.reader_font_size, Some(22.0));
     assert_eq!(reopened.state.reader_line_height, Some(2.0));
-    assert_eq!(reopened.state.reader_width, Some(760));
+    assert_eq!(reopened.state.reader_width, Some(740));
 }
 
 #[gpui::test]
@@ -471,28 +515,39 @@ fn prism_theme_mouse_move_click_and_pet_interactions_do_not_panic(cx: &mut TestA
     let mut store = Store::open(dir.path().into()).unwrap();
     store.install_sample().unwrap();
     store.state.privacy_seen = true;
+    store.state.show_companions = true;
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
     app.update_in(cx, |app, window, cx| {
         app.act(Action::PickTheme(3), window, cx);
         assert_eq!(app.theme().id, "prism");
+        app.motion_frame_requests = 0;
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.simulate_mouse_move(point(px(320.), px(220.)), None, Modifiers::default());
     cx.simulate_mouse_move(point(px(540.), px(260.)), None, Modifiers::default());
     cx.simulate_click(point(px(540.), px(260.)), Modifiers::default());
     app.update_in(cx, |app, window, cx| {
-        app.act(Action::PetInteract(point(px(900.), px(40.))), window, cx);
-        assert!(app.notice.as_deref().is_some_and(|n| n.contains("棱镜喵")));
+        assert_eq!(
+            app.motion_frame_requests, 0,
+            "bare pointer movement in Prism must not schedule decorative frames"
+        );
+        assert!(app.notice.is_none());
         app.act(Action::Page(Page::Journal), window, cx);
         app.act(Action::ToggleFlow, window, cx);
         assert!(app.theme().reduced_motion);
         app.act(Action::ToggleFlow, window, cx);
         assert!(!app.theme().reduced_motion);
+        app.motion_frame_requests = 0;
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     cx.simulate_mouse_move(point(px(420.), px(300.)), None, Modifiers::default());
     cx.simulate_click(point(px(420.), px(300.)), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert!(!app.has_visible_companion());
+        assert!(!app.should_track_pointer());
+        assert_eq!(app.motion_frame_requests, 0);
+    });
 }
 
 #[gpui::test]
@@ -517,7 +572,7 @@ fn direct_colored_highlights_notes_echo_and_ai_passage_work_without_journal_spam
         };
         app
     });
-    let cfi = "epubcfi(/6/4!/4/2,/1:0,/1:12)";
+    let cfi = "epubcfi(/6/4!/4/4,/1:0,/1:12)";
     app.update_in(cx, |app, window, cx| {
         app.active_book = Some(book_id.clone());
         app.page = Page::Reader;
@@ -525,7 +580,7 @@ fn direct_colored_highlights_notes_echo_and_ai_passage_work_without_journal_spam
         // 1. Direct color highlight event does NOT pollute journal
         app.event(
             BridgeEvent::Highlight {
-                text: "蔚蓝天空下的风轻轻吹过。".into(),
+                text: "清晨的森林从不一起醒来。".into(),
                 cfi: cfi.into(),
                 color: Some("rose".into()),
                 open_note: true,
@@ -571,7 +626,30 @@ fn direct_colored_highlights_notes_echo_and_ai_passage_work_without_journal_spam
                 .as_ref()
                 .is_some_and(|e| e.quotes.is_empty() && e.reply.is_empty())
         );
-        // 4. Trigger manual AI 段落共读
+        // 4. Counterexample (D162/D184): unconfirmed or unlocated AskAiPassage must NOT launch a request
+        app.act(Action::AskAiPassage, window, cx);
+        assert!(
+            app.echo_ai_rx.is_none(),
+            "unconfirmed AskAiPassage without scope preview must emit zero requests"
+        );
+        // Set verified reading location past cfi, open local preview (still zero request), then confirm
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_id) {
+            b.location = Some(Location {
+                book_id: book_id.clone(),
+                cfi: "epubcfi(/6/4!/4/6/1:10)".into(),
+            });
+            b.chapter = Some("二　森林没有催促".into());
+            b.progress = Some(0.35);
+        }
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        assert!(
+            app.echo_ai_rx.is_none(),
+            "opening local preview must emit zero requests"
+        );
         app.act(Action::AskAiPassage, window, cx);
         let result = app
             .echo_ai_rx
@@ -717,13 +795,15 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
             cx,
         );
         assert!(!app.zen_reveal_top);
-        // Reader Tools drawer & sidebar Quick Theme Switcher work cleanly
+        // Reader Tools drawer & unified Ambient/Reading Spaces quick switcher work cleanly
+        // (replaces formally retired ToggleThemePopover/CloseThemePopover per Stage 06 P0-10)
         app.act(Action::ToggleReaderTools, window, cx);
         assert_eq!(app.drawer, "tools");
-        app.act(Action::ToggleThemePopover, window, cx);
-        assert!(app.is_theme_popover_open());
-        app.act(Action::CloseThemePopover, window, cx);
-        assert!(!app.is_theme_popover_open());
+        app.act(Action::ToggleMixer, window, cx);
+        app.act(Action::AmbientPopoverTab(1), window, cx);
+        assert!(app.is_mixer_open());
+        app.act(Action::CloseMixer, window, cx);
+        assert!(!app.is_mixer_open());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -741,6 +821,8 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
                 attribution: "《在林间，慢慢来》".into(),
                 note: Some("安静的一页".into()),
                 style: QuoteCardStyle::Sky,
+                inherited_palette: None,
+                english: false,
             })),
             window,
             cx,
@@ -827,9 +909,25 @@ fn stale_ai_passage_and_failed_note_event_preserve_active_state(cx: &mut TestApp
         app.echo_saved = false;
         app.finish_ai_passage(
             Ok(PassageGenerated {
+                req_gen: app.echo_ai_req_gen,
+                session: app.session.clone(),
+                lock_epoch: app.journal_lock_epoch,
+                selection_gen: app.echo_selection_gen,
                 book_id: Some(book_id.clone()),
                 passage: "旧的选文段落 A".into(),
+                original_input: "旧的选文段落 A".into(),
                 cfi: "epubcfi(/6/4!/4/2,/1:0,/1:10)".into(),
+                boundary: ReadPositionKey {
+                    book_id: book_id.clone(),
+                    cutoff_chapter_index: 1,
+                    cutoff_char_offset: 100,
+                    total_read_chars: 100,
+                    skipped_future_chapters: 0,
+                    progress_percent: 50,
+                    cfi: None,
+                    chapter: None,
+                    progress_permille: Some(500),
+                },
                 result: EchoResult {
                     quotes: vec![],
                     reply: "段落 A 的 AI 共读".into(),
@@ -838,7 +936,12 @@ fn stale_ai_passage_and_failed_note_event_preserve_active_state(cx: &mut TestApp
             }),
             cx,
         );
-        assert_eq!(app.store.state.journal.len(), 1);
+        assert_eq!(
+            app.store.state.journal.len(),
+            0,
+            "stale AI completion for passage A after selection switched to B must be discarded and not written to journal (D151/D184)"
+        );
+        assert!(app.last_discarded_ai_reason.is_some());
         assert_eq!(app.echo.as_ref().unwrap().reply, "段落 B 的本地回响");
         assert!(
             !app.echo_saved,
@@ -999,7 +1102,12 @@ fn focus_timer_modal_renders_and_closes_on_escape_and_book_cover_opens(cx: &mut 
     store.state.privacy_seen = true;
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
 
-    // Clicking the sidebar Ambient Capsule opens the unified popover; clicking Quiet Timer inside opens focus-timer-dialog
+    // Clicking Menu expands sidebar; Ambient Capsule opens unified popover; clicking Quiet Timer opens focus-timer-dialog
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let menu_btn = cx
+        .debug_bounds("sidebar-edge-trigger")
+        .expect("sidebar menu trigger laid out");
+    cx.simulate_click(menu_btn.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let capsule_bounds = cx
         .debug_bounds("mixer-trigger")
@@ -1044,7 +1152,12 @@ fn mixer_companion_tts_and_github_sync_ui_render_and_keep_secrets_out_of_state(
     let book_id = store.state.books[0].id.clone();
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
 
-    // 1. Multi-track soundscape mixer modal opens from sidebar, applies recipe, closes on Esc
+    // 1. Multi-track soundscape mixer modal opens from expanded sidebar, applies recipe, closes on Esc
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let menu_btn = cx
+        .debug_bounds("sidebar-edge-trigger")
+        .expect("sidebar menu trigger laid out");
+    cx.simulate_click(menu_btn.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let mixer_btn = cx
         .debug_bounds("mixer-trigger")
@@ -1066,7 +1179,26 @@ fn mixer_companion_tts_and_github_sync_ui_render_and_keep_secrets_out_of_state(
     app.update_in(cx, |app, window, cx| {
         app.active_book = Some(book_id.clone());
         app.page = Page::Reader;
+        // Counterexample (D184 / P0-04): unlocated 0% book cannot fabricate companion cache or export poster
         app.act(Action::ToggleCompanion, window, cx);
+        assert_eq!(app.drawer, "companion");
+        app.act(Action::OpenCompanionPoster, window, cx);
+        assert!(
+            app.active_quote_card().is_none(),
+            "unlocated book with 0 read chars must not export companion poster"
+        );
+        app.error = None;
+        // Positive example: once book has verified read location & progress, companion & poster succeed
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_id) {
+            b.location = Some(Location {
+                book_id: book_id.clone(),
+                cfi: "epubcfi(/6/2!/4/6/1:20)".into(),
+            });
+            b.chapter = Some("一　把今天放在门外".into());
+            b.progress = Some(0.15);
+        }
+        app.act(Action::ToggleCompanion, window, cx); // close
+        app.act(Action::ToggleCompanion, window, cx); // reopen with verified read boundary
         assert_eq!(app.drawer, "companion");
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1212,12 +1344,16 @@ fn late_night_fm_radio_renders_tunes_pure_glow_custom_stream_and_background_stri
     cx.simulate_keystrokes("escape");
     app.read_with(cx, |app, _| assert!(!app.is_radio_drawer_open()));
 
-    // 5. Switch back to Shelf while radio keeps playing in background -> compact ambient capsule reflects active radio & popover hosts live mini strip
+    // 5. Switch back to Shelf while radio keeps playing in background -> expand menu -> compact ambient capsule reflects active radio & popover hosts live mini strip
     app.update_in(cx, |app, window, cx| {
         app.act(Action::Page(Page::Shelf), window, cx);
         assert!(app.radio_status.playing);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    if let Some(menu_btn) = cx.debug_bounds("sidebar-edge-trigger") {
+        cx.simulate_click(menu_btn.center(), Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
     assert!(cx.debug_bounds("sidebar-ambient-capsule").is_some());
     let capsule_btn = cx
         .debug_bounds("mixer-trigger")
@@ -1431,6 +1567,10 @@ fn radio_station_switching_has_zero_layout_jitter_and_dial_is_continuously_dragg
         assert_eq!(app.page, Page::Shelf);
         assert!(app.radio_status.playing);
     });
+    if let Some(menu_btn) = cx.debug_bounds("sidebar-edge-trigger") {
+        cx.simulate_click(menu_btn.center(), Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
     assert!(cx.debug_bounds("sidebar-ambient-capsule").is_some());
     assert!(cx.debug_bounds("深夜电台").is_some());
 }
@@ -2247,6 +2387,11 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
         app.act(Action::Page(Page::Themes), window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    let menu_btn = cx
+        .debug_bounds("sidebar-edge-trigger")
+        .expect("sidebar menu trigger laid out");
+    cx.simulate_click(menu_btn.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
 
     let sidebar_btn_bounds = cx
         .debug_bounds("palette-trigger")
@@ -2255,10 +2400,12 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
         .debug_bounds("themes-scroll-heading")
         .expect("themes heading laid out");
 
-    // 1. Open Theme Switcher modal and exercise right-click, wheel, dialog click, and backdrop click over sidebar trigger
+    // 1. Open unified Ambient/Reading Spaces modal (replacing retired ThemeSwitcher) and exercise
+    // right-click, wheel, dialog click, and backdrop click over sidebar trigger
     app.update_in(cx, |app, window, cx| {
-        app.act(Action::ToggleThemePopover, window, cx);
-        assert!(app.is_theme_popover_open());
+        app.act(Action::ToggleMixer, window, cx);
+        app.act(Action::AmbientPopoverTab(1), window, cx);
+        assert!(app.is_mixer_open());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -2286,17 +2433,17 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
         Modifiers::default(),
     );
     app.read_with(cx, |app, _| {
-        assert!(app.is_theme_popover_open());
+        assert!(app.is_mixer_open());
         assert!(!app.is_palette_open());
     });
 
     // Clicking inside the dialog picks a theme without leaking to underlying UI
     let theme_1 = cx
-        .debug_bounds("quick-theme-1")
+        .debug_bounds("ambient-theme-1")
         .expect("second theme tile laid out");
     cx.simulate_click(theme_1.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
-        assert!(app.is_theme_popover_open());
+        assert!(app.is_mixer_open());
         assert_eq!(app.store.state.theme.id, "paper");
         assert!(!app.is_palette_open());
     });
@@ -2304,10 +2451,10 @@ fn modal_backdrops_occlude_underlying_buttons_scroll_and_right_click(cx: &mut Te
     // Left-clicking the backdrop directly over sidebar trigger closes the modal WITHOUT opening Command Palette
     cx.simulate_click(sidebar_btn_bounds.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
-        assert!(!app.is_theme_popover_open());
+        assert!(!app.is_mixer_open());
         assert!(
             !app.is_palette_open(),
-            "closing theme switcher backdrop must not click through to palette-trigger"
+            "closing ambient spaces backdrop must not click through to palette-trigger"
         );
     });
 
@@ -2362,21 +2509,22 @@ fn theme_switcher_scrolls_and_stays_in_1024x720_bounds_with_many_custom_themes(
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
     cx.simulate_window_resize(cx.window_handle(), size(px(1024.), px(720.)));
     app.update_in(cx, |app, window, cx| {
-        app.act(Action::ToggleThemePopover, window, cx);
+        app.act(Action::ToggleMixer, window, cx);
+        app.act(Action::AmbientPopoverTab(1), window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
     let dialog = cx
-        .debug_bounds("theme-switcher-dialog")
-        .expect("theme switcher dialog laid out");
+        .debug_bounds("soundscape-mixer-dialog")
+        .expect("ambient spaces dialog laid out");
     assert!(
         f32::from(dialog.origin.y) >= 0.0 && f32::from(dialog.bottom()) <= 720.0,
         "dialog {:?} overflowed 1024x720 viewport",
         dialog
     );
     let scroll_bounds = cx
-        .debug_bounds("theme-switcher-scroll")
-        .expect("theme switcher scroll container laid out");
+        .debug_bounds("soundscape-mixer-scroll")
+        .expect("ambient spaces scroll container laid out");
     assert!(
         f32::from(scroll_bounds.size.height) > 100.0,
         "scroll container must have usable height, got {:?}",
@@ -2384,7 +2532,7 @@ fn theme_switcher_scrolls_and_stays_in_1024x720_bounds_with_many_custom_themes(
     );
 
     // Scroll down until the last custom theme tile is inside the scroll viewport and clickable
-    for _ in 0..12 {
+    for _ in 0..14 {
         cx.simulate_event(ScrollEvent {
             position: scroll_bounds.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
@@ -2393,7 +2541,7 @@ fn theme_switcher_scrolls_and_stays_in_1024x720_bounds_with_many_custom_themes(
         cx.update(|window, cx| window.draw(cx).clear(cx));
     }
     let last_tile = cx
-        .debug_bounds("quick-theme-28")
+        .debug_bounds("ambient-theme-28")
         .expect("last custom theme tile laid out");
     assert!(
         f32::from(last_tile.bottom()) <= f32::from(scroll_bounds.bottom()) + 2.0
@@ -2588,57 +2736,77 @@ fn composited_reader_chapter_pill_and_bilingual_theme_meta_pass_wcag_and_i18n(
 #[gpui::test]
 fn companions_toggle_and_pointer_tracking_match_visible_pet_scope(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let dir = tempfile::tempdir().unwrap();
-    let mut store = Store::open(dir.path().into()).unwrap();
-    store.state.privacy_seen = true;
-    store.state.show_companions = false;
-    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
-
-    // With show_companions=false on Journal (non-Prism), mood-pet must NOT mount and pointer move must NOT schedule frames
-    app.update_in(cx, |app, window, cx| {
-        app.act(Action::Page(Page::Journal), window, cx);
-        app.motion_frame_requests = 0;
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(cx.debug_bounds("mood-pet").is_none());
-    cx.simulate_mouse_move(point(px(420.), px(240.)), None, Modifiers::default());
-    app.read_with(cx, |app, _| {
-        assert!(!app.has_visible_companion());
-        assert!(!app.should_track_pointer());
+    // Stage 08 (P1-10 / T64-65 / D186): decorative pets, sparks, and fake switches are retired.
+    // Legacy `show_companions` = false and true must both deserialize cleanly without visual pets or pointer frames,
+    // while real interactions (Book Companion graph, slider drag, FM dial) keep working.
+    for legacy_show_companions in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut seed = Store::open(dir.path().into()).unwrap();
+            seed.install_sample().unwrap();
+            seed.state.privacy_seen = true;
+            seed.state.show_companions = legacy_show_companions;
+            seed.save().unwrap();
+        }
+        let reloaded = Store::open(dir.path().into()).unwrap();
         assert_eq!(
-            app.motion_frame_requests, 0,
-            "no motion frame should be scheduled on Journal when companions are off"
+            reloaded.state.show_companions, legacy_show_companions,
+            "legacy show_companions preference must remain readable across reload"
         );
-    });
+        let book_id = reloaded.state.books[0].id.clone();
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(reloaded, window, cx));
 
-    // Enable companions: Themes page has NO mounted pet, so mouse move still schedules 0 frames
-    app.update_in(cx, |app, window, cx| {
-        app.act(Action::ToggleShowCompanions, window, cx);
-        assert!(app.store.state.show_companions);
-        app.act(Action::Page(Page::Themes), window, cx);
-        app.motion_frame_requests = 0;
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.simulate_mouse_move(point(px(420.), px(240.)), None, Modifiers::default());
-    app.read_with(cx, |app, _| {
-        assert!(!app.has_visible_companion());
-        assert_eq!(
-            app.motion_frame_requests, 0,
-            "Themes has no visible pet so pointer movement must not schedule frames"
+        // 1. Settings -> General tab must NOT expose a fake `toggle-companions` switch
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Themes), window, cx);
+            app.act(Action::SettingsTab(SettingsTab::General), window, cx);
+            app.motion_frame_requests = 0;
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("toggle-companions").is_none());
+        assert!(cx.debug_bounds("mood-pet").is_none());
+        assert!(cx.debug_bounds("reader-pet").is_none());
+
+        // 2. Journal bare pointer move + breathing completion schedule 0 decorative frames
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Journal), window, cx);
+            app.motion_frame_requests = 0;
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("mood-pet").is_none());
+        cx.simulate_mouse_move(point(px(420.), px(240.)), None, Modifiers::default());
+        cx.simulate_mouse_move(point(px(480.), px(280.)), None, Modifiers::default());
+        app.update_in(cx, |app, window, cx| {
+            assert!(!app.has_visible_companion());
+            assert!(!app.should_track_pointer());
+            assert_eq!(app.motion_frame_requests, 0);
+            // Simulate breathing completion: zero sparks / zero decorative frames
+            app.breathing_started = Some(Instant::now() - Duration::from_secs(61));
+            app.tick(window, cx);
+            assert!(app.breathing_started.is_none());
+            assert_eq!(app.motion_frame_requests, 0);
+            assert!(!app.motion.step(false, false, true));
+        });
+
+        // 3. Real Book Companion (`ToggleCompanion` -> `companion-tab-graph`) & slider drag remain intact
+        app.update_in(cx, |app, window, cx| {
+            app.active_book = Some(book_id);
+            app.page = Page::Reader;
+            app.opened = true;
+            app.act(Action::ToggleCompanion, window, cx);
+            app.motion_frame_requests = 0;
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("reader-pet").is_none());
+        assert!(
+            cx.debug_bounds("companion-tab-graph").is_some(),
+            "Book Companion character graph must remain reachable"
         );
-    });
-
-    // On Journal with show_companions=true, mood-pet IS mounted and tracks pointer
-    app.update_in(cx, |app, window, cx| {
-        app.act(Action::Page(Page::Journal), window, cx);
-        app.motion_frame_requests = 0;
-    });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
-    cx.simulate_mouse_move(point(px(460.), px(260.)), None, Modifiers::default());
-    app.read_with(cx, |app, _| {
-        assert!(app.has_visible_companion());
-        assert!(app.motion_frame_requests > 0);
-    });
+        cx.simulate_mouse_move(point(px(520.), px(300.)), None, Modifiers::default());
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.motion_frame_requests, 0);
+        });
+    }
 }
 
 #[gpui::test]
@@ -3091,7 +3259,13 @@ fn phase3_sidebar_three_axes_and_five_settings_tabs_work(cx: &mut TestAppContext
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
-    // Only 3 primary axes exist in 184px sidebar; removed Mood nav item must never mount
+    // Sidebar starts collapsed per DESIGN.md D48; expanding via menu trigger reveals 184px sidebar with 3 primary axes
+    assert!(cx.debug_bounds("app-sidebar").is_none());
+    let menu_trigger = cx
+        .debug_bounds("sidebar-edge-trigger")
+        .expect("collapsed menu trigger laid out");
+    cx.simulate_click(menu_trigger.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
     let sidebar_bounds = cx
         .debug_bounds("app-sidebar")
         .expect("converged 184px sidebar laid out");
@@ -3714,6 +3888,8 @@ fn phase4_bilingual_en_us_palette_radio_modals_and_placeholders_work(cx: &mut Te
                 attribution: "Glow Study".into(),
                 note: Some("Quiet note".into()),
                 style: QuoteCardStyle::Prism,
+                inherited_palette: None,
+                english: true,
             })),
             window,
             cx,
@@ -4235,17 +4411,27 @@ fn slice3a_sidebar_auto_collapses_on_reader_and_study_paper_hero_and_catalog_sor
     store.state.reading_minutes_today = 42;
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
 
-    // 1. Empty Study falls back seamlessly to built-in short essay preview card with one-click start
+    // 1. Empty Study starts with collapsed sidebar (D48) and shows built-in short essay preview with Import + Browse Public Library (D40/D116)
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("app-sidebar").is_none());
+    let menu_btn = cx
+        .debug_bounds("sidebar-edge-trigger")
+        .expect("menu trigger laid out on empty Study");
+    cx.simulate_click(menu_btn.center(), Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert_eq!(cx.debug_bounds("app-sidebar").unwrap().size.width, px(184.));
     assert!(cx.debug_bounds("shelf-empty-state").is_some());
     assert!(cx.debug_bounds("study-demo-preview-card").is_some());
-    assert!(cx.debug_bounds("翻开试读").is_some());
+    assert!(cx.debug_bounds("导入书籍").is_some());
+    assert!(cx.debug_bounds("浏览微光公版馆").is_some());
 
-    // 2. One-click demo open installs the built-in short read; entering Page::Reader auto-collapses sidebar with edge trigger
-    let start_btn = cx.debug_bounds("翻开试读").unwrap().center();
-    cx.simulate_click(start_btn, Modifiers::default());
+    // 2. Installing built-in short read from catalog; entering Page::Reader auto-collapses sidebar with edge trigger
     app.update_in(cx, |app, window, cx| {
+        app.act(
+            Action::InstallCatalogBook("forest-slow".into(), true),
+            window,
+            cx,
+        );
         assert_eq!(app.store.state.books.len(), 1);
         assert_eq!(app.store.state.books[0].title, "在林间，慢慢来");
         let book_id = app.store.state.books[0].id.clone();
@@ -4285,10 +4471,33 @@ fn slice3a_sidebar_auto_collapses_on_reader_and_study_paper_hero_and_catalog_sor
     // 4. Returning to Study with reading position shows Paper-Page Continue Card with cached real chapter excerpt
     app.update_in(cx, |app, window, cx| {
         let book_id = app.store.state.books[0].id.clone();
+        // Counterexample (D184 / P0-04): CFI at offset 0 conflicts with progress=0.32 -> earliest (0,0) caches no unread text
         if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_id) {
             b.location = Some(Location {
                 book_id: book_id.clone(),
                 cfi: "epubcfi(/6/2!/4/2/1:0)".into(),
+            });
+            b.progress = Some(0.32);
+            b.chapter = Some("一　把今天放在门外".into());
+        }
+        app.act(Action::Page(Page::Shelf), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.shelf_excerpt_cache
+                .as_ref()
+                .and_then(|entry| entry.excerpt.as_deref())
+                .is_none(),
+            "conflicting offset-0 CFI must not leak unread chapter text into shelf excerpt"
+        );
+    });
+    app.update_in(cx, |app, window, cx| {
+        let book_id = app.store.state.books[0].id.clone();
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_id) {
+            b.location = Some(Location {
+                book_id: book_id.clone(),
+                cfi: "epubcfi(/6/2!/4/6/1:20)".into(),
             });
             b.progress = Some(0.32);
             b.chapter = Some("一　把今天放在门外".into());
@@ -4383,7 +4592,7 @@ fn slice3b_borderless_reader_two_stage_ink_margin_slip_and_spoiler_guard(cx: &mu
     if let Some(b) = store.state.books.iter_mut().find(|b| b.id == book2) {
         b.location = Some(Location {
             book_id: book2.clone(),
-            cfi: "epubcfi(/6/2!/4/2/1:0)".into(),
+            cfi: "epubcfi(/6/2!/4/4/1:60)".into(),
         });
         b.progress = Some(0.35);
         b.chapter = Some("前赤壁赋".into());
@@ -4717,18 +4926,31 @@ fn slice3c_uncoated_paper_journal_undo_and_inline_closing_ritual(cx: &mut TestAp
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("journal-filter-empty").is_none());
 
-    // 4. Secondary entrances open lazily & mutually exclusively: Calendar, Postcard, Breathing, More
+    // 4. Secondary entrances live inside More menu (D135) and open lazily & mutually exclusively: Calendar, Postcard, Breathing
+    assert!(cx.debug_bounds("journal-toggle-calendar").is_none());
+    assert!(cx.debug_bounds("journal-toggle-postcard").is_none());
+    assert!(cx.debug_bounds("journal-header-breathing").is_none());
+
+    let more_btn = cx.debug_bounds("journal-more-trigger").unwrap().center();
+    cx.simulate_click(more_btn, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
     let cal_btn = cx.debug_bounds("journal-toggle-calendar").unwrap().center();
     cx.simulate_click(cal_btn, Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("monthly-glow-calendar").is_some());
 
+    let more_btn = cx.debug_bounds("journal-more-trigger").unwrap().center();
+    cx.simulate_click(more_btn, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
     let post_btn = cx.debug_bounds("journal-toggle-postcard").unwrap().center();
     cx.simulate_click(post_btn, Modifiers::default());
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("monthly-glow-calendar").is_none());
     assert!(cx.debug_bounds("journal-rediscovery-postcard").is_some());
 
+    let more_btn = cx.debug_bounds("journal-more-trigger").unwrap().center();
+    cx.simulate_click(more_btn, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
     let breath_btn = cx
         .debug_bounds("journal-header-breathing")
         .unwrap()
@@ -4756,19 +4978,32 @@ fn slice3c_uncoated_paper_journal_undo_and_inline_closing_ritual(cx: &mut TestAp
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let confirm_pt = cx.debug_bounds("confirm-destructive-btn").unwrap().center();
     cx.simulate_click(confirm_pt, Modifiers::default());
+    // Per DESIGN.md D137 (P0-03): entry is hidden in UI during the 5-second undo window,
+    // while final deletion and sync tombstone are deferred until deadline expiry.
     app.read_with(cx, |app, _| {
-        assert_eq!(app.store.state.journal.len(), 1);
-        assert!(app.store.state.journal.iter().all(|e| e.id != target_id));
+        assert!(app.is_journal_entry_pending_delete(&target_id));
+        assert_eq!(app.store.state.journal.len(), 2);
+        assert!(
+            !app.store.state.deleted_journal_ids.contains(&target_id),
+            "no premature tombstone during 5-second undo window"
+        );
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
+    let hidden_sel: &'static str = Box::leak(format!("journal-entry-{target_id}").into_boxed_str());
+    assert!(
+        cx.debug_bounds(hidden_sel).is_none(),
+        "pending-delete entry must be hidden from timeline during 5s window"
+    );
     let undo_btn = cx
         .debug_bounds("journal-undo-delete")
         .expect("5-second undo button laid out after delete");
     cx.simulate_click(undo_btn.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
+        assert!(!app.is_journal_entry_pending_delete(&target_id));
         assert_eq!(app.store.state.journal.len(), 2);
         assert_eq!(app.store.state.journal[0].id, target_id);
         assert_eq!(app.store.state.journal[0].input, target_text);
+        assert!(app.store.state.deleted_journal_ids.is_empty());
     });
 
     // 6. Privacy lock conceals writer, timeline, and secondary layers (even when empty)
@@ -4812,9 +5047,48 @@ fn slice3c_uncoated_paper_journal_undo_and_inline_closing_ritual(cx: &mut TestAp
         "only one slip may occupy Reader at a time"
     );
 
-    // Dismiss reunion -> end-of-book closing cue naturally appears below book viewport
+    // Dismiss reunion -> per DESIGN §4.3 (D174) & §7.2 (D237), persisted progress=1.0
+    // alone without same-session WebView end-of-book verification MUST NOT auto-show the closing slip.
     app.update_in(cx, |app, window, cx| {
         app.act(Action::DismissReunion, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("reader-closing-slip").is_none(),
+        "stale persisted progress=1.0 without same-session end-of-book confirmation must not auto-open closing slip"
+    );
+
+    // Counterexample 2: same-session Location on chapter 1 (/6/2) spoofing progress=1.0
+    // MUST also be rejected by host last-chapter cross-check (DESIGN §7.2 D237)
+    app.update_in(cx, |app, _, cx| {
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/2!/4/8/1:0)".into(),
+                chapter: "前赤壁赋".into(),
+                progress: Some(1.0),
+            },
+            cx,
+        );
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("reader-closing-slip").is_none(),
+        "chapter 1 CFI spoofing progress=1.0 must not pass host last-chapter cross-check"
+    );
+
+    // Positive path: same-session WebView Location confirms last readable chapter of chibi-sushi
+    // (4th chapter: 临江仙 · 夜饮东坡醒复醉 -> /6/8) at progress=1.0 -> closing slip appears
+    app.update_in(cx, |app, _, cx| {
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/8!/4/4/1:0)".into(),
+                chapter: "临江仙 · 夜饮东坡醒复醉".into(),
+                progress: Some(1.0),
+            },
+            cx,
+        );
+        cx.notify();
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("reader-closing-slip").is_some());
@@ -4903,4 +5177,5417 @@ fn slice3c_uncoated_paper_journal_undo_and_inline_closing_ritual(cx: &mut TestAp
     assert!(!modals_src.contains("今日已读"));
     let features_src = include_str!("features.rs");
     assert!(!features_src.contains("完读票根-NO{:04}"));
+}
+
+#[gpui::test]
+fn stage01_p0_01_full_backup_restore_and_exports_enforce_privacy_lock_across_all_timings(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("store-main");
+    let restore_src_dir = tmp.path().join("store-restore-src");
+    let fresh_restore_dir = tmp.path().join("store-fresh-restore");
+    let out_dir = tmp.path().join("exports");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // Unique synthetic markers strictly separated by source
+    const JRN_BODY_MARKER: &str = "S01_JRN_BODY_UNIQUE_A71";
+    const JRN_REPLY_MARKER: &str = "S01_JRN_REPLY_UNIQUE_B82";
+    const JRN_DRAFT_MARKER: &str = "S01_JRN_DRAFT_UNIQUE_C93";
+    const HL_TEXT_MARKER: &str = "S01_HL_ALLOWED_UNIQUE_D04";
+    const RESTORE_ONLY_MARKER: &str = "S01_RESTORE_ONLY_UNIQUE_E15";
+    const FINISH_LETTER_MARKER: &str = "S01_FINISH_LETTER_UNIQUE_F16";
+
+    let mut store = Store::open(store_dir).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    store
+        .add_highlight_styled(
+            &book_id,
+            format!("{HL_TEXT_MARKER} 芳草鲜美"),
+            "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+            Some("amber".into()),
+            Some("BOOK_HL_NOTE_01".into()),
+        )
+        .unwrap();
+    store
+        .record(
+            "selection",
+            format!("{JRN_BODY_MARKER} 芳草鲜美"),
+            Some("安静".into()),
+            EchoResult {
+                quotes: vec![],
+                reply: JRN_REPLY_MARKER.into(),
+                demo: false,
+            },
+            Some(Location {
+                book_id: book_id.clone(),
+                cfi: "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+            }),
+        )
+        .unwrap();
+
+    // N-01 fixture: the book carries a completion letter that is mirrored verbatim in the
+    // `kind == "ticket"` journal entry (`echo.reply`), so locked single-book export must drop it.
+    store
+        .complete_book(
+            &book_id,
+            format!("{FINISH_LETTER_MARKER} 合上书页仍有微光。"),
+            None,
+        )
+        .unwrap();
+    assert!(store.state.books.iter().any(|b| {
+        b.id == book_id
+            && b.finish_letter
+                .as_deref()
+                .is_some_and(|l| l.contains(FINISH_LETTER_MARKER))
+    }));
+    assert!(
+        store
+            .find_ticket_for_book(&book_id)
+            .is_some_and(|t| t.echo.reply.contains(FINISH_LETTER_MARKER))
+    );
+
+    // Pre-build a backup containing RESTORE_ONLY_MARKER
+    let restore_pkg = tmp.path().join("restore-source.glowbackup");
+    {
+        let mut src_store = Store::open(restore_src_dir).unwrap();
+        src_store
+            .record(
+                "mood",
+                RESTORE_ONLY_MARKER.into(),
+                None,
+                EchoResult {
+                    quotes: vec![],
+                    reply: String::new(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+        src_store.export_full_backup(&restore_pkg, None).unwrap();
+    }
+
+    // Start locked (scenario 1: locked at startup)
+    store.state.journal_locked = true;
+    store.save().unwrap();
+    let synth_pass = glow_core::e2ee::generate_recovery_passphrase();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    let sentinel_backup = out_dir.join("sentinel-existing.glowbackup");
+    fs::write(&sentinel_backup, b"SENTINEL_BACKUP_CONTENT").unwrap();
+    let locked_new_backup = out_dir.join("locked-attempt.glowbackup");
+    let locked_md = out_dir.join("locked-journal.md");
+    let locked_vault = out_dir.join("locked-vault");
+    let locked_book_md = out_dir.join("locked-book.md");
+    let locked_notion_csv = out_dir.join("locked-notion.csv");
+
+    app.update_in(cx, |app, window, cx| {
+        app.mood_input
+            .update(cx, |s, cx| s.set_value(JRN_DRAFT_MARKER, window, cx));
+
+        // 1a. Locked startup: Ctrl+K ExportFullBackup and direct ImportFullBackup rejected
+        app.act(Action::OpenSettingsTab(SettingsTab::SyncBackup), window, cx);
+        app.act(Action::TogglePalette, window, cx);
+        app.run_palette_command(Action::ExportFullBackup, window, cx);
+        assert!(
+            app.error.is_some(),
+            "Ctrl+K ExportFullBackup must be blocked while locked"
+        );
+        app.error = None;
+
+        app.act(Action::ImportFullBackup, window, cx);
+        assert!(
+            app.error.is_some(),
+            "ImportFullBackup must be blocked while locked"
+        );
+        app.error = None;
+
+        // 1b. Locked commit callbacks rejected even with passphrase; target/dir/store unchanged
+        let before_journal_ids: Vec<String> = app
+            .store
+            .state
+            .journal
+            .iter()
+            .map(|e| e.id.clone())
+            .collect();
+        let before_book_ids: Vec<String> =
+            app.store.state.books.iter().map(|b| b.id.clone()).collect();
+        let epoch_locked = app.journal_lock_epoch;
+
+        assert!(
+            app.commit_export_full_backup(&locked_new_backup, None, epoch_locked)
+                .is_err()
+        );
+        assert!(
+            app.commit_export_full_backup(&locked_new_backup, Some(&synth_pass), epoch_locked)
+                .is_err()
+        );
+        assert!(
+            app.commit_export_full_backup(&sentinel_backup, Some(&synth_pass), epoch_locked)
+                .is_err()
+        );
+        assert!(
+            app.commit_restore_full_backup(&restore_pkg, None, epoch_locked, cx)
+                .is_err()
+        );
+        assert!(
+            app.commit_restore_full_backup(&restore_pkg, Some(&synth_pass), epoch_locked, cx)
+                .is_err()
+        );
+
+        assert!(!locked_new_backup.exists());
+        assert_eq!(
+            fs::read(&sentinel_backup).unwrap(),
+            b"SENTINEL_BACKUP_CONTENT"
+        );
+        assert_eq!(
+            app.store
+                .state
+                .journal
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>(),
+            before_journal_ids
+        );
+        assert_eq!(
+            app.store
+                .state
+                .books
+                .iter()
+                .map(|b| b.id.clone())
+                .collect::<Vec<_>>(),
+            before_book_ids
+        );
+        assert!(
+            !app.store
+                .state
+                .journal
+                .iter()
+                .any(|e| e.input.contains(RESTORE_ONLY_MARKER))
+        );
+
+        // 1c. Diagnostics JSON & UI notice expose zero journal content
+        let diag_json = app.store.render_sanitized_diagnostics_json().unwrap();
+        assert!(!diag_json.contains(JRN_BODY_MARKER));
+        assert!(!diag_json.contains(JRN_REPLY_MARKER));
+        assert!(!diag_json.contains(JRN_DRAFT_MARKER));
+
+        // 1d. Locked exports: Journal MD & Obsidian Vault blocked; Book MD omits journal; Notion CSV has only books
+        assert!(
+            app.commit_export_journal_markdown(&locked_md, epoch_locked)
+                .is_err()
+        );
+        assert!(!locked_md.exists());
+        assert!(
+            app.commit_export_obsidian_vault(&locked_vault, epoch_locked)
+                .is_err()
+        );
+        assert!(!locked_vault.exists());
+
+        app.commit_export_book_markdown(&book_id, &locked_book_md, epoch_locked, true)
+            .unwrap();
+        let locked_book_md_text = fs::read_to_string(&locked_book_md).unwrap();
+        assert!(locked_book_md_text.contains(HL_TEXT_MARKER));
+        assert!(!locked_book_md_text.contains(JRN_BODY_MARKER));
+        assert!(!locked_book_md_text.contains(JRN_REPLY_MARKER));
+        // N-01: locked single-book export must not leak the completion letter (ticket content).
+        assert!(!locked_book_md_text.contains(FINISH_LETTER_MARKER));
+        assert!(!locked_book_md_text.contains("完读纪念信"));
+        assert!(!locked_book_md_text.contains("关联手账与回响"));
+
+        let csv = exporter::render_notion_csv(&app.store.state.books).unwrap();
+        fs::write(&locked_notion_csv, csv.as_bytes()).unwrap();
+        let csv_text = fs::read_to_string(&locked_notion_csv).unwrap();
+        assert!(csv_text.contains("归园田居与桃花源"));
+        assert!(!csv_text.contains(JRN_BODY_MARKER));
+        assert!(!csv_text.contains(JRN_REPLY_MARKER));
+
+        // Scenario 2 & 3: Unlock, capture epoch as if file dialog opened, then lock mid-dialog
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(!app.store.state.journal_locked);
+        let stale_epoch = app.journal_lock_epoch;
+
+        // Lock while dialog is open (via Ctrl+K command palette)
+        app.act(Action::TogglePalette, window, cx);
+        app.run_palette_command(Action::ToggleJournalLock, window, cx);
+        assert!(app.store.state.journal_locked);
+        assert_ne!(app.journal_lock_epoch, stale_epoch);
+
+        let mid_lock_backup = out_dir.join("mid-lock.glowbackup");
+        let mid_lock_md = out_dir.join("mid-lock-journal.md");
+        let mid_lock_vault = out_dir.join("mid-lock-vault");
+        let mid_lock_book_md = out_dir.join("mid-lock-book.md");
+        assert!(
+            app.commit_export_full_backup(&mid_lock_backup, None, stale_epoch)
+                .is_err()
+        );
+        assert!(
+            app.commit_restore_full_backup(&restore_pkg, None, stale_epoch, cx)
+                .is_err()
+        );
+        assert!(
+            app.commit_export_journal_markdown(&mid_lock_md, stale_epoch)
+                .is_err()
+        );
+        assert!(
+            app.commit_export_obsidian_vault(&mid_lock_vault, stale_epoch)
+                .is_err()
+        );
+        assert!(
+            app.commit_export_book_markdown(&book_id, &mid_lock_book_md, stale_epoch, false)
+                .is_err()
+        );
+        assert!(!mid_lock_backup.exists());
+        assert!(!mid_lock_md.exists());
+        assert!(!mid_lock_vault.exists());
+        assert!(!mid_lock_book_md.exists());
+
+        // Scenario 4: Unlock after locking, then stale callback from pre-lock epoch returns -> MUST STILL REJECT
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(!app.store.state.journal_locked);
+        assert!(
+            app.commit_export_full_backup(&mid_lock_backup, None, stale_epoch)
+                .is_err(),
+            "unlock must NOT resurrect stale pre-lock backup callback"
+        );
+        assert!(
+            app.commit_restore_full_backup(&restore_pkg, None, stale_epoch, cx)
+                .is_err(),
+            "unlock must NOT resurrect stale pre-lock restore callback"
+        );
+        assert!(
+            app.commit_export_journal_markdown(&mid_lock_md, stale_epoch)
+                .is_err()
+        );
+        assert!(
+            app.commit_export_obsidian_vault(&mid_lock_vault, stale_epoch)
+                .is_err()
+        );
+        assert!(
+            app.commit_export_book_markdown(&book_id, &mid_lock_book_md, stale_epoch, false)
+                .is_err()
+        );
+        assert!(!mid_lock_backup.exists());
+        assert!(
+            !app.store
+                .state
+                .journal
+                .iter()
+                .any(|e| e.input.contains(RESTORE_ONLY_MARKER))
+        );
+
+        // Scenario 5: E2EE enabled with empty passphrase -> MUST abort (never silently write plaintext)
+        app.store.state.sync.e2ee_enabled = true;
+        app.sync_passphrase_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        app.store
+            .save_secrets(&glow_core::LocalSecrets::default())
+            .unwrap();
+        app.error = None;
+        app.act(Action::ExportFullBackup, window, cx);
+        assert!(
+            app.error.is_some(),
+            "ExportFullBackup with e2ee_enabled and empty passphrase must abort"
+        );
+        app.error = None;
+        let fresh_epoch = app.journal_lock_epoch;
+        let e2ee_abort_path = out_dir.join("e2ee-aborted.glowbackup");
+        assert!(
+            app.commit_export_full_backup(&e2ee_abort_path, None, fresh_epoch)
+                .is_err()
+        );
+        assert!(!e2ee_abort_path.exists());
+
+        // Scenario 6 (Positive cases): Unlocked fresh plain & encrypted backups + actual file exports
+        app.store.state.sync.e2ee_enabled = false;
+        let plain_pkg = out_dir.join("unlocked-plain.glowbackup");
+        let plain_rep = app
+            .commit_export_full_backup(&plain_pkg, None, fresh_epoch)
+            .unwrap();
+        assert!(!plain_rep.encrypted);
+        assert!(plain_pkg.exists());
+
+        app.store.state.sync.e2ee_enabled = true;
+        let enc_pkg = out_dir.join("unlocked-enc.glowbackup");
+        let enc_rep = app
+            .commit_export_full_backup(&enc_pkg, Some(&synth_pass), fresh_epoch)
+            .unwrap();
+        assert!(enc_rep.encrypted);
+        let raw_enc = fs::read(&enc_pkg).unwrap();
+        assert!(
+            !raw_enc
+                .windows(JRN_BODY_MARKER.len())
+                .any(|w| w == JRN_BODY_MARKER.as_bytes()),
+            "ciphertext archive must not expose plaintext journal marker"
+        );
+
+        // Unlocked Journal MD, Obsidian Vault, and Book MD (now includes linked journal)
+        let unlocked_jrn_md = out_dir.join("unlocked-journal.md");
+        app.commit_export_journal_markdown(&unlocked_jrn_md, fresh_epoch)
+            .unwrap();
+        assert!(
+            fs::read_to_string(&unlocked_jrn_md)
+                .unwrap()
+                .contains(JRN_BODY_MARKER)
+        );
+
+        let unlocked_vault = out_dir.join("unlocked-vault");
+        let vrep = app
+            .commit_export_obsidian_vault(&unlocked_vault, fresh_epoch)
+            .unwrap();
+        assert!(vrep.journal_months_exported >= 1);
+
+        let unlocked_book_md = out_dir.join("unlocked-book.md");
+        app.commit_export_book_markdown(&book_id, &unlocked_book_md, fresh_epoch, false)
+            .unwrap();
+        let unlocked_book_md_text = fs::read_to_string(&unlocked_book_md).unwrap();
+        assert!(unlocked_book_md_text.contains(JRN_BODY_MARKER));
+        // N-01 positive case: the unlocked export still carries the completion letter.
+        assert!(unlocked_book_md_text.contains("## 完读纪念信"));
+        assert!(unlocked_book_md_text.contains(FINISH_LETTER_MARKER));
+
+        // Restore encrypted backup into an independent fresh store preserving new local notes across reopen
+        let mut fresh_store = Store::open(fresh_restore_dir.clone()).unwrap();
+        fresh_store
+            .record(
+                "mood",
+                "FRESH_DEVICE_KEEP_ME_01".into(),
+                None,
+                EchoResult {
+                    quotes: vec![],
+                    reply: String::new(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(
+            fresh_store
+                .restore_backup(&enc_pkg, Some("WRONG-KEY"))
+                .is_err()
+        );
+        assert_eq!(fresh_store.state.journal.len(), 1);
+        fresh_store
+            .restore_backup(&enc_pkg, Some(&synth_pass))
+            .unwrap();
+        drop(fresh_store);
+        let reopened = Store::open(fresh_restore_dir).unwrap();
+        assert!(
+            reopened
+                .state
+                .journal
+                .iter()
+                .any(|e| e.input == "FRESH_DEVICE_KEEP_ME_01")
+        );
+        assert!(
+            reopened
+                .state
+                .journal
+                .iter()
+                .any(|e| e.input.contains(JRN_BODY_MARKER))
+        );
+    });
+}
+
+/// N-01（阶段 10 终审退回项，责任阶段 01 会签 06）：锁态单书 Markdown 导出不得包含完读纪念信。
+///
+/// 隔离反例/正例：含信夹具（`finish_letter` + 镜像 `ticket.echo.reply`）→ 锁态导出无信 →
+/// 解锁导出仍含信 → 再次上锁后无信（无缓存泄漏）。仅读者自有划线在锁态仍可导出。
+#[gpui::test]
+fn stage01_n01_locked_book_markdown_export_omits_finish_letter_and_unlocked_export_keeps_it(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+
+    const LETTER_MARKER: &str = "S01_N01_FINISH_LETTER_UNIQUE_F16";
+    const HL_MARKER: &str = "S01_N01_HL_ALLOWED_G17";
+    const NOTE_MARKER: &str = "S01_N01_HL_NOTE_H18";
+    const JRN_MARKER: &str = "S01_N01_JRN_BODY_I19";
+    const JRN_REPLY_MARKER: &str = "S01_N01_JRN_REPLY_J20";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out_dir = tmp.path().join("exports");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let mut store = Store::open(tmp.path().join("store-n01")).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    store
+        .add_highlight_styled(
+            &book_id,
+            format!("{HL_MARKER} 芳草鲜美"),
+            "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+            Some("amber".into()),
+            Some(NOTE_MARKER.into()),
+        )
+        .unwrap();
+    store
+        .record(
+            "selection",
+            format!("{JRN_MARKER} 芳草鲜美"),
+            Some("安静".into()),
+            EchoResult {
+                quotes: vec![],
+                reply: JRN_REPLY_MARKER.into(),
+                demo: false,
+            },
+            Some(Location {
+                book_id: book_id.clone(),
+                cfi: "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+            }),
+        )
+        .unwrap();
+    store
+        .complete_book(
+            &book_id,
+            format!("{LETTER_MARKER} 合上书页仍有微光。"),
+            None,
+        )
+        .unwrap();
+
+    // Fixture proof: letter lives on the book AND is mirrored in the ticket journal entry.
+    assert!(store.state.books.iter().any(|b| {
+        b.id == book_id
+            && b.finish_letter
+                .as_deref()
+                .is_some_and(|l| l.contains(LETTER_MARKER))
+    }));
+    let ticket = store.find_ticket_for_book(&book_id).unwrap().clone();
+    assert_eq!(ticket.kind, "ticket");
+    assert!(ticket.echo.reply.contains(LETTER_MARKER));
+
+    // Start locked (locked-at-startup path).
+    store.state.journal_locked = true;
+    store.save().unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        // 1) Locked counter-example: no letter body, no letter heading, no journal/ticket section.
+        let epoch_locked = app.journal_lock_epoch;
+        let locked_md = out_dir.join("locked-book.md");
+        app.commit_export_book_markdown(&book_id, &locked_md, epoch_locked, true)
+            .unwrap();
+        let locked_text = fs::read_to_string(&locked_md).unwrap();
+        assert!(
+            !locked_text.contains(LETTER_MARKER),
+            "locked single-book export must not contain the completion letter"
+        );
+        assert!(!locked_text.contains("完读纪念信"));
+        assert!(!locked_text.contains(JRN_MARKER));
+        assert!(!locked_text.contains(JRN_REPLY_MARKER));
+        assert!(!locked_text.contains("关联手账与回响"));
+        assert!(!locked_text.contains("完读纪念票根"));
+        // Reader-owned highlights/notes are not journal content and stay exportable while locked.
+        assert!(locked_text.contains(HL_MARKER));
+        assert!(locked_text.contains(NOTE_MARKER));
+
+        // 2) Unlocked positive case: the letter and linked journal entries come back.
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(!app.store.state.journal_locked);
+        let epoch_unlocked = app.journal_lock_epoch;
+        let unlocked_md = out_dir.join("unlocked-book.md");
+        app.commit_export_book_markdown(&book_id, &unlocked_md, epoch_unlocked, false)
+            .unwrap();
+        let unlocked_text = fs::read_to_string(&unlocked_md).unwrap();
+        assert!(unlocked_text.contains("## 完读纪念信"));
+        assert!(unlocked_text.contains(LETTER_MARKER));
+        assert!(unlocked_text.contains(JRN_MARKER));
+
+        // 3) Re-lock: no cached letter leaks into a fresh locked export.
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(app.store.state.journal_locked);
+        let epoch_relocked = app.journal_lock_epoch;
+        let relocked_md = out_dir.join("relocked-book.md");
+        app.commit_export_book_markdown(&book_id, &relocked_md, epoch_relocked, true)
+            .unwrap();
+        let relocked_text = fs::read_to_string(&relocked_md).unwrap();
+        assert!(!relocked_text.contains(LETTER_MARKER));
+        assert!(!relocked_text.contains("完读纪念信"));
+        assert!(relocked_text.contains(HL_MARKER));
+
+        // 4) Persisted data is never mutated by the lock-scoped render.
+        assert!(app.store.state.books.iter().any(|b| {
+            b.id == book_id
+                && b.finish_letter
+                    .as_deref()
+                    .is_some_and(|l| l.contains(LETTER_MARKER))
+        }));
+        assert!(
+            app.store
+                .find_ticket_for_book(&book_id)
+                .is_some_and(|t| t.echo.reply.contains(LETTER_MARKER))
+        );
+    });
+}
+
+#[gpui::test]
+fn stage01_p0_02_echo_drawer_recall_cache_late_callbacks_and_all_bypasses_respect_lock(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(tmp.path().join("store-p002")).unwrap();
+    store.state.privacy_seen = true;
+    let book1 = store.install_catalog_book("taohuayuan").unwrap();
+    let book2 = store.install_catalog_book("chibi-sushi").unwrap();
+
+    const SHARED_TERM: &str = "星河落松林";
+    const JRN_BODY_UNIQUE: &str = "P002_JRN_BODY_ONLY_91";
+    const JRN_NOTE_UNIQUE: &str = "P002_JRN_REPLY_ONLY_92";
+    const JRN_DRAFT_UNIQUE: &str = "P002_JRN_DRAFT_ONLY_93";
+    const HL_ALLOWED_UNIQUE: &str = "P002_HL_CROSSBOOK_ALLOWED_94";
+
+    // Allowed cross-book highlight in book1 sharing SHARED_TERM
+    store
+        .add_highlight_styled(
+            &book1,
+            format!("{HL_ALLOWED_UNIQUE} {SHARED_TERM}"),
+            "epubcfi(/6/2!/4/2,/1:0,/1:14)".into(),
+            Some("amber".into()),
+            Some("CROSSBOOK_NOTE_94".into()),
+        )
+        .unwrap();
+
+    // >12 high-scoring journal entries so naive post-filtering after LIMIT 12 would starve HL_ALLOWED_UNIQUE
+    for i in 0..14 {
+        store
+            .record(
+                "mood",
+                format!("{JRN_BODY_UNIQUE}_{i:02} {SHARED_TERM} {SHARED_TERM} {SHARED_TERM}"),
+                Some("安静".into()),
+                EchoResult {
+                    quotes: vec![],
+                    reply: format!("{JRN_NOTE_UNIQUE}_{i:02}"),
+                    demo: false,
+                },
+                Some(Location {
+                    book_id: book1.clone(),
+                    cfi: "epubcfi(/6/2!/4/2,/1:0,/1:14)".into(),
+                }),
+            )
+            .unwrap();
+    }
+    let target_journal_id = store.state.journal[0].id.clone();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // State 1 (Before lock): open book2, trigger Echo, verify journal hit is shown in drawer
+    let (gate_tx, gate_rx) = mpsc::channel::<()>();
+    let gate_rx = std::sync::Arc::new(std::sync::Mutex::new(Some(gate_rx)));
+    let _ = &gate_rx;
+    app.update_in(cx, |app, window, cx| {
+        app.mood_input
+            .update(cx, |s, cx| s.set_value(JRN_DRAFT_UNIQUE, window, cx));
+        app.active_book = Some(book2.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.event(
+            BridgeEvent::Echo {
+                text: format!("此刻读到 {SHARED_TERM} 忽然心动"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:12)".into(),
+            },
+            cx,
+        );
+        cx.notify();
+        assert_eq!(app.drawer, "echo");
+        assert_eq!(app.echo_memories.len(), 1);
+        assert_eq!(
+            app.echo_memories[0].kind, "journal",
+            "unlocked echo must hit journal first"
+        );
+        assert!(app.echo_memories[0].excerpt.contains(JRN_BODY_UNIQUE));
+
+        // Queue blocked mock AI passage + mood replies before lock
+        let (p_tx, p_rx) = mpsc::channel();
+        app.echo_ai_rx_lock_epoch = app.journal_lock_epoch;
+        app.echo_ai_rx = Some(p_rx);
+        let (m_tx, m_rx) = mpsc::channel();
+        app.mood_rx_lock_epoch = app.journal_lock_epoch;
+        app.mood_rx = Some(m_rx);
+        let (c_tx, c_rx) = mpsc::channel();
+        app.completion_letter_rx_lock_epoch = app.journal_lock_epoch;
+        app.completion_letter_rx = Some(c_rx);
+
+        // Keep senders alive in background threads blocked on gate_tx
+        let b2 = book2.clone();
+        let sess = app.session.clone();
+        let req_g = app.echo_ai_req_gen;
+        let sel_g = app.echo_selection_gen;
+        let lock_ep = app.journal_lock_epoch;
+        let comp_g = app.completion_letter_req_gen;
+        std::thread::spawn(move || {
+            let _ = gate_rx.lock().unwrap().take().unwrap().recv();
+            let _ = p_tx.send(Ok(PassageGenerated {
+                req_gen: req_g,
+                session: sess,
+                lock_epoch: lock_ep,
+                selection_gen: sel_g,
+                book_id: Some(b2.clone()),
+                passage: format!("此刻读到 {SHARED_TERM} 忽然心动"),
+                original_input: format!("此刻读到 {SHARED_TERM} 忽然心动"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:12)".into(),
+                boundary: ReadPositionKey {
+                    book_id: b2.clone(),
+                    cutoff_chapter_index: 0,
+                    cutoff_char_offset: 100,
+                    total_read_chars: 100,
+                    skipped_future_chapters: 0,
+                    progress_percent: 50,
+                    cfi: None,
+                    chapter: None,
+                    progress_permille: Some(500),
+                },
+                result: EchoResult {
+                    quotes: vec![],
+                    reply: "LATE_PASSAGE_AI_MUST_NOT_APPEAR".into(),
+                    demo: false,
+                },
+            }));
+            let _ = m_tx.send(Ok(mood::Generated {
+                input: JRN_DRAFT_UNIQUE.into(),
+                mood: "安静".into(),
+                result: EchoResult {
+                    quotes: vec![],
+                    reply: "LATE_MOOD_AI_MUST_NOT_APPEAR".into(),
+                    demo: false,
+                },
+            }));
+            let _ = c_tx.send(CompletionLetterAsyncResult {
+                req_gen: comp_g,
+                lock_epoch: lock_ep,
+                book_id: b2,
+                boundary: None,
+                result: Ok("LATE_COMPLETION_LETTER_MUST_NOT_APPEAR".into()),
+            });
+        });
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("echo-memory-hit").is_some(),
+        "echo-memory-hit must be visibly rendered before lock"
+    );
+
+    // State 2 (At lock instant via Ctrl+K command palette)
+    let stale_journal_hit = app.read_with(cx, |app, _| app.echo_memories[0].clone());
+    let pre_lock_epoch = app.read_with(cx, |app, _| app.journal_lock_epoch);
+    let journal_count_before_lock = app.read_with(cx, |app, _| app.store.state.journal.len());
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::TogglePalette, window, cx);
+        app.palette_input
+            .update(cx, |s, cx| s.set_value("privacy", window, cx));
+        let cmds = app.filtered_palette_commands(cx);
+        let lock_action = cmds
+            .into_iter()
+            .find(|(_, _, _, act)| matches!(act, Action::ToggleJournalLock))
+            .expect("Ctrl+K palette must expose ToggleJournalLock")
+            .3;
+        app.run_palette_command(lock_action, window, cx);
+
+        assert!(app.store.state.journal_locked);
+        assert!(
+            app.echo_memories.is_empty(),
+            "sensitive echo cache must be purged immediately on lock"
+        );
+        assert!(
+            app.drawer.is_empty(),
+            "open echo drawer must close immediately on lock"
+        );
+        assert!(app.echo.is_none());
+        assert!(app.echo_ai_rx.is_none());
+        assert!(app.mood_rx.is_none());
+        assert!(app.mood_reply.is_none());
+        assert!(app.mood_unsaved.is_none());
+        assert!(app.completion_letter_rx.is_none());
+        assert!(
+            app.resolve_memory_jump_target(&stale_journal_hit).is_none(),
+            "journal jump target must be blocked while locked"
+        );
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("echo-memory-hit").is_none(),
+        "locked echo-memory-hit must be absent from rendered & accessibility tree"
+    );
+
+    // Verify Journal page veil hides counts/entries/draft and all bypasses are blocked while locked
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+
+        // Favorite bypass blocked
+        let fav_before = app.store.state.journal[0].favorite;
+        app.act(Action::Favorite(target_journal_id.clone()), window, cx);
+        assert!(app.error.is_some());
+        assert_eq!(app.store.state.journal[0].favorite, fav_before);
+        app.error = None;
+
+        // Delete & Clear bypass blocked
+        app.act(Action::DeleteEntry(target_journal_id.clone()), window, cx);
+        assert!(app.error.is_some());
+        app.error = None;
+        app.act(Action::ClearJournal, window, cx);
+        assert!(app.error.is_some());
+        app.error = None;
+
+        // Mood AI submit bypass blocked
+        app.act(Action::SubmitMood, window, cx);
+        assert!(app.error.is_some());
+        assert!(app.mood_rx.is_none());
+        app.error = None;
+
+        // Radio save to journal bypass blocked
+        app.act(Action::RadioSaveLineToJournal, window, cx);
+        assert!(app.error.is_some());
+        app.error = None;
+
+        // Completion ceremony / ticket PNG / AI polish bypass blocked
+        app.act(Action::OpenCompletionModal(book1.clone()), window, cx);
+        assert!(app.error.is_some());
+        app.error = None;
+        app.act(Action::SaveCompletionTicketPng, window, cx);
+        assert!(app.error.is_some());
+        app.error = None;
+        app.act(Action::GenerateAiCompletionLetter, window, cx);
+        assert!(app.error.is_some());
+        app.error = None;
+        app.act(
+            Action::SaveJournalTicketPng(target_journal_id.clone()),
+            window,
+            cx,
+        );
+        assert!(app.error.is_some());
+        app.error = None;
+
+        // Quote card from Journal page blocked
+        app.act(
+            Action::OpenQuoteCard(Box::new(QuoteCardDraft {
+                text: JRN_BODY_UNIQUE.into(),
+                attribution: "微光手账".into(),
+                note: None,
+                style: QuoteCardStyle::Paper,
+                inherited_palette: None,
+                english: false,
+            })),
+            window,
+            cx,
+        );
+        assert!(app.error.is_some());
+        assert!(app.active_quote_card().is_none());
+        app.error = None;
+
+        // Rediscovery postcard must not return any journal entry while locked
+        if let Some((quote, _, _, _)) = app.daily_rediscovery() {
+            assert!(!quote.contains(JRN_BODY_UNIQUE));
+            assert!(!quote.contains(JRN_NOTE_UNIQUE));
+        }
+
+        // Journal search shortcut blocked
+        app.act(Action::Search, window, cx);
+        assert!(app.notice.is_some());
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("journal-locked-veil-bar").is_some());
+
+    // State 3 (After late callbacks release + re-query while locked)
+    let _ = gate_tx.send(());
+    app.update_in(cx, |app, window, cx| {
+        // Directly feed late results from pre-lock epoch (simulating delayed arrival)
+        app.echo_ai_rx_lock_epoch = pre_lock_epoch;
+        app.finish_ai_passage(
+            Ok(PassageGenerated {
+                req_gen: app.echo_ai_req_gen,
+                session: app.session.clone(),
+                lock_epoch: pre_lock_epoch,
+                selection_gen: app.echo_selection_gen,
+                book_id: Some(book2.clone()),
+                passage: format!("此刻读到 {SHARED_TERM} 忽然心动"),
+                original_input: format!("此刻读到 {SHARED_TERM} 忽然心动"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:12)".into(),
+                boundary: ReadPositionKey {
+                    book_id: book2.clone(),
+                    cutoff_chapter_index: 0,
+                    cutoff_char_offset: 100,
+                    total_read_chars: 100,
+                    skipped_future_chapters: 0,
+                    progress_percent: 50,
+                    cfi: None,
+                    chapter: None,
+                    progress_permille: Some(500),
+                },
+                result: EchoResult {
+                    quotes: vec![],
+                    reply: "LATE_PASSAGE_AI_MUST_NOT_APPEAR".into(),
+                    demo: false,
+                },
+            }),
+            cx,
+        );
+        app.mood_rx_lock_epoch = pre_lock_epoch;
+        app.finish_mood(
+            Ok(mood::Generated {
+                input: JRN_DRAFT_UNIQUE.into(),
+                mood: "安静".into(),
+                result: EchoResult {
+                    quotes: vec![],
+                    reply: "LATE_MOOD_AI_MUST_NOT_APPEAR".into(),
+                    demo: false,
+                },
+            }),
+            window,
+            cx,
+        );
+        assert!(
+            app.echo.is_none(),
+            "late AI passage reply must not display after lock"
+        );
+        assert!(
+            app.mood_reply.is_none(),
+            "late AI mood reply must not display after lock"
+        );
+        assert_eq!(
+            app.store.state.journal.len(),
+            journal_count_before_lock,
+            "late AI callbacks must not write back to journal"
+        );
+
+        // Sync completing while locked must preserve journal_locked = true
+        let mut merged = app.store.state.clone();
+        merged.journal_locked = false;
+        let (stx, srx) = mpsc::channel();
+        app.sync_rx = Some(srx);
+        stx.send(Ok(glow_core::sync_client::SyncOutcome {
+            merged_state: merged,
+            report: glow_core::sync::MergeReport::default(),
+            summary: format!("新增 1 篇手账 {JRN_BODY_UNIQUE}"),
+            books_uploaded: 0,
+            books_downloaded: 0,
+            books_failed: 0,
+            book_errors: vec![],
+            encrypted: false,
+        }))
+        .unwrap();
+        app.tick_features(window, cx);
+        assert!(
+            app.store.state.journal_locked,
+            "sync completion must never silently unlock journal"
+        );
+        assert!(
+            !app.notice
+                .as_deref()
+                .unwrap_or("")
+                .contains(JRN_BODY_UNIQUE)
+        );
+
+        // Re-query Echo while locked: >12 high-scoring journal entries must NOT starve valid cross-book highlight!
+        app.active_book = Some(book2.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.event(
+            BridgeEvent::Echo {
+                text: format!("锁后重查 {SHARED_TERM}"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:10)".into(),
+            },
+            cx,
+        );
+        cx.notify();
+        assert_eq!(app.drawer, "echo");
+        assert_eq!(
+            app.echo_memories.len(),
+            1,
+            "valid cross-book highlight must be recalled when locked despite 14 journal entries"
+        );
+        assert_eq!(app.echo_memories[0].kind, "highlight");
+        assert!(app.echo_memories[0].excerpt.contains(HL_ALLOWED_UNIQUE));
+    });
+
+    // State 4 (After unlock): stale pre-lock callbacks still rejected; draft preserved; fresh query hits journal again
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(!app.store.state.journal_locked);
+
+        // Stale pre-lock callback must NOT resurrect after unlock
+        app.mood_rx_lock_epoch = pre_lock_epoch;
+        app.finish_mood(
+            Ok(mood::Generated {
+                input: JRN_DRAFT_UNIQUE.into(),
+                mood: "安静".into(),
+                result: EchoResult {
+                    quotes: vec![],
+                    reply: "STALE_AFTER_UNLOCK_MUST_NOT_RESURRECT".into(),
+                    demo: false,
+                },
+            }),
+            window,
+            cx,
+        );
+        assert!(app.mood_reply.is_none());
+        assert_eq!(app.store.state.journal.len(), journal_count_before_lock);
+
+        // Original draft preserved & editable
+        assert_eq!(app.mood_input.read(cx).value(), JRN_DRAFT_UNIQUE);
+        app.mood_input.update(cx, |s, cx| {
+            s.set_value(format!("{JRN_DRAFT_UNIQUE} 续写"), window, cx)
+        });
+        assert!(app.mood_input.read(cx).value().contains("续写"));
+
+        // Fresh query after unlock hits journal again
+        app.event(
+            BridgeEvent::Echo {
+                text: format!("解锁后再查 {SHARED_TERM}"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:10)".into(),
+            },
+            cx,
+        );
+        assert_eq!(app.echo_memories.len(), 1);
+        assert_eq!(app.echo_memories[0].kind, "journal");
+    });
+
+    // Empty library & empty journal verification under lock
+    let empty_dir = tempfile::tempdir().unwrap();
+    let mut empty_store = Store::open(empty_dir.path().to_path_buf()).unwrap();
+    empty_store.state.privacy_seen = true;
+    empty_store.state.journal_locked = true;
+    empty_store.save().unwrap();
+    let (empty_app, empty_cx) = cx.add_window_view(|window, cx| test_app(empty_store, window, cx));
+    empty_app.update_in(empty_cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+        assert!(app.daily_rediscovery().is_none());
+        assert!(
+            app.store
+                .recall_related_memories(SHARED_TERM, 12)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            app.store
+                .export_full_backup(&empty_dir.path().join("empty-locked.glowbackup"), None)
+                .is_err()
+        );
+    });
+    empty_cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(empty_cx.debug_bounds("journal-locked-veil-bar").is_some());
+}
+
+#[gpui::test]
+fn stage02_p0_03_deferred_delete_independent_deadlines_sync_failure_and_lock(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_a = tmp.path().join("dev-a");
+    let dir_b = tmp.path().join("dev-b");
+    let dir_c = tmp.path().join("dev-c");
+
+    let mut store_a = Store::open(dir_a.clone()).unwrap();
+    store_a.state.privacy_seen = true;
+    let book_id = store_a.install_catalog_book("taohuayuan").unwrap();
+
+    // Seed entries A, B, C with fixed attributes (ID, timestamp, favorite, mood, location)
+    store_a
+        .record(
+            "selection",
+            "ENTRY_A_UNIQUE_03".into(),
+            Some("安静".into()),
+            EchoResult {
+                quotes: vec![],
+                reply: "REPLY_A_03".into(),
+                demo: false,
+            },
+            Some(Location {
+                book_id: book_id.clone(),
+                cfi: "epubcfi(/6/2!/4/2,/1:0,/1:10)".into(),
+            }),
+        )
+        .unwrap();
+    store_a
+        .record(
+            "mood",
+            "ENTRY_B_UNIQUE_03".into(),
+            Some("平静".into()),
+            EchoResult {
+                quotes: vec![],
+                reply: String::new(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+    store_a
+        .record(
+            "mood",
+            "ENTRY_C_KEEP_03".into(),
+            None,
+            EchoResult {
+                quotes: vec![],
+                reply: String::new(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+
+    let id_c = store_a.state.journal[0].id.clone();
+    let id_b = store_a.state.journal[1].id.clone();
+    let id_a = store_a.state.journal[2].id.clone();
+
+    // Sync initial state to device B and device C
+    let mut store_b = Store::open(dir_b.clone()).unwrap();
+    let mut store_c = Store::open(dir_c.clone()).unwrap();
+    let init_snap = glow_core::sync::SyncSnapshot::from_state(&store_a.state, "dev-a".into());
+    store_b.state = glow_core::sync::merge_state_with_snapshot(&store_b.state, &init_snap).0;
+    store_b.save().unwrap();
+    store_c.state = glow_core::sync::merge_state_with_snapshot(&store_c.state, &init_snap).0;
+    store_c.save().unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store_a, window, cx));
+    let t0 = Instant::now();
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t0);
+        app.act(Action::Page(Page::Journal), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 1. Cancel before confirm ("Keep") is NOT an undo and creates zero pending delete / tombstone
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::DeleteEntry(id_a.clone()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let keep_pt = cx.debug_bounds("保留").unwrap().center();
+    cx.simulate_click(keep_pt, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(app.pending_journal_deletes.is_empty());
+        assert!(app.store.state.deleted_journal_ids.is_empty());
+        assert_eq!(app.store.state.journal.len(), 3);
+    });
+
+    // 2. Consecutive UI deletes: delete A at t0, delete B at t0 + 1000ms (independent deadlines!)
+    let leak_sel = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::DeleteEntry(id_a.clone()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let confirm_a_pt = cx.debug_bounds("confirm-destructive-btn").unwrap().center();
+    cx.simulate_click(confirm_a_pt, Modifiers::default());
+
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t0 + Duration::from_millis(1000));
+        app.act(Action::DeleteEntry(id_b.clone()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let confirm_b_pt = cx.debug_bounds("confirm-destructive-btn").unwrap().center();
+    cx.simulate_click(confirm_b_pt, Modifiers::default());
+
+    // At t0 + 1000ms: both A and B are hidden in UI, BOTH undo items exist independently, ZERO tombstones!
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds(leak_sel(format!("journal-entry-{id_a}")))
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds(leak_sel(format!("journal-entry-{id_b}")))
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds(leak_sel(format!("journal-entry-{id_c}")))
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds(leak_sel(format!("journal-undo-btn-{id_a}")))
+            .is_some()
+    );
+    assert!(
+        cx.debug_bounds(leak_sel(format!("journal-undo-btn-{id_b}")))
+            .is_some()
+    );
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.pending_journal_deletes.len(), 2);
+        assert!(app.store.state.deleted_journal_ids.is_empty());
+    });
+
+    // 3. In-window restart check at t0 + 2000ms: disk still has A and B with zero premature tombstone
+    let mid_reopen = Store::open(dir_a.clone()).unwrap();
+    assert_eq!(mid_reopen.state.journal.len(), 3);
+    assert!(mid_reopen.state.deleted_journal_ids.is_empty());
+
+    // 4. Remote device B concurrently stars entry A during A's 5s undo window, and device A syncs at t0 + 2000ms
+    store_b
+        .edit_journal(|entries| {
+            if let Some(e) = entries.iter_mut().find(|e| e.id == id_a) {
+                e.favorite = true;
+            }
+        })
+        .unwrap();
+    let snap_b_starred = glow_core::sync::SyncSnapshot::from_state(&store_b.state, "dev-b".into());
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t0 + Duration::from_millis(2000));
+        let (merged, report) =
+            glow_core::sync::merge_state_with_snapshot(&app.store.state, &snap_b_starred);
+        assert!(report.changed_local);
+        assert!(
+            merged.deleted_journal_ids.is_empty(),
+            "zero premature tombstone during sync"
+        );
+        let (stx, srx) = mpsc::channel();
+        stx.send(Ok(glow_core::sync_client::SyncOutcome {
+            merged_state: merged,
+            report,
+            books_uploaded: 0,
+            books_downloaded: 0,
+            books_failed: 0,
+            book_errors: vec![],
+            encrypted: false,
+            summary: "ok".into(),
+        }))
+        .unwrap();
+        app.sync_rx = Some(srx);
+        app.tick_features(window, cx);
+    });
+
+    // 5. Controllable clock exact boundary: at t0 + 4999ms A is STILL undoable and NOT deleted!
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t0 + Duration::from_millis(4999));
+        app.tick_features(window, cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert!(app.is_journal_entry_pending_delete(&id_a));
+        assert!(app.store.state.deleted_journal_ids.is_empty());
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Undo earlier-deleted item A at t0 + 4999ms!
+    let undo_a_pt = cx
+        .debug_bounds(leak_sel(format!("journal-undo-btn-{id_a}")))
+        .unwrap()
+        .center();
+    cx.simulate_click(undo_a_pt, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(!app.is_journal_entry_pending_delete(&id_a));
+        assert!(app.is_journal_entry_pending_delete(&id_b));
+        let restored_a = app
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == id_a)
+            .unwrap();
+        assert_eq!(restored_a.input, "ENTRY_A_UNIQUE_03");
+        assert_eq!(restored_a.mood.as_deref(), Some("安静"));
+        assert_eq!(restored_a.echo.reply, "REPLY_A_03");
+        assert!(
+            restored_a.favorite,
+            "undoing A must preserve concurrent remote favorite update from device B"
+        );
+        assert_eq!(
+            restored_a.location.as_ref().map(|l| l.book_id.as_str()),
+            Some(book_id.as_str())
+        );
+        assert!(app.store.state.deleted_journal_ids.is_empty());
+    });
+
+    // 6. Save failure injection when B's 5s deadline arrives at t0 + 6000ms (B was deleted at t0 + 1000ms)
+    std::fs::remove_file(dir_a.join("state.json")).unwrap();
+    std::fs::create_dir(dir_a.join("state.json")).unwrap();
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t0 + Duration::from_millis(6000));
+        app.tick_features(window, cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert!(app.error.is_some());
+        assert!(app.store.state.journal.iter().any(|e| e.id == id_b));
+        assert!(!app.store.state.deleted_journal_ids.contains(&id_b));
+        assert_eq!(app.pending_journal_deletes.len(), 1);
+        assert!(app.pending_journal_deletes[0].commit_error.is_some());
+    });
+    // Remove blocking directory and click Retry Delete button on UI -> commits B once!
+    std::fs::remove_dir(dir_a.join("state.json")).unwrap();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let retry_b_pt = cx
+        .debug_bounds(leak_sel(format!("journal-retry-delete-{id_b}")))
+        .expect("retry delete button rendered on save failure")
+        .center();
+    cx.simulate_click(retry_b_pt, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(app.pending_journal_deletes.is_empty());
+        assert!(!app.store.state.journal.iter().any(|e| e.id == id_b));
+        assert!(app.store.state.journal.iter().any(|e| e.id == id_a));
+        assert!(app.store.state.deleted_journal_ids.contains(&id_b));
+        assert!(!app.store.state.deleted_journal_ids.contains(&id_a));
+        // Expired/committed B cannot be undone anymore
+        assert_eq!(app.pending_journal_deletes.len(), 0);
+    });
+
+    // 7. Three-way sync across A <-> B <-> C and reopen all stores:
+    //    Undone A survives everywhere with original ID & favorite=true; expired B stays deleted everywhere!
+    let snap_a_final = app.read_with(cx, |app, _| {
+        glow_core::sync::SyncSnapshot::from_state(&app.store.state, "dev-a".into())
+    });
+    let (merged_b, _) = glow_core::sync::merge_state_with_snapshot(&store_b.state, &snap_a_final);
+    store_b.state = merged_b;
+    store_b.save().unwrap();
+    let snap_b_final = glow_core::sync::SyncSnapshot::from_state(&store_b.state, "dev-b".into());
+    let (merged_c, _) = glow_core::sync::merge_state_with_snapshot(&store_c.state, &snap_b_final);
+    store_c.state = merged_c;
+    store_c.save().unwrap();
+    let snap_c_final = glow_core::sync::SyncSnapshot::from_state(&store_c.state, "dev-c".into());
+    let (resync_a, _) = glow_core::sync::merge_state_with_snapshot(
+        &Store::open(dir_a.clone()).unwrap().state,
+        &snap_c_final,
+    );
+    assert!(resync_a.journal.iter().any(|e| e.id == id_a && e.favorite));
+    assert!(!resync_a.journal.iter().any(|e| e.id == id_b));
+    for d in [&dir_a, &dir_b, &dir_c] {
+        let s = Store::open(d.clone()).unwrap();
+        assert!(s.state.journal.iter().any(|e| e.id == id_a && e.favorite));
+        assert!(!s.state.journal.iter().any(|e| e.id == id_b));
+        assert!(s.state.deleted_journal_ids.contains(&id_b));
+        assert!(!s.state.deleted_journal_ids.contains(&id_a));
+    }
+
+    // 8. Additional consecutive delete permutations: undo later-deleted only, undo both, undo neither + lock in window
+    let t1 = t0 + Duration::from_secs(20);
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t1);
+        app.act(Action::DeleteEntry(id_a.clone()), window, cx);
+        app.act(Action::ConfirmDestructive, window, cx);
+        app.test_clock_now = Some(t1 + Duration::from_secs(1));
+        app.act(Action::DeleteEntry(id_c.clone()), window, cx);
+        app.act(Action::ConfirmDestructive, window, cx);
+    });
+    // Undo BOTH A and C -> both remain, zero new tombstones
+    app.update_in(cx, |app, _, _| {
+        assert!(app.undo_pending_journal_delete(&id_c).unwrap());
+        assert!(app.undo_pending_journal_delete(&id_a).unwrap());
+        assert!(app.pending_journal_deletes.is_empty());
+        assert!(app.store.state.journal.iter().any(|e| e.id == id_a));
+        assert!(app.store.state.journal.iter().any(|e| e.id == id_c));
+    });
+
+    // Delete A then lock during 5s window -> hides undo bar immediately, zero plaintext, zero commit while locked, no accidental deletion
+    let t2 = t1 + Duration::from_secs(10);
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t2);
+        app.act(Action::DeleteEntry(id_a.clone()), window, cx);
+        app.act(Action::ConfirmDestructive, window, cx);
+        assert_eq!(app.pending_journal_deletes.len(), 1);
+        app.test_clock_now = Some(t2 + Duration::from_secs(2));
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(app.store.state.journal_locked);
+        assert!(app.pending_journal_deletes.is_empty());
+        assert!(app.undo_pending_journal_delete(&id_a).is_err());
+        // Advance past 5s while locked -> entry A must NOT be deleted behind user's back
+        app.test_clock_now = Some(t2 + Duration::from_secs(7));
+        app.tick_features(window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("journal-undo-bar").is_none());
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(app.store.state.journal.iter().any(|e| e.id == id_a));
+        assert!(!app.store.state.deleted_journal_ids.contains(&id_a));
+    });
+
+    // Delete C at t3, undo neither -> at t3 + 5000ms commits once; at t3 + 5001ms undo returns false
+    let t3 = t2 + Duration::from_secs(10);
+    app.update_in(cx, |app, window, cx| {
+        app.test_clock_now = Some(t3);
+        app.act(Action::DeleteEntry(id_c.clone()), window, cx);
+        app.act(Action::ConfirmDestructive, window, cx);
+        app.test_clock_now = Some(t3 + Duration::from_millis(5000));
+        app.tick_features(window, cx);
+        assert!(!app.store.state.journal.iter().any(|e| e.id == id_c));
+        assert!(app.store.state.deleted_journal_ids.contains(&id_c));
+        app.test_clock_now = Some(t3 + Duration::from_millis(5001));
+        assert!(!app.undo_pending_journal_delete(&id_c).unwrap());
+    });
+}
+
+#[gpui::test]
+fn stage02_p0_07_atomic_ticket_update_colliding_numbers_same_titles_and_orphan_preservation(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir1 = tmp.path().join("dev1");
+    let dir2 = tmp.path().join("dev2");
+    let mut dev1 = Store::open(dir1.clone()).unwrap();
+    let mut dev2 = Store::open(dir2.clone()).unwrap();
+    dev1.state.privacy_seen = true;
+
+    let book_a = dev1.install_catalog_book("taohuayuan").unwrap();
+    let book_b = dev2.install_catalog_book("chibi-sushi").unwrap();
+    dev1.update_book_meta(&book_a, "三体".into(), "刘慈欣".into())
+        .unwrap();
+    dev2.update_book_meta(&book_b, "三体：黑暗森林".into(), "刘慈欣".into())
+        .unwrap();
+    dev1.add_highlight_styled(
+        &book_a,
+        "给岁月以文明，而不是给文明以岁月。".into(),
+        "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+        Some("amber".into()),
+        None,
+    )
+    .unwrap();
+    dev1.add_highlight_styled(
+        &book_a,
+        "弱小和无知不是生存的障碍，傲慢才是。".into(),
+        "epubcfi(/6/2!/4/4,/1:0,/1:12)".into(),
+        Some("sage".into()),
+        None,
+    )
+    .unwrap();
+
+    // Offline completion on both devices -> both get completion_ticket_no = 1
+    assert_eq!(
+        dev1.complete_book(
+            &book_a,
+            "三体旧信".into(),
+            Some("给岁月以文明，而不是给文明以岁月。".into())
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        dev2.complete_book(
+            &book_b,
+            "黑暗森林旧信".into(),
+            Some("宇宙就是一座黑暗森林。".into())
+        )
+        .unwrap(),
+        1
+    );
+    let ticket_a_id = dev1.find_ticket_for_book(&book_a).unwrap().id.clone();
+    let ticket_b_before = dev2.find_ticket_for_book(&book_b).unwrap().clone();
+
+    // Merge dev2 into dev1 + add unlinked orphan ticket with NO.0001
+    let snap2 = glow_core::sync::SyncSnapshot::from_state(&dev2.state, "dev2".into());
+    dev1.state = glow_core::sync::merge_state_with_snapshot(&dev1.state, &snap2).0;
+    let orphan_ticket = JournalEntry {
+        id: "orphan-unlinked-no0001".into(),
+        created_at: "2024-06-01T10:00:00Z".into(),
+        kind: "ticket".into(),
+        input: "《三体》· 刘慈欣 · 完读纪念票根 NO.0001".into(),
+        mood: Some("完读".into()),
+        echo: EchoResult {
+            quotes: vec![glow_core::model::Quote {
+                id: "ticket-0001".into(),
+                text: "不明归属旧票摘录".into(),
+                author: "刘慈欣".into(),
+                work: "三体".into(),
+                edition: "完读纪念票根 NO.0001".into(),
+                chapter: "静夜完读".into(),
+                source: "完读仪式".into(),
+                tags: vec!["完读".into()],
+                spoiler: false,
+            }],
+            reply: "不明归属旧票完读信".into(),
+            demo: false,
+        },
+        location: None,
+        favorite: true,
+    };
+    dev1.state.journal.push(orphan_ticket.clone());
+    dev1.save().unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(dev1, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenCompletionModal(book_a.clone()), window, cx);
+        app.completion_draft_letter = "三体新信（经界面更新）".into();
+        // Rapid double-click ConfirmCompleteBook
+        app.act(Action::ConfirmCompleteBook, window, cx);
+        app.act(Action::ConfirmCompleteBook, window, cx);
+        assert!(app.error.is_none());
+    });
+
+    app.read_with(cx, |app, _| {
+        let tickets_for_a: Vec<_> = app
+            .store
+            .state
+            .journal
+            .iter()
+            .filter(|e| {
+                e.kind == "ticket" && e.location.as_ref().is_some_and(|l| l.book_id == book_a)
+            })
+            .collect();
+        assert_eq!(tickets_for_a.len(), 1);
+        assert_eq!(
+            tickets_for_a[0].id, ticket_a_id,
+            "must preserve original ticket ID"
+        );
+        assert_eq!(tickets_for_a[0].echo.reply, "三体新信（经界面更新）");
+        assert!(app.store.state.deleted_journal_ids.is_empty());
+
+        let after_b = app
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == ticket_b_before.id)
+            .expect("other book's colliding NO.0001 ticket must survive");
+        assert_eq!(
+            serde_json::to_value(after_b).unwrap(),
+            serde_json::to_value(&ticket_b_before).unwrap()
+        );
+        let after_orphan = app
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == orphan_ticket.id)
+            .expect("unlinked orphan ticket must survive unchanged");
+        assert_eq!(
+            serde_json::to_value(after_orphan).unwrap(),
+            serde_json::to_value(&orphan_ticket).unwrap()
+        );
+    });
+}
+
+#[gpui::test]
+fn stage02_p0_08_ticket_reopen_fidelity_both_png_paths_and_lock_guards(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("store-p008");
+    let mut store = Store::open(store_dir.clone()).unwrap();
+    store.state.privacy_seen = true;
+
+    let book_hl = store.install_catalog_book("chibi-sushi").unwrap();
+    let book_no_hl = store.install_catalog_book("taohuayuan").unwrap();
+
+    // Seed two highlights so hl1 is NON-LAST
+    let (hl1, _) = store
+        .add_highlight_styled(
+            &book_hl,
+            "惟江上之清风，与山间之明月。".into(),
+            "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+            Some("amber".into()),
+            None,
+        )
+        .unwrap();
+    let (_hl2, _) = store
+        .add_highlight_styled(
+            &book_hl,
+            "耳得之而为声，目遇之而成色。".into(),
+            "epubcfi(/6/2!/4/4,/1:0,/1:12)".into(),
+            Some("sage".into()),
+            None,
+        )
+        .unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Archive book_hl picking NON-LAST highlight hl1 + custom letter, then backdate original date
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenCompletionModal(book_hl.clone()), window, cx);
+        let mut ui = app.completion_ui_state(&book_hl);
+        ui.selected_highlight_id = Some(hl1.id.clone());
+        ui.custom_mode = false;
+        app.set_completion_ui_state(ui);
+        app.completion_draft_letter = "旧日赤壁夜读完读信".into();
+        app.act(Action::ConfirmCompleteBook, window, cx);
+        assert!(app.error.is_none());
+    });
+    let orig_ticket_id = app.update_in(cx, |app, window, cx| {
+        let tid = app.store.find_ticket_for_book(&book_hl).unwrap().id.clone();
+        if let Some(t) = app.store.state.journal.iter_mut().find(|e| e.id == tid) {
+            t.created_at = "2025-05-01T10:00:00Z".into();
+        }
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_hl) {
+            b.finished_at = Some("2025-05-01T10:00:00Z".into());
+        }
+        // Add a brand-new 3rd highlight AFTER archiving!
+        app.store
+            .add_highlight_styled(
+                &book_hl,
+                "归档后新增的第三条划线，绝不能覆盖旧票所选原句。".into(),
+                "epubcfi(/6/2!/4/6,/1:0,/1:12)".into(),
+                Some("rose".into()),
+                None,
+            )
+            .unwrap();
+        app.act(Action::CloseCompletionModal, window, cx);
+        tid
+    });
+
+    // Reopen from Shelf (modal) -> must restore hl1 (NOT hl3!), old letter, and original date 2025-05-01
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenCompletionModal(book_hl.clone()), window, cx);
+        assert_eq!(
+            app.resolve_completion_quote(&book_hl, cx).as_deref(),
+            Some(hl1.text.as_str()),
+            "reopening must keep archived non-last highlight even after adding newer highlights"
+        );
+        assert_eq!(app.completion_draft_letter, "旧日赤壁夜读完读信");
+        assert_eq!(app.resolve_completion_date(&book_hl), "2025-05-01");
+
+        // Compare BOTH PNG export paths: Path 1 (ritual panel) vs Path 2 (journal timeline)
+        let draft1 = app
+            .build_completion_ticket_draft_for_book(&book_hl, cx)
+            .unwrap();
+        let draft2 = app
+            .build_completion_ticket_draft_for_journal_entry(&orig_ticket_id)
+            .unwrap();
+        assert_eq!(draft1.title, draft2.title);
+        assert_eq!(draft1.author, draft2.author);
+        assert_eq!(draft1.highlight.as_deref(), Some(hl1.text.as_str()));
+        assert_eq!(draft1.highlight, draft2.highlight);
+        assert_eq!(draft1.letter, "旧日赤壁夜读完读信");
+        assert_eq!(draft1.letter, draft2.letter);
+        assert_eq!(draft1.finished_date, "2025-05-01");
+        assert_eq!(draft1.finished_date, draft2.finished_date);
+
+        let png1 = tmp.path().join("ticket-path1.png");
+        let png2 = tmp.path().join("ticket-path2.png");
+        let epoch = app.journal_lock_epoch;
+        app.commit_save_ticket_png(&draft1, &png1, epoch).unwrap();
+        app.commit_save_ticket_png(&draft2, &png2, epoch).unwrap();
+        let bytes1 = std::fs::read(&png1).unwrap();
+        let bytes2 = std::fs::read(&png2).unwrap();
+        assert!(bytes1.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(
+            bytes1, bytes2,
+            "both PNG export paths must render identical tickets"
+        );
+        if let Ok(ev_dir) = std::env::var("GLOW_STAGE02_PNG_EVIDENCE_DIR") {
+            let ev_path = std::path::PathBuf::from(ev_dir);
+            let _ = std::fs::create_dir_all(&ev_path);
+            std::fs::write(ev_path.join("ticket-path1-ritual.png"), &bytes1).unwrap();
+            std::fs::write(ev_path.join("ticket-path2-journal.png"), &bytes2).unwrap();
+        }
+
+        // Save-as PNG failure (directory path) must NOT duplicate journal ticket
+        let tickets_before = app
+            .store
+            .state
+            .journal
+            .iter()
+            .filter(|e| e.kind == "ticket")
+            .count();
+        assert!(
+            app.commit_save_ticket_png(&draft1, tmp.path(), epoch)
+                .is_err()
+        );
+        let tickets_after = app
+            .store
+            .state
+            .journal
+            .iter()
+            .filter(|e| e.kind == "ticket")
+            .count();
+        assert_eq!(tickets_after, tickets_before);
+    });
+
+    // 2. Book with NO highlights: handwritten farewell survives reopen AND even adding a highlight later!
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::CloseCompletionModal, window, cx);
+        app.act(Action::OpenCompletionModal(book_no_hl.clone()), window, cx);
+        // Empty farewell forbidden
+        app.act(Action::ConfirmCompleteBook, window, cx);
+        assert!(app.error.is_some());
+        assert!(
+            app.build_completion_ticket_draft_for_book(&book_no_hl, cx)
+                .is_err()
+        );
+        app.error = None;
+
+        app.highlight_note_input.update(cx, |s, cx| {
+            s.set_value("桃花源只在心里，不必问津。", window, cx)
+        });
+        app.completion_draft_letter = "桃源手写完读信".into();
+        app.act(Action::ConfirmCompleteBook, window, cx);
+        assert!(app.error.is_none());
+        let no_hl_tid = app
+            .store
+            .find_ticket_for_book(&book_no_hl)
+            .unwrap()
+            .id
+            .clone();
+        if let Some(t) = app
+            .store
+            .state
+            .journal
+            .iter_mut()
+            .find(|e| e.id == no_hl_tid)
+        {
+            t.created_at = "2025-03-18T09:00:00Z".into();
+        }
+        if let Some(b) = app
+            .store
+            .state
+            .books
+            .iter_mut()
+            .find(|b| b.id == book_no_hl)
+        {
+            b.finished_at = Some("2025-03-18T09:00:00Z".into());
+        }
+        // Add a highlight AFTER archiving handwritten farewell
+        app.store
+            .add_highlight_styled(
+                &book_no_hl,
+                "归档后才划的新句子".into(),
+                "epubcfi(/6/2!/4/2,/1:0,/1:8)".into(),
+                Some("amber".into()),
+                None,
+            )
+            .unwrap();
+        app.act(Action::CloseCompletionModal, window, cx);
+
+        // Reopen -> must stay in custom_mode with exact handwritten farewell populated & date 2025-03-18
+        app.act(Action::OpenCompletionModal(book_no_hl.clone()), window, cx);
+        assert!(app.completion_ui_state(&book_no_hl).custom_mode);
+        assert_eq!(
+            app.highlight_note_input.read(cx).value(),
+            "桃花源只在心里，不必问津。"
+        );
+        assert_eq!(
+            app.resolve_completion_quote(&book_no_hl, cx).as_deref(),
+            Some("桃花源只在心里，不必问津。")
+        );
+        assert_eq!(app.completion_draft_letter, "桃源手写完读信");
+        assert_eq!(app.resolve_completion_date(&book_no_hl), "2025-03-18");
+
+        // Update letter and verify original ID + date survive Store::open restart
+        app.completion_draft_letter = "桃源修订完读信".into();
+        app.act(Action::ConfirmCompleteBook, window, cx);
+        assert_eq!(
+            app.store.find_ticket_for_book(&book_no_hl).unwrap().id,
+            no_hl_tid
+        );
+        let reopened = Store::open(store_dir.clone()).unwrap();
+        let persisted = reopened.find_ticket_for_book(&book_no_hl).unwrap();
+        assert_eq!(persisted.id, no_hl_tid);
+        assert_eq!(persisted.created_at, "2025-03-18T09:00:00Z");
+        assert_eq!(persisted.echo.quotes[0].text, "桃花源只在心里，不必问津。");
+        assert_eq!(persisted.echo.reply, "桃源修订完读信");
+    });
+
+    // 3. Lock before/during/after ritual + stale AI polish & stale Save PNG callbacks
+    let (pre_lock_epoch, pre_lock_draft) = app.update_in(cx, |app, _, cx| {
+        let ep = app.journal_lock_epoch;
+        let dr = app
+            .build_completion_ticket_draft_for_book(&book_no_hl, cx)
+            .unwrap();
+        // Arm a pending AI polish channel before locking
+        let (ptx, prx) = mpsc::channel();
+        app.completion_letter_rx_lock_epoch = ep;
+        app.completion_letter_rx_book_id = Some(book_no_hl.clone());
+        app.completion_letter_rx = Some(prx);
+        ptx.send(CompletionLetterAsyncResult {
+            req_gen: app.completion_letter_req_gen,
+            lock_epoch: ep,
+            book_id: book_no_hl.clone(),
+            boundary: None,
+            result: Ok("LATE_POLISH_MUST_NOT_APPLY".into()),
+        })
+        .unwrap();
+        (ep, dr)
+    });
+
+    // Lock while completion modal is open -> closes immediately, clears draft & custom farewell!
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(app.store.state.journal_locked);
+        assert!(app.active_completion_book_id().is_none());
+        assert!(app.inline_completion_book_id().is_none());
+        assert!(app.completion_draft_letter.is_empty());
+        assert!(app.highlight_note_input.read(cx).value().is_empty());
+        assert!(app.completion_letter_rx.is_none());
+
+        // Attempt reopen, AI polish, Save PNG while locked -> all blocked!
+        app.act(Action::OpenCompletionModal(book_hl.clone()), window, cx);
+        assert!(app.error.is_some());
+        assert!(app.completion_draft_letter.is_empty());
+        app.error = None;
+        assert!(
+            app.build_completion_ticket_draft_for_book(&book_hl, cx)
+                .is_err()
+        );
+        assert!(
+            app.build_completion_ticket_draft_for_journal_entry(&orig_ticket_id)
+                .is_err()
+        );
+        let blocked_png = tmp.path().join("blocked-while-locked.png");
+        assert!(
+            app.commit_save_ticket_png(&pre_lock_draft, &blocked_png, pre_lock_epoch)
+                .is_err()
+        );
+        assert!(!blocked_png.exists());
+
+        // Unlock -> stale pre-lock PNG & stale pre-lock AI polish STILL rejected; fresh reopen & export work!
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(!app.store.state.journal_locked);
+        let stale_png = tmp.path().join("stale-after-unlock.png");
+        assert!(
+            app.commit_save_ticket_png(&pre_lock_draft, &stale_png, pre_lock_epoch)
+                .is_err()
+        );
+        assert!(!stale_png.exists());
+
+        // Reopen fresh after unlock -> restores exact archived data cleanly
+        app.act(Action::OpenCompletionModal(book_hl.clone()), window, cx);
+        assert_eq!(
+            app.resolve_completion_quote(&book_hl, cx).as_deref(),
+            Some(hl1.text.as_str())
+        );
+        assert_eq!(app.completion_draft_letter, "旧日赤壁夜读完读信");
+        // Inject late stale-epoch AI polish after fresh reopen -> ignored!
+        let (stx, srx) = mpsc::channel();
+        app.completion_letter_rx_lock_epoch = pre_lock_epoch;
+        app.completion_letter_rx_book_id = Some(book_hl.clone());
+        app.completion_letter_rx = Some(srx);
+        stx.send(CompletionLetterAsyncResult {
+            req_gen: app.completion_letter_req_gen,
+            lock_epoch: pre_lock_epoch,
+            book_id: book_hl.clone(),
+            boundary: None,
+            result: Ok("STALE_EPOCH_POLISH_IGNORED".into()),
+        })
+        .unwrap();
+        app.tick_features(window, cx);
+        assert_eq!(app.completion_draft_letter, "旧日赤壁夜读完读信");
+
+        let unlocked_png = tmp.path().join("fresh-after-unlock.png");
+        let fresh_draft = app
+            .build_completion_ticket_draft_for_book(&book_hl, cx)
+            .unwrap();
+        app.commit_save_ticket_png(&fresh_draft, &unlocked_png, app.journal_lock_epoch)
+            .unwrap();
+        assert!(unlocked_png.exists());
+    });
+}
+
+#[gpui::test]
+fn stage03_p0_04_p0_05_p0_06_full_spoiler_loopback_and_async_timeline(cx: &mut TestAppContext) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+
+    // Controlled local loopback OpenAI-compatible mock server:
+    // - Captures sanitized request bodies (strips auth header)
+    // - Counts exact requests received
+    // - Supports optional per-request delay gate for out-of-order response testing
+    // - Echoes back received user message or companion JSON so we verify exact wire content
+    struct MockServer {
+        base_url: String,
+        captured: Arc<Mutex<Vec<serde_json::Value>>>,
+        count: Arc<AtomicUsize>,
+        next_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+        next_status: Arc<Mutex<Option<&'static str>>>,
+    }
+    impl MockServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+            let count = Arc::new(AtomicUsize::new(0));
+            let next_gate: Arc<Mutex<Option<mpsc::Receiver<()>>>> = Arc::new(Mutex::new(None));
+            let next_status: Arc<Mutex<Option<&'static str>>> = Arc::new(Mutex::new(None));
+            let cap_bg = Arc::clone(&captured);
+            let cnt_bg = Arc::clone(&count);
+            let gate_bg = Arc::clone(&next_gate);
+            let status_bg = Arc::clone(&next_status);
+            std::thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(mut stream) = incoming else { break };
+                    let cap_c = Arc::clone(&cap_bg);
+                    let cnt_c = Arc::clone(&cnt_bg);
+                    let gate = gate_bg.lock().unwrap().take();
+                    let status = status_bg.lock().unwrap().take().unwrap_or("200 OK");
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let header_end = loop {
+                            let mut b = [0u8; 1];
+                            if stream.read_exact(&mut b).is_err() {
+                                return;
+                            }
+                            buf.push(b[0]);
+                            if buf.ends_with(b"\r\n\r\n") {
+                                break buf.len();
+                            }
+                        };
+                        let headers = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                        let len: usize = headers
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        buf.resize(header_end + len, 0);
+                        if stream.read_exact(&mut buf[header_end..]).is_err() {
+                            return;
+                        }
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&buf[header_end..]).unwrap_or_default();
+                        cnt_c.fetch_add(1, Ordering::SeqCst);
+                        cap_c.lock().unwrap().push(body.clone());
+                        if let Some(rx) = gate {
+                            let _ = rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        let user_content = body["messages"][1]["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        let payload = if status != "200 OK" {
+                            serde_json::json!({"error": {"code": "mock_fail"}}).to_string()
+                        } else if user_content.contains("【已读正文摘录】") {
+                            let marker = if user_content.contains("FUTURE_CH_GAMMA_A") {
+                                "COMP_CH2_RESUME_FUTURE_SENTINEL"
+                            } else {
+                                "COMP_CH1_RESUME_SAFE"
+                            };
+                            serde_json::json!({
+                                "choices": [{
+                                    "message": {
+                                        "content": serde_json::json!({
+                                            "headline": format!("回显摘要:{marker}"),
+                                            "story_summary": format!("仅含已读:{marker}"),
+                                            "open_threads": [marker],
+                                            "resume_moment": marker,
+                                            "characters": [{"name": marker, "aliases": [], "role": "人物", "traits": [], "status": marker, "first_seen": "章"}],
+                                            "relations": []
+                                        }).to_string()
+                                    }
+                                }]
+                            })
+                            .to_string()
+                        } else {
+                            let echo_preview: String = user_content.chars().take(180).collect();
+                            serde_json::json!({
+                                "choices": [{
+                                    "message": { "content": format!("ECHO_WIRE:{echo_preview}") }
+                                }]
+                            })
+                            .to_string()
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                    });
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}/v1/chat/completions"),
+                captured,
+                count,
+                next_gate,
+                next_status,
+            }
+        }
+        fn req_count(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+        fn last_user_msg(&self) -> String {
+            self.captured
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|v| v["messages"][1]["content"].as_str())
+                .unwrap_or("")
+                .to_owned()
+        }
+        fn arm_gate(&self) -> mpsc::Sender<()> {
+            let (tx, rx) = mpsc::channel();
+            *self.next_gate.lock().unwrap() = Some(rx);
+            tx
+        }
+        fn arm_status(&self, status: &'static str) {
+            *self.next_status.lock().unwrap() = Some(status);
+        }
+    }
+
+    let server = MockServer::start();
+
+    // Two synthetic EPUBs with IDENTICAL selected sentence + distinct unique sentinels
+    const SHARED_SENTENCE: &str = "港口雾灯在夜色里微微闪烁，远方轮渡慢慢靠岸。";
+    const READ_POS_A: &str = "READ_POS_ALPHA_A";
+    const SAME_CH_UNREAD_A: &str = "SAME_CH_UNREAD_BETA_A";
+    const FUTURE_CH_A: &str = "FUTURE_CH_GAMMA_A";
+    const CROSS_BOOK_HL_B: &str = "CROSS_BOOK_HIT_SECRET_B";
+    const UNRELATED_JOURNAL: &str = "UNRELATED_JOURNAL_SECRET_MARK";
+    const UNSAVED_DRAFT_SECRET: &str = "UNSAVED_JOURNAL_DRAFT_SECRET";
+
+    let text_a = format!(
+        "# 第一章 海雾初起\n{READ_POS_A}：{SHARED_SENTENCE}\n{}\n{SAME_CH_UNREAD_A}：同章未读剧透，钥匙藏在船长袖口。\n\n# 第二章 终局密信\n{FUTURE_CH_A}：未来章大结局剧透，守灯人就是失踪兄长。\n",
+        "中段平稳叙事内容，拉长同章整数百分比窗口。".repeat(35)
+    );
+    let text_b = format!(
+        "# 第一章 异书雾岸\n{CROSS_BOOK_HL_B}：{SHARED_SENTENCE}\n异书第二段安全内容。\n\n# 第二章 异书尾声\n异书未来章剧透内容。\n"
+    );
+    let epub_a = glow_core::library::text_epub(&text_a, "合成书甲", "作者甲").unwrap();
+    let epub_b = glow_core::library::text_epub(&text_b, "合成书乙", "作者乙").unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    store.state.privacy_seen = true;
+    store.state.ai = AiSettings {
+        provider: "custom".into(),
+        base_url: server.base_url.clone(),
+        model: "loopback-echo".into(),
+    };
+    let book_a = store.import_epub_bytes(epub_a).unwrap();
+    let book_b = store.import_epub_bytes(epub_b).unwrap();
+
+    // Seed cross-book highlight in Book B sharing "港口雾灯" + unrelated journal entry sharing "港口雾灯"
+    store
+        .add_highlight_styled(
+            &book_b,
+            format!("{CROSS_BOOK_HL_B}：港口雾灯照亮异书旧岸。"),
+            "epubcfi(/6/2!/4/4,/1:0,/1:20)".into(),
+            Some("sage".into()),
+            Some("异书批注".into()),
+        )
+        .unwrap();
+    store
+        .record(
+            "mood",
+            format!("{UNRELATED_JOURNAL}：昨夜想起港口雾灯与雨声。"),
+            Some("安静".into()),
+            EchoResult {
+                quotes: vec![],
+                reply: String::new(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+    // Seed a safe ch0 highlight AND a future ch1 highlight in Book A!
+    let (safe_hl_a, _) = store
+        .add_highlight_styled(
+            &book_a,
+            format!("{READ_POS_A}：港口雾灯"),
+            "epubcfi(/6/2!/4/4,/1:0,/1:20)".into(),
+            Some("amber".into()),
+            None,
+        )
+        .unwrap();
+    let (_future_hl_a, _) = store
+        .add_highlight_styled(
+            &book_a,
+            format!("{FUTURE_CH_A}：未来章旧划线"),
+            "epubcfi(/6/4!/4/4,/1:0,/1:18)".into(),
+            Some("rose".into()),
+            None,
+        )
+        .unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        let mut app = test_app(store, window, cx);
+        // Exercise the REAL production HTTP wire path against our local loopback mock server!
+        app.custom_mood_worker_override = false;
+        app
+    });
+
+    // Seed unsaved journal draft secret (must NEVER enter any AI request!)
+    app.update_in(cx, |app, window, cx| {
+        app.mood_input
+            .update(cx, |s, cx| s.set_value(UNSAVED_DRAFT_SECRET, window, cx));
+        app.activate_book_session(&book_a, true, window, cx);
+        app.opened = true;
+    });
+
+    // === 1. P0-04 + P0-06: Zero requests when unlocated, 0%, unconfirmed, locked, or state drifts ===
+    app.update_in(cx, |app, window, cx| {
+        app.event(
+            BridgeEvent::Echo {
+                text: SHARED_SENTENCE.into(),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:28)".into(),
+            },
+            cx,
+        );
+        // Local recall works (recalls cross-book hit / journal strictly locally!)
+        assert_eq!(app.echo_memories.len(), 1);
+        // Unconfirmed AskAiPassage -> 0 requests
+        app.act(Action::AskAiPassage, window, cx);
+        assert!(app.echo_ai_rx.is_none());
+        assert_eq!(server.req_count(), 0);
+        // Preview on unlocated book -> Blocked, 0 requests
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        assert!(matches!(
+            app.echo_ai_preview,
+            Some(EchoAiPreviewState::Blocked(_))
+        ));
+        app.act(Action::AskAiPassage, window, cx);
+        assert_eq!(server.req_count(), 0);
+
+        // Set 0% progress -> still Blocked, 0 requests
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/2!/4/2/1:0)".into(),
+                chapter: "第一章 海雾初起".into(),
+                progress: Some(0.0),
+            },
+            cx,
+        );
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        assert!(matches!(
+            app.echo_ai_preview,
+            Some(EchoAiPreviewState::Blocked(_))
+        ));
+        app.act(Action::AskAiPassage, window, cx);
+        assert_eq!(server.req_count(), 0);
+    });
+
+    // === 2. P0-06: Valid read boundary in ch0 -> Preview -> Cancel (0 req) -> Preview -> State Drift (0 req) -> Preview -> Confirm (1 req) ===
+    app.update_in(cx, |app, window, cx| {
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/2!/4/4/1:38)".into(),
+                chapter: "第一章 海雾初起".into(),
+                progress: Some(0.10),
+            },
+            cx,
+        );
+        app.event(
+            BridgeEvent::Echo {
+                text: format!("{READ_POS_A}：{SHARED_SENTENCE}"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:36)".into(),
+            },
+            cx,
+        );
+        // Preview -> Cancel -> 0 requests
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        assert!(matches!(
+            app.echo_ai_preview,
+            Some(EchoAiPreviewState::Authorized(_))
+        ));
+        assert_eq!(server.req_count(), 0);
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview_close".into()),
+            window,
+            cx,
+        );
+        app.act(Action::AskAiPassage, window, cx);
+        assert_eq!(server.req_count(), 0);
+
+        // Preview -> Location changes -> old authorization invalidated -> 0 requests
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        assert!(matches!(
+            app.echo_ai_preview,
+            Some(EchoAiPreviewState::Authorized(_))
+        ));
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/2!/4/4/1:34)".into(),
+                chapter: "第一章 海雾初起".into(),
+                progress: Some(0.09),
+            },
+            cx,
+        );
+        assert!(app.echo_ai_preview.is_none());
+        app.act(Action::AskAiPassage, window, cx);
+        assert_eq!(server.req_count(), 0);
+
+        // Lock state blocks all AI requests (0 requests)
+        app.act(Action::ToggleJournalLock, window, cx);
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        assert!(matches!(
+            app.echo_ai_preview,
+            Some(EchoAiPreviewState::Blocked(_))
+        ));
+        app.act(Action::AskAiPassage, window, cx);
+        assert_eq!(server.req_count(), 0);
+        app.act(Action::ToggleJournalLock, window, cx);
+
+        // Valid preview + confirm send -> exactly 1 wire request!
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/2!/4/4/1:38)".into(),
+                chapter: "第一章 海雾初起".into(),
+                progress: Some(0.10),
+            },
+            cx,
+        );
+        app.event(
+            BridgeEvent::Echo {
+                text: format!("{READ_POS_A}：{SHARED_SENTENCE}"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:36)".into(),
+            },
+            cx,
+        );
+        assert_eq!(app.echo_memories.len(), 1); // cross-book/journal hit is present locally
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        app.act(Action::AskAiPassage, window, cx);
+        let res = app
+            .echo_ai_rx
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        app.finish_ai_passage(res, cx);
+    });
+    assert_eq!(server.req_count(), 1);
+    let passage_wire = server.last_user_msg();
+    assert!(passage_wire.contains(READ_POS_A));
+    assert!(passage_wire.contains("港口雾灯"));
+    assert!(!passage_wire.contains(SAME_CH_UNREAD_A));
+    assert!(!passage_wire.contains(FUTURE_CH_A));
+    assert!(!passage_wire.contains("第二章 终局密信"));
+    assert!(!passage_wire.contains(CROSS_BOOK_HL_B));
+    assert!(!passage_wire.contains(UNRELATED_JOURNAL));
+    assert!(!passage_wire.contains(UNSAVED_DRAFT_SECRET));
+
+    // === 3. P0-06: Two-step Footnote AI (wire payload verified, offline glossary + note work offline) ===
+    app.update_in(cx, |app, window, cx| {
+        app.event(
+            BridgeEvent::Footnote {
+                text: "雾灯".into(),
+                cfi: Some("epubcfi(/6/2!/4/4,/1:17,/1:25)".into()),
+            },
+            cx,
+        );
+        // Unconfirmed AskAiFootnote -> 0 new requests
+        app.act(Action::AskAiFootnote, window, cx);
+        assert_eq!(server.req_count(), 1);
+        // Preview -> Confirm -> +1 request (total 2)
+        app.act(
+            Action::RevealSpoiler("__footnote_ai_preview".into()),
+            window,
+            cx,
+        );
+        assert!(matches!(
+            app.footnote_ai_preview,
+            Some(FootnoteAiPreviewState::Authorized(_))
+        ));
+        assert_eq!(server.req_count(), 1);
+        app.act(Action::AskAiFootnote, window, cx);
+        let res = app
+            .footnote_ai_rx
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(res).unwrap();
+        app.footnote_ai_rx = Some(rx);
+        app.tick_features(window, cx);
+        assert!(
+            app.footnote_ai_reply
+                .as_deref()
+                .is_some_and(|r| r.contains("ECHO_WIRE:"))
+        );
+    });
+    assert_eq!(server.req_count(), 2);
+    let fn_wire = server.last_user_msg();
+    assert!(fn_wire.contains("雾灯"));
+    assert!(fn_wire.contains(READ_POS_A));
+    assert!(!fn_wire.contains(SAME_CH_UNREAD_A));
+    assert!(!fn_wire.contains(FUTURE_CH_A));
+    assert!(!fn_wire.contains(CROSS_BOOK_HL_B));
+    assert!(!fn_wire.contains(UNRELATED_JOURNAL));
+    assert!(!fn_wire.contains(UNSAVED_DRAFT_SECRET));
+
+    // === 4. P0-06: Completion letter AI polish on unfinished book excludes future-chapter highlight ===
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenCompletionModal(book_a.clone()), window, cx);
+        let mut ui = app.completion_ui_state(&book_a);
+        ui.selected_highlight_id = Some(safe_hl_a.id.clone());
+        ui.custom_mode = false;
+        app.set_completion_ui_state(ui);
+        app.act(Action::GenerateAiCompletionLetter, window, cx);
+        let res = app
+            .completion_letter_rx
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(res).unwrap();
+        app.completion_letter_rx = Some(rx);
+        app.tick_features(window, cx);
+        app.act(Action::CloseCompletionModal, window, cx);
+    });
+    assert_eq!(server.req_count(), 3);
+    let comp_letter_wire = server.last_user_msg();
+    assert!(comp_letter_wire.contains(READ_POS_A));
+    assert!(
+        !comp_letter_wire.contains(FUTURE_CH_A),
+        "unfinished book completion polish MUST exclude future highlights"
+    );
+    assert!(!comp_letter_wire.contains(CROSS_BOOK_HL_B));
+    assert!(!comp_letter_wire.contains(UNRELATED_JOURNAL));
+    assert!(!comp_letter_wire.contains(UNSAVED_DRAFT_SECRET));
+
+    // === 5. P0-05: Generate valid Companion in Ch2 -> Rewind to Ch1 -> cache, poster, reunion, & late out-of-order response all blocked ===
+    app.update_in(cx, |app, window, cx| {
+        // Move to Ch2 and generate valid AI companion
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/4!/4/4/1:30)".into(),
+                chapter: "第二章 终局密信".into(),
+                progress: Some(0.995),
+            },
+            cx,
+        );
+        app.act(Action::ToggleCompanion, window, cx);
+        app.act(Action::RefreshCompanion, window, cx);
+        let res = app
+            .companion_rx
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(res).unwrap();
+        app.companion_rx = Some(rx);
+        app.tick_features(window, cx);
+        let comp = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_a)
+            .and_then(|b| b.companion.as_ref())
+            .unwrap();
+        assert_eq!(comp.resume_moment, "COMP_CH2_RESUME_FUTURE_SENTINEL");
+
+        // Start a delayed Ch2 companion request, THEN rewind to Ch1 before it arrives!
+        let gate_comp = server.arm_gate();
+        app.act(Action::RefreshCompanion, window, cx);
+        assert!(app.companion_rx.is_some());
+
+        // Rewind to Ch1 early offset!
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/2!/4/4/1:36)".into(),
+                chapter: "第一章 海雾初起".into(),
+                progress: Some(0.08),
+            },
+            cx,
+        );
+        // Stale Ch2 companion cache MUST already be cleared!
+        assert!(
+            app.store
+                .state
+                .books
+                .iter()
+                .find(|b| b.id == book_a)
+                .and_then(|b| b.companion.as_ref())
+                .is_none(),
+            "rewinding to ch0 must immediately clear stale ch1 companion cache"
+        );
+        // Poster MUST be refused (no valid cache after rewind)!
+        app.act(Action::OpenCompanionPoster, window, cx);
+        assert!(app.active_quote_card().is_none());
+        app.error = None;
+
+        // Release delayed Ch2 companion response -> must be DISCARDED on arrival!
+        gate_comp.send(()).unwrap();
+        let delayed = app
+            .companion_rx
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(delayed).unwrap();
+        app.companion_rx = Some(rx);
+        app.tick_features(window, cx);
+        assert!(
+            app.store
+                .state
+                .books
+                .iter()
+                .find(|b| b.id == book_a)
+                .and_then(|b| b.companion.as_ref())
+                .is_none(),
+            "late Ch2 companion result after rewind MUST NOT be written to cache"
+        );
+        assert!(
+            app.last_discarded_ai_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("rewound")),
+            "expected rewind discard reason, got {:?}",
+            app.last_discarded_ai_reason
+        );
+    });
+
+    // === 6. P0-05: Out-of-order delayed Passage AI when switching to Book B (identical sentence!) & Cancel + Retry ===
+    app.update_in(cx, |app, window, cx| {
+        app.event(
+            BridgeEvent::Echo {
+                text: format!("{READ_POS_A}：{SHARED_SENTENCE}"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:36)".into(),
+            },
+            cx,
+        );
+        let gate_switch = server.arm_gate();
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        app.act(Action::AskAiPassage, window, cx);
+        let pending_rx = app.echo_ai_rx.take().unwrap();
+        // Switch to Book B (which contains the exact same SHARED_SENTENCE!)
+        app.activate_book_session(&book_b, true, window, cx);
+        app.opened = true;
+        app.event(
+            BridgeEvent::Echo {
+                text: format!("{READ_POS_A}：{SHARED_SENTENCE}"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:36)".into(),
+            },
+            cx,
+        );
+        let j_before = app.store.state.journal.len();
+        gate_switch.send(()).unwrap();
+        let late_from_a = pending_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        app.finish_ai_passage(late_from_a, cx);
+        assert_eq!(app.store.state.journal.len(), j_before);
+        assert!(
+            app.echo.as_ref().is_some_and(|e| e.reply.is_empty()),
+            "late Book A reply must not appear in Book B even with identical text"
+        );
+
+        // Switch back to Book A -> Cancel in-flight request -> late reply discarded -> retry with 500 error preserves selection
+        app.activate_book_session(&book_a, true, window, cx);
+        app.opened = true;
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/2!/4/4/1:38)".into(),
+                chapter: "第一章 海雾初起".into(),
+                progress: Some(0.10),
+            },
+            cx,
+        );
+        app.event(
+            BridgeEvent::Echo {
+                text: format!("{READ_POS_A}：{SHARED_SENTENCE}"),
+                cfi: "epubcfi(/6/2!/4/4,/1:0,/1:36)".into(),
+            },
+            cx,
+        );
+        let gate_cancel = server.arm_gate();
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        app.act(Action::AskAiPassage, window, cx);
+        let cancelled_rx = app.echo_ai_rx.take().unwrap();
+        app.act(Action::CancelAiPassage, window, cx);
+        gate_cancel.send(()).unwrap();
+        let late_cancelled = cancelled_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let j_before2 = app.store.state.journal.len();
+        app.finish_ai_passage(late_cancelled, cx);
+        assert_eq!(app.store.state.journal.len(), j_before2);
+        assert!(
+            app.last_discarded_ai_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("stale_request_generation"))
+        );
+
+        // Simulated network/server 500 failure keeps selection intact for retry
+        server.arm_status("500 Internal Server Error");
+        app.act(
+            Action::RevealSpoiler("__echo_ai_preview".into()),
+            window,
+            cx,
+        );
+        app.act(Action::AskAiPassage, window, cx);
+        let failed = app
+            .echo_ai_rx
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
+        app.finish_ai_passage(failed, cx);
+        assert!(app.error.is_some());
+        assert!(app.echo_input.contains(SHARED_SENTENCE));
+        app.error = None;
+
+        // Offline local capabilities: offline glossary lookup & margin note save work with 0 AI calls!
+        let reqs_before_offline = server.req_count();
+        app.highlight_note_input
+            .update(cx, |s, cx| s.set_value("离线批注依然可用", window, cx));
+        app.act(Action::SaveHighlightNote, window, cx);
+        assert!(app.error.is_none());
+        app.act(Action::OpenFootnote("豁然开朗".into()), window, cx);
+        assert!(app.footnote_dict.is_some());
+        assert_eq!(server.req_count(), reqs_before_offline);
+    });
+
+    // === 7. P0-05: Exact 72h vs >72h vs clock skew reunion slip, safe content only, dismiss & manual reopen ===
+    let base_now = time::OffsetDateTime::now_utc();
+    app.update_in(cx, |app, window, cx| {
+        app.test_utc_now = Some(base_now);
+        // Simulate a stale same-chapter same-percent companion loaded from disk (no runtime bound!)
+        app.companion_runtime_bounds.remove(&book_a);
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_a) {
+            b.location = Some(Location {
+                book_id: book_a.clone(),
+                cfi: "epubcfi(/6/2!/4/4/1:38)".into(),
+            });
+            b.chapter = Some("第一章 海雾初起".into());
+            b.progress = Some(0.10);
+        }
+        let exact_pct = app
+            .build_book_spoiler_context_by_id(&book_a)
+            .unwrap()
+            .1
+            .progress_percent;
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_a) {
+            b.companion = Some(glow_core::BookCompanionCache {
+                generated_at: "2026-01-01T00:00:00Z".into(),
+                progress_percent: exact_pct, // exact same chapter & exact same integer % -> unprovable across restart!
+                cutoff_chapter: "第一章 海雾初起".into(),
+                skipped_future_chapters: 1,
+                is_ai: true,
+                headline: "STALE_DISK_HEADLINE".into(),
+                story_summary: "STALE_DISK_SUMMARY".into(),
+                open_threads: vec![],
+                resume_moment: "STALE_DISK_SAME_CH_SAME_PCT_LEAK".into(),
+                characters: vec![],
+                relations: vec![],
+            });
+            // Case A: Exactly 72 hours -> MUST NOT auto-show reunion slip!
+            b.updated_at = Some(
+                (base_now - time::Duration::hours(72))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+            );
+        }
+        app.activate_book_session(&book_a, true, window, cx);
+        app.opened = true;
+        // Stale unprovable disk cache cleared on open!
+        assert!(
+            app.store
+                .state
+                .books
+                .iter()
+                .find(|b| b.id == book_a)
+                .and_then(|b| b.companion.as_ref())
+                .is_none(),
+            "unprovable same-chapter same-percent disk companion cache must be invalidated on reopen"
+        );
+        let b = app.store.state.books.iter().find(|b| b.id == book_a).unwrap();
+        assert!(!app.is_reunion_eligible(b), "exactly 72h must NOT auto-trigger reunion");
+
+        // Case B: Clock regression (updated_at in the future) -> MUST NOT auto-trigger reunion
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_a) {
+            b.updated_at = Some(
+                (base_now + time::Duration::hours(2))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+            );
+        }
+        app.activate_book_session(&book_a, true, window, cx);
+        app.opened = true;
+        let b = app.store.state.books.iter().find(|b| b.id == book_a).unwrap();
+        assert!(!app.is_reunion_eligible(b), "clock regression must NOT auto-trigger reunion");
+
+        // Case C: Strictly > 72 hours (72h + 1s) -> auto-triggers reunion ONCE, 0 AI calls!
+        let reqs_before_reunion = server.req_count();
+        if let Some(b) = app.store.state.books.iter_mut().find(|b| b.id == book_a) {
+            b.updated_at = Some(
+                (base_now - time::Duration::seconds(72 * 3600 + 1))
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap(),
+            );
+        }
+        app.activate_book_session(&book_a, true, window, cx);
+        app.opened = true;
+        let b = app.store.state.books.iter().find(|b| b.id == book_a).unwrap();
+        assert!(app.is_reunion_eligible(b), "strictly >72h must auto-trigger reunion");
+        assert_eq!(server.req_count(), reqs_before_reunion);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reunion-banner").is_some());
+
+    // Dismiss reunion -> disappears -> manually reopen via Tools -> Reunion with ZERO AI calls!
+    let reqs_before_reopen = server.req_count();
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::DismissReunion, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reunion-banner").is_none());
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::RevealSpoiler("__reunion_reopen".into()), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reunion-banner").is_some());
+    assert_eq!(
+        server.req_count(),
+        reqs_before_reopen,
+        "manually reopening reunion slip must emit ZERO AI requests"
+    );
+}
+
+#[gpui::test]
+fn stage04_p0_14_p1_12_host_location_validation_end_gate_and_spoiler_boundary_intact(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    store.state.privacy_seen = true;
+    store.install_sample().unwrap();
+    let sample_id = store.state.books[0].id.clone();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.activate_book_session(&sample_id, true, window, cx);
+        app.opened = true;
+        cx.notify();
+    });
+
+    // 1. P1-12 negative: stale-session Location event is rejected by parse_event and never confirms readiness
+    app.update_in(cx, |app, _, _| {
+        let wrong_session_msg = r#"{"version":1,"session":"stale-old-session","request_id":1,"kind":"location","cfi":"epubcfi(/6/8!/4/2/1:0)","chapter":"四　慢慢长大的事","progress":0.6}"#;
+        assert!(
+            glow_core::bridge::parse_event(wrong_session_msg, &app.session).is_err(),
+            "stale session Location event must be rejected"
+        );
+        assert!(!app.session_location_confirmed);
+    });
+
+    // 2. P1-12 negative: empty or syntactically invalid CFI never confirms location or corrupts stored position
+    app.update_in(cx, |app, _, cx| {
+        app.event(
+            BridgeEvent::Location {
+                cfi: String::new(),
+                chapter: "四　慢慢长大的事".into(),
+                progress: Some(0.6),
+            },
+            cx,
+        );
+        app.event(
+            BridgeEvent::Location {
+                cfi: "not-a-valid-cfi".into(),
+                chapter: "四　慢慢长大的事".into(),
+                progress: Some(0.6),
+            },
+            cx,
+        );
+        assert!(!app.session_location_confirmed);
+        let b = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == sample_id)
+            .unwrap();
+        assert!(b.location.is_none());
+    });
+
+    // 3. P0-14 counterexample: Chapter 4 (/6/8) spoofing progress=1.0 is cross-checked by host,
+    //    clamped to <=0.99, NEVER shows closing slip, and Stage 03 spoiler boundary does NOT expand to ch 5/6!
+    app.update_in(cx, |app, _, cx| {
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/8!/4/2/1:0)".into(),
+                chapter: "四　慢慢长大的事".into(),
+                progress: Some(1.0),
+            },
+            cx,
+        );
+        assert!(app.session_location_confirmed);
+        assert!(
+            app.session_end_reached_book.is_none(),
+            "non-last-chapter CFI must fail host last-chapter cross-check"
+        );
+        let b = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == sample_id)
+            .unwrap();
+        assert!(b.progress.unwrap() <= 0.99);
+        let (_, s03_ctx) = app.build_book_spoiler_context_by_id(&sample_id).unwrap();
+        assert_eq!(s03_ctx.cutoff_chapter_index, 3);
+        assert!(
+            !s03_ctx.excerpt.contains("明天的种子") && !s03_ctx.excerpt.contains("合上书以后"),
+            "Stage 03 spoiler boundary must not expand past chapter 4"
+        );
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reader-closing-slip").is_none());
+
+    // 4. P0-14 counterexample: last chapter (/6/12) with rounded 99.6% (start/middle of last chapter)
+    //    MUST NOT trigger closing slip or 100%
+    app.update_in(cx, |app, _, cx| {
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/12!/4/2/1:0)".into(),
+                chapter: "六　合上书以后".into(),
+                progress: Some(0.996),
+            },
+            cx,
+        );
+        assert!(app.session_end_reached_book.is_none());
+        let b = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == sample_id)
+            .unwrap();
+        assert!(b.progress.unwrap() <= 0.99);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reader-closing-slip").is_none());
+
+    // 5. P0-14 positive: same-session last chapter (/6/12) with progress=1.0 passes host cross-check
+    //    and shows closing slip; opening inline completion editor and then receiving temporary reflow location
+    //    away from end MUST NOT reset the active inline completion edit!
+    app.update_in(cx, |app, _, cx| {
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/12!/4/10[p3]/1:0)".into(),
+                chapter: "六　合上书以后".into(),
+                progress: Some(1.0),
+            },
+            cx,
+        );
+        assert_eq!(
+            app.session_end_reached_book.as_deref(),
+            Some(sample_id.as_str())
+        );
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reader-closing-slip").is_some());
+
+    // Open inline completion editor, then simulate temporary location shift -> editor stays open!
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenCompletionModal(sample_id.clone()), window, cx);
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/12!/4/2/1:0)".into(),
+                chapter: "六　合上书以后".into(),
+                progress: Some(0.95),
+            },
+            cx,
+        );
+        assert!(app.session_end_reached_book.is_none());
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("reader-inline-completion").is_some(),
+        "temporary location change during reflow must not reset active inline completion editing"
+    );
+
+    // 6. CloseEcho sends Restore only when drawer is non-empty, whereas explicit Restore always sends
+    app.update_in(cx, |app, window, cx| {
+        app.sent_commands.clear();
+        app.drawer.clear();
+        app.act(Action::CloseEcho, window, cx);
+        assert!(
+            !app.sent_commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::Restore {})),
+            "empty drawer CloseEcho does not emit spurious Restore"
+        );
+        app.drawer = "type".into();
+        app.act(Action::CloseEcho, window, cx);
+        assert!(
+            app.sent_commands
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::Restore {})),
+            "non-empty drawer CloseEcho emits Restore"
+        );
+    });
+}
+
+fn rect_intersection_area(a: Bounds<Pixels>, b: Bounds<Pixels>) -> f32 {
+    let x1 = f32::from(a.origin.x).max(f32::from(b.origin.x));
+    let y1 = f32::from(a.origin.y).max(f32::from(b.origin.y));
+    let x2 = f32::from(a.right()).min(f32::from(b.right()));
+    let y2 = f32::from(a.bottom()).min(f32::from(b.bottom()));
+    (x2 - x1).max(0.0) * (y2 - y1).max(0.0)
+}
+
+#[gpui::test]
+fn stage05_p1_01_echo_slip_preserves_reader_and_disjoint_rects_across_widths(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.reader_sidebar_open = false;
+        app.event(
+            BridgeEvent::Echo {
+                text: "复行数十步，豁然开朗。".into(),
+                cfi: "epubcfi(/6/4!/4/2,/1:0,/1:11)".into(),
+            },
+            cx,
+        );
+        window.focus(&app.focus, cx);
+        cx.notify();
+    });
+
+    // Edge trigger takes 36px when sidebar is collapsed on Reader, so:
+    // 1024x720 -> W=988 (>=916, side-by-side: reader=672, gap=16, slip=300)
+    // 952x720  -> W=916 (>=916, side-by-side: reader=600, gap=16, slip=300)
+    // 951x720  -> W=915 (<916, bottom-docked right-aligned, slip<=300, height<=40%)
+    // 900x680  -> W=864 (<916, bottom-docked right-aligned)
+    // 540x720  -> W=504 (<916, bottom-docked right-aligned)
+    // 540x420  -> soft keyboard reduced height, slip height recomputed <=40%
+    // 1280x820 -> W=1244 (>=916, side-by-side: reader=928, gap=16, slip=300)
+    let cases = [
+        (1280.0_f32, 820.0_f32, true, 928.0_f32),
+        (1024.0_f32, 720.0_f32, true, 672.0_f32),
+        (952.0_f32, 720.0_f32, true, 600.0_f32),
+        (951.0_f32, 720.0_f32, false, 915.0_f32),
+        (900.0_f32, 680.0_f32, false, 864.0_f32),
+        (540.0_f32, 720.0_f32, false, 504.0_f32),
+        (540.0_f32, 420.0_f32, false, 504.0_f32),
+        (320.0_f32, 720.0_f32, false, 284.0_f32),
+    ];
+
+    for (vw, vh, expect_side_by_side, expected_reader_w) in cases {
+        cx.simulate_window_resize(cx.window_handle(), size(px(vw), px(vh)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let stage = cx
+            .debug_bounds("reader-stage-wrap")
+            .unwrap_or_else(|| panic!("P1-01: reader-stage-wrap must remain mounted at {vw}x{vh}"));
+        let slip = cx
+            .debug_bounds("echo-margin-slip")
+            .unwrap_or_else(|| panic!("echo-margin-slip missing at {vw}x{vh}"));
+        let header = cx.debug_bounds("reader-header").unwrap();
+        let footer = cx.debug_bounds("reader-footer").unwrap();
+        let overlap = rect_intersection_area(stage, slip);
+        let avail_w = vw - 36.0;
+        let avail_h = (f32::from(footer.origin.y) - f32::from(header.bottom())).max(1.0);
+
+        println!(
+            "STAGE05_P1_01 viewport={vw}x{vh} W={avail_w} side_by_side={expect_side_by_side} stage=({:.1},{:.1},{:.1}x{:.1}) slip=({:.1},{:.1},{:.1}x{:.1}) overlap={overlap:.2} avail_h={avail_h:.1}",
+            f32::from(stage.origin.x),
+            f32::from(stage.origin.y),
+            f32::from(stage.size.width),
+            f32::from(stage.size.height),
+            f32::from(slip.origin.x),
+            f32::from(slip.origin.y),
+            f32::from(slip.size.width),
+            f32::from(slip.size.height),
+        );
+
+        assert_eq!(
+            overlap, 0.0,
+            "P1-01: reader stage and echo slip must have zero intersection at {vw}x{vh}"
+        );
+        assert!(
+            f32::from(slip.size.width) <= 300.5 && f32::from(slip.right()) <= vw + 0.5,
+            "P1-01: slip width {:?} right {:?} must stay <= 300 and within viewport {vw}",
+            slip.size.width,
+            slip.right()
+        );
+        if expect_side_by_side {
+            assert!(
+                (f32::from(stage.size.width) - expected_reader_w).abs() <= 1.0,
+                "P1-01: at {vw}x{vh} (W={avail_w}) expected reader width {expected_reader_w}, got {:?}",
+                stage.size.width
+            );
+            let gap = f32::from(slip.origin.x) - f32::from(stage.right());
+            assert!(
+                (gap - 16.0).abs() <= 1.0,
+                "P1-01: expected 16px gap between reader and slip at {vw}x{vh}, got {gap}"
+            );
+            assert!(
+                (f32::from(slip.size.width) - 300.0).abs() <= 1.0,
+                "P1-01: side-by-side slip width must be 300px at {vw}x{vh}, got {:?}",
+                slip.size.width
+            );
+        } else {
+            assert!(
+                (f32::from(stage.size.width) - expected_reader_w).abs() <= 1.0,
+                "P1-01: bottom-docked reader width at {vw}x{vh} expected {expected_reader_w}, got {:?}",
+                stage.size.width
+            );
+            assert!(
+                f32::from(slip.origin.y) >= f32::from(stage.bottom()) - 0.5,
+                "P1-01: narrow echo slip must sit below reader stage at {vw}x{vh}"
+            );
+            assert!(
+                (f32::from(slip.right()) - vw).abs() <= 1.5,
+                "P1-01: narrow echo slip must align right at {vw}x{vh}, got right={:?}",
+                slip.right()
+            );
+            assert!(
+                f32::from(slip.size.height) <= avail_h * 0.40 + 1.5,
+                "P1-01: narrow echo slip height {:?} exceeded 40% of avail_h {avail_h} at {vw}x{vh}",
+                slip.size.height
+            );
+            assert!(
+                f32::from(stage.size.height) >= avail_h * 0.55,
+                "P1-01: reader stage height {:?} must remain readable above bottom slip at {vw}x{vh}",
+                stage.size.height
+            );
+        }
+    }
+
+    // Closing Echo restores full width and keeps focus & book active
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::CloseEcho, window, cx);
+        assert!(app.drawer.is_empty());
+        assert_eq!(app.active_book.as_deref(), Some(book_id.as_str()));
+    });
+    cx.simulate_window_resize(cx.window_handle(), size(px(1024.), px(720.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("echo-margin-slip").is_none());
+    let restored_stage = cx.debug_bounds("reader-stage-wrap").unwrap();
+    assert!((f32::from(restored_stage.size.width) - 988.0).abs() <= 1.0);
+}
+
+#[gpui::test]
+fn stage05_p1_04_highlights_drawer_keeps_time_color_and_actions_in_bounds(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    store
+        .add_highlight_styled(
+            &book_id,
+            "复行数十步，豁然开朗。土地平旷，屋舍俨然。".into(),
+            "epubcfi(/6/4!/4/2,/1:0,/1:20)".into(),
+            Some("amber".into()),
+            Some("宽窗与窄窗卡片时间边界检查".into()),
+        )
+        .unwrap();
+    store
+        .add_highlight_styled(
+            &book_id,
+            "And suddenly the path opened into a sunlit meadow beyond the peach grove.".into(),
+            "epubcfi(/6/4!/4/4,/1:0,/1:40)".into(),
+            Some("prism".into()),
+            None,
+        )
+        .unwrap();
+    // Seed a long non-RFC3339 English date string on the newest highlight to stress wrapping
+    if let Some(hl) = store.state.books[0].highlights.last_mut() {
+        hl.created_at = "September 24, 2026, 11:45 PM".into();
+    }
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.reader_sidebar_open = false;
+        app.act(Action::Highlights, window, cx);
+    });
+
+    // Test matrix: wide 1280x820, threshold 1040x720 (W=1004, wide) & 1039x720 (W=1003, narrow),
+    // narrow 1024x720, 900x680, 540x720; ZH/EN; light/dark; large font size
+    let configs = [
+        (
+            "zh-light-1280",
+            "zh-CN",
+            "forest",
+            19.0_f32,
+            1280.0_f32,
+            820.0_f32,
+        ),
+        (
+            "zh-dark-1280",
+            "zh-CN",
+            "night",
+            28.0_f32,
+            1280.0_f32,
+            820.0_f32,
+        ),
+        (
+            "en-dark-1280",
+            "en-US",
+            "night",
+            24.0_f32,
+            1280.0_f32,
+            820.0_f32,
+        ),
+        (
+            "en-light-1040-wide-edge",
+            "en-US",
+            "paper",
+            19.0_f32,
+            1040.0_f32,
+            720.0_f32,
+        ),
+        (
+            "en-light-1039-narrow-edge",
+            "en-US",
+            "paper",
+            19.0_f32,
+            1039.0_f32,
+            720.0_f32,
+        ),
+        (
+            "zh-light-1024",
+            "zh-CN",
+            "forest",
+            19.0_f32,
+            1024.0_f32,
+            720.0_f32,
+        ),
+        (
+            "en-dark-540",
+            "en-US",
+            "night",
+            24.0_f32,
+            540.0_f32,
+            720.0_f32,
+        ),
+    ];
+
+    for (tag, locale, theme_id, font_size, vw, vh) in configs {
+        app.update_in(cx, |app, _, cx| {
+            app.store.state.locale = locale.into();
+            app.store.state.theme = themes()
+                .into_iter()
+                .find(|t| t.id == theme_id)
+                .expect("built-in theme");
+            app.store.state.reader_font_size = Some(font_size);
+            cx.notify();
+        });
+        cx.simulate_window_resize(cx.window_handle(), size(px(vw), px(vh)));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        const CARD_IDS: [&str; 2] = ["highlight-card-0", "highlight-card-1"];
+        const TIME_IDS: [&str; 2] = ["highlight-time-0", "highlight-time-1"];
+        const LABEL_IDS: [&str; 2] = ["highlight-color-label-0", "highlight-color-label-1"];
+        const DOTS_IDS: [&str; 2] = ["highlight-dots-0", "highlight-dots-1"];
+        const EXCERPT_IDS: [&str; 2] = ["highlight-excerpt-0", "highlight-excerpt-1"];
+        const ACTIONS_IDS: [&str; 2] = ["highlight-actions-0", "highlight-actions-1"];
+        for idx in 0..2 {
+            let card = cx
+                .debug_bounds(CARD_IDS[idx])
+                .unwrap_or_else(|| panic!("missing highlight-card-{idx} in {tag}"));
+            let time = cx
+                .debug_bounds(TIME_IDS[idx])
+                .unwrap_or_else(|| panic!("missing highlight-time-{idx} in {tag}"));
+            let label = cx
+                .debug_bounds(LABEL_IDS[idx])
+                .unwrap_or_else(|| panic!("missing highlight-color-label-{idx} in {tag}"));
+            let dots = cx
+                .debug_bounds(DOTS_IDS[idx])
+                .unwrap_or_else(|| panic!("missing highlight-dots-{idx} in {tag}"));
+            let excerpt = cx
+                .debug_bounds(EXCERPT_IDS[idx])
+                .unwrap_or_else(|| panic!("missing highlight-excerpt-{idx} in {tag}"));
+            let actions = cx
+                .debug_bounds(ACTIONS_IDS[idx])
+                .unwrap_or_else(|| panic!("missing highlight-actions-{idx} in {tag}"));
+
+            println!(
+                "STAGE05_P1_04 case={tag} idx={idx} card=({:.1}..{:.1}, y={:.1}..{:.1}) label=({:.1}..{:.1}) dots=({:.1}..{:.1}) time=({:.1}..{:.1}) excerpt=({:.1}..{:.1}) actions=({:.1}..{:.1})",
+                f32::from(card.origin.x),
+                f32::from(card.right()),
+                f32::from(card.origin.y),
+                f32::from(card.bottom()),
+                f32::from(label.origin.x),
+                f32::from(label.right()),
+                f32::from(dots.origin.x),
+                f32::from(dots.right()),
+                f32::from(time.origin.x),
+                f32::from(time.right()),
+                f32::from(excerpt.origin.x),
+                f32::from(excerpt.right()),
+                f32::from(actions.origin.x),
+                f32::from(actions.right()),
+            );
+
+            assert!(
+                f32::from(time.right()) <= f32::from(card.right()) + 0.5,
+                "P1-04 [{tag}] idx={idx}: time right {:?} overflowed card right {:?}",
+                time.right(),
+                card.right()
+            );
+            assert!(
+                f32::from(time.origin.x) >= f32::from(card.origin.x) - 0.5,
+                "P1-04 [{tag}] idx={idx}: time left {:?} < card left {:?}",
+                time.origin.x,
+                card.origin.x
+            );
+            assert!(
+                f32::from(dots.right()) <= f32::from(card.right()) + 0.5,
+                "P1-04 [{tag}] idx={idx}: color dots right {:?} overflowed card right {:?}",
+                dots.right(),
+                card.right()
+            );
+            assert!(
+                f32::from(label.right()) <= f32::from(card.right()) + 0.5,
+                "P1-04 [{tag}] idx={idx}: color label right {:?} overflowed card right {:?}",
+                label.right(),
+                card.right()
+            );
+            assert!(
+                f32::from(excerpt.right()) <= f32::from(card.right()) + 0.5,
+                "P1-04 [{tag}] idx={idx}: excerpt right {:?} overflowed card right {:?}",
+                excerpt.right(),
+                card.right()
+            );
+            assert!(
+                f32::from(actions.right()) <= f32::from(card.right()) + 0.5
+                    && f32::from(actions.bottom()) <= f32::from(card.bottom()) + 0.5,
+                "P1-04 [{tag}] idx={idx}: actions {:?} overflowed card {:?}",
+                actions,
+                card
+            );
+            assert_eq!(
+                rect_intersection_area(label, time),
+                0.0,
+                "P1-04 [{tag}] idx={idx}: color label and time must not overlap"
+            );
+            assert_eq!(
+                rect_intersection_area(dots, time),
+                0.0,
+                "P1-04 [{tag}] idx={idx}: color dots and time must not overlap"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn stage06_p0_09_and_p1_08_echo_jump_filter_restore_and_fts_error_three_states(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data.clone()).unwrap();
+    store.install_sample().unwrap();
+    let book_a = store.state.books[0].id.clone();
+    let book_b = store.install_catalog_book("starlight-post").unwrap();
+    store.state.privacy_seen = true;
+
+    // Two pure journal entries (no book location) with IDENTICAL text but distinct IDs
+    let same_text = "夜深听见松涛与旧纸翻动声";
+    store
+        .record(
+            "mood",
+            same_text.into(),
+            None,
+            EchoResult {
+                quotes: vec![],
+                reply: String::new(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+    let older_id = store.state.journal[0].id.clone();
+    store.state.journal[0].created_at = "2026-01-01T10:00:00Z".into();
+    store
+        .record(
+            "mood",
+            same_text.into(),
+            None,
+            EchoResult {
+                quotes: vec![],
+                reply: String::new(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+    let newer_id = store.state.journal[0].id.clone();
+    store.state.journal[0].created_at = "2026-06-01T10:00:00Z".into();
+    assert_ne!(older_id, newer_id);
+    // Also add a ticket entry so JournalFilter::Ticket hides pure mood entries
+    store
+        .complete_book(&book_b, "旧票完读信".into(), Some("星光穿过屋檐".into()))
+        .unwrap();
+    // Cross-book highlight with valid CFI for "回到原书" contrast
+    let (cross_hl, _) = store
+        .add_highlight_styled(
+            &book_b,
+            "慢邮局的灯笼照亮远岸灯塔".into(),
+            "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+            Some("sage".into()),
+            Some("远岸旧批注".into()),
+        )
+        .unwrap();
+    let _ = &cross_hl;
+
+    let reader_cfi = "epubcfi(/6/4!/4/2,/1:0,/1:14)";
+    store.state.books[0].location = Some(Location {
+        book_id: book_a.clone(),
+        cfi: reader_cfi.into(),
+    });
+    store.save().unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // Set conflicting Journal filter (Ticket) and non-matching search query
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.act(Action::JournalFilter(JournalFilter::Ticket), window, cx);
+        app.journal_search
+            .update(cx, |s, cx| s.set_value("不可能匹配的词", window, cx));
+        app.mood_scroll.set_offset(point(px(0.), px(-42.)));
+        // Now open Reader on book_a and recall the pure journal entry via Echo
+        app.active_book = Some(book_a.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.event(
+            BridgeEvent::Echo {
+                text: "松涛与旧纸翻动声里静读一页".into(),
+                cfi: reader_cfi.into(),
+            },
+            cx,
+        );
+        assert_eq!(app.echo_memory_state, EchoMemoryLookupState::Matched);
+        assert_eq!(app.echo_memories.len(), 1);
+        assert_eq!(app.echo_memories[0].kind, "journal");
+        // Tie-break prefers newer_id over older_id (both have identical text)
+        assert_eq!(app.echo_memories[0].entry_id, newer_id);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 1. Click real "查看原条目" button -> temporarily lifts conflicting filter & search, focuses & expands exact newer_id
+    let jump_btn = cx
+        .debug_bounds("echo-memory-jump")
+        .expect("View in Journal button laid out");
+    cx.simulate_click(jump_btn.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.page, Page::Journal);
+        assert_eq!(app.journal_filter, JournalFilter::All);
+        assert!(app.journal_search.read(cx).value().is_empty());
+        assert_eq!(
+            app.focused_journal_entry_id.as_deref(),
+            Some(newer_id.as_str())
+        );
+        assert!(
+            app.spoilers
+                .contains(&format!("__journal_entry_expanded:{newer_id}"))
+        );
+        assert!(
+            !app.spoilers
+                .contains(&format!("__journal_entry_expanded:{older_id}")),
+            "same-text entry with different ID must not be mis-targeted"
+        );
+    });
+    assert!(cx.debug_bounds("journal-return-banner").is_some());
+    assert!(cx.debug_bounds("journal-entry-focused").is_some());
+
+    // 2. Click real "返回并恢复" -> restores Ticket filter, search text, scroll offset, and Reader anchor CFI
+    let return_btn = cx
+        .debug_bounds("journal-return-btn")
+        .expect("Return & Restore button laid out");
+    cx.simulate_click(return_btn.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.page, Page::Reader);
+        assert_eq!(app.journal_filter, JournalFilter::Ticket);
+        assert_eq!(
+            app.journal_search.read(cx).value().as_str(),
+            "不可能匹配的词"
+        );
+        assert_eq!(app.active_book.as_deref(), Some(book_a.as_str()));
+        assert!(app.focused_journal_entry_id.is_none());
+        assert!(app.sent_commands.iter().any(|cmd| matches!(
+            cmd,
+            BridgeCommand::Locate { cfi: Some(c), .. } if c == reader_cfi
+        )));
+    });
+
+    // 3. Counterexample: locking before jump refuses without page switch or leak
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleJournalLock, window, cx);
+        app.act(Action::OpenJournalEntry(newer_id.clone()), window, cx);
+        assert_eq!(app.page, Page::Reader);
+        assert!(app.error.is_some());
+        app.act(Action::ToggleJournalLock, window, cx);
+        // Counterexample: deleted/non-existent entry explains failure with no fake jump
+        app.act(
+            Action::OpenJournalEntry("deleted-entry-999".into()),
+            window,
+            cx,
+        );
+        assert_eq!(app.page, Page::Reader);
+        assert!(app.error.is_some());
+    });
+
+    // 4. Cross-book highlight with valid CFI still offers "回到原书" -> OpenAt
+    app.update_in(cx, |app, window, cx| {
+        app.event(
+            BridgeEvent::Echo {
+                text: "远岸灯塔下读信".into(),
+                cfi: reader_cfi.into(),
+            },
+            cx,
+        );
+        assert_eq!(app.echo_memory_state, EchoMemoryLookupState::Matched);
+        assert_eq!(app.echo_memories[0].kind, "highlight");
+        assert_eq!(
+            app.echo_memories[0].book_id.as_deref(),
+            Some(book_b.as_str())
+        );
+        let target = app.resolve_memory_jump_target(&app.echo_memories[0]);
+        assert_eq!(
+            target,
+            Some((book_b.clone(), "epubcfi(/6/2!/4/2,/1:0,/1:12)".into()))
+        );
+        let _ = window;
+        cx.notify();
+    });
+
+    // 5. P1-08: Real SQLite FTS fault injection -> Failed state (NOT "第一次与这句话相遇"), note still works, offline retry recovers
+    app.update_in(cx, |app, _, cx| {
+        app.store.drop_memory_fts_for_test().unwrap();
+        app.event(
+            BridgeEvent::Echo {
+                text: "松涛与旧纸翻动声里静读一页".into(),
+                cfi: reader_cfi.into(),
+            },
+            cx,
+        );
+        assert!(matches!(
+            app.echo_memory_state,
+            EchoMemoryLookupState::Failed(_)
+        ));
+        assert!(app.echo_memories.is_empty());
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("echo-memory-error").is_some());
+    assert!(cx.debug_bounds("echo-memory-retry").is_some());
+    assert!(
+        cx.debug_bounds("echo-first-encounter").is_none(),
+        "FTS error must NEVER masquerade as first encounter"
+    );
+
+    // Note saving still works while FTS is failed
+    app.update_in(cx, |app, window, cx| {
+        app.highlight_note_input
+            .update(cx, |s, cx| s.set_value("检索失败时仍可批注", window, cx));
+        // Rebuild FTS via production Action::RepairDatabase before offline retry
+        app.act(Action::RepairDatabase, window, cx);
+        cx.notify();
+    });
+    let retry_btn = cx
+        .debug_bounds("echo-memory-retry")
+        .expect("retry button laid out");
+    cx.simulate_click(retry_btn.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.echo_memory_state, EchoMemoryLookupState::Matched);
+        assert_eq!(app.echo_memories.len(), 1);
+    });
+
+    // Zero-hit state (unrelated words & single meaningless char collision excluded) -> shows "第一次与这句话相遇"
+    app.update_in(cx, |app, _, cx| {
+        app.event(
+            BridgeEvent::Echo {
+                text: "的与了这一个完全不重合句子".into(),
+                cfi: reader_cfi.into(),
+            },
+            cx,
+        );
+        assert_eq!(app.echo_memory_state, EchoMemoryLookupState::ZeroHits);
+        assert!(app.echo_memories.is_empty());
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("echo-first-encounter").is_some());
+    assert!(cx.debug_bounds("echo-memory-error").is_none());
+
+    // Stale retry guard: stale selection_gen or lock_epoch must NOT backfill results
+    app.update_in(cx, |app, window, cx| {
+        let old_gen = app.echo_selection_gen;
+        let old_epoch = app.journal_lock_epoch;
+        app.echo_input = "松涛与旧纸翻动声里静读一页".into();
+        app.echo_selection_gen = old_gen.wrapping_add(1);
+        app.refresh_echo_memories(old_gen, old_epoch);
+        assert!(
+            app.echo_memories.is_empty(),
+            "stale selection_gen retry must be ignored"
+        );
+        let cur_gen = app.echo_selection_gen;
+        app.act(Action::ToggleJournalLock, window, cx);
+        app.refresh_echo_memories(cur_gen, old_epoch);
+        assert!(
+            app.echo_memories.is_empty(),
+            "stale lock_epoch retry must be ignored"
+        );
+    });
+}
+
+#[gpui::test]
+fn stage06_p0_10_and_p0_11_unified_spaces_and_real_slider_controls_clamping_and_audio(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data.clone()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    // Inject legacy v2.1 out-of-range typography values (valid in v2.1 14..36 / 1.3..2.6 / 400..1100,
+    // but below DESIGN §2.3 16..32 / 1.5..2.2 / 540..820) to prove lossless load + safe clamping
+    store.state.reader_font_size = Some(14.0);
+    store.state.reader_line_height = Some(1.3);
+    store.state.reader_width = Some(420);
+    store.state.custom_themes.push(ReadingTheme {
+        id: "private-cedar".into(),
+        name: "私藏雪松书房".into(),
+        ..ReadingTheme::default()
+    });
+    store.save().unwrap();
+    let store = Store::open(data.clone()).unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    cx.simulate_window_resize(cx.window_handle(), size(px(1280.), px(820.)));
+
+    // 1. P0-11: Legacy out-of-range values clamp strictly to DESIGN §2.3 (16..32, 1.5..2.2, 540..820)
+    app.update_in(cx, |app, _, _| {
+        assert_eq!(app.effective_reader_font_size(), 16.0);
+        assert_eq!(app.effective_reader_line_height(), 1.5);
+        assert_eq!(app.effective_reader_width(), 540);
+        let bt = app.bridge_theme();
+        assert_eq!(bt.font_size, 16.0);
+        assert_eq!(bt.line_height, 1.5);
+        assert_eq!(bt.width, 540);
+        // Upper legacy v2.1 out-of-range values clamp to (32, 2.2, 820)
+        app.store.state.reader_font_size = Some(36.0);
+        app.store.state.reader_line_height = Some(2.6);
+        app.store.state.reader_width = Some(1080);
+        assert_eq!(app.effective_reader_font_size(), 32.0);
+        assert_eq!(app.effective_reader_line_height(), 2.2);
+        assert_eq!(app.effective_reader_width(), 820);
+        // Reset to clean theme defaults (20, 1.9, 720)
+        app.store.state.reader_font_size = None;
+        app.store.state.reader_line_height = None;
+        app.store.state.reader_width = None;
+    });
+
+    // 2. P0-10: Open collapsed sidebar -> mixer-trigger -> Reading Spaces tab verifies all 9 built-in + custom theme + daylight + Settings jump + Esc focus restore
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let menu_trigger = cx
+        .debug_bounds("sidebar-edge-trigger")
+        .expect("collapsed sidebar trigger laid out");
+    cx.simulate_click(menu_trigger.center(), Modifiers::default());
+    app.update_in(cx, |app, window, cx| {
+        let search_focus = app.shelf_search.read(cx).focus_handle(cx).clone();
+        window.focus(&search_focus, cx);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let mixer_trigger = cx
+        .debug_bounds("mixer-trigger")
+        .expect("sidebar mixer-trigger laid out");
+    cx.simulate_click(mixer_trigger.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("soundscape-mixer-dialog").is_some());
+
+    // Switch to Reading Spaces tab via real segmented control
+    let spaces_tab = cx
+        .debug_bounds("ambient-tab-spaces")
+        .expect("ambient spaces tab laid out");
+    cx.simulate_click(spaces_tab.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // All 9 official themes + 1 custom theme = 10 tiles reachable
+    for selector in [
+        "ambient-theme-0",
+        "ambient-theme-1",
+        "ambient-theme-2",
+        "ambient-theme-3",
+        "ambient-theme-4",
+        "ambient-theme-5",
+        "ambient-theme-6",
+        "ambient-theme-7",
+        "ambient-theme-8",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "official theme tile {selector} must exist in ambient spaces switcher"
+        );
+    }
+    let custom_tile = cx
+        .debug_bounds("ambient-theme-9")
+        .expect("custom theme tile laid out");
+    cx.simulate_click(custom_tile.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.store.state.theme.id, "private-cedar");
+    });
+
+    // Daylight auto toggle inside the same unified popover
+    let daylight_pill = cx
+        .debug_bounds("daylight-auto-pill")
+        .expect("daylight toggle laid out");
+    cx.simulate_click(daylight_pill.center(), Modifiers::default());
+    app.read_with(cx, |app, _| assert!(app.store.state.daylight_auto));
+
+    // Esc closes modal and restores focus back to the sidebar trigger (mixer-trigger)
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| assert!(!app.is_mixer_open()));
+    let restored_to_trigger =
+        cx.update(|window, cx| app.read(cx).mixer_trigger_focus.is_focused(window));
+    assert!(
+        restored_to_trigger,
+        "closing ambient spaces modal via Esc must restore focus to mixer-trigger"
+    );
+
+    // Also verify keyboard-triggered modal from shelf_search restores focus to shelf_search on Esc
+    app.update_in(cx, |app, window, cx| {
+        let search_focus = app.shelf_search.read(cx).focus_handle(cx).clone();
+        window.focus(&search_focus, cx);
+        app.act(Action::ToggleMixer, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let restored_to_search = cx.update(|window, cx| {
+        app.read(cx)
+            .shelf_search
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    });
+    assert!(
+        restored_to_search,
+        "closing keyboard-opened modal via Esc must restore prior input focus"
+    );
+
+    // 3. P0-11: Real mounted wide & narrow typography sliders drive TypeSize/TypeLeading/TypeWidth via keyboard + Next/Previous + Home/End + clamping
+    let book_id = app.read_with(cx, |app, _| app.store.state.books[0].id.clone());
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.act(Action::Typography, window, cx);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reader-slider-size").is_some());
+    assert!(cx.debug_bounds("reader-slider-leading").is_some());
+    assert!(cx.debug_bounds("reader-slider-width").is_some());
+
+    // Keyboard Right/Left + Home/End on focused wide sliders
+    app.update_in(cx, |app, window, cx| {
+        let f_size = app.slider_focuses[SliderTarget::ReaderFontSize.index()].clone();
+        window.focus(&f_size, cx);
+    });
+    cx.simulate_keystrokes("right");
+    cx.simulate_keystrokes("home");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.effective_reader_font_size(), 16.0)
+    });
+    cx.simulate_keystrokes("left"); // Clamped at lower bound 16
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.effective_reader_font_size(), 16.0)
+    });
+    cx.simulate_keystrokes("end");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.effective_reader_font_size(), 32.0)
+    });
+    cx.simulate_keystrokes("right"); // Clamped at upper bound 32
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.effective_reader_font_size(), 32.0)
+    });
+
+    app.update_in(cx, |app, window, cx| {
+        let f_lead = app.slider_focuses[SliderTarget::ReaderLineHeight.index()].clone();
+        window.focus(&f_lead, cx);
+    });
+    cx.simulate_keystrokes("end");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.effective_reader_line_height(), 2.2)
+    });
+    cx.simulate_keystrokes("home");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.effective_reader_line_height(), 1.5)
+    });
+    cx.simulate_keystrokes("right");
+    app.read_with(cx, |app, _| {
+        assert!((app.effective_reader_line_height() - 1.6).abs() < 0.01)
+    });
+
+    // Narrow viewport (compact typography sheet) real slider keyboard stepping on width
+    cx.simulate_window_resize(cx.window_handle(), size(px(900.), px(720.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("compact-slider-width").is_some());
+    app.update_in(cx, |app, window, cx| {
+        let f_width = app.slider_focuses[SliderTarget::ReaderWidth.index()].clone();
+        window.focus(&f_width, cx);
+    });
+    cx.simulate_keystrokes("home");
+    app.read_with(cx, |app, _| assert_eq!(app.effective_reader_width(), 540));
+    cx.simulate_keystrokes("right");
+    app.read_with(cx, |app, _| assert_eq!(app.effective_reader_width(), 560));
+    cx.simulate_keystrokes("end");
+    app.read_with(cx, |app, _| assert_eq!(app.effective_reader_width(), 820));
+
+    // 4. P0-11: MasterVolume real slider keyboard stepping + 6-track mix + restart persistence
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleMixer, window, cx);
+        app.act(Action::AmbientPopoverTab(0), window, cx);
+        for preset in SoundscapePreset::ALL {
+            preset.set_mix_value(&mut app.store.state.soundscape_mix, 0.4);
+        }
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("mix-slider-master").is_some());
+    app.update_in(cx, |app, window, cx| {
+        let f_vol = app.slider_focuses[SliderTarget::MasterVolume.index()].clone();
+        window.focus(&f_vol, cx);
+    });
+    cx.simulate_keystrokes("home");
+    app.read_with(cx, |app, _| {
+        assert!((app.theme().volume - 0.05).abs() < 0.005)
+    });
+    cx.simulate_keystrokes("right");
+    app.read_with(cx, |app, _| {
+        assert!((app.theme().volume - 0.10).abs() < 0.005)
+    });
+    cx.simulate_keystrokes("end");
+    app.read_with(cx, |app, _| {
+        assert!((app.theme().volume - 1.0).abs() < 0.005)
+    });
+
+    // Persistence across restart
+    let reopened = Store::open(data).unwrap();
+    assert_eq!(reopened.state.theme.id, "private-cedar");
+    assert!(reopened.state.daylight_auto);
+    assert_eq!(reopened.state.reader_font_size, Some(32.0));
+    assert_eq!(reopened.state.reader_width, Some(820));
+    assert!((reopened.state.theme.volume - 1.0).abs() < 0.005);
+}
+
+#[gpui::test]
+fn stage06_p0_12_post_save_per_entry_mood_ai_loopback_empty_mood_and_guards(
+    cx: &mut TestAppContext,
+) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+
+    // Real local loopback HTTP server capturing exact wire payloads (zero external network / zero .env.local)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_next: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    let cap_srv = Arc::clone(&captured);
+    let fail_srv = Arc::clone(&fail_next);
+    let server_handle = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                match stream.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let header_str = String::from_utf8_lossy(&buf[..pos]);
+                            let content_len = header_str
+                                .lines()
+                                .find_map(|l| {
+                                    let lower = l.to_ascii_lowercase();
+                                    lower
+                                        .strip_prefix("content-length:")
+                                        .and_then(|v| v.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if buf.len() >= pos + 4 + content_len {
+                                let body = &buf[pos + 4..pos + 4 + content_len];
+                                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+                                    cap_srv.lock().unwrap().push(v);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let should_fail = {
+                let mut f = fail_srv.lock().unwrap();
+                let cur = *f;
+                *f = false;
+                cur
+            };
+            if should_fail {
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"err500\"}}";
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let reply_json = serde_json::json!({
+                    "choices": [{"message": {"content": "回环真实心情回复：这一刻安静被听见了。"}}]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    reply_json.len(),
+                    reply_json
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data.clone()).unwrap();
+    store.state.privacy_seen = true;
+    store.state.ai = AiSettings {
+        provider: "custom".into(),
+        base_url: format!("http://{addr}/v1"),
+        model: "loopback-mood-model".into(),
+    };
+    store.save().unwrap();
+    store
+        .save_secrets(&glow_core::LocalSecrets {
+            ai_api_key: "sk-loopback-test-only".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Use REAL production HTTP worker (`mood::generate_with_settings`) instead of test stub!
+    let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+
+    // 1. Initial mood MUST be empty (NEVER default "疲惫")
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.mood.is_empty(),
+            "initial mood must be empty, got {:?}",
+            app.mood
+        );
+    });
+
+    // 2. Save Note 1 with NO mood selected -> 0 HTTP requests, mood == None, draft cleared
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.mood_input
+            .update(cx, |s, cx| s.set_value("第一条无心情随笔Alpha", window, cx));
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let save_btn = cx.debug_bounds("journal-save-note").unwrap().center();
+    cx.simulate_click(save_btn, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(captured.lock().unwrap().len(), 0);
+    let note1_id = app.read_with(cx, |app, cx| {
+        assert!(app.mood_input.read(cx).value().is_empty());
+        assert_eq!(app.store.state.journal.len(), 1);
+        assert!(app.store.state.journal[0].mood.is_none());
+        assert_eq!(app.store.state.journal[0].input, "第一条无心情随笔Alpha");
+        app.store.state.journal[0].id.clone()
+    });
+
+    // 3. Save Note 2 with EXPLICIT mood "希望" -> 0 HTTP requests, mood == Some("希望"), draft & mood reset
+    app.update_in(cx, |app, window, cx| {
+        app.mood_input
+            .update(cx, |s, cx| s.set_value("第二条希望随笔Beta", window, cx));
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let mood_toggle_pt = cx.debug_bounds("journal-mood-toggle").unwrap().center();
+    cx.simulate_click(mood_toggle_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let mood_hope_pt = cx.debug_bounds("journal-mood-opt-希望").unwrap().center();
+    cx.simulate_click(mood_hope_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let save_note2_pt = cx.debug_bounds("journal-save-note").unwrap().center();
+    cx.simulate_click(save_note2_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(captured.lock().unwrap().len(), 0);
+    let note2_id = app.read_with(cx, |app, _| {
+        assert!(app.mood.is_empty(), "mood must reset to empty after saving");
+        assert_eq!(app.store.state.journal.len(), 2);
+        assert_eq!(app.store.state.journal[0].mood.as_deref(), Some("希望"));
+        app.store.state.journal[0].id.clone()
+    });
+
+    // Type a brand-new draft in the composer that must NEVER be overwritten or sent
+    app.update_in(cx, |app, window, cx| {
+        app.mood_input
+            .update(cx, |s, cx| s.set_value("未保存新草稿Gamma", window, cx));
+        cx.notify();
+    });
+
+    // 4. Expand Note 1 (index 1 in reverse-chronological timeline) -> open scope preview (0 HTTP) -> cancel (0 HTTP) -> confirm
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let toggle1_pt = cx.debug_bounds("journal-entry-toggle-1").unwrap().center();
+    cx.simulate_click(toggle1_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let ask1_pt = cx.debug_bounds("journal-entry-ask-ai-1").unwrap().center();
+    cx.simulate_click(ask1_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("journal-entry-ai-scope-preview").is_some());
+    assert_eq!(captured.lock().unwrap().len(), 0);
+
+    // Cancel preview -> 0 requests
+    let cancel_prev_pt = cx
+        .debug_bounds("journal-entry-cancel-preview")
+        .unwrap()
+        .center();
+    cx.simulate_click(cancel_prev_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("journal-entry-ai-scope-preview").is_none());
+    assert_eq!(captured.lock().unwrap().len(), 0);
+
+    // Open preview again & confirm -> real HTTP request sent with empty selected_mood "" and ONLY Note 1
+    let ask1_again_pt = cx.debug_bounds("journal-entry-ask-ai-1").unwrap().center();
+    cx.simulate_click(ask1_again_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let confirm_ai_pt = cx
+        .debug_bounds("journal-entry-confirm-ai")
+        .unwrap()
+        .center();
+    cx.simulate_click(confirm_ai_pt, Modifiers::default());
+
+    let (eid, rgen, epoch, res) = app.update_in(cx, |app, _, _| {
+        app.journal_entry_ai_rx
+            .take()
+            .expect("HTTP request in flight")
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    });
+    app.update_in(cx, |app, _, cx| {
+        app.finish_journal_entry_ai(eid, rgen, epoch, res, cx);
+    });
+
+    // Verify exact loopback wire payload for Note 1
+    {
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        let user_msg = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(user_msg).unwrap();
+        assert_eq!(parsed["selected_mood"].as_str().unwrap(), "");
+        assert_eq!(
+            parsed["written_text"].as_str().unwrap(),
+            "第一条无心情随笔Alpha"
+        );
+        assert!(!user_msg.contains("疲惫"));
+        assert!(!user_msg.contains("Beta"));
+        assert!(!user_msg.contains("Gamma"));
+    }
+
+    // Verify ONLY Note 1 was backfilled; Note 2 and composer draft are untouched
+    app.read_with(cx, |app, cx| {
+        let e1 = app
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == note1_id)
+            .unwrap();
+        let e2 = app
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == note2_id)
+            .unwrap();
+        assert_eq!(e1.echo.reply, "回环真实心情回复：这一刻安静被听见了。");
+        assert!(!e1.echo.demo);
+        assert!(e2.echo.reply.is_empty());
+        assert_eq!(
+            app.mood_input.read(cx).value().as_str(),
+            "未保存新草稿Gamma"
+        );
+    });
+
+    // 5. Server 500 error on Note 2 -> shows inline error + Retry, retry succeeds with selected_mood "希望"
+    *fail_next.lock().unwrap() = true;
+    app.update_in(cx, |app, window, cx| {
+        app.act(
+            Action::OpenJournalEntryAiPreview(note2_id.clone()),
+            window,
+            cx,
+        );
+        app.act(
+            Action::ConfirmJournalEntryAiReply(note2_id.clone()),
+            window,
+            cx,
+        );
+    });
+    let (eid, rgen, epoch, res) = app.update_in(cx, |app, _, _| {
+        app.journal_entry_ai_rx
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    });
+    app.update_in(cx, |app, _, cx| {
+        app.finish_journal_entry_ai(eid, rgen, epoch, res, cx);
+    });
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.journal_entry_ai_error
+                .as_ref()
+                .is_some_and(|(id, _)| id == &note2_id)
+        );
+        let e2 = app
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == note2_id)
+            .unwrap();
+        assert!(e2.echo.reply.is_empty());
+    });
+    // Retry succeeds
+    app.update_in(cx, |app, window, cx| {
+        app.act(
+            Action::OpenJournalEntryAiPreview(note2_id.clone()),
+            window,
+            cx,
+        );
+        app.act(
+            Action::ConfirmJournalEntryAiReply(note2_id.clone()),
+            window,
+            cx,
+        );
+    });
+    let (eid, rgen, epoch, res) = app.update_in(cx, |app, _, _| {
+        app.journal_entry_ai_rx
+            .take()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+    });
+    app.update_in(cx, |app, _, cx| {
+        app.finish_journal_entry_ai(eid, rgen, epoch, res, cx);
+    });
+    {
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        let user_msg = reqs[2]["messages"][1]["content"].as_str().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(user_msg).unwrap();
+        assert_eq!(parsed["selected_mood"].as_str().unwrap(), "希望");
+        assert_eq!(
+            parsed["written_text"].as_str().unwrap(),
+            "第二条希望随笔Beta"
+        );
+    }
+
+    // 6. Cancel, Delete target, and Lock while in-flight -> late response strictly discarded
+    app.update_in(cx, |app, window, cx| {
+        app.act(
+            Action::OpenJournalEntryAiPreview(note1_id.clone()),
+            window,
+            cx,
+        );
+        app.act(
+            Action::ConfirmJournalEntryAiReply(note1_id.clone()),
+            window,
+            cx,
+        );
+        let stale_gen = app.journal_entry_ai_req_gen;
+        let stale_epoch = app.journal_lock_epoch;
+        app.act(Action::CancelJournalEntryAiReply, window, cx);
+        app.finish_journal_entry_ai(
+            note1_id.clone(),
+            stale_gen,
+            stale_epoch,
+            Ok(EchoResult {
+                quotes: vec![],
+                reply: "取消后迟到回复绝不可回填".into(),
+                demo: false,
+            }),
+            cx,
+        );
+        let e1 = app
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == note1_id)
+            .unwrap();
+        assert_ne!(e1.echo.reply, "取消后迟到回复绝不可回填");
+
+        // Lock during in-flight discards late response
+        let lock_epoch_before = app.journal_lock_epoch;
+        app.journal_entry_ai_req_gen = app.journal_entry_ai_req_gen.wrapping_add(1);
+        let gen_before = app.journal_entry_ai_req_gen;
+        app.act(Action::ToggleJournalLock, window, cx);
+        app.finish_journal_entry_ai(
+            note2_id.clone(),
+            gen_before,
+            lock_epoch_before,
+            Ok(EchoResult {
+                quotes: vec![],
+                reply: "锁态迟到回复绝不可回填".into(),
+                demo: false,
+            }),
+            cx,
+        );
+        let e2 = app
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == note2_id)
+            .unwrap();
+        assert_ne!(e2.echo.reply, "锁态迟到回复绝不可回填");
+    });
+
+    // Reopen store persistence check
+    let reopened = Store::open(data).unwrap();
+    assert_eq!(
+        reopened
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == note1_id)
+            .unwrap()
+            .echo
+            .reply,
+        "回环真实心情回复：这一刻安静被听见了。"
+    );
+    assert_eq!(
+        reopened
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == note2_id)
+            .unwrap()
+            .echo
+            .reply,
+        "回环真实心情回复：这一刻安静被听见了。"
+    );
+    let _ = server_handle.join();
+}
+
+#[gpui::test]
+fn stage06_p0_13_highlight_note_two_step_retry_clear_note_and_delete_confirmation(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data.clone()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let cfi = "epubcfi(/6/4!/4/2,/1:0,/1:16)";
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Pre-populate an unsaved composer draft to ensure append NEVER overwrites it
+    app.update_in(cx, |app, window, cx| {
+        app.mood_input
+            .update(cx, |s, cx| s.set_value("我原有的手账草稿", window, cx));
+        app.active_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        // Opening echo slip alone must NOT create any highlight
+        app.event(
+            BridgeEvent::Echo {
+                text: "忽逢桃花林，夹岸数百步。".into(),
+                cfi: cfi.into(),
+            },
+            cx,
+        );
+        assert!(app.store.state.books[0].highlights.is_empty());
+        app.highlight_note_input
+            .update(cx, |s, cx| s.set_value("第一条批注", window, cx));
+        app.act(Action::SaveHighlightNote, window, cx);
+        // Step 1 created amber highlight; Step 2 appended to draft without overwriting; zero Toast
+        assert!(app.notice.is_none(), "note save must produce zero toast");
+        assert_eq!(app.store.state.books[0].highlights.len(), 1);
+        let hl = &app.store.state.books[0].highlights[0];
+        assert_eq!(hl.color.as_deref(), Some("amber"));
+        assert_eq!(hl.note.as_deref(), Some("第一条批注"));
+        let draft = app.mood_input.read(cx).value().to_string();
+        assert!(draft.starts_with("我原有的手账草稿"));
+        assert!(draft.contains("第一条批注"));
+        assert!(app.highlight_note_input.read(cx).value().is_empty());
+
+        // 2. Recolor to sage, then append a second note on the SAME range CFI -> reuses ID & color!
+        let orig_hl_id = hl.id.clone();
+        app.act(
+            Action::RecolorHighlight(Box::new((orig_hl_id.clone(), "sage".into()))),
+            window,
+            cx,
+        );
+        app.highlight_note_input
+            .update(cx, |s, cx| s.set_value("第二条追加", window, cx));
+        app.act(Action::SaveHighlightNote, window, cx);
+        assert_eq!(app.store.state.books[0].highlights.len(), 1);
+        let hl2 = &app.store.state.books[0].highlights[0];
+        assert_eq!(hl2.id, orig_hl_id);
+        assert_eq!(hl2.color.as_deref(), Some("sage"));
+        assert_eq!(hl2.note.as_deref(), Some("第一条批注\n第二条追加"));
+
+        // 3. Step-2 retry does NOT duplicate Step 1! Simulate Step-1 already saved + Step-2 pending
+        app.highlight_note_input
+            .update(cx, |s, cx| s.set_value("仅追加一次的批注", window, cx));
+        app.pending_echo_note_save = Some(PendingEchoNoteSave {
+            book_id: book_id.clone(),
+            cfi: cfi.into(),
+            excerpt: "忽逢桃花林，夹岸数百步。".into(),
+            note_text: "仅追加一次的批注".into(),
+            step1_highlight_id: Some(orig_hl_id.clone()),
+            step2_error: Some("批注已保存，草稿待追加".into()),
+        });
+        app.act(Action::SaveHighlightNote, window, cx);
+        // Step 1 was NOT repeated (note still has only 2 lines), Step 2 appended once and cleared input
+        assert_eq!(
+            app.store.state.books[0].highlights[0].note.as_deref(),
+            Some("第一条批注\n第二条追加")
+        );
+        assert!(app.mood_input.read(cx).value().contains("仅追加一次的批注"));
+        assert!(app.pending_echo_note_save.is_none());
+        assert!(app.highlight_note_input.read(cx).value().is_empty());
+    });
+
+    let draft_before_delete =
+        app.read_with(cx, |app, cx| app.mood_input.read(cx).value().to_string());
+
+    // 4. Open Highlights drawer -> separate "删除批注" keeps highlight & color & Web mark intact
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Highlights, window, cx);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let clear_note_btn = cx
+        .debug_bounds("highlight-clear-note-0")
+        .expect("separate Delete Note button laid out");
+    cx.simulate_click(clear_note_btn.center(), Modifiers::default());
+    app.read_with(cx, |app, cx| {
+        assert_eq!(app.store.state.books[0].highlights.len(), 1);
+        assert_eq!(
+            app.store.state.books[0].highlights[0].color.as_deref(),
+            Some("sage")
+        );
+        assert!(app.store.state.books[0].highlights[0].note.is_none());
+        assert_eq!(
+            app.mood_input.read(cx).value().as_str(),
+            draft_before_delete.as_str(),
+            "deleting note must not retroactively alter appended journal draft"
+        );
+    });
+
+    // Re-attach a note, then click Delete Highlight -> opens confirmation modal, Esc cancels safely
+    let hl_id = app.read_with(cx, |app, _| {
+        app.store.state.books[0].highlights[0].id.clone()
+    });
+    app.update_in(cx, |app, _, cx| {
+        app.store
+            .update_highlight(
+                &book_id,
+                &hl_id,
+                None,
+                Some(Some("关联批注待确认删除".into())),
+            )
+            .unwrap();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let del_hl_btn = cx
+        .debug_bounds("highlight-delete-0")
+        .expect("Delete Highlight button laid out");
+    cx.simulate_click(del_hl_btn.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("confirm-modal-dialog").is_some());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.store.state.books[0].highlights.len(), 1);
+        assert!(matches!(
+            app.active_modal,
+            Some(ActiveModal::Confirm(ConfirmAction::DeleteHighlight {
+                note: Some(_),
+                ..
+            }))
+        ));
+    });
+    // Esc cancels confirmation without deleting
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("confirm-modal-dialog").is_none());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.store.state.books[0].highlights.len(), 1)
+    });
+
+    // Confirm failure rollback: make state.json unwritable -> confirm returns error & rolls back cleanly
+    let del_again_pt = cx.debug_bounds("highlight-delete-0").unwrap().center();
+    cx.simulate_click(del_again_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let state_path = data.join("state.json");
+    let backup_state = fs::read(&state_path).unwrap();
+    fs::remove_file(&state_path).unwrap();
+    fs::create_dir(&state_path).unwrap();
+    let confirm_fail_pt = cx.debug_bounds("confirm-destructive-btn").unwrap().center();
+    cx.simulate_click(confirm_fail_pt, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(app.error.is_some());
+        assert_eq!(app.store.state.books[0].highlights.len(), 1);
+        assert!(!app.store.state.deleted_highlight_ids.contains(&hl_id));
+    });
+    fs::remove_dir(&state_path).unwrap();
+    fs::write(&state_path, backup_state).unwrap();
+
+    // Now confirm cleanly -> removes highlight once, emits Unhighlight, writes tombstone, preserves journal draft
+    app.update_in(cx, |app, _, _| app.sent_commands.clear());
+    let confirm_ok_pt = cx.debug_bounds("confirm-destructive-btn").unwrap().center();
+    cx.simulate_click(confirm_ok_pt, Modifiers::default());
+    app.read_with(cx, |app, cx| {
+        assert!(app.store.state.books[0].highlights.is_empty());
+        assert!(app.store.state.deleted_highlight_ids.contains(&hl_id));
+        assert!(app.sent_commands.iter().any(|cmd| matches!(
+            cmd,
+            BridgeCommand::Unhighlight { cfi: c } if c == cfi
+        )));
+        assert_eq!(
+            app.mood_input.read(cx).value().as_str(),
+            draft_before_delete.as_str(),
+            "deleting highlight must not retroactively modify journal draft"
+        );
+    });
+
+    // Persistence across reopen + two-device sync propagation of deleted highlight tombstone
+    let reopened = Store::open(data).unwrap();
+    assert!(reopened.state.books[0].highlights.is_empty());
+    assert!(reopened.state.deleted_highlight_ids.contains(&hl_id));
+    let mut remote_state = reopened.state.clone();
+    remote_state.deleted_highlight_ids.clear();
+    remote_state.books[0]
+        .highlights
+        .push(glow_core::model::Highlight {
+            id: hl_id.clone(),
+            text: "忽逢桃花林，夹岸数百步。".into(),
+            cfi: cfi.into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            color: Some("sage".into()),
+            note: Some("关联批注待确认删除".into()),
+        });
+    let snap = glow_core::sync::SyncSnapshot::from_state(&reopened.state, "dev1".into());
+    let (merged, _) = glow_core::sync::merge_state_with_snapshot(&remote_state, &snap);
+    assert!(merged.books[0].highlights.is_empty());
+}
+
+#[gpui::test]
+fn stage06_p1_07_desktop_unified_ticket_demo_and_user_text_filtering(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    let book_id = store.install_catalog_book("starlight-post").unwrap();
+    store.state.privacy_seen = true;
+
+    // 1. Favorited completion ticket on a book with ZERO highlights -> postcard MUST NOT leak NO.0001
+    store
+        .complete_book(&book_id, "这是一封真实完读旧信。".into(), None)
+        .unwrap();
+    assert!(store.state.books[0].highlights.is_empty());
+    assert!(store.state.journal[0].favorite);
+    assert!(store.state.journal[0].input.contains("NO.0001"));
+
+    // 2. Legacy demo entry (explicit mood "疲惫" + "月") with bundled poem & template reply
+    let demo_echo = echo::respond("月", Some("疲惫"));
+    let demo_poem = demo_echo.quotes[0].text.clone();
+    let demo_reply = demo_echo.reply.clone();
+    store
+        .record("mood", String::new(), Some("疲惫".into()), demo_echo, None)
+        .unwrap();
+    store.state.journal[0].favorite = true;
+
+    // 3. User-written entry intentionally containing NO.0001, #tag, real poem & authorized AI reply
+    store
+        .record(
+            "mood",
+            "读者手写 NO.0001 #静夜 明月松间照，清泉石上流。".into(),
+            None,
+            EchoResult {
+                quotes: vec![],
+                reply: "授权回复：松间明月很安静。".into(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.read_with(cx, |app, _| {
+        // Postcard daily_rediscovery must never expose NO.0001 or demo template
+        let (text, source, _, total) = app.daily_rediscovery().expect("ticket postcard exists");
+        assert_eq!(
+            total, 1,
+            "demo-only empty entry must be excluded from postcard pool"
+        );
+        assert_eq!(text, "这是一封真实完读旧信。");
+        assert!(!text.contains("NO.0001"));
+        assert!(!source.contains("NO.0001"));
+        assert!(!text.contains(&demo_reply));
+
+        // format_journal_markdown hides system NO.0001, demo replies & demo poems, while preserving user text & real ticket letter
+        let md = format_journal_markdown(&app.store.state.journal);
+        assert!(!md.contains("完读纪念票根 NO.0001"));
+        assert!(!md.contains(&demo_reply));
+        assert!(!md.contains(&demo_poem));
+        assert!(md.contains("这是一封真实完读旧信。"));
+        assert!(md.contains("读者手写 NO.0001 #静夜 明月松间照，清泉石上流。"));
+        assert!(md.contains("授权回复：松间明月很安静。"));
+    });
+}
+
+#[gpui::test]
+fn stage07_p1_05_bilingual_journal_filters_labels_a11y_and_notices_have_zero_key_leak(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    store
+        .record(
+            "mood",
+            "晚风穿过书页的随笔".into(),
+            Some("平静".into()),
+            EchoResult {
+                quotes: vec![],
+                reply: String::new(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+    store
+        .record(
+            "selection",
+            "清晨的森林从不一起醒来。".into(),
+            None,
+            EchoResult {
+                quotes: vec![],
+                reply: String::new(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+    store
+        .record(
+            "ticket",
+            "在林间，慢慢来".into(),
+            None,
+            EchoResult {
+                quotes: vec![],
+                reply: "一封真实完读信".into(),
+                demo: false,
+            },
+            None,
+        )
+        .unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // Switch to Journal and open Search & Filter via More menu
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.journal_search_open = true;
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // Stable selectors must stay constant in zh-CN while never using raw internal keys as visible text
+    for sel in [
+        "journal-filter-all",
+        "journal-filter-echo",
+        "journal-filter-mood",
+        "journal-filter-ticket",
+    ] {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "stable filter selector {sel} must be laid out in zh-CN"
+        );
+    }
+    // Click each filter in zh-CN and verify state updates
+    for (sel, expected) in [
+        ("journal-filter-echo", JournalFilter::Selection),
+        ("journal-filter-mood", JournalFilter::Mood),
+        ("journal-filter-ticket", JournalFilter::Ticket),
+        ("journal-filter-all", JournalFilter::All),
+    ] {
+        let pt = cx.debug_bounds(sel).unwrap().center();
+        cx.simulate_click(pt, Modifiers::default());
+        app.read_with(cx, |app, _| assert_eq!(app.journal_filter, expected));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    // Switch to en-US and verify same stable selectors work, notices & errors & quote card text have zero Chinese leak
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::SetLocale("en-US".into()), window, cx);
+        app.act(Action::CancelMood, window, cx);
+        let notice = app.notice.as_deref().unwrap_or("");
+        assert!(
+            !contains_cjk(notice),
+            "en-US CancelMood notice leaked CJK: {notice}"
+        );
+        app.act(Action::CancelAiPassage, window, cx);
+        let notice = app.notice.as_deref().unwrap_or("");
+        assert!(
+            !contains_cjk(notice),
+            "en-US CancelAiPassage notice leaked CJK: {notice}"
+        );
+        app.act(
+            Action::OpenQuoteCard(Box::new(QuoteCardDraft::from_active_theme(
+                app.theme(),
+                "Quiet light on an open page.".into(),
+                "Glow Study".into(),
+                Some("Margin note".into()),
+                true,
+            ))),
+            window,
+            cx,
+        );
+        app.act(Action::CopyQuoteCardText, window, cx);
+        let notice = app.notice.as_deref().unwrap_or("");
+        assert!(
+            !contains_cjk(notice),
+            "en-US CopyQuoteCardText notice leaked CJK: {notice}"
+        );
+        app.act(Action::CloseQuoteCard, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    for sel in [
+        "journal-filter-all",
+        "journal-filter-echo",
+        "journal-filter-mood",
+        "journal-filter-ticket",
+    ] {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "stable filter selector {sel} must remain identical in en-US"
+        );
+    }
+
+    // Round-trip back to zh-CN
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::SetLocale("zh-CN".into()), window, cx);
+        assert_eq!(app.locale(), i18n::Locale::ZhCn);
+    });
+}
+
+#[gpui::test]
+fn stage07_p1_06_first_screen_budgets_dedup_empty_single_invalid_resume_and_more_entries(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Empty library: sidebar collapsed (<=4 items: menu, demo essay, Import, Browse Public Library)
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("app-sidebar").is_none());
+    assert!(cx.debug_bounds("sidebar-edge-trigger").is_some());
+    assert!(cx.debug_bounds("shelf-empty-state").is_some());
+    assert!(cx.debug_bounds("导入书籍").is_some());
+    assert!(cx.debug_bounds("浏览微光公版馆").is_some());
+    assert!(
+        cx.debug_bounds("翻开试读").is_none(),
+        "no competing demo primary button on empty library"
+    );
+    assert!(cx.debug_bounds("shelf-discover-bar").is_none());
+    assert!(cx.debug_bounds("shelf-search-bar").is_none());
+
+    // Expand sidebar -> 184px; Escape collapses it cleanly on Shelf (D48)
+    let menu_pt = cx.debug_bounds("sidebar-edge-trigger").unwrap().center();
+    cx.simulate_click(menu_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(cx.debug_bounds("app-sidebar").unwrap().size.width, px(184.));
+    app.update_in(cx, |app, window, cx| window.focus(&app.focus, cx));
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("app-sidebar").is_none());
+
+    // 2. Single unread book (no resume point): book list moves up, ZERO demo preview duplication (R41/D115)
+    let book1_id = app.update_in(cx, |app, _, cx| {
+        let id = app.store.install_catalog_book("forest-slow").unwrap();
+        cx.notify();
+        id
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("study-demo-preview-card").is_none(),
+        "must not duplicate demo card when books exist"
+    );
+    assert!(cx.debug_bounds("continue-reading-strip").is_none());
+    assert!(cx.debug_bounds("book-open-0").is_some());
+    assert!(cx.debug_bounds("shelf-compact-bar").is_some());
+    assert!(cx.debug_bounds("shelf-discover-bar").is_none());
+    assert!(cx.debug_bounds("shelf-search-bar").is_none());
+
+    // 3. Invalid CFI resume point: non-destructive recovery notice, preserves old location (D115)
+    app.update_in(cx, |app, _, cx| {
+        app.store.state.books[0].location = Some(Location {
+            book_id: book1_id.clone(),
+            cfi: "corrupted-not-a-cfi".into(),
+        });
+        app.store.state.last_book = Some(book1_id.clone());
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("shelf-invalid-resume-notice").is_some());
+    assert!(cx.debug_bounds("continue-reading-strip").is_none());
+    assert!(cx.debug_bounds("book-open-0").is_some());
+
+    // 4. Valid resume point on single book: hero card shown, single book deduplicated from list below (D114)
+    app.update_in(cx, |app, _, cx| {
+        app.store.state.books[0].location = Some(Location {
+            book_id: book1_id.clone(),
+            cfi: "epubcfi(/6/2!/4/6/1:12)".into(),
+        });
+        app.store.state.books[0].progress = Some(0.25);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("continue-reading-strip").is_some());
+    assert!(
+        cx.debug_bounds("book-open-0").is_none(),
+        "single hero book must not duplicate in list below"
+    );
+
+    // Clicking Find Books collapses hero and restores full book list + 4 tabs; Escape returns to hero
+    let discover_pt = cx.debug_bounds("shelf-discover-trigger").unwrap().center();
+    cx.simulate_click(discover_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("shelf-discover-bar").is_some());
+    assert!(cx.debug_bounds("continue-reading-strip").is_none());
+    assert!(
+        cx.debug_bounds("book-open-0").is_some(),
+        "full list restored in Find Books"
+    );
+    app.update_in(cx, |app, window, cx| window.focus(&app.focus, cx));
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("continue-reading-strip").is_some());
+
+    // Clicking Search collapses hero, reveals 5 status filters, restores full book list; Escape returns to hero
+    let search_pt = cx.debug_bounds("shelf-search-trigger").unwrap().center();
+    cx.simulate_click(search_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("shelf-search-bar").is_some());
+    assert!(cx.debug_bounds("continue-reading-strip").is_none());
+    assert!(
+        cx.debug_bounds("book-open-0").is_some(),
+        "full list restored in Search"
+    );
+    app.update_in(cx, |app, window, cx| window.focus(&app.focus, cx));
+    cx.simulate_keystrokes("escape");
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("continue-reading-strip").is_some());
+
+    // 5. Journal default first screen: <= 5 items (menu, writer, save, timeline, More); no mood chip or filters or 3 header buttons at rest
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("sidebar-edge-trigger").is_some());
+    assert!(cx.debug_bounds("journal-writer-pane").is_some());
+    assert!(cx.debug_bounds("journal-save-note").is_some());
+    assert!(cx.debug_bounds("journal-timeline-pane").is_some());
+    assert!(cx.debug_bounds("journal-more-trigger").is_some());
+    assert!(
+        cx.debug_bounds("journal-mood-toggle").is_none(),
+        "mood toggle hidden until editing (D131)"
+    );
+    assert!(
+        cx.debug_bounds("journal-search-filter-bar").is_none(),
+        "search/filter hidden inside More until opened (D135)"
+    );
+    assert!(cx.debug_bounds("journal-toggle-calendar").is_none());
+    assert!(cx.debug_bounds("journal-header-breathing").is_none());
+    assert!(cx.debug_bounds("journal-toggle-postcard").is_none());
+
+    // Open More menu -> Row 1 has Calendar & Breathing, plus Search/Filter, Postcard, Lock, Exports, Clear
+    let more_pt = cx.debug_bounds("journal-more-trigger").unwrap().center();
+    cx.simulate_click(more_pt, Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("journal-more-primary-row").is_some());
+    assert!(cx.debug_bounds("journal-toggle-calendar").is_some());
+    assert!(cx.debug_bounds("journal-header-breathing").is_some());
+    assert!(cx.debug_bounds("journal-toggle-search-filter").is_some());
+    assert!(cx.debug_bounds("journal-toggle-postcard").is_some());
+
+    // Locked empty Journal: strictly 3 items (menu, locked veil, unlock button)
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleJournalLock, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("sidebar-edge-trigger").is_some());
+    assert!(cx.debug_bounds("journal-locked-veil-bar").is_some());
+    assert!(cx.debug_bounds("journal-overlay-unlock").is_some());
+    assert!(cx.debug_bounds("journal-writer-pane").is_none());
+    assert!(cx.debug_bounds("journal-timeline-pane").is_none());
+    assert!(cx.debug_bounds("journal-more-trigger").is_none());
+}
+
+#[gpui::test]
+fn stage07_p1_09_all_9_spaces_and_custom_light_dark_composited_contrast_saturation_and_validation_gate(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+
+    let custom_light = ReadingTheme {
+        id: "custom-light-ivory".into(),
+        name: "晨雾宣纸".into(),
+        background: "#EAE5DC".into(),
+        paper: "#FAF7F0".into(),
+        text: "#222426".into(),
+        muted: "#53575C".into(),
+        accent: "#3A647A".into(),
+        ..ReadingTheme::default()
+    };
+    let custom_dark = ReadingTheme {
+        id: "custom-dark-inkwell".into(),
+        name: "松烟夜墨".into(),
+        background: "#12171D".into(),
+        paper: "#19212A".into(),
+        text: "#E6ECF2".into(),
+        muted: "#9BAAB8".into(),
+        accent: "#72B0C7".into(),
+        ..ReadingTheme::default()
+    };
+    store.save_theme(custom_light.clone()).unwrap();
+    store.save_theme(custom_dark.clone()).unwrap();
+
+    // Blocking counterexamples: invalid custom themes (low body CR, low accent/bg CR, neon saturation >= 80%) must be rejected!
+    let mut bad_body = custom_light.clone();
+    bad_body.id = "custom-bad-body".into();
+    bad_body.text = "#686868".into();
+    assert!(glow_core::theme::validate_strict(&bad_body).is_err());
+
+    let mut bad_neon = custom_light.clone();
+    bad_neon.id = "custom-bad-neon".into();
+    bad_neon.accent = "#0055FF".into(); // 100% HSL saturation >= 80%
+    assert!(glow_core::theme::validate_strict(&bad_neon).is_err());
+
+    let mut bad_muted = custom_dark.clone();
+    bad_muted.id = "custom-bad-muted".into();
+    bad_muted.muted = "#4A525A".into();
+    assert!(glow_core::theme::validate_strict(&bad_muted).is_err());
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    let mut audit_themes = glow_core::model::themes();
+    audit_themes.push(custom_light);
+    audit_themes.push(custom_dark);
+
+    let mut matrix_lines = vec![
+        "| Theme | Polarity | Text/Paper | Muted/Paper | Accent/Paper | Accent/Bg | Accent Sat | Warm Text/Paper | Min HL Ink/Paper | Min HL Text/Fill (fallback) | Hover Text/Surface | Input Border/Paper |".to_owned(),
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|".to_owned(),
+    ];
+
+    for theme in &audit_themes {
+        let report = glow_core::theme::audit_theme(theme);
+        assert!(
+            report.is_passing(),
+            "theme {} failed strict audit: {:?}",
+            theme.id,
+            report.failing_pairs(true)
+        );
+        let dark = glow_core::theme::is_dark_hex(&theme.paper);
+        let bg = glow_core::theme::color(&theme.background).unwrap();
+        let paper = glow_core::theme::color(&theme.paper).unwrap();
+        let text = glow_core::theme::color(&theme.text).unwrap();
+        let accent = glow_core::theme::color(&theme.accent).unwrap();
+
+        // Warm filter composite (matches web/src/reader.css:17-18 exact blend modes)
+        let warm_paper = if dark {
+            glow_core::theme::blend_screen(0xffb860, 0.06, paper)
+        } else {
+            glow_core::theme::blend_multiply(0xffc476, 0.12, paper)
+        };
+        let warm_text = if dark {
+            glow_core::theme::blend_screen(0xffb860, 0.06, text)
+        } else {
+            glow_core::theme::blend_multiply(0xffc476, 0.12, text)
+        };
+        let warm_cr = glow_core::theme::contrast_u32(warm_text, warm_paper);
+        assert!(
+            warm_cr >= 7.0,
+            "theme {} warm-filter text/paper CR {:.2} < 7.0",
+            theme.id,
+            warm_cr
+        );
+
+        // 4-color highlight inks & alpha fallback on paper
+        let hl_inks: [u32; 4] = if dark {
+            [0xe0a854, 0x6cc096, 0xdf8a97, 0x92a8d6]
+        } else {
+            [0x9e5e16, 0x2c7352, 0xaf4556, 0x4d5e91]
+        };
+        let base_hl_alpha = if dark { 0.30 } else { 0.24 };
+        let mut min_hl_ink_cr = f32::MAX;
+        let mut min_hl_text_cr = f32::MAX;
+        for ink in hl_inks {
+            min_hl_ink_cr = min_hl_ink_cr.min(glow_core::theme::contrast_u32(ink, paper));
+            let safe_alpha =
+                glow_core::theme::derive_compliant_highlight_alpha(ink, paper, text, base_hl_alpha);
+            let filled = glow_core::theme::blend_over(ink, safe_alpha, paper);
+            min_hl_text_cr = min_hl_text_cr.min(glow_core::theme::contrast_u32(text, filled));
+        }
+        assert!(
+            min_hl_ink_cr >= 4.5,
+            "theme {} highlight ink/paper CR {:.2} < 4.5",
+            theme.id,
+            min_hl_ink_cr
+        );
+        assert!(
+            min_hl_text_cr >= 7.0,
+            "theme {} highlight text/fill CR {:.2} < 7.0",
+            theme.id,
+            min_hl_text_cr
+        );
+
+        // Hover surface composite
+        let hover_surface =
+            glow_core::theme::blend_over(accent, if dark { 0.16 } else { 0.10 }, paper);
+        let hover_text_cr = glow_core::theme::contrast_u32(text, hover_surface);
+        assert!(
+            hover_text_cr >= 7.0,
+            "theme {} hover text/surface CR {:.2} < 7.0",
+            theme.id,
+            hover_text_cr
+        );
+
+        // Functional input border & catalog accent verification on ReadingApp
+        app.update_in(cx, |app, _, _| {
+            app.store.state.theme = theme.clone();
+            let border_hex = app.input_border_hex();
+            let border_cr = glow_core::theme::contrast_u32(border_hex, paper);
+            assert!(
+                border_cr >= 3.0,
+                "theme {} input border CR {:.2} < 3.0",
+                theme.id,
+                border_cr
+            );
+            for cat in catalog::all_books() {
+                let adapted = app.catalog_accent_hex(cat.accent_hex);
+                assert!(
+                    glow_core::theme::contrast_u32(adapted, paper) >= 4.5,
+                    "theme {} catalog {} accent failed AA on paper",
+                    theme.id,
+                    cat.id
+                );
+                assert!(
+                    glow_core::theme::hsl_saturation(adapted) < 0.80,
+                    "theme {} catalog {} accent saturation >= 80%",
+                    theme.id,
+                    cat.id
+                );
+            }
+            let _ = bg;
+            matrix_lines.push(format!(
+                "| `{}` | {} | {:.2}:1 | {:.2}:1 | {:.2}:1 | {:.2}:1 | {:.1}% | {:.2}:1 | {:.2}:1 | {:.2}:1 | {:.2}:1 | {:.2}:1 |",
+                theme.id,
+                if dark { "dark" } else { "light" },
+                report.text_on_paper,
+                report.muted_on_paper,
+                report.accent_on_paper,
+                report.accent_on_background,
+                report.accent_saturation * 100.0,
+                warm_cr,
+                min_hl_ink_cr,
+                min_hl_text_cr,
+                hover_text_cr,
+                border_cr
+            ));
+        });
+    }
+
+    // Verify PreviewTheme UI action blocks invalid custom theme and sets explicit error
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::EditTheme, window, cx);
+        app.fields[5].update(cx, |s, cx| s.set_value("#00FF00", window, cx));
+        app.act(Action::PreviewTheme, window, cx);
+        assert!(
+            app.preview.is_none(),
+            "invalid neon accent must be blocked from PreviewTheme"
+        );
+        assert!(
+            app.error.is_some(),
+            "blocking error must list failing color check"
+        );
+        app.act(Action::CancelTheme, window, cx);
+    });
+
+    println!(
+        "STAGE07_CONTRAST_MATRIX_BEGIN\n{}\nSTAGE07_CONTRAST_MATRIX_END",
+        matrix_lines.join("\n")
+    );
+}
+
+#[gpui::test]
+fn stage07_p1_15_quote_card_inherits_active_space_preview_matches_png_and_lock_hides(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+
+    let custom_dark = ReadingTheme {
+        id: "custom-obsidian-pine".into(),
+        name: "幽松夜砚".into(),
+        background: "#101816".into(),
+        paper: "#172320".into(),
+        text: "#E8F0EC".into(),
+        muted: "#9AB3AA".into(),
+        accent: "#6BB89A".into(),
+        ..ReadingTheme::default()
+    };
+    store.save_theme(custom_dark.clone()).unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // Helper: sample PNG paper interior pixel (near x=160, y=500 where card_bg is drawn cleanly)
+    let sample_png_rgb = |bytes: &[u8], x: u32, y: u32| -> [u8; 3] {
+        let img = image::load_from_memory(bytes).unwrap().to_rgb8();
+        img.get_pixel(x, y).0
+    };
+
+    // 1. Night theme (index 2): MUST inherit Night palette (#192825 paper / #6BC29E accent), NOT Prism (#161F2B)!
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::PickTheme(2), window, cx);
+        assert_eq!(app.theme().id, "night");
+        let draft = QuoteCardDraft::from_active_theme(
+            app.theme(),
+            "夜灯下的句子保持静夜底色。".into(),
+            "《夜读》".into(),
+            None,
+            false,
+        );
+        app.act(Action::OpenQuoteCard(Box::new(draft)), window, cx);
+        let card = app.active_quote_card().expect("quote card open");
+        assert_eq!(card.style, QuoteCardStyle::Active);
+        let pal = card.resolved_palette();
+        assert_eq!(
+            pal.paper_hex, 0x192825,
+            "night quote card must use Night paper, not Prism"
+        );
+        assert_eq!(
+            pal.accent_hex, 0x6bc29e,
+            "night quote card must use Night accent, not Prism"
+        );
+        assert_ne!(pal.paper_hex, 0x161f2b);
+        let png = quotecard::render_png(card).unwrap();
+        let px_card = sample_png_rgb(&png, 840, 260);
+        let expected_paper = QuoteCardPalette::rgb_bytes(pal.paper_hex);
+        assert!(
+            (px_card[0] as i32 - expected_paper[0] as i32).abs() <= 14
+                && (px_card[1] as i32 - expected_paper[1] as i32).abs() <= 14
+                && (px_card[2] as i32 - expected_paper[2] as i32).abs() <= 14,
+            "night PNG card surface {:?} must match preview paper {:?}",
+            px_card,
+            expected_paper
+        );
+
+        // Explicit independent style switch to Prism, then back to Active Space
+        app.act(Action::QuoteCardStyle(QuoteCardStyle::Prism), window, cx);
+        assert_eq!(
+            app.active_quote_card()
+                .unwrap()
+                .resolved_palette()
+                .paper_hex,
+            0x161f2b
+        );
+        app.act(Action::QuoteCardStyle(QuoteCardStyle::Active), window, cx);
+        assert_eq!(
+            app.active_quote_card()
+                .unwrap()
+                .resolved_palette()
+                .paper_hex,
+            0x192825
+        );
+        app.act(Action::CloseQuoteCard, window, cx);
+    });
+
+    // 2. Custom dark theme: MUST inherit custom dark palette (#172320), NEVER fall back to daytime Sky (#F8FCFF)!
+    app.update_in(cx, |app, window, cx| {
+        let custom_idx = app
+            .all_themes()
+            .iter()
+            .position(|t| t.id == "custom-obsidian-pine")
+            .unwrap();
+        app.act(Action::PickTheme(custom_idx), window, cx);
+        app.act(Action::Page(Page::Journal), window, cx);
+        let draft = QuoteCardDraft::from_active_theme(
+            app.theme(),
+            "自定义暗色手账书摘。".into(),
+            "微光手账".into(),
+            None,
+            false,
+        );
+        app.act(Action::OpenQuoteCard(Box::new(draft)), window, cx);
+        let card = app.active_quote_card().unwrap();
+        let pal = card.resolved_palette();
+        assert_eq!(pal.paper_hex, 0x172320);
+        assert_eq!(pal.accent_hex, 0x6bb89a);
+        assert!(pal.is_dark);
+        let png = quotecard::render_png(card).unwrap();
+        let px_card = sample_png_rgb(&png, 840, 260);
+        assert!(
+            px_card[0] < 60 && px_card[1] < 60 && px_card[2] < 60,
+            "custom dark PNG must stay dark, got {:?}",
+            px_card
+        );
+
+        // 3. Locking journal immediately closes journal quote card modal without leaking old preview
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(
+            app.active_quote_card().is_none(),
+            "locking journal must close journal quote card preview"
+        );
+    });
+}
+
+#[gpui::test]
+fn stage07_p2_01_undo_countdown_deadline_ticks_4999ms_consecutive_hidden_and_locked(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    for msg in ["第一条手账", "第二条手账"] {
+        store
+            .record(
+                "mood",
+                msg.into(),
+                None,
+                EchoResult {
+                    quotes: vec![],
+                    reply: String::new(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+    }
+    let id_a = store.state.journal[0].id.clone();
+    let id_b = store.state.journal[1].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    let t0 = Instant::now();
+    // Exact boundary check: 0ms -> 5, 1ms -> 5, 999ms -> 5, 1000ms -> 4, ..., 4999ms -> 1, 5000ms -> None
+    let deadline = t0 + Duration::from_secs(5);
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0),
+        Some(5)
+    );
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0 + Duration::from_millis(1)),
+        Some(5)
+    );
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0 + Duration::from_millis(999)),
+        Some(5)
+    );
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0 + Duration::from_millis(1000)),
+        Some(4)
+    );
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0 + Duration::from_millis(2000)),
+        Some(3)
+    );
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0 + Duration::from_millis(3000)),
+        Some(2)
+    );
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0 + Duration::from_millis(4000)),
+        Some(1)
+    );
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0 + Duration::from_millis(4999)),
+        Some(1)
+    );
+    assert_eq!(
+        mood_journal::pending_delete_visible_secs(deadline, t0 + Duration::from_millis(5000)),
+        None
+    );
+
+    // Queue A at t0 on Journal: next visible wakeup must be ~1000ms (not 5000ms!)
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.test_clock_now = Some(t0);
+        app.queue_journal_delete_entry(id_a.clone(), window, cx)
+            .unwrap();
+        assert_eq!(app.next_undo_wakeup_delay(t0), Some(Duration::from_secs(1)));
+
+        // Consecutive delete B at t0 + 1500ms: independent deadline at t0 + 6500ms
+        app.test_clock_now = Some(t0 + Duration::from_millis(1500));
+        app.queue_journal_delete_entry(id_b.clone(), window, cx)
+            .unwrap();
+        // Next visible second change is A dropping 4 -> 3 at t0 + 2000ms (delta = 500ms)
+        assert_eq!(
+            app.next_undo_wakeup_delay(t0 + Duration::from_millis(1500)),
+            Some(Duration::from_millis(500))
+        );
+
+        // Switching away to Shelf hides banner -> zero intermediate ticks, only wakes at A's exact deadline (3500ms left)
+        app.act(Action::Page(Page::Shelf), window, cx);
+        assert_eq!(
+            app.next_undo_wakeup_delay(t0 + Duration::from_millis(1500)),
+            Some(Duration::from_millis(3500))
+        );
+
+        // Returning to Journal at 4999ms: A is still undoable!
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.test_clock_now = Some(t0 + Duration::from_millis(4999));
+        assert!(app.undo_pending_journal_delete(&id_a).unwrap());
+        assert_eq!(app.pending_journal_deletes.len(), 1);
+        assert_eq!(app.pending_journal_deletes[0].token, id_b);
+
+        // Locking journal clears B pending delete and stops all wakeups
+        app.act(Action::ToggleJournalLock, window, cx);
+        assert!(app.pending_journal_deletes.is_empty());
+        assert_eq!(
+            app.next_undo_wakeup_delay(t0 + Duration::from_millis(5100)),
+            None
+        );
+    });
+}
+
+#[gpui::test]
+fn stage07_p2_02_theme_gallery_cold_first_frame_placeholder_ready_cache_hit_and_decode_failure_retry(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+
+    // Add a custom theme with a corrupt PNG asset on disk to test decode failure + retry
+    let mut custom = ReadingTheme {
+        id: "custom-broken-img".into(),
+        name: "损图测试空间".into(),
+        image: Some("background.png".into()),
+        ..ReadingTheme::default()
+    };
+    let broken_dir = store.root.join("themes").join(&custom.id);
+    std::fs::create_dir_all(&broken_dir).unwrap();
+    std::fs::write(broken_dir.join("background.png"), b"not-a-valid-png").unwrap();
+    store.state.custom_themes.push(custom.clone());
+    custom.image = Some("background.png".into());
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Cold cache first frame: gallery cards render paper-color placeholders (zero blank cards)
+    app.update_in(cx, |app, _, cx| {
+        app.page = Page::Themes;
+        app.settings_tab = SettingsTab::Spaces;
+        // Pre-seed Loading state explicitly to inspect exact Frame 0 cold-cache state
+        app.gallery_images
+            .insert("asset:scene.png".into(), GalleryImageState::Loading);
+        app.gallery_images
+            .insert("asset:scene-totoro.png".into(), GalleryImageState::Loading);
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("theme-card-placeholder-0").is_some(),
+        "cold cache frame 0 must display paper-color placeholder for card 0"
+    );
+    assert!(
+        cx.debug_bounds("theme-card-placeholder-4").is_some(),
+        "cold cache frame 0 must display paper-color placeholder for totoro card"
+    );
+
+    // 2. Ready event transition: decode real embedded scene.png into Ready state and verify cache hit across page switch
+    app.update_in(cx, |app, _, cx| {
+        let bytes = AssetSource::load(&platform::Assets, "scene.png")
+            .unwrap()
+            .unwrap();
+        let ready = decode_png_to_render_image(&bytes).unwrap();
+        app.gallery_images
+            .insert("asset:scene.png".into(), GalleryImageState::Ready(ready));
+        app.gallery_images.insert(
+            "file:custom-broken-img/background.png".into(),
+            GalleryImageState::Failed("PNG decode failed".into()),
+        );
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("theme-card-image-ready-0").is_some());
+
+    // 3. Corrupt custom image shows distinguishable Failed state + Retry button, while clicking card still selects & persists theme
+    let custom_idx = app.read_with(cx, |app, _| {
+        app.all_themes()
+            .iter()
+            .position(|t| t.id == "custom-broken-img")
+            .unwrap()
+    });
+    let failed_sel: &'static str =
+        Box::leak(format!("theme-card-image-failed-{custom_idx}").into_boxed_str());
+    let retry_sel: &'static str =
+        Box::leak(format!("theme-card-retry-{custom_idx}").into_boxed_str());
+    let card_sel: &'static str = Box::leak(format!("theme-card-{custom_idx}").into_boxed_str());
+    assert!(
+        cx.debug_bounds(failed_sel).is_some(),
+        "decode failure state must be visible"
+    );
+    assert!(
+        cx.debug_bounds(retry_sel).is_some(),
+        "retry button must be actionable"
+    );
+
+    // Clicking visible gallery card switches theme & persists; custom failed-preview card is also selectable via PickTheme
+    let totoro_pt = cx.debug_bounds("theme-card-4").unwrap().center();
+    cx.simulate_click(totoro_pt, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.theme().id, "totoro");
+    });
+    assert!(
+        cx.debug_bounds(card_sel).is_some(),
+        "custom theme card with failed image remains laid out"
+    );
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::PickTheme(custom_idx), window, cx);
+        assert_eq!(app.theme().id, "custom-broken-img");
+    });
+
+    // Leave Themes and return -> ready image stays cached (cache hit!)
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::Page(Page::Themes), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("theme-card-image-ready-0").is_some(),
+        "cached ready image must hit cache immediately on reopen"
+    );
+}
+
+#[gpui::test]
+fn stage08_p1_10_legacy_companions_zero_sparks_and_real_controls_intact(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    store.state.show_companions = true;
+    store.state.theme.reduced_motion = false;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Focus timer completion & closing ritual emit zero sparks / decorative frames
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.focus_timer_started = Some(Instant::now() - Duration::from_secs(26 * 60));
+        app.motion_frame_requests = 0;
+        app.tick(window, cx);
+        assert!(app.focus_timer_started.is_none());
+        assert_eq!(app.motion_frame_requests, 0);
+        assert!(!app.motion.step(false, false, true));
+
+        // Open typography drawer & verify real slider drag still adjusts font size while bare moves schedule 0 frames
+        app.act(Action::Typography, window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let before_size = app.read_with(cx, |app, _| app.effective_reader_font_size());
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::TypeSize(1), window, cx);
+    });
+    let after_size = app.read_with(cx, |app, _| app.effective_reader_font_size());
+    assert!(
+        after_size > before_size,
+        "real typography slider/step control must remain active"
+    );
+
+    // 2. Radio FM dial real tuning works while bare pointer move schedules 0 decorative frames
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Radio), window, cx);
+        app.store.state.radio.lamp_mode = "steady".into();
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.simulate_mouse_move(point(px(600.), px(400.)), None, Modifiers::default());
+    app.update_in(cx, |app, window, cx| {
+        assert_eq!(app.motion_frame_requests, 0);
+        app.act(Action::RadioTuneMhz(102.4), window, cx);
+        assert!(app.radio_status.playing);
+    });
+}
+
+#[gpui::test]
+fn stage08_p1_11_event_driven_deadlines_window_visibility_and_radio_return_stack(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    store.state.theme.reduced_motion = false;
+    store.state.radio.lamp_mode = "steady".into();
+    let book_id = store.state.books[0].id.clone();
+    let sample_cfi = "epubcfi(/6/4[chap01]!/4/2/1:0)".to_owned();
+    store.state.books[0].location = Some(Location {
+        book_id: book_id.clone(),
+        cfi: sample_cfi.clone(),
+    });
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. Cold start: zero radio instance, zero scheduled deadlines on idle Shelf / Reader / Focus / Journal / Locked
+    app.read_with(cx, |app, _| {
+        assert!(app.radio_webview.is_none());
+        assert!(!app.radio_webview_creating);
+        assert!(
+            app.next_deadline_wakeup().is_none(),
+            "idle Shelf must have zero pending deadline timers"
+        );
+    });
+
+    // 2. Silent focus timer with modal closed: single long deadline (NOT 1s tick!), 0 motion frames
+    app.update_in(cx, |app, window, cx| {
+        app.store.state.tts.sleep_with_timer = false;
+        app.act(Action::StartFocusTimer(25), window, cx);
+        app.notice = None;
+        app.notice_set_at = None;
+        app.dirty = false;
+        let next = app.next_deadline_wakeup();
+        assert!(
+            matches!(next, Some((d, "focus_timer_complete")) if d > Duration::from_secs(20 * 60)),
+            "closed focus timer (sleep fade off) must schedule only completion deadline, got {next:?}"
+        );
+        app.store.state.tts.sleep_with_timer = true;
+        let next_fade = app.next_deadline_wakeup();
+        assert!(
+            matches!(next_fade, Some((d, "focus_timer_fade_start")) if d > Duration::from_secs(20 * 60)),
+            "closed focus timer (sleep fade on) must sleep until 60s fade window, got {next_fade:?}"
+        );
+        // Opening FocusTimer modal switches to 1-second visible countdown wakeup (still 0 continuous 60fps frames!)
+        app.act(Action::ToggleTimerPicker, window, cx);
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.update_in(cx, |app, window, cx| {
+        assert_eq!(
+            app.motion_frame_requests, 0,
+            "FocusTimer modal must update per visible second, never continuous 60fps frames"
+        );
+        assert_eq!(
+            app.next_deadline_wakeup().map(|(_, s)| s),
+            Some("focus_timer_visible_sec")
+        );
+        app.act(Action::StopFocusTimer, window, cx);
+        app.act(Action::CloseTimerPicker, window, cx);
+        app.notice = None;
+        app.notice_set_at = None;
+        app.dirty = false;
+        assert!(app.next_deadline_wakeup().is_none());
+    });
+
+    // 3. Breathing in reduced_motion on Journal wakes at visible second boundary; off Journal wakes only at 60s completion
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.store.state.theme.reduced_motion = true;
+        app.act(Action::ToggleBreathing, window, cx);
+        app.notice = None;
+        app.notice_set_at = None;
+        app.dirty = false;
+        assert_eq!(
+            app.next_deadline_wakeup().map(|(_, s)| s),
+            Some("breathing_visible_sec")
+        );
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.dirty = false;
+        assert_eq!(
+            app.next_deadline_wakeup().map(|(_, s)| s),
+            Some("breathing_complete")
+        );
+        app.breathing_started = None;
+        app.store.state.theme.reduced_motion = false;
+    });
+
+    // 4. Enter Radio from Reader (preserving book, CFI, focus_mode) -> duplicate Page::Radio does not overwrite return point -> Esc returns in 1 press with audio continuing
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.focus_mode = true;
+        app.act(Action::Page(Page::Radio), window, cx);
+        assert_eq!(app.page, Page::Radio);
+        // Duplicate enter must NOT clobber origin_page = Reader
+        app.act(Action::Page(Page::Radio), window, cx);
+        app.act(Action::RadioTuneMhz(98.6), window, cx);
+        assert!(app.radio_status.playing);
+        // Window hidden / backgrounded disables foreground visibility & radio telemetry
+        app.window_visible = false;
+        assert!(!app.is_window_foreground_visible());
+        assert!(!app.is_radio_webview_ready_visible());
+        assert!(!app.should_run_radio_telemetry());
+        app.window_visible = true;
+        app.window_active = false;
+        assert!(!app.is_window_foreground_visible());
+        app.window_active = true;
+        // Single Esc exits normal Radio straight back to Reader with focus_mode + book + CFI intact & audio still playing
+        app.handle_escape(window, cx);
+        assert_eq!(app.page, Page::Reader);
+        assert_eq!(app.active_book.as_deref(), Some(book_id.as_str()));
+        assert!(app.focus_mode);
+        assert_eq!(
+            app.store.state.books[0]
+                .location
+                .as_ref()
+                .map(|l| l.cfi.as_str()),
+            Some(sample_cfi.as_str())
+        );
+        assert!(
+            app.radio_status.playing,
+            "background radio audio must continue after leaving Radio"
+        );
+        app.motion_frame_requests = 0;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        assert_eq!(
+            app.motion_frame_requests, 0,
+            "background radio audio on Reader must schedule 0 motion frames"
+        );
+    });
+
+    // 5. Enter Radio from Journal (with filter, draft, and privacy lock check) -> Esc returns preserving draft & re-checking lock
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.journal_filter = JournalFilter::Mood;
+        app.mood_input
+            .update(cx, |s, cx| s.set_value("深夜电台草稿保留", window, cx));
+        app.act(Action::Page(Page::Radio), window, cx);
+        assert_eq!(app.page, Page::Radio);
+        // Simulate privacy lock engaging while in Radio -> return re-checks lock while keeping draft
+        app.store.state.journal_locked = true;
+        app.handle_escape(window, cx);
+        assert_eq!(app.page, Page::Journal);
+        assert!(app.store.state.journal_locked);
+        assert_eq!(app.mood_input.read(cx).value().as_str(), "深夜电台草稿保留");
+        assert!(
+            app.radio_status.playing,
+            "radio audio must stay continuous across Journal roundtrip"
+        );
+    });
+
+    // 6. Enter Radio from Shelf (with filter) -> Esc returns to Shelf preserving filter
+    app.update_in(cx, |app, window, cx| {
+        app.store.state.journal_locked = false;
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.shelf_filter = ShelfFilter::Reading;
+        app.act(Action::Page(Page::Radio), window, cx);
+        assert_eq!(app.page, Page::Radio);
+        app.handle_escape(window, cx);
+        assert_eq!(app.page, Page::Shelf);
+        assert_eq!(app.shelf_filter, ShelfFilter::Reading);
+        assert!(app.radio_status.playing);
+    });
 }

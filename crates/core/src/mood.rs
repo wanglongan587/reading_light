@@ -1,6 +1,8 @@
 use crate::{
     AiSettings, BookCompanionCache, CharacterNode, CharacterRelation, EchoResult, LocalSecrets,
-    MemoryHit, book_context::SpoilerSafeContext, model::now,
+    MemoryHit,
+    book_context::{SpoilerSafeContext, VerifiedPassageScope},
+    model::now,
 };
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
@@ -44,10 +46,11 @@ pub fn try_save_mood_draft(
     unsaved: &mut Option<Generated>,
     generated: Generated,
 ) -> Result<Generated> {
+    let mood_opt = (!generated.mood.trim().is_empty()).then(|| generated.mood.clone());
     match store.record(
         "mood",
         generated.input.clone(),
-        Some(generated.mood.clone()),
+        mood_opt,
         generated.result.clone(),
         None,
     ) {
@@ -88,6 +91,55 @@ pub fn generate_passage_with_settings(
     Config::from_settings(settings, secrets)?.generate_passage(passage, book_title)
 }
 
+/// Build the exact wire payload for spoiler-free passage co-reading using an immutable
+/// `VerifiedPassageScope`. Strictly contains ONLY the verified allowed passage and
+/// verified read preceding context — NEVER cross-book memories, journal entries, drafts,
+/// future highlights, or unread chapters/TOC.
+pub fn build_spoiler_safe_passage_payload(scope: &VerifiedPassageScope) -> Value {
+    let ctx = &scope.context;
+    let read_context_excerpt: String = {
+        let total = ctx.excerpt.chars().count();
+        if total <= 2400 {
+            ctx.excerpt.clone()
+        } else {
+            ctx.excerpt.chars().skip(total - 2400).collect()
+        }
+    };
+    json!({
+        "book_title": ctx.book_title.trim(),
+        "cutoff_chapter": ctx.cutoff_chapter_title.trim(),
+        "progress_percent": ctx.progress_percent,
+        "skipped_future_chapters": ctx.skipped_future_chapters,
+        "selected_passage": scope.allowed_passage.trim(),
+        "read_context_excerpt": read_context_excerpt,
+    })
+}
+
+pub fn generate_passage_with_spoiler_context(
+    settings: &AiSettings,
+    secrets: &LocalSecrets,
+    scope: &VerifiedPassageScope,
+) -> Result<EchoResult> {
+    let trimmed = scope.allowed_passage.trim();
+    ensure!(!trimmed.is_empty(), "请先选择一段已读范围内的文字");
+    ensure!(trimmed.chars().count() <= 2000, "选文请控制在 2000 字以内");
+    ensure!(
+        scope.context.total_read_chars > 0 && !scope.context.excerpt.trim().is_empty(),
+        "当前没有可证的已读正文范围，已拒绝发送"
+    );
+    let user_payload = build_spoiler_safe_passage_payload(scope).to_string();
+    let cfg = Config::from_settings(settings, secrets)?;
+    let reply = cfg.complete_text(PASSAGE_INSTRUCTIONS, &user_payload, 900)?;
+    Ok(EchoResult {
+        quotes: vec![],
+        reply,
+        demo: false,
+    })
+}
+
+/// Legacy helper kept only for core unit-test compatibility.
+/// Per DESIGN.md §5 (D184), cross-book memory hits MUST remain strictly local and are never
+/// attached to production AI passage requests.
 pub fn generate_passage_with_memories(
     settings: &AiSettings,
     secrets: &LocalSecrets,
@@ -137,6 +189,60 @@ pub fn build_memory_passage_payload(
         "selected_passage": passage.trim(),
         "past_memories": past,
     })
+}
+
+pub fn build_spoiler_safe_footnote_payload(
+    term: &str,
+    scope: &VerifiedPassageScope,
+) -> Result<Value> {
+    let trimmed = term.trim();
+    ensure!(!trimmed.is_empty(), "请先选择要查询注脚的词句");
+    ensure!(
+        trimmed.chars().count() <= 200,
+        "纸边注脚选词请控制在 200 字以内"
+    );
+    ensure!(
+        scope.context.total_read_chars > 0 && !scope.context.excerpt.trim().is_empty(),
+        "当前没有可证的已读正文范围，已拒绝发送"
+    );
+    // Ensure the sent term is strictly bounded to the verified allowed passage / read prefix
+    let bounded_term = if scope.allowed_passage.contains(trimmed) {
+        trimmed.to_owned()
+    } else {
+        scope.allowed_passage.chars().take(200).collect()
+    };
+    ensure!(!bounded_term.trim().is_empty(), "所选词句不在已读范围内");
+    let read_context_excerpt: String = {
+        let total = scope.context.recent_tail.chars().count();
+        if total <= 800 {
+            scope.context.recent_tail.clone()
+        } else {
+            scope
+                .context
+                .recent_tail
+                .chars()
+                .skip(total - 800)
+                .collect()
+        }
+    };
+    Ok(json!({
+        "book_title": scope.context.book_title.trim(),
+        "cutoff_chapter": scope.context.cutoff_chapter_title.trim(),
+        "progress_percent": scope.context.progress_percent,
+        "skipped_future_chapters": scope.context.skipped_future_chapters,
+        "selected_term": bounded_term.trim(),
+        "read_context_excerpt": read_context_excerpt,
+    }))
+}
+
+pub fn generate_margin_footnote_with_spoiler_context(
+    settings: &AiSettings,
+    secrets: &LocalSecrets,
+    term: &str,
+    scope: &VerifiedPassageScope,
+) -> Result<String> {
+    let user = build_spoiler_safe_footnote_payload(term, scope)?.to_string();
+    Config::from_settings(settings, secrets)?.complete_text(FOOTNOTE_INSTRUCTIONS, &user, 220)
 }
 
 pub fn generate_margin_footnote(
@@ -599,6 +705,10 @@ impl Config {
     }
 
     pub fn generate_companion(&self, ctx: &SpoilerSafeContext) -> Result<BookCompanionCache> {
+        ensure!(
+            ctx.total_read_chars > 0 && !ctx.excerpt.trim().is_empty(),
+            "当前没有可证的已读正文范围，已拒绝发送"
+        );
         let user_prompt = format!(
             "书名：《{}》\n作者：{}\n当前阅读进度：{}%（已读至「{}」，后续 {} 个未读章节已严格截断，禁止剧透）\n\n【已读正文摘录】\n{}",
             ctx.book_title,
@@ -1162,12 +1272,15 @@ mod tests {
             book_title: "百年孤独".into(),
             book_author: "马尔克斯".into(),
             cutoff_chapter_index: 0,
+            cutoff_char_offset: 14,
+            total_read_chars: 14,
             total_chapters: 20,
             cutoff_chapter_title: "第一章".into(),
             progress_percent: 5,
             skipped_future_chapters: 19,
             excerpt: "多年以后，面对行刑队...".into(),
             recent_tail: "面对行刑队...".into(),
+            verified_cfi: None,
         };
         let cache = generate_book_companion(&settings, &LocalSecrets::default(), &ctx).unwrap();
         let req_body = handle.join().unwrap();
@@ -1259,5 +1372,120 @@ mod tests {
         assert!(letter.contains("辋川山居诗笺"));
         assert!(letter.contains("42 分钟"));
         assert!(letter.contains("明月松间照"));
+    }
+
+    #[test]
+    fn stage03_p0_06_loopback_wire_payloads_carry_verified_read_context_without_spoilers() {
+        use crate::{book_context, library::text_epub};
+
+        let text = format!(
+            "# 第一章 港湾夜雾\n{}\n{}\n\n# 第二章 未读终章\n{}\n",
+            "READ_SENTINEL_1：港口雾灯在夜色里微微闪烁，远方轮渡慢慢靠岸。",
+            "SAME_CH_UNREAD_SENTINEL：同章未读句子，密信藏在灯柱底座里。",
+            "FUTURE_CH_SENTINEL：未来章大结局，守灯人揭晓了真实身份。"
+        );
+        let epub = text_epub(&text, "雾港手记", "作者甲").unwrap();
+        let scope = book_context::build_verified_passage_scope(
+            &epub,
+            "雾港手记",
+            "作者甲",
+            Some("epubcfi(/6/2!/4/4/1:32)"),
+            Some("第一章 港湾夜雾"),
+            Some(0.35),
+            "epubcfi(/6/2!/4/4,/1:0,/1:28)",
+            "READ_SENTINEL_1：港口雾灯在夜色里微微闪烁",
+        )
+        .unwrap();
+
+        let (endpoint, handle) = server(
+            "200 OK",
+            json!({
+                "choices": [{
+                    "message": { "content": "回应港口雾灯与靠岸的安静节拍。" }
+                }]
+            }),
+        );
+        let base_url = endpoint.trim_end_matches("/responses").to_owned();
+        let settings = AiSettings {
+            provider: "custom".into(),
+            base_url: format!("{base_url}/chat/completions"),
+            model: "mock-echo".into(),
+        };
+        let reply =
+            generate_passage_with_spoiler_context(&settings, &LocalSecrets::default(), &scope)
+                .unwrap();
+        assert!(reply.reply.contains("港口雾灯"));
+        let req = handle.join().unwrap();
+        let user_msg = req["messages"][1]["content"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(user_msg).unwrap();
+        assert_eq!(parsed["book_title"], "雾港手记");
+        assert_eq!(parsed["cutoff_chapter"], "第一章 港湾夜雾");
+        assert_eq!(parsed["skipped_future_chapters"], 1);
+        assert!(
+            parsed["selected_passage"]
+                .as_str()
+                .unwrap()
+                .contains("港口雾灯")
+        );
+        assert!(
+            parsed["read_context_excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("READ_SENTINEL_1")
+        );
+        assert!(parsed.get("past_memories").is_none());
+        assert!(!user_msg.contains("SAME_CH_UNREAD_SENTINEL"));
+        assert!(!user_msg.contains("FUTURE_CH_SENTINEL"));
+        assert!(!user_msg.contains("第二章 未读终章"));
+
+        // Footnote payload carries verified read context and excludes unread/future sentinels
+        let (fn_ep, fn_handle) = server(
+            "200 OK",
+            json!({
+                "choices": [{
+                    "message": { "content": "雾灯象征夜航中的微弱指引。" }
+                }]
+            }),
+        );
+        let fn_settings = AiSettings {
+            provider: "custom".into(),
+            base_url: format!("{}/chat/completions", fn_ep.trim_end_matches("/responses")),
+            model: "mock-echo".into(),
+        };
+        let fn_reply = generate_margin_footnote_with_spoiler_context(
+            &fn_settings,
+            &LocalSecrets::default(),
+            "雾灯",
+            &scope,
+        )
+        .unwrap();
+        assert!(fn_reply.contains("雾灯"));
+        let fn_req = fn_handle.join().unwrap();
+        let fn_user = fn_req["messages"][1]["content"].as_str().unwrap();
+        let fn_parsed: Value = serde_json::from_str(fn_user).unwrap();
+        assert_eq!(fn_parsed["selected_term"], "雾灯");
+        assert!(
+            fn_parsed["read_context_excerpt"]
+                .as_str()
+                .unwrap()
+                .contains("READ_SENTINEL_1")
+        );
+        assert!(!fn_user.contains("SAME_CH_UNREAD_SENTINEL"));
+        assert!(!fn_user.contains("FUTURE_CH_SENTINEL"));
+
+        // 0% companion context must refuse without making an HTTP request
+        let zero_ctx = book_context::build_spoiler_safe_context(
+            &epub,
+            "雾港手记",
+            "作者甲",
+            None,
+            Some("第一章 港湾夜雾"),
+            Some(0.0),
+        )
+        .unwrap();
+        assert!(zero_ctx.excerpt.is_empty());
+        assert!(
+            generate_book_companion(&fn_settings, &LocalSecrets::default(), &zero_ctx).is_err()
+        );
     }
 }

@@ -238,13 +238,17 @@ fn merge_single_book(
         }
     }
 
-    // Merge completion ceremony fields (never drop completion data)
+    // Merge completion ceremony fields (never drop completion data; accept newer edited letter)
     if merged.finished_at.is_none() && remote.finished_at.is_some() {
         merged.finished_at = remote.finished_at.clone();
         merged.shelf_status = Some("finished".into());
         changed_local = true;
     }
-    if merged.finish_letter.is_none() && remote.finish_letter.is_some() {
+    if (merged.finish_letter.is_none() && remote.finish_letter.is_some())
+        || (remote_book_is_newer(local, remote)
+            && remote.finish_letter.is_some()
+            && remote.finish_letter != merged.finish_letter)
+    {
         merged.finish_letter = remote.finish_letter.clone();
         changed_local = true;
     }
@@ -363,6 +367,9 @@ pub fn merge_state_with_snapshot(local: &State, remote: &SyncSnapshot) -> (State
                 || book.bookmarks.len() > rb.bookmarks.len()
                 || book.location != rb.location
                 || book.progress != rb.progress
+                || book.finish_letter != rb.finish_letter
+                || book.finished_at != rb.finished_at
+                || book.completion_ticket_no != rb.completion_ticket_no
             {
                 report.changed_remote = true;
             }
@@ -421,6 +428,54 @@ pub fn merge_state_with_snapshot(local: &State, remote: &SyncSnapshot) -> (State
             if entry.favorite && !existing.favorite {
                 existing.favorite = true;
                 report.changed_local = true;
+            } else if existing.favorite && !entry.favorite {
+                report.changed_remote = true;
+            }
+            if existing.kind == "ticket" && entry.kind == "ticket" {
+                let ticket_book_id = existing
+                    .location
+                    .as_ref()
+                    .or(entry.location.as_ref())
+                    .map(|loc| loc.book_id.as_str());
+                let prefer_remote_ticket = ticket_book_id.is_some_and(|bid| {
+                    match (local_books_map.get(bid), remote_books_map.get(bid)) {
+                        (Some(lb), Some(rb)) => remote_book_is_newer(lb, rb),
+                        (None, Some(_)) => true,
+                        _ => false,
+                    }
+                });
+                let content_differs = existing.input != entry.input
+                    || existing.echo.reply != entry.echo.reply
+                    || existing.echo.quotes.first().map(|q| q.text.as_str())
+                        != entry.echo.quotes.first().map(|q| q.text.as_str());
+                if prefer_remote_ticket && content_differs {
+                    existing.input = entry.input.clone();
+                    existing.echo = entry.echo.clone();
+                    if (existing.location.is_none()
+                        || existing
+                            .location
+                            .as_ref()
+                            .is_some_and(|loc| loc.cfi.is_empty()))
+                        && let Some(rloc) = &entry.location
+                    {
+                        existing.location = Some(rloc.clone());
+                    }
+                    report.changed_local = true;
+                } else if content_differs {
+                    report.changed_remote = true;
+                }
+            } else if !existing.echo.demo
+                && existing.echo.reply.trim().is_empty()
+                && !entry.echo.demo
+                && !entry.echo.reply.trim().is_empty()
+            {
+                existing.echo = entry.echo.clone();
+                report.changed_local = true;
+            } else if !existing.echo.demo
+                && !existing.echo.reply.trim().is_empty()
+                && entry.echo.reply.trim().is_empty()
+            {
+                report.changed_remote = true;
             }
         } else {
             journal_map.insert(entry.id.clone(), entry.clone());
@@ -561,6 +616,39 @@ pub fn merge_state_with_snapshot(local: &State, remote: &SyncSnapshot) -> (State
         .custom_stations
         .iter()
         .any(|s| s.kind == "online" && !remote_station_ids.contains(&s.id))
+    {
+        report.changed_remote = true;
+    }
+
+    let remote_del_books: HashSet<&str> =
+        remote.deleted_book_ids.iter().map(String::as_str).collect();
+    let remote_del_journals: HashSet<&str> = remote
+        .deleted_journal_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let remote_del_highlights: HashSet<&str> = remote
+        .deleted_highlight_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let remote_del_bookmarks: HashSet<&str> = remote
+        .deleted_bookmark_keys
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if deleted_books
+        .iter()
+        .any(|id| !remote_del_books.contains(id.as_str()))
+        || deleted_journals
+            .iter()
+            .any(|id| !remote_del_journals.contains(id.as_str()))
+        || deleted_highlights
+            .iter()
+            .any(|id| !remote_del_highlights.contains(id.as_str()))
+        || deleted_bookmarks
+            .iter()
+            .any(|id| !remote_del_bookmarks.contains(id.as_str()))
     {
         report.changed_remote = true;
     }
@@ -796,5 +884,78 @@ mod tests {
             Some("private-window-photo.png")
         );
         assert!(merged.radio.favorites.iter().any(|f| f == "night-piano"));
+    }
+
+    #[test]
+    fn stage02_sync_propagates_journal_tombstones_and_inplace_ticket_updates_bidirectionally() {
+        let book_id = "b".repeat(64);
+        let mut dev_a = State::default();
+        let mut book_a = sample_book(&book_id, 1.0, "2026-12-01T10:00:00Z");
+        book_a.finished_at = Some("2025-05-01T10:00:00Z".into());
+        book_a.finish_letter = Some("旧完读信".into());
+        book_a.completion_ticket_no = Some(1);
+        dev_a.books.push(book_a);
+        let ticket = JournalEntry {
+            id: "ticket-stable-id".into(),
+            created_at: "2025-05-01T10:00:00Z".into(),
+            kind: "ticket".into(),
+            input: "《百年孤独》· 马尔克斯 · 完读纪念票根 NO.0001".into(),
+            mood: Some("完读".into()),
+            echo: EchoResult {
+                quotes: vec![],
+                reply: "旧完读信".into(),
+                demo: false,
+            },
+            location: Some(Location {
+                book_id: book_id.clone(),
+                cfi: String::new(),
+            }),
+            favorite: true,
+        };
+        let note = JournalEntry {
+            id: "note-tombstone-id".into(),
+            created_at: "2026-12-01T09:00:00Z".into(),
+            kind: "mood".into(),
+            input: "待删手账".into(),
+            mood: None,
+            echo: EchoResult {
+                quotes: vec![],
+                reply: String::new(),
+                demo: false,
+            },
+            location: None,
+            favorite: false,
+        };
+        dev_a.journal = vec![note.clone(), ticket.clone()];
+        let dev_b = dev_a.clone();
+
+        // Device A updates ticket in-place (preserving ID & created_at) and deletes note with tombstone
+        dev_a.books[0].updated_at = Some("2026-12-02T10:00:00Z".into());
+        dev_a.books[0].finish_letter = Some("新完读信".into());
+        dev_a.journal.retain(|e| e.id != note.id);
+        dev_a.deleted_journal_ids.push(note.id.clone());
+        dev_a.journal[0].echo.reply = "新完读信".into();
+
+        // Device A merges remote B -> report.changed_remote MUST be true so A pushes both tombstone and updated ticket
+        let snap_b = SyncSnapshot::from_state(&dev_b, "B".into());
+        let (merged_a, report_a) = merge_state_with_snapshot(&dev_a, &snap_b);
+        assert!(report_a.changed_remote);
+        assert!(!merged_a.journal.iter().any(|e| e.id == note.id));
+        assert_eq!(merged_a.journal[0].echo.reply, "新完读信");
+
+        // Device B merges updated snapshot A -> pulls updated ticket (same ID & original date) and deletes tombstoned note
+        let snap_a = SyncSnapshot::from_state(&merged_a, "A".into());
+        let (merged_b, report_b) = merge_state_with_snapshot(&dev_b, &snap_a);
+        assert!(report_b.changed_local);
+        assert!(!merged_b.journal.iter().any(|e| e.id == note.id));
+        assert_eq!(merged_b.journal.len(), 1);
+        assert_eq!(merged_b.journal[0].id, "ticket-stable-id");
+        assert_eq!(merged_b.journal[0].created_at, "2025-05-01T10:00:00Z");
+        assert_eq!(merged_b.journal[0].echo.reply, "新完读信");
+        assert_eq!(merged_b.books[0].finish_letter.as_deref(), Some("新完读信"));
+        assert_eq!(
+            merged_b.books[0].finished_at.as_deref(),
+            Some("2025-05-01T10:00:00Z")
+        );
     }
 }

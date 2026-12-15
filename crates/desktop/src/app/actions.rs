@@ -24,6 +24,29 @@ impl ReadingApp {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        if let Some(result) = self.journal_entry_ai_rx.as_ref().map(|rx| rx.try_recv()) {
+            match result {
+                Ok((entry_id, req_gen, lock_epoch, res)) => {
+                    self.journal_entry_ai_rx = None;
+                    self.finish_journal_entry_ai(entry_id, req_gen, lock_epoch, res, cx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.journal_entry_ai_rx = None;
+                    if let Some(pending) = self.journal_entry_ai_pending.take() {
+                        self.journal_entry_ai_error = Some((
+                            pending.entry_id,
+                            self.tr(
+                                "回复任务已中断，原条目与草稿未改动，可重试。",
+                                "Reply interrupted. Your entry and draft are safe; you can retry.",
+                            )
+                            .to_owned(),
+                        ));
+                    }
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(result) = self.echo_ai_rx.as_ref().map(|rx| rx.try_recv()) {
             match result {
                 Ok(result) => {
@@ -32,25 +55,38 @@ impl ReadingApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.echo_ai_rx = None;
-                    self.error = Some("AI 共读任务已中断，可以稍后重试。".into());
+                    self.error = Some(
+                        self.tr(
+                            "AI 共读任务已中断，可以稍后重试。",
+                            "AI co-reading request was interrupted. Please try again.",
+                        )
+                        .into(),
+                    );
                     cx.notify();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if let Some(started) = self.breathing_started {
-            let finished = started.elapsed() >= Duration::from_secs(60);
+            let elapsed = started.elapsed();
+            let finished = elapsed >= Duration::from_secs(60);
             if finished {
                 self.breathing_started = None;
-                if self.has_visible_companion() {
-                    let origin = self.pet_celebration_origin(window);
-                    self.motion
-                        .trigger_pet_celebration(origin, self.theme().reduced_motion);
-                }
-                self.notice = Some("已完成 1 分钟 4-7-8 呼吸放松，愿此刻慢下来。".into());
-            }
-            if finished || (self.page == Page::Journal && self.breathing_visible()) {
+                self.last_breathing_sec = None;
+                self.set_notice(self.tr(
+                    "已完成 1 分钟 4-7-8 呼吸放松，愿此刻慢下来。",
+                    "Completed 1-minute 4-7-8 breathing. Take a quiet moment.",
+                ));
                 cx.notify();
+            } else if self.page == Page::Journal
+                && self.breathing_visible()
+                && self.is_window_foreground_visible()
+            {
+                let sec = elapsed.as_secs() as u32;
+                if self.last_breathing_sec != Some(sec) {
+                    self.last_breathing_sec = Some(sec);
+                    cx.notify();
+                }
             }
         }
         if let Some(started) = self.focus_timer_started {
@@ -66,12 +102,7 @@ impl ReadingApp {
                     .add_reading_minutes(mins, &today)
                     .unwrap_or(self.store.state.reading_minutes_today);
                 self.play_chime();
-                if self.has_visible_companion() {
-                    let origin = self.pet_celebration_origin(window);
-                    self.motion
-                        .trigger_pet_celebration(origin, self.theme().reduced_motion);
-                }
-                self.notice = Some(format!(
+                self.set_notice(format!(
                     "静读计时已满 {mins} 分钟，今天共静心阅读 {total_today} 分钟。"
                 ));
                 if self.store.state.tts.sleep_with_timer {
@@ -84,7 +115,7 @@ impl ReadingApp {
                     if self.audio.is_some() {
                         self.stop_audio_smoothly();
                     }
-                    self.notice = Some(format!(
+                    self.set_notice(format!(
                         "静读计时已满 {mins} 分钟，声音已轻声渐弱淡出，晚安。"
                     ));
                 }
@@ -106,7 +137,9 @@ impl ReadingApp {
                     }
                 }
                 let remaining_secs = total_secs.saturating_sub(elapsed_secs) as u32;
-                if self.last_focus_timer_sec != Some(remaining_secs) {
+                let modal_visible = self.is_window_foreground_visible()
+                    && matches!(self.active_modal, Some(ActiveModal::FocusTimer));
+                if modal_visible && self.last_focus_timer_sec != Some(remaining_secs) {
                     self.last_focus_timer_sec = Some(remaining_secs);
                     cx.notify();
                 }
@@ -211,6 +244,7 @@ impl ReadingApp {
         if self.smoke {
             self.smoke_tick(window, cx);
         }
+        self.schedule_next_deadline_wakeup(window, cx);
         if changed {
             cx.notify();
         }
@@ -263,18 +297,24 @@ impl ReadingApp {
         match event {
             BridgeEvent::Ready {} => {
                 self.reader_load_started = Some(Instant::now());
-                self.spoilers
-                    .retain(|flag| !flag.starts_with("__reunion_eligible:"));
+                let now_utc = self.app_utc_now();
                 if let Some(book) = self
                     .store
                     .state
                     .books
                     .iter()
                     .find(|b| Some(&b.id) == self.active_book.as_ref())
-                    && Self::book_away_over_72h(book)
                 {
-                    self.spoilers
-                        .insert(format!("__reunion_eligible:{}", book.id));
+                    let checked_key = format!("__reunion_checked:{}", book.id);
+                    if !self.spoilers.contains(&checked_key) {
+                        self.spoilers
+                            .retain(|flag| !flag.starts_with("__reunion_eligible:"));
+                        self.spoilers.insert(checked_key);
+                        if Self::book_away_over_72h_at(book, now_utc) {
+                            self.spoilers
+                                .insert(format!("__reunion_eligible:{}", book.id));
+                        }
+                    }
                 }
                 let (cfi, highlights) = self
                     .store
@@ -325,89 +365,96 @@ impl ReadingApp {
                 chapter,
                 progress,
             } => {
-                #[cfg(feature = "smoke-test")]
-                {
-                    self.smoke_location_seq = self.smoke_location_seq.wrapping_add(1);
+                // Reject empty or syntactically invalid CFIs so missing/corrupted locations
+                // never corrupt persisted reading progress or satisfy sync readiness (P0-14 / P1-12).
+                if !glow_core::model::valid_cfi(&cfi) {
+                    return;
                 }
-                if let Some(book) = self
+                let active_id = self.active_book.clone();
+                let verified_in_last_chapter = active_id.as_deref().is_some_and(|book_id| {
+                    let epub_path = self
+                        .store
+                        .root
+                        .join("books")
+                        .join(book_id)
+                        .join("book.epub");
+                    fs::read(epub_path).ok().is_some_and(|bytes| {
+                        glow_core::book_context::is_cfi_in_last_readable_chapter(&bytes, &cfi)
+                    })
+                });
+                let mut reached_verified_end = false;
+                let updated_book_id = if let Some(book) = self
                     .store
                     .state
                     .books
                     .iter_mut()
-                    .find(|b| Some(&b.id) == self.active_book.as_ref())
+                    .find(|b| Some(&b.id) == active_id.as_ref())
                 {
                     book.location = Some(Location {
                         book_id: book.id.clone(),
                         cfi,
                     });
-                    if let Some(progress) = progress {
-                        book.progress = Some(progress.clamp(0.0, 1.0));
+                    if let Some(raw_progress) = progress {
+                        let clamped = raw_progress.clamp(0.0, 1.0);
+                        if clamped >= 0.9999 && verified_in_last_chapter {
+                            book.progress = Some(1.0);
+                            reached_verified_end = true;
+                        } else {
+                            // Never let rounding or non-last-chapter progress reach 100% (D237)
+                            book.progress = Some(clamped.min(0.99));
+                        }
                     }
                     if !chapter.is_empty() {
                         book.chapter = Some(chapter);
                     }
                     book.updated_at = Some(glow_core::model::now());
                     self.dirty = true;
+                    Some(book.id.clone())
+                } else {
+                    None
+                };
+                if let Some(book_id) = updated_book_id {
+                    self.session_location_confirmed = true;
+                    if progress.is_some() {
+                        self.session_end_reached_book =
+                            reached_verified_end.then(|| book_id.clone());
+                    }
+                    #[cfg(feature = "smoke-test")]
+                    {
+                        self.smoke_location_seq = self.smoke_location_seq.wrapping_add(1);
+                    }
+                    self.invalidate_stale_spoiler_state_for_book(&book_id, cx);
                 }
             }
             BridgeEvent::Echo { text, cfi } => {
                 let result = echo::passage_echo(&text);
-                let normalized_input = text.trim().to_owned();
-                let journal_locked = self.store.state.journal_locked;
-                let active_book_id = self.active_book.clone();
-                let mut candidates: Vec<(usize, MemoryHit)> = self
-                    .store
-                    .recall_related_memories(&normalized_input, 12)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|hit| {
-                        hit.excerpt.trim() != normalized_input
-                            && (!journal_locked || hit.kind != "journal")
-                            && !(hit.kind == "highlight"
-                                && active_book_id.is_some()
-                                && active_book_id.as_deref() == hit.book_id.as_deref())
-                    })
-                    .filter_map(|hit| {
-                        let shared = Self::shared_memory_terms(
-                            &normalized_input,
-                            &hit.excerpt,
-                            hit.note.as_deref(),
-                        );
-                        if shared.is_empty() {
-                            None
-                        } else {
-                            Some((shared.len(), hit))
-                        }
-                    })
-                    .collect();
-                candidates.sort_by(|(cnt_a, a), (cnt_b, b)| {
-                    cnt_b
-                        .cmp(cnt_a)
-                        .then_with(|| {
-                            a.score
-                                .partial_cmp(&b.score)
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                        .then_with(|| b.created_at.cmp(&a.created_at))
-                        .then_with(|| a.entry_id.cmp(&b.entry_id))
-                });
-                self.echo_memories = candidates.into_iter().map(|(_, hit)| hit).take(1).collect();
                 self.echo_input = text;
                 self.echo_cfi = cfi;
                 self.echo = Some(result);
                 self.echo_saved = false;
+                self.echo_selection_gen = self.echo_selection_gen.wrapping_add(1);
+                self.echo_ai_req_gen = self.echo_ai_req_gen.wrapping_add(1);
+                self.echo_ai_preview = None;
                 self.echo_ai_rx = None;
                 self.highlight_note_target = None;
+                self.pending_echo_note_save = None;
+                let sel_gen = self.echo_selection_gen;
+                let lock_epoch = self.journal_lock_epoch;
+                self.refresh_echo_memories(sel_gen, lock_epoch);
                 self.drawer = "echo".into();
                 self.drawer_opened_at = Instant::now();
-                self.spoilers.retain(|flag| {
-                    flag.starts_with("__reunion_eligible:") || flag == "__reader_tools_open"
-                });
+                self.spoilers
+                    .retain(|flag| flag.starts_with("__reunion_") || flag == "__reader_tools_open");
             }
-            BridgeEvent::Footnote { text, cfi: _ } => {
+            BridgeEvent::Footnote { text, cfi } => {
                 let term = text.trim().to_owned();
                 self.footnote_dict = dictionary::lookup(&term);
                 self.footnote_term = term;
+                self.footnote_cfi = cfi.unwrap_or_default();
+                self.footnote_selection_gen = self.footnote_selection_gen.wrapping_add(1);
+                self.footnote_ai_req_gen = self.footnote_ai_req_gen.wrapping_add(1);
+                self.footnote_ai_preview = None;
+                self.spoilers.remove("__footnote_ai_preview");
                 self.footnote_ai_reply = None;
                 self.footnote_ai_rx = None;
                 self.drawer = "footnote".into();
@@ -566,10 +613,17 @@ impl ReadingApp {
                 } else if self.highlight_note_target.is_some() {
                     self.highlight_note_target = None;
                 } else if self.drawer == "echo" && self.spoilers.remove("__echo_ai_preview") {
+                    self.echo_ai_preview = None;
+                } else if self.drawer == "footnote" && self.spoilers.remove("__footnote_ai_preview")
+                {
+                    self.footnote_ai_preview = None;
                 } else if !self.drawer.is_empty() {
                     self.drawer.clear();
+                    self.echo_ai_preview = None;
+                    self.footnote_ai_preview = None;
                     self.spoilers.remove("__echo_ai_preview");
                     self.spoilers.remove("__echo_footnote_open");
+                    self.spoilers.remove("__footnote_ai_preview");
                 } else if self.page == Page::Reader
                     && (self.spoilers.remove("__reader_tools_open") || self.zen_reveal_top)
                 {
@@ -593,9 +647,14 @@ impl ReadingApp {
                 self.opened = false;
                 self.reader_load_started = None;
             }
-            BridgeEvent::Selection { .. }
-            | BridgeEvent::Palette {}
-            | BridgeEvent::ZenAction { .. } => {}
+            BridgeEvent::Selection { text, cfi } => {
+                if text.trim() != self.echo_input.trim() || cfi != self.echo_cfi {
+                    self.echo_selection_gen = self.echo_selection_gen.wrapping_add(1);
+                    self.echo_ai_preview = None;
+                    self.spoilers.remove("__echo_ai_preview");
+                }
+            }
+            BridgeEvent::Palette {} | BridgeEvent::ZenAction { .. } => {}
         }
     }
     fn theme_draft_is_dirty(&self, cx: &App) -> bool {
@@ -638,10 +697,15 @@ impl ReadingApp {
                 | Action::CloseShortcuts
                 | Action::ToggleSidebar
                 | Action::AmbientPopoverTab(_)
-                | Action::ToggleThemePopover
-                | Action::CloseThemePopover
                 | Action::OpenBookMenu(_)
                 | Action::CloseBookMenu
+                | Action::OpenJournalEntry(_)
+                | Action::ReturnFromJournalEntry
+                | Action::RetryEchoMemoryLookup
+                | Action::OpenJournalEntryAiPreview(_)
+                | Action::CloseJournalEntryAiPreview
+                | Action::CancelJournalEntryAiReply
+                | Action::ClearHighlightNote(_)
                 | Action::ToggleMixer
                 | Action::CloseMixer
                 | Action::ToggleTimerPicker
@@ -713,6 +777,7 @@ impl ReadingApp {
                 }
             }
         }
+        self.schedule_next_deadline_wakeup(window, cx);
         cx.notify();
     }
     pub(super) fn perform(
@@ -736,22 +801,41 @@ impl ReadingApp {
                         return Ok(());
                     }
                     self.page = Page::Shelf;
+                    self.shelf_discover_open = true;
                     self.shelf_tab = ShelfTab::Catalog;
-                    self.notice = Some("书架上还没有书，从微光公版馆挑一本翻开吧。".into());
+                    self.notice = Some(
+                        self.tr(
+                            "书架上还没有书，从微光公版馆挑一本翻开吧。",
+                            "Your library is empty. Pick a book from the Public Library to start.",
+                        )
+                        .into(),
+                    );
                     return Ok(());
                 }
                 let was_previewing = self.preview.is_some();
                 let leaving_radio = self.page == Page::Radio && page != Page::Radio;
                 let entering_radio = page == Page::Radio && self.page != Page::Radio;
                 let changed_page = self.page != page;
+                if entering_radio {
+                    self.save_radio_return_point(window, cx);
+                } else if leaving_radio {
+                    self.radio_return_point = None;
+                }
                 self.page = page.clone();
                 if page == Page::Reader {
                     self.reader_sidebar_open = false;
+                }
+                if page == Page::Themes {
+                    self.ensure_gallery_images_loaded(cx);
+                }
+                if !self.pending_journal_deletes.is_empty() {
+                    self.schedule_next_undo_wakeup(window, cx);
                 }
                 if leaving_radio {
                     self.park_radio_webview(cx);
                     self.radio_webview_was_visible = false;
                     if self.radio_webview_ready {
+                        self.record_perf_radio_webview("set_active_false");
                         self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
                     }
                 }
@@ -761,11 +845,7 @@ impl ReadingApp {
                 self.theme_editor_confirm_discard = false;
                 if matches!(
                     self.active_modal,
-                    Some(
-                        ActiveModal::ThemeSwitcher
-                            | ActiveModal::BookMenu(_)
-                            | ActiveModal::ThemeEditor
-                    )
+                    Some(ActiveModal::BookMenu(_) | ActiveModal::ThemeEditor)
                 ) {
                     self.close_modal(window, cx);
                 }
@@ -791,12 +871,15 @@ impl ReadingApp {
                             self.current_radio_station().frequency_mhz
                         };
                     self.radio_last_motion_at = Instant::now();
-                    if !self.is_radio_webview_ready_visible()
+                    if self.is_window_foreground_visible()
+                        && !self.is_radio_webview_ready_visible()
+                        && !self.radio_frozen
                         && ((self.radio_status.playing && !self.radio_status.paused)
-                            || self.store.state.radio.lamp_mode != "steady")
+                            || self.store.state.radio.lamp_mode == "breathe_478")
                     {
                         self.schedule_motion_frame(window, cx);
                     }
+                    self.ensure_radio_telemetry_loop(window, cx);
                 }
                 self.save();
             }
@@ -805,9 +888,15 @@ impl ReadingApp {
                 self.busy = true;
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("选择要带回家的书或文档")
+                    .set_title(self.tr(
+                        "选择要带回家的书或文档",
+                        "Select books or documents to import",
+                    ))
                     .add_filter(
-                        "支持格式 (EPUB / PDF / MD / DOCX / HTML / TXT)",
+                        self.tr(
+                            "支持格式 (EPUB / PDF / MD / DOCX / HTML / TXT)",
+                            "Supported formats (EPUB / PDF / MD / DOCX / HTML / TXT)",
+                        ),
                         &[
                             "epub", "pdf", "md", "markdown", "docx", "html", "htm", "txt",
                         ],
@@ -864,16 +953,35 @@ impl ReadingApp {
                                 self.tr("已将该书移出书架。", "Book removed from library."),
                             );
                         }
-                        ConfirmAction::ClearJournal => {
-                            self.store.edit_journal(Vec::clear)?;
-                            self.set_notice(
-                                self.tr("已清空全部私人手账。", "Cleared all journal entries."),
-                            );
+                        ConfirmAction::ClearJournal | ConfirmAction::DeleteJournalEntry(_) => {
+                            self.confirm_journal_delete_action(&confirm, window, cx)?;
                         }
-                        ConfirmAction::DeleteJournalEntry(id) => {
-                            self.store
-                                .edit_journal(|entries| entries.retain(|entry| entry.id != id))?;
-                            self.set_notice(self.tr("已删除该篇手账。", "Journal entry deleted."));
+                        ConfirmAction::DeleteHighlight {
+                            book_id,
+                            highlight_id,
+                            ..
+                        } => {
+                            if self.highlight_note_target.as_deref() == Some(highlight_id.as_str())
+                            {
+                                self.highlight_note_target = None;
+                            }
+                            if self
+                                .pending_echo_note_save
+                                .as_ref()
+                                .and_then(|p| p.step1_highlight_id.as_deref())
+                                == Some(highlight_id.as_str())
+                            {
+                                self.pending_echo_note_save = None;
+                            }
+                            if let Some(highlight) =
+                                self.store.remove_highlight(&book_id, &highlight_id)?
+                            {
+                                self.send(BridgeCommand::Unhighlight { cfi: highlight.cfi }, cx);
+                                self.set_notice(self.tr(
+                                    "已删除这条划线，书页内容不受影响。",
+                                    "Highlight deleted. Book text is unchanged.",
+                                ));
+                            }
                         }
                         ConfirmAction::DeleteCustomTheme(id) => {
                             let deleted = self.store.delete_custom_theme(&id)?;
@@ -927,6 +1035,7 @@ impl ReadingApp {
             }
             Action::ResetShelfFilter => {
                 self.shelf_filter = ShelfFilter::All;
+                self.shelf_search_open = false;
                 self.shelf_search
                     .update(cx, |s, cx| s.set_value("", window, cx));
             }
@@ -1000,6 +1109,7 @@ impl ReadingApp {
                 match self.page {
                     Page::Shelf => {
                         self.shelf_tab = ShelfTab::Library;
+                        self.shelf_search_open = true;
                         let focus = self.shelf_search.read(cx).focus_handle(cx).clone();
                         window.focus(&focus, cx);
                     }
@@ -1010,6 +1120,7 @@ impl ReadingApp {
                                 "Journal privacy lock is active. Unlock journal before searching.",
                             ));
                         } else {
+                            self.journal_search_open = true;
                             let focus = self.journal_search.read(cx).focus_handle(cx).clone();
                             window.focus(&focus, cx);
                         }
@@ -1086,35 +1197,24 @@ impl ReadingApp {
                 self.drawer = if self.drawer == "type" { "" } else { "type" }.into();
             }
             Action::TypeSize(delta) => {
-                let current = self
-                    .store
-                    .state
-                    .reader_font_size
-                    .unwrap_or_else(|| self.theme().font_size);
+                let current = self.effective_reader_font_size();
                 self.store.state.reader_font_size =
-                    Some((current + delta as f32).clamp(14.0, 36.0));
+                    Some((current + delta as f32).clamp(16.0, 32.0));
                 self.configure(cx);
                 self.save();
             }
             Action::TypeLeading(delta) => {
-                let current = self
-                    .store
-                    .state
-                    .reader_line_height
-                    .unwrap_or_else(|| self.theme().line_height);
-                let next = (current + delta as f32 * 0.1).clamp(1.3, 2.6);
-                self.store.state.reader_line_height = Some((next * 10.0).round() / 10.0);
+                let current = self.effective_reader_line_height();
+                let next = (current + delta as f32 * 0.1).clamp(1.5, 2.2);
+                self.store.state.reader_line_height =
+                    Some(((next * 10.0).round() / 10.0).clamp(1.5, 2.2));
                 self.configure(cx);
                 self.save();
             }
             Action::TypeWidth(delta) => {
-                let current = self
-                    .store
-                    .state
-                    .reader_width
-                    .unwrap_or_else(|| self.theme().width);
+                let current = self.effective_reader_width();
                 self.store.state.reader_width =
-                    Some((current as i32 + delta as i32 * 40).clamp(400, 1100) as u32);
+                    Some((current as i32 + delta as i32 * 20).clamp(540, 820) as u32);
                 self.configure(cx);
                 self.save();
             }
@@ -1170,11 +1270,15 @@ impl ReadingApp {
                 );
             }
             Action::HighlightColor(color) => {
-                let book_id = self
-                    .active_book
-                    .clone()
-                    .context("请先打开一本可以划线的书")?;
-                anyhow::ensure!(!self.echo_cfi.is_empty(), "请先选择一段文字");
+                let book_id = self.active_book.clone().context(self.tr(
+                    "请先打开一本可以划线的书",
+                    "Open a book before highlighting",
+                ))?;
+                anyhow::ensure!(
+                    !self.echo_cfi.is_empty(),
+                    "{}",
+                    self.tr("请先选择一段文字", "Select a passage first")
+                );
                 let (highlight, _inserted) = self.store.add_highlight_styled(
                     &book_id,
                     self.echo_input.clone(),
@@ -1280,8 +1384,21 @@ impl ReadingApp {
                         .context(
                             self.tr("书籍已不在书架中", "Book is no longer in your library"),
                         )?;
-                    // Step 1: Associate note with existing highlight (reusing ID & color) or create amber highlight
-                    let synced_hl = if let Some(prev) = existing_hl {
+                    let step1_already_done =
+                        self.pending_echo_note_save.as_ref().is_some_and(|p| {
+                            p.book_id == book_id
+                                && p.cfi == self.echo_cfi
+                                && p.note_text == note_text
+                                && p.step1_highlight_id.is_some()
+                        });
+                    // Step 1: Associate note with existing highlight (reusing ID & color) or create amber highlight.
+                    // If Step 1 already completed in a prior attempt whose Step 2 failed, skip Step 1 to avoid duplicating the note.
+                    let synced_hl = if step1_already_done {
+                        existing_hl.context(self.tr(
+                            "原划线已不存在，请重新保存批注。",
+                            "Original highlight is gone; please save the note again.",
+                        ))?
+                    } else if let Some(prev) = existing_hl {
                         let merged_note = match prev
                             .note
                             .as_deref()
@@ -1299,9 +1416,25 @@ impl ReadingApp {
                                 "Combined margin note exceeds 1000 characters"
                             )
                         );
-                        self.store
+                        let updated = self
+                            .store
                             .update_highlight(&book_id, &prev.id, None, Some(Some(merged_note)))?
-                            .unwrap_or(prev)
+                            .unwrap_or(prev);
+                        self.send(
+                            BridgeCommand::Highlight {
+                                highlight: Self::bridge_highlight(&updated),
+                            },
+                            cx,
+                        );
+                        self.pending_echo_note_save = Some(PendingEchoNoteSave {
+                            book_id: book_id.clone(),
+                            cfi: self.echo_cfi.clone(),
+                            excerpt: self.echo_input.clone(),
+                            note_text: note_text.clone(),
+                            step1_highlight_id: Some(updated.id.clone()),
+                            step2_error: None,
+                        });
+                        updated
                     } else {
                         let (hl, _) = self.store.add_highlight_styled(
                             &book_id,
@@ -1310,23 +1443,36 @@ impl ReadingApp {
                             Some("amber".into()),
                             Some(note_text.clone()),
                         )?;
+                        self.send(
+                            BridgeCommand::Highlight {
+                                highlight: Self::bridge_highlight(&hl),
+                            },
+                            cx,
+                        );
+                        self.pending_echo_note_save = Some(PendingEchoNoteSave {
+                            book_id: book_id.clone(),
+                            cfi: self.echo_cfi.clone(),
+                            excerpt: self.echo_input.clone(),
+                            note_text: note_text.clone(),
+                            step1_highlight_id: Some(hl.id.clone()),
+                            step2_error: None,
+                        });
                         hl
                     };
-                    self.send(
-                        BridgeCommand::Highlight {
-                            highlight: Self::bridge_highlight(&synced_hl),
-                        },
-                        cx,
-                    );
+                    let _ = &synced_hl;
                     // Step 2: Re-check lock & safely APPEND to Journal draft without overwriting unsaved text
-                    anyhow::ensure!(
-                        !self.store.state.journal_locked,
-                        "{}",
-                        self.tr(
-                            "批注已保存，解锁手账后可继续追加草稿。",
-                            "Note saved; unlock journal to append to draft."
-                        )
-                    );
+                    if self.store.state.journal_locked {
+                        let msg = self
+                            .tr(
+                                "批注已保存，草稿待追加（手账已上锁，解锁后重试仅追加草稿）。",
+                                "Note saved; draft append pending (unlock journal and retry to append only).",
+                            )
+                            .to_owned();
+                        if let Some(pending) = self.pending_echo_note_save.as_mut() {
+                            pending.step2_error = Some(msg.clone());
+                        }
+                        anyhow::bail!("{msg}");
+                    }
                     let excerpt_short: String = self.echo_input.trim().chars().take(60).collect();
                     let appended = if self.locale().is_english() {
                         format!("\"{excerpt_short}\" — {book_title}\n{note_text}")
@@ -1343,22 +1489,48 @@ impl ReadingApp {
                         .update(cx, |s, cx| s.set_value(next_draft, window, cx));
                     self.highlight_note_input
                         .update(cx, |s, cx| s.set_value("", window, cx));
+                    self.pending_echo_note_save = None;
                 }
             }
             Action::CancelHighlightNote => {
                 self.highlight_note_target = None;
+                self.pending_echo_note_save = None;
             }
-            Action::DeleteHighlight(id) => {
+            Action::ClearHighlightNote(id) => {
                 let Some(book_id) = self.active_book.clone() else {
                     return Ok(());
                 };
                 if self.highlight_note_target.as_deref() == Some(id.as_str()) {
                     self.highlight_note_target = None;
                 }
-                if let Some(highlight) = self.store.remove_highlight(&book_id, &id)? {
-                    self.send(BridgeCommand::Unhighlight { cfi: highlight.cfi }, cx);
-                    self.notice = Some("已删除这条划线，书页内容不受影响。".into());
-                }
+                self.store
+                    .update_highlight(&book_id, &id, None, Some(None))?;
+            }
+            Action::DeleteHighlight(id) => {
+                let Some(book_id) = self.active_book.clone() else {
+                    return Ok(());
+                };
+                let Some(hl) = self
+                    .store
+                    .state
+                    .books
+                    .iter()
+                    .find(|b| b.id == book_id)
+                    .and_then(|b| b.highlights.iter().find(|h| h.id == id))
+                    .cloned()
+                else {
+                    return Ok(());
+                };
+                self.open_modal(
+                    ActiveModal::Confirm(ConfirmAction::DeleteHighlight {
+                        book_id,
+                        highlight_id: hl.id,
+                        excerpt: hl.text,
+                        note: hl.note.filter(|n| !n.trim().is_empty()),
+                    }),
+                    window,
+                    cx,
+                );
             }
             Action::SaveEchoToJournal => {
                 anyhow::ensure!(
@@ -1369,8 +1541,18 @@ impl ReadingApp {
                         "Journal Privacy Lock is active. Unlock your journal first."
                     )
                 );
-                let echo = self.echo.clone().context("当前没有可保存的回响")?;
-                anyhow::ensure!(!self.echo_saved, "这条回响已经存入私人日记了");
+                let echo = self
+                    .echo
+                    .clone()
+                    .context(self.tr("当前没有可保存的回响", "No echo available to save"))?;
+                anyhow::ensure!(
+                    !self.echo_saved,
+                    "{}",
+                    self.tr(
+                        "这条回响已经存入私人日记了",
+                        "This echo is already saved to your journal"
+                    )
+                );
                 let location = self
                     .active_book
                     .as_ref()
@@ -1384,60 +1566,131 @@ impl ReadingApp {
                 self.echo_saved = true;
             }
             Action::AskAiPassage => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，锁态下已禁止发起 AI 共读请求。",
+                        "Journal Privacy Lock is active. AI co-reading requests are blocked while locked."
+                    )
+                );
                 if self.echo_ai_rx.is_some() {
                     return Ok(());
                 }
-                self.spoilers.remove("__echo_ai_preview");
-                let passage = self.echo_input.trim().to_owned();
-                anyhow::ensure!(!passage.is_empty(), "请先在书中选中一段文字");
-                let book_id = self.active_book.clone();
-                let cfi = self.echo_cfi.clone();
-                let base_title = self
+                let Some(preview_state) = self.echo_ai_preview.clone() else {
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "请先点击「问问微光」打开本地范围预览并确认后再发送。",
+                            "Open and confirm the local scope preview before sending an AI passage request."
+                        )
+                    );
+                };
+                let auth = match preview_state {
+                    EchoAiPreviewState::Blocked(reason) => anyhow::bail!("{reason}"),
+                    EchoAiPreviewState::Authorized(auth) => *auth,
+                };
+                let current_input = self.echo_input.trim().to_owned();
+                anyhow::ensure!(
+                    !current_input.is_empty(),
+                    "{}",
+                    self.tr(
+                        "请先在书中选中一段文字",
+                        "Select a passage in the book first"
+                    )
+                );
+                if auth.session != self.session
+                    || auth.lock_epoch != self.journal_lock_epoch
+                    || auth.selection_gen != self.echo_selection_gen
+                    || self.active_book.as_deref() != Some(auth.book_id.as_str())
+                    || self.echo_cfi != auth.cfi
+                    || current_input != auth.original_input
+                {
+                    self.echo_ai_preview = None;
+                    self.spoilers.remove("__echo_ai_preview");
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "书籍、选区或锁态已变更，旧预览授权已作废，请重新预览确认。",
+                            "Book, selection, or lock state changed; stale preview authorization invalidated."
+                        )
+                    );
+                }
+                let (epub_bytes, current_ctx) =
+                    self.build_book_spoiler_context_by_id(&auth.book_id)?;
+                let current_book = self
                     .store
                     .state
                     .books
                     .iter()
-                    .find(|b| Some(&b.id) == book_id.as_ref())
-                    .map(|b| b.title.clone())
-                    .unwrap_or_else(|| "微光藏书".into());
-                // Strictly enforce spoiler-safe cutoff up to current reading progress
-                let spoiler_bounded_title = match self.build_active_book_spoiler_context() {
-                    Ok((_, ctx)) => format!(
-                        "{base_title}（已读至「{}」{}%，后续 {} 章已截断严禁剧透）",
-                        ctx.cutoff_chapter_title, ctx.progress_percent, ctx.skipped_future_chapters
-                    ),
-                    Err(_) => base_title.clone(),
-                };
+                    .find(|b| b.id == auth.book_id)
+                    .context(self.tr("请先打开一本书", "Open a book first"))?;
+                let current_bound = ReadPositionKey::from_book_and_ctx(current_book, &current_ctx);
+                if !auth.boundary.matches_boundary(&current_bound)
+                    || current_ctx.total_read_chars == 0
+                    || !glow_core::book_context::is_cfi_within_boundary(
+                        &epub_bytes,
+                        &auth.cfi,
+                        &current_ctx,
+                    ) && !auth.scope.truncated_selection
+                {
+                    self.echo_ai_preview = None;
+                    self.spoilers.remove("__echo_ai_preview");
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "当前已读范围已变化，旧预览授权已作废，请重新预览确认。",
+                            "Current read boundary changed; stale preview authorization invalidated."
+                        )
+                    );
+                }
+                self.echo_ai_preview = None;
+                self.spoilers.remove("__echo_ai_preview");
+                let req_gen = self.echo_ai_req_gen.wrapping_add(1);
+                self.echo_ai_req_gen = req_gen;
                 let worker = self.echo_ai_worker;
                 let use_custom = self.is_custom_mood_worker()
                     || !std::ptr::eq(worker as *const (), mood::generate_passage as *const ());
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
-                let (sender, receiver) = mpsc::channel();
+                let (sender, receiver) = self.notifying_channel();
+                self.echo_ai_rx_lock_epoch = auth.lock_epoch;
                 self.echo_ai_rx = Some(receiver);
                 std::thread::spawn(move || {
                     let generated = if use_custom {
-                        worker(&passage, &base_title)
+                        worker(&auth.scope.allowed_passage, &auth.scope.context.book_title)
                     } else {
-                        mood::generate_passage_with_settings(
+                        mood::generate_passage_with_spoiler_context(
                             &ai_settings,
                             &secrets,
-                            &passage,
-                            &spoiler_bounded_title,
+                            &auth.scope,
                         )
                     };
                     let outcome = generated.map(|result| PassageGenerated {
-                        book_id,
-                        passage,
-                        cfi,
+                        req_gen,
+                        session: auth.session,
+                        lock_epoch: auth.lock_epoch,
+                        selection_gen: auth.selection_gen,
+                        book_id: Some(auth.book_id),
+                        passage: auth.scope.allowed_passage,
+                        original_input: auth.original_input,
+                        cfi: auth.cfi,
+                        boundary: auth.boundary,
                         result,
                     });
                     let _ = sender.send(outcome);
                 });
             }
             Action::CancelAiPassage => {
+                self.echo_ai_req_gen = self.echo_ai_req_gen.wrapping_add(1);
                 self.echo_ai_rx = None;
-                self.notice = Some("已停止等待 AI 段落共读。已发出的请求可能仍会计费。".into());
+                self.notice = Some(
+                    self.tr(
+                        "已停止等待 AI 段落共读。已发出的请求可能仍会计费。",
+                        "Stopped waiting for AI co-reading. An in-flight request may still incur provider usage.",
+                    )
+                    .into(),
+                );
             }
             Action::Bookmarks => {
                 self.drawer = if self.drawer == "bookmarks" {
@@ -1490,8 +1743,11 @@ impl ReadingApp {
             }
             Action::CloseEcho => {
                 self.highlight_note_target = None;
+                self.echo_ai_preview = None;
+                self.footnote_ai_preview = None;
                 self.spoilers.remove("__echo_ai_preview");
                 self.spoilers.remove("__echo_footnote_open");
+                self.spoilers.remove("__footnote_ai_preview");
                 let was_searching = self.searching;
                 self.searching = false;
                 if !self.drawer.is_empty() {
@@ -1514,17 +1770,39 @@ impl ReadingApp {
             Action::Mood(mood) => self.mood = mood,
             Action::CancelMood => {
                 self.mood_rx = None;
-                self.notice = Some("已停止等待，文字已保留。已发出的请求可能仍会计费。".into());
+                self.notice = Some(
+                    self.tr(
+                        "已停止等待，文字已保留。已发出的请求可能仍会计费。",
+                        "Stopped waiting; your text is preserved. An in-flight request may still incur provider usage.",
+                    )
+                    .into(),
+                );
             }
             Action::SubmitMood => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再请求心情回复。",
+                        "Journal Privacy Lock is active. Unlock your journal before requesting a mood reply."
+                    )
+                );
                 if self.mood_rx.is_some() {
                     return Ok(());
                 }
                 let text = self.mood_input.read(cx).value().trim().to_string();
-                anyhow::ensure!(text.chars().count() <= 1000, "心情文字请控制在 1000 字以内");
+                anyhow::ensure!(
+                    text.chars().count() <= 1000,
+                    "{}",
+                    self.tr(
+                        "心情文字请控制在 1000 字以内",
+                        "Journal note must be 1000 characters or less"
+                    )
+                );
                 if let Some(generated) =
                     mood::take_matching_draft(&mut self.mood_unsaved, &text, &self.mood)
                 {
+                    self.mood_rx_lock_epoch = self.journal_lock_epoch;
                     self.finish_mood(Ok(generated), window, cx);
                     return Ok(());
                 }
@@ -1534,7 +1812,8 @@ impl ReadingApp {
                     || !std::ptr::eq(worker as *const (), mood::generate as *const ());
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
-                let (sender, receiver) = mpsc::channel();
+                let (sender, receiver) = self.notifying_channel();
+                self.mood_rx_lock_epoch = self.journal_lock_epoch;
                 self.mood_rx = Some(receiver);
                 std::thread::spawn(move || {
                     let generated = if use_custom {
@@ -1689,6 +1968,17 @@ impl ReadingApp {
                 }
             }
             Action::Favorite(id) => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再收藏。",
+                        "Journal Privacy Lock is active. Unlock your journal first."
+                    )
+                );
+                if self.is_journal_entry_pending_delete(&id) {
+                    return Ok(());
+                }
                 self.store.edit_journal(|entries| {
                     if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
                         entry.favorite = !entry.favorite;
@@ -1696,6 +1986,17 @@ impl ReadingApp {
                 })?;
             }
             Action::DeleteEntry(id) => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再删除。",
+                        "Journal Privacy Lock is active. Unlock your journal first."
+                    )
+                );
+                if self.is_journal_entry_pending_delete(&id) {
+                    return Ok(());
+                }
                 self.open_modal(
                     ActiveModal::Confirm(ConfirmAction::DeleteJournalEntry(id)),
                     window,
@@ -1703,39 +2004,73 @@ impl ReadingApp {
                 );
             }
             Action::ClearJournal => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再清空。",
+                        "Journal Privacy Lock is active. Unlock your journal first."
+                    )
+                );
                 self.open_modal(
                     ActiveModal::Confirm(ConfirmAction::ClearJournal),
                     window,
                     cx,
                 );
             }
-            Action::ShelfFilter(filter) => self.shelf_filter = filter,
+            Action::ShelfFilter(filter) => {
+                self.shelf_filter = filter;
+                if filter != ShelfFilter::All {
+                    self.shelf_search_open = true;
+                }
+            }
             Action::NextRediscovery => {
                 self.rediscovery_offset = self.rediscovery_offset.wrapping_add(1);
             }
-            Action::JournalFilter(filter) => self.journal_filter = filter,
+            Action::JournalFilter(filter) => {
+                self.journal_filter = filter;
+                if filter != JournalFilter::All {
+                    self.journal_search_open = true;
+                }
+            }
             Action::ExportJournalMarkdown => {
                 anyhow::ensure!(
                     !self.store.state.journal_locked,
-                    "手账私密遮罩已开启，请先解锁手账后再导出"
+                    "{}",
+                    self.tr(
+                        "手账私密遮罩已开启，请先解锁手账后再导出",
+                        "Journal Privacy Lock is active. Unlock your journal before exporting."
+                    )
                 );
                 anyhow::ensure!(
                     !self.store.state.journal.is_empty(),
-                    "日记还是空的，先留下几条回响吧"
+                    "{}",
+                    self.tr(
+                        "日记还是空的，先留下几条回响吧",
+                        "Your journal is empty. Write a note or save a passage first."
+                    )
                 );
+                let lock_epoch = self.journal_lock_epoch;
                 self.hide(cx);
-                let markdown = format_journal_markdown(&self.store.state.journal);
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("导出微光手账 (Markdown)")
-                    .set_file_name("微光手账.md")
+                    .set_title(self.tr("导出微光手账 (Markdown)", "Export Glow Journal (Markdown)"))
+                    .set_file_name(self.tr("微光手账.md", "glow-journal.md"))
                     .add_filter("Markdown", &["md"]);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
                         let _ = this.update(cx, |this, cx| {
-                            match glow_core::store::atomic_write(&path, markdown.as_bytes()) {
-                                Ok(()) => this.set_notice("已导出为 Markdown 手账文件。"),
+                            match this.commit_export_journal_markdown(&path, lock_epoch) {
+                                Ok(()) => {
+                                    let msg = this
+                                        .tr(
+                                            "已导出为 Markdown 手账文件。",
+                                            "Exported journal as Markdown.",
+                                        )
+                                        .to_owned();
+                                    this.set_notice(msg);
+                                }
                                 Err(err) => this.set_error(err.to_string()),
                             }
                             cx.notify();
@@ -1744,8 +2079,24 @@ impl ReadingApp {
                 })
                 .detach();
             }
-            Action::OpenQuoteCard(draft) => {
+            Action::OpenQuoteCard(mut draft) => {
+                let from_journal = self.page == Page::Journal;
+                if from_journal {
+                    anyhow::ensure!(
+                        !self.store.state.journal_locked,
+                        "{}",
+                        self.tr(
+                            "手账私密锁已开启，请先解锁手账后再生成手账书摘卡。",
+                            "Journal Privacy Lock is active. Unlock your journal first."
+                        )
+                    );
+                }
+                if draft.inherited_palette.is_none() {
+                    draft.inherited_palette = Some(QuoteCardPalette::from_theme(self.theme()));
+                }
+                draft.english = self.locale().is_english();
                 self.open_modal(ActiveModal::QuoteCard(*draft), window, cx);
+                self.quote_card_from_journal = from_journal;
             }
             Action::QuoteCardStyle(style) => {
                 if let Some(card) = self.active_quote_card_mut() {
@@ -1753,24 +2104,46 @@ impl ReadingApp {
                 }
             }
             Action::SaveQuoteCardPng => {
+                let from_journal = self.quote_card_from_journal;
+                if from_journal {
+                    anyhow::ensure!(
+                        !self.store.state.journal_locked,
+                        "{}",
+                        self.tr(
+                            "手账私密锁已开启，已拒绝导出手账书摘卡。",
+                            "Journal Privacy Lock is active. Cannot export journal quote card."
+                        )
+                    );
+                }
                 let draft = self
                     .active_quote_card()
                     .cloned()
-                    .context("请先选择要生成的书摘")?;
+                    .context(self.tr("请先选择要生成的书摘", "Select a quote to export first"))?;
+                let lock_epoch = self.journal_lock_epoch;
                 self.hide(cx);
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("保存高清微光书摘卡")
-                    .set_file_name("微光书摘卡.png")
-                    .add_filter("PNG 图片", &["png"]);
+                    .set_title(self.tr("保存高清微光书摘卡", "Save Glow Quote Card"))
+                    .set_file_name(self.tr("微光书摘卡.png", "glow-quote-card.png"))
+                    .add_filter(self.tr("PNG 图片", "PNG Image"), &["png"]);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
-                        let res = quotecard::save_png(&draft, &path);
                         let _ = this.update(cx, |this, cx| {
-                            match res {
+                            match this.commit_save_quote_card_png(
+                                &draft,
+                                from_journal,
+                                &path,
+                                lock_epoch,
+                            ) {
                                 Ok(()) => {
-                                    this.set_notice("微光书摘卡已保存为高清 PNG 图片。");
+                                    let msg = this
+                                        .tr(
+                                            "微光书摘卡已保存为高清 PNG 图片。",
+                                            "Saved quote card as PNG.",
+                                        )
+                                        .to_owned();
+                                    this.set_notice(msg);
                                 }
                                 Err(err) => this.set_error(err.to_string()),
                             }
@@ -1781,19 +2154,43 @@ impl ReadingApp {
                 .detach();
             }
             Action::CopyQuoteCardText => {
+                if self.quote_card_from_journal {
+                    anyhow::ensure!(
+                        !self.store.state.journal_locked,
+                        "{}",
+                        self.tr(
+                            "手账私密锁已开启，已拒绝复制手账书摘。",
+                            "Journal Privacy Lock is active. Cannot copy journal quote card."
+                        )
+                    );
+                }
                 if let Some(card) = self.active_quote_card().cloned() {
-                    let mut text =
-                        format!("“{}”\n—— {}", card.text.trim(), card.attribution.trim());
+                    let en = self.locale().is_english();
+                    let mut text = if en {
+                        format!("\"{}\"\n— {}", card.text.trim(), card.attribution.trim())
+                    } else {
+                        format!("“{}”\n—— {}", card.text.trim(), card.attribution.trim())
+                    };
                     if let Some(note) = card
                         .note
                         .as_deref()
                         .map(str::trim)
                         .filter(|n| !n.is_empty())
                     {
-                        text.push_str(&format!("\n批注：{note}"));
+                        if en {
+                            text.push_str(&format!("\nNote: {note}"));
+                        } else {
+                            text.push_str(&format!("\n批注：{note}"));
+                        }
                     }
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    self.set_notice("已复制书摘文字到剪贴板。");
+                    let msg = self
+                        .tr(
+                            "已复制书摘文字到剪贴板。",
+                            "Copied quote text to clipboard.",
+                        )
+                        .to_owned();
+                    self.set_notice(msg);
                 }
             }
             Action::CloseQuoteCard => {
@@ -1936,6 +2333,18 @@ impl ReadingApp {
             }
             Action::PreviewTheme => {
                 let t = self.read_fields(cx)?;
+                let failures =
+                    glow_core::theme::audit_theme(&t).failing_pairs(self.locale().is_english());
+                if !failures.is_empty() {
+                    anyhow::bail!(
+                        "{}{}",
+                        self.tr(
+                            "无法应用预览，以下色对未达标：",
+                            "Cannot preview theme; failing color checks: "
+                        ),
+                        failures.join(self.tr("；", "; "))
+                    );
+                }
                 glow_core::theme::validate(&t)?;
                 self.preview = Some(t);
                 self.install_native_theme(cx);
@@ -1943,6 +2352,18 @@ impl ReadingApp {
             }
             Action::SaveTheme => {
                 let t = self.read_fields(cx)?;
+                let failures =
+                    glow_core::theme::audit_theme(&t).failing_pairs(self.locale().is_english());
+                if !failures.is_empty() {
+                    anyhow::bail!(
+                        "{}{}",
+                        self.tr(
+                            "无法保存主题，以下色对未达标：",
+                            "Cannot save theme; failing color checks: "
+                        ),
+                        failures.join(self.tr("；", "; "))
+                    );
+                }
                 self.store.save_theme(t)?;
                 self.stop_audio_smoothly();
                 self.draft = None;
@@ -1954,7 +2375,7 @@ impl ReadingApp {
                 }
                 self.install_native_theme(cx);
                 self.configure(cx);
-                self.notice = Some("主题已经保存。".into());
+                self.notice = Some(self.tr("主题已经保存。", "Theme saved.").into());
             }
             Action::CancelTheme => {
                 self.draft = None;
@@ -1979,8 +2400,8 @@ impl ReadingApp {
                 self.hide(cx);
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("选择微光主题包")
-                    .add_filter("微光主题", &["glowtheme"]);
+                    .set_title(self.tr("选择微光主题包", "Choose Glow Theme Package"))
+                    .add_filter(self.tr("微光主题", "Glow Theme"), &["glowtheme"]);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.pick_file().await {
                         let path = handle.path().to_owned();
@@ -2001,15 +2422,21 @@ impl ReadingApp {
                 let theme = self.theme().clone();
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("导出一个微光主题")
-                    .set_file_name("我的微光.glowtheme");
+                    .set_title(self.tr("导出一个微光主题", "Export Glow Theme"))
+                    .set_file_name(self.tr("我的微光.glowtheme", "my-glow-theme.glowtheme"));
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
                         let _ = this.update(cx, |this, cx| {
                             match this.store.export_theme(&theme, &path) {
                                 Ok(()) => {
-                                    this.set_notice("已导出主题包，不包含书籍和日记。");
+                                    let msg = this
+                                        .tr(
+                                            "已导出主题包，不包含书籍和日记。",
+                                            "Theme package exported (excludes books and journal).",
+                                        )
+                                        .to_owned();
+                                    this.set_notice(msg);
                                 }
                                 Err(err) => this.set_error(err.to_string()),
                             }
@@ -2024,7 +2451,7 @@ impl ReadingApp {
                     self.hide(cx);
                     let dialog = rfd::AsyncFileDialog::new()
                         .set_parent(window)
-                        .set_title("导出一个微光主题")
+                        .set_title(self.tr("导出一个微光主题", "Export Glow Theme"))
                         .set_file_name(format!("{}.glowtheme", t.name));
                     cx.spawn_in(window, async move |this, cx| {
                         if let Some(handle) = dialog.save_file().await {
@@ -2032,7 +2459,13 @@ impl ReadingApp {
                             let _ = this.update(cx, |this, cx| {
                                 match this.store.export_theme(&t, &path) {
                                     Ok(()) => {
-                                        this.set_notice("已导出主题包，不包含书籍和日记。");
+                                        let msg = this
+                                            .tr(
+                                                "已导出主题包，不包含书籍和日记。",
+                                                "Theme package exported (excludes books and journal).",
+                                            )
+                                            .to_owned();
+                                        this.set_notice(msg);
                                     }
                                     Err(err) => this.set_error(err.to_string()),
                                 }
@@ -2052,8 +2485,8 @@ impl ReadingApp {
                 };
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("选择主题素材")
-                    .add_filter("主题素材", &extensions);
+                    .set_title(self.tr("选择主题素材", "Choose Theme Asset"))
+                    .add_filter(self.tr("主题素材", "Theme Asset"), &extensions);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.pick_file().await {
                         let path = handle.path().to_owned();
@@ -2137,14 +2570,6 @@ impl ReadingApp {
                         .into()
                 });
             }
-            Action::PetInteract(origin) => {
-                let reduced = self.theme().reduced_motion;
-                let is_prism = self.is_prism();
-                let whisper = self.motion.trigger_pet(origin, reduced);
-                self.motion.on_click(origin, reduced, is_prism);
-                self.notice = Some(whisper.into());
-                self.schedule_motion_frame(window, cx);
-            }
             Action::RevealSpoiler(id) => match id.as_str() {
                 "__reader_tools_toggle" => {
                     if !self.spoilers.remove("__reader_tools_open") {
@@ -2153,8 +2578,38 @@ impl ReadingApp {
                         self.zen_reveal_top = false;
                     }
                 }
+                "__echo_ai_preview" => {
+                    self.open_echo_ai_preview();
+                }
                 "__echo_ai_preview_close" => {
+                    self.echo_ai_preview = None;
                     self.spoilers.remove("__echo_ai_preview");
+                }
+                "__footnote_ai_preview" => {
+                    self.open_footnote_ai_preview();
+                }
+                "__footnote_ai_preview_close" => {
+                    self.footnote_ai_preview = None;
+                    self.spoilers.remove("__footnote_ai_preview");
+                }
+                "__footnote_ai_cancel" => {
+                    self.footnote_ai_req_gen = self.footnote_ai_req_gen.wrapping_add(1);
+                    self.footnote_ai_rx = None;
+                    self.notice = Some(
+                        self.tr("已取消等待 AI 纸边注脚。", "Canceled AI footnote request.")
+                            .into(),
+                    );
+                }
+                "__reunion_reopen" => {
+                    if let Some(book_id) = self.active_book.clone() {
+                        self.reunion_dismissed = false;
+                        self.spoilers
+                            .retain(|flag| !flag.starts_with("__reunion_manual:"));
+                        self.spoilers.insert(format!("__reunion_manual:{book_id}"));
+                        if self.drawer == "tools" {
+                            self.drawer.clear();
+                        }
+                    }
                 }
                 "__echo_footnote_toggle" => {
                     if !self.spoilers.remove("__echo_footnote_open") {
@@ -2219,16 +2674,6 @@ impl ReadingApp {
             | Action::RadioSaveLineToJournal
             | Action::RadioPickCustomBackdrop
             | Action::RadioClearCustomBackdrop) => self.perform_radio(action, window, cx)?,
-            Action::ToggleThemePopover => {
-                if self.is_theme_popover_open() {
-                    self.close_modal(window, cx);
-                } else {
-                    self.open_modal(ActiveModal::ThemeSwitcher, window, cx);
-                }
-            }
-            Action::CloseThemePopover => {
-                self.close_modal(window, cx);
-            }
             Action::OpenBookMenu(id) => {
                 if self.active_book_menu_id() == Some(id.as_str()) {
                     self.close_modal(window, cx);
@@ -2239,23 +2684,249 @@ impl ReadingApp {
             Action::CloseBookMenu => {
                 self.close_modal(window, cx);
             }
+            Action::OpenJournalEntry(entry_id) => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再查看原条目。",
+                        "Journal Privacy Lock is active. Unlock your journal first."
+                    )
+                );
+                let Some(entry) = self
+                    .store
+                    .state
+                    .journal
+                    .iter()
+                    .find(|e| e.id == entry_id && !self.is_journal_entry_pending_delete(&e.id))
+                    .cloned()
+                else {
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "原手账条目已不存在或已被删除，无法跳转。",
+                            "The original journal entry no longer exists."
+                        )
+                    );
+                };
+                let prev_filter = self.journal_filter;
+                let prev_search = self.journal_search.read(cx).value().to_string();
+                let prev_scroll_offset = self.mood_scroll.offset();
+                let filter_hides = !match prev_filter {
+                    JournalFilter::All => true,
+                    JournalFilter::Favorite => entry.favorite,
+                    JournalFilter::Mood => entry.kind == "mood",
+                    JournalFilter::Selection => entry.kind == "selection",
+                    JournalFilter::Ticket => entry.kind == "ticket",
+                };
+                let q = prev_search.trim().to_lowercase();
+                let search_hides = !q.is_empty()
+                    && !entry.input.to_lowercase().contains(&q)
+                    && !echo::real_journal_reply(&entry)
+                        .is_some_and(|r| r.to_lowercase().contains(&q))
+                    && !entry
+                        .mood
+                        .as_deref()
+                        .is_some_and(|m| m.to_lowercase().contains(&q));
+                let lifted_filter = filter_hides || search_hides;
+                if self.journal_jump_return.is_none() {
+                    let return_cfi = self
+                        .active_book
+                        .as_deref()
+                        .and_then(|bid| self.store.state.books.iter().find(|b| b.id == bid))
+                        .and_then(|b| b.location.as_ref())
+                        .map(|loc| loc.cfi.clone())
+                        .or_else(|| {
+                            glow_core::model::valid_cfi(&self.echo_cfi)
+                                .then(|| self.echo_cfi.clone())
+                        });
+                    self.journal_jump_return = Some(JournalEntryJumpReturn {
+                        target_entry_id: entry_id.clone(),
+                        return_page: self.page.clone(),
+                        return_book_id: self.active_book.clone(),
+                        return_cfi,
+                        return_drawer: self.drawer.clone(),
+                        prev_filter,
+                        prev_search,
+                        prev_scroll_offset,
+                        lifted_filter,
+                    });
+                } else if let Some(ret) = self.journal_jump_return.as_mut() {
+                    ret.target_entry_id = entry_id.clone();
+                    ret.lifted_filter = ret.lifted_filter || lifted_filter;
+                }
+                if filter_hides {
+                    self.journal_filter = JournalFilter::All;
+                }
+                if search_hides {
+                    self.journal_search
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                }
+                self.spoilers
+                    .insert(format!("__journal_entry_expanded:{entry_id}"));
+                self.focused_journal_entry_id = Some(entry_id);
+                self.page = Page::Journal;
+                self.page_transition_at = Instant::now();
+                self.mood_scroll.scroll_to_item(0);
+                window.focus(&self.focus, cx);
+            }
+            Action::ReturnFromJournalEntry => {
+                if let Some(ret) = self.journal_jump_return.take() {
+                    self.journal_filter = ret.prev_filter;
+                    self.journal_search
+                        .update(cx, |s, cx| s.set_value(ret.prev_search, window, cx));
+                    self.mood_scroll.set_offset(ret.prev_scroll_offset);
+                    self.focused_journal_entry_id = None;
+                    if ret.return_page == Page::Reader {
+                        self.page = Page::Reader;
+                        self.drawer = ret.return_drawer;
+                        if let Some(book_id) = ret.return_book_id
+                            && self.store.state.books.iter().any(|b| b.id == book_id)
+                        {
+                            self.active_book = Some(book_id.clone());
+                            if let Some(cfi) = ret.return_cfi
+                                && glow_core::model::valid_cfi(&cfi)
+                            {
+                                if let Some(book) =
+                                    self.store.state.books.iter_mut().find(|b| b.id == book_id)
+                                {
+                                    book.location = Some(Location {
+                                        book_id: book_id.clone(),
+                                        cfi: cfi.clone(),
+                                    });
+                                }
+                                if self.opened {
+                                    self.send(
+                                        BridgeCommand::Locate {
+                                            cfi: Some(cfi),
+                                            href: None,
+                                        },
+                                        cx,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        self.page = ret.return_page;
+                    }
+                    self.page_transition_at = Instant::now();
+                    window.focus(&self.focus, cx);
+                }
+            }
+            Action::RetryEchoMemoryLookup => {
+                let sel_gen = self.echo_selection_gen;
+                let lock_epoch = self.journal_lock_epoch;
+                self.refresh_echo_memories(sel_gen, lock_epoch);
+            }
+            Action::OpenJournalEntryAiPreview(entry_id) => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再请求心情回复。",
+                        "Journal Privacy Lock is active. Unlock your journal first."
+                    )
+                );
+                let entry = self
+                    .store
+                    .state
+                    .journal
+                    .iter()
+                    .find(|e| {
+                        e.id == entry_id
+                            && e.kind == "mood"
+                            && !self.is_journal_entry_pending_delete(&e.id)
+                    })
+                    .context(self.tr("未找到该手账条目", "Journal entry not found"))?;
+                let trimmed = entry.input.trim().to_owned();
+                anyhow::ensure!(
+                    !trimmed.is_empty(),
+                    "{}",
+                    self.tr("该条目没有可发送的正文内容", "Entry has no text to send")
+                );
+                self.journal_entry_ai_error = None;
+                self.journal_entry_ai_preview = Some(JournalEntryAiPreview {
+                    entry_id,
+                    entry_input: trimmed,
+                    entry_mood: entry.mood.clone().unwrap_or_default(),
+                    lock_epoch: self.journal_lock_epoch,
+                });
+            }
+            Action::CloseJournalEntryAiPreview => {
+                self.journal_entry_ai_preview = None;
+            }
+            Action::ConfirmJournalEntryAiReply(entry_id) => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再请求心情回复。",
+                        "Journal Privacy Lock is active. Unlock your journal first."
+                    )
+                );
+                if self.journal_entry_ai_rx.is_some() {
+                    return Ok(());
+                }
+                let preview = self
+                    .journal_entry_ai_preview
+                    .as_ref()
+                    .filter(|p| p.entry_id == entry_id && p.lock_epoch == self.journal_lock_epoch)
+                    .cloned()
+                    .context(self.tr(
+                        "请先打开并确认该条手账的发送范围。",
+                        "Please review and confirm this entry's scope before sending.",
+                    ))?;
+                anyhow::ensure!(
+                    self.store.state.journal.iter().any(|e| {
+                        e.id == entry_id && !self.is_journal_entry_pending_delete(&e.id)
+                    }),
+                    "{}",
+                    self.tr("该手账条目已被删除", "This journal entry was deleted")
+                );
+                self.journal_entry_ai_preview = None;
+                self.journal_entry_ai_error = None;
+                self.journal_entry_ai_req_gen = self.journal_entry_ai_req_gen.wrapping_add(1);
+                let req_gen = self.journal_entry_ai_req_gen;
+                let lock_epoch = self.journal_lock_epoch;
+                let text = preview.entry_input;
+                let selected_mood = preview.entry_mood;
+                let worker = self.mood_worker;
+                let use_custom = self.is_custom_mood_worker()
+                    || !std::ptr::eq(worker as *const (), mood::generate as *const ());
+                let ai_settings = self.store.state.ai.clone();
+                let secrets = self.store.load_secrets();
+                let (sender, receiver) = self.notifying_channel();
+                self.journal_entry_ai_pending = Some(JournalEntryAiPending {
+                    entry_id: entry_id.clone(),
+                    req_gen,
+                });
+                self.journal_entry_ai_rx = Some(receiver);
+                std::thread::spawn(move || {
+                    let generated = if use_custom {
+                        worker(&text, &selected_mood)
+                    } else {
+                        mood::generate_with_settings(&ai_settings, &secrets, &text, &selected_mood)
+                    };
+                    let _ = sender.send((entry_id, req_gen, lock_epoch, generated));
+                });
+            }
+            Action::CancelJournalEntryAiReply => {
+                self.journal_entry_ai_req_gen = self.journal_entry_ai_req_gen.wrapping_add(1);
+                self.journal_entry_ai_pending = None;
+                self.journal_entry_ai_rx = None;
+                self.notice = Some(
+                    self.tr(
+                        "已停止等待心情回复，原条目与草稿不受影响。",
+                        "Stopped waiting for mood reply. Your entry and draft are untouched.",
+                    )
+                    .into(),
+                );
+            }
             Action::ToggleReaderTools => {
                 self.drawer = if self.drawer == "tools" { "" } else { "tools" }.into();
                 if !self.drawer.is_empty() {
                     self.drawer_opened_at = Instant::now();
                 }
-            }
-            Action::ToggleShowCompanions => {
-                self.store.state.show_companions = !self.store.state.show_companions;
-                self.save();
-                self.notice = Some(
-                    if self.store.state.show_companions {
-                        "已开启陪伴小宠彩蛋。"
-                    } else {
-                        "已收起陪伴小宠，界面回归纯净。"
-                    }
-                    .into(),
-                );
             }
             other => {
                 let is_locale = matches!(other, Action::SetLocale(_));
@@ -2267,23 +2938,106 @@ impl ReadingApp {
         }
         Ok(())
     }
+    pub(super) fn commit_export_journal_markdown(
+        &self,
+        path: &std::path::Path,
+        expected_lock_epoch: u64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked && self.journal_lock_epoch == expected_lock_epoch,
+            "{}",
+            self.tr(
+                "手账私密锁状态已变更，本次手账导出已取消，请解锁后重新发起。",
+                "Journal privacy lock state changed; export canceled. Unlock and retry."
+            )
+        );
+        anyhow::ensure!(
+            !self.store.state.journal.is_empty(),
+            "日记还是空的，先留下几条回响吧"
+        );
+        let markdown = format_journal_markdown(&self.store.state.journal);
+        glow_core::store::atomic_write(path, markdown.as_bytes())?;
+        Ok(())
+    }
+
+    pub(super) fn commit_save_quote_card_png(
+        &self,
+        draft: &QuoteCardDraft,
+        from_journal: bool,
+        path: &std::path::Path,
+        expected_lock_epoch: u64,
+    ) -> anyhow::Result<()> {
+        if from_journal {
+            anyhow::ensure!(
+                !self.store.state.journal_locked && self.journal_lock_epoch == expected_lock_epoch,
+                "{}",
+                self.tr(
+                    "手账私密锁状态已变更，本次手账书摘卡导出已取消。",
+                    "Journal privacy lock state changed; journal quote card export canceled."
+                )
+            );
+        }
+        quotecard::save_png(draft, path)?;
+        Ok(())
+    }
+
     pub(super) fn finish_ai_passage(
         &mut self,
         result: anyhow::Result<PassageGenerated>,
         cx: &mut Context<Self>,
     ) {
+        if self.store.state.journal_locked || self.echo_ai_rx_lock_epoch != self.journal_lock_epoch
+        {
+            self.last_discarded_ai_reason =
+                Some("passage_discarded:privacy_lock_epoch_mismatch".into());
+            return;
+        }
         match result {
             Err(error) => self.error = Some(error.to_string()),
             Ok(generated) => {
-                let same_passage = self.echo_input.trim() == generated.passage;
-                if same_passage {
-                    self.echo = Some(generated.result.clone());
-                }
-                if self.store.state.journal_locked {
-                    self.error = None;
+                let stale_reason =
+                    if generated.lock_epoch != self.journal_lock_epoch {
+                        Some("passage_discarded:privacy_lock_epoch_mismatch")
+                    } else if generated.req_gen != self.echo_ai_req_gen {
+                        Some("passage_discarded:stale_request_generation")
+                    } else if generated.session != self.session {
+                        Some("passage_discarded:session_changed")
+                    } else if generated.selection_gen != self.echo_selection_gen {
+                        Some("passage_discarded:selection_changed")
+                    } else if self.active_book != generated.book_id {
+                        Some("passage_discarded:book_switched")
+                    } else if self.echo_cfi != generated.cfi
+                        || self.echo_input.trim() != generated.original_input
+                    {
+                        Some("passage_discarded:cfi_or_passage_changed")
+                    } else if let Some(book_id) = generated.book_id.as_deref() {
+                        match self.build_book_spoiler_context_by_id(book_id) {
+                            Ok((_, current_ctx)) => {
+                                let current_bound =
+                                    self.store.state.books.iter().find(|b| b.id == book_id).map(
+                                        |b| ReadPositionKey::from_book_and_ctx(b, &current_ctx),
+                                    );
+                                if current_bound.as_ref().is_some_and(|cur| {
+                                    cur.total_read_chars > 0 && generated.boundary.is_within(cur)
+                                }) {
+                                    None
+                                } else {
+                                    Some("passage_discarded:rewound_past_boundary")
+                                }
+                            }
+                            Err(_) => Some("passage_discarded:current_boundary_unverifiable"),
+                        }
+                    } else {
+                        Some("passage_discarded:missing_book_id")
+                    };
+
+                if let Some(reason) = stale_reason {
+                    self.last_discarded_ai_reason = Some(reason.into());
                     cx.notify();
                     return;
                 }
+
+                self.echo = Some(generated.result.clone());
                 let location = generated
                     .book_id
                     .as_ref()
@@ -2303,9 +3057,7 @@ impl ReadingApp {
                     location,
                 ) {
                     Ok(()) => {
-                        if same_passage {
-                            self.echo_saved = true;
-                        }
+                        self.echo_saved = true;
                         self.error = None;
                     }
                     Err(error) => {
@@ -2316,12 +3068,188 @@ impl ReadingApp {
         }
         cx.notify();
     }
+    pub(super) fn refresh_echo_memories(
+        &mut self,
+        expected_selection_gen: u64,
+        expected_lock_epoch: u64,
+    ) {
+        if self.echo_selection_gen != expected_selection_gen
+            || self.journal_lock_epoch != expected_lock_epoch
+        {
+            return;
+        }
+        let normalized_input = self.echo_input.trim().to_owned();
+        if normalized_input.is_empty() {
+            self.echo_memories.clear();
+            self.echo_memory_state = EchoMemoryLookupState::ZeroHits;
+            return;
+        }
+        let journal_locked = self.store.state.journal_locked;
+        let active_book_id = self.active_book.clone();
+        match self.store.recall_related_memories_for_book(
+            &normalized_input,
+            12,
+            active_book_id.as_deref(),
+        ) {
+            Err(err) => {
+                self.echo_memories.clear();
+                self.echo_memory_state = EchoMemoryLookupState::Failed(err.to_string());
+            }
+            Ok(raw_hits) => {
+                let mut candidates: Vec<(usize, MemoryHit)> = raw_hits
+                    .into_iter()
+                    .filter(|hit| {
+                        if hit.excerpt.trim() == normalized_input {
+                            return false;
+                        }
+                        if journal_locked && hit.kind == "journal" {
+                            return false;
+                        }
+                        if hit.kind == "journal"
+                            && self.is_journal_entry_pending_delete(&hit.entry_id)
+                        {
+                            return false;
+                        }
+                        if hit.kind == "highlight"
+                            && active_book_id.is_some()
+                            && active_book_id.as_deref() == hit.book_id.as_deref()
+                        {
+                            return false;
+                        }
+                        if hit.kind == "journal" {
+                            let Some(entry) = self
+                                .store
+                                .state
+                                .journal
+                                .iter()
+                                .find(|e| e.id == hit.entry_id)
+                            else {
+                                return false;
+                            };
+                            if entry.kind != "ticket"
+                                && entry.input.trim().is_empty()
+                                && echo::real_journal_reply(entry).is_none()
+                            {
+                                return false;
+                            }
+                        }
+                        true
+                    })
+                    .filter_map(|mut hit| {
+                        // Sanitize any legacy note field on journal hits if it was a demo template
+                        if hit.kind == "journal"
+                            && let Some(entry) = self
+                                .store
+                                .state
+                                .journal
+                                .iter()
+                                .find(|e| e.id == hit.entry_id)
+                        {
+                            hit.note = echo::real_journal_reply(entry).map(str::to_owned);
+                            if entry.kind == "ticket" {
+                                hit.excerpt = echo::ticket_primary_excerpt(entry)
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| {
+                                        echo::clean_ticket_title_parts(
+                                            entry,
+                                            self.locale().is_english(),
+                                        )
+                                        .0
+                                    });
+                            }
+                        }
+                        let shared = Self::shared_memory_terms(
+                            &normalized_input,
+                            &hit.excerpt,
+                            hit.note.as_deref(),
+                        );
+                        if shared.is_empty() {
+                            None
+                        } else {
+                            Some((shared.len(), hit))
+                        }
+                    })
+                    .collect();
+                candidates.sort_by(|(cnt_a, a), (cnt_b, b)| {
+                    cnt_b
+                        .cmp(cnt_a)
+                        .then_with(|| {
+                            a.score
+                                .partial_cmp(&b.score)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .then_with(|| b.created_at.cmp(&a.created_at))
+                        .then_with(|| a.entry_id.cmp(&b.entry_id))
+                });
+                self.echo_memories = candidates.into_iter().map(|(_, hit)| hit).take(1).collect();
+                self.echo_memory_state = if self.echo_memories.is_empty() {
+                    EchoMemoryLookupState::ZeroHits
+                } else {
+                    EchoMemoryLookupState::Matched
+                };
+            }
+        }
+    }
+
+    pub(super) fn finish_journal_entry_ai(
+        &mut self,
+        entry_id: String,
+        req_gen: u64,
+        lock_epoch: u64,
+        result: anyhow::Result<EchoResult>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.state.journal_locked
+            || lock_epoch != self.journal_lock_epoch
+            || req_gen != self.journal_entry_ai_req_gen
+            || self.is_journal_entry_pending_delete(&entry_id)
+            || !self.store.state.journal.iter().any(|e| e.id == entry_id)
+        {
+            self.last_discarded_ai_reason = Some("stale_or_locked_journal_entry_ai".into());
+            if self
+                .journal_entry_ai_pending
+                .as_ref()
+                .is_some_and(|p| p.req_gen == req_gen)
+            {
+                self.journal_entry_ai_pending = None;
+            }
+            cx.notify();
+            return;
+        }
+        self.journal_entry_ai_pending = None;
+        match result {
+            Err(err) => {
+                self.journal_entry_ai_error = Some((entry_id, err.to_string()));
+            }
+            Ok(mut echo) => {
+                echo.demo = false;
+                echo.quotes.clear();
+                match self.store.update_journal_entry_reply(&entry_id, echo) {
+                    Ok(true) => {
+                        self.journal_entry_ai_error = None;
+                        self.error = None;
+                    }
+                    Ok(false) => {
+                        self.last_discarded_ai_reason = Some("deleted_journal_entry_ai".into());
+                    }
+                    Err(err) => {
+                        self.journal_entry_ai_error = Some((entry_id, err.to_string()));
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn finish_mood(
         &mut self,
         result: anyhow::Result<mood::Generated>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.store.state.journal_locked || self.mood_rx_lock_epoch != self.journal_lock_epoch {
+            return;
+        }
         match result {
             Err(error) => self.error = Some(error.to_string()),
             Ok(generated) => {
@@ -2380,7 +3308,13 @@ impl ReadingApp {
             return;
         }
         self.busy = true;
-        self.notice = Some("正在整理书页，请稍候…".into());
+        self.notice = Some(
+            self.tr(
+                "正在整理书页，请稍候…",
+                "Preparing book pages, please wait…",
+            )
+            .into(),
+        );
         let task = cx.background_executor().spawn(async move {
             let total = paths.iter().try_fold(0u64, |total, path| {
                 fs::metadata(path).map(|m| total.saturating_add(m.len()))

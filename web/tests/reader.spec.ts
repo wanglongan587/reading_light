@@ -826,3 +826,971 @@ test('phase4: en-US locale exposes localized progress, iframe title, live feedba
  const statusText=await page.locator('#status').innerText();
  expect(statusText).not.toMatch(/[\u4e00-\u9fff]/);
 });
+
+async function startFrameProbe(page:Page){
+ await page.evaluate(()=>{
+  const reader=document.querySelector('#reader')!;
+  const iframes=Array.from(reader.querySelectorAll('iframe'));
+  iframes.forEach((f,idx)=>{if(!f.dataset.probeUid)f.dataset.probeUid=`orig-${idx}`;});
+  (window as any).__s04Probe={
+   initialUids:iframes.map(f=>f.dataset.probeUid),
+   removedIframes:0,
+   frames:[] as Array<{t:number;iframeCount:number;uids:string[];visibleTextRects:number}>,
+   running:true,
+  };
+  const obs=new MutationObserver(recs=>{
+   for(const r of recs){
+    for(const n of r.removedNodes){
+     if(n instanceof HTMLIFrameElement||(n instanceof HTMLElement&&n.querySelector('iframe'))){
+      (window as any).__s04Probe.removedIframes++;
+     }
+    }
+   }
+  });
+  obs.observe(reader,{childList:true,subtree:true});
+  (window as any).__s04Obs=obs;
+  const sample=()=>{
+   const p=(window as any).__s04Probe;
+   if(!p?.running)return;
+   const curFrames=Array.from(reader.querySelectorAll('iframe'));
+   const rr=reader.getBoundingClientRect();
+   let visibleTextRects=0;
+   const uids:string[]=[];
+   for(const f of curFrames){
+    uids.push(f.dataset.probeUid||f.id||'new');
+    const fr=f.getBoundingClientRect();
+    if(fr.width<=0||fr.height<=0||getComputedStyle(f).visibility==='hidden')continue;
+    try{
+     const doc=f.contentDocument;
+     if(!doc?.body)continue;
+     for(const el of doc.querySelectorAll('p,h1,h2,h3')){
+      if(!(el.textContent||'').trim())continue;
+      const r=el.getBoundingClientRect();
+      if(r.width>0&&r.height>0&&fr.top+r.bottom>rr.top&&fr.top+r.top<rr.bottom&&fr.left+r.right>rr.left&&fr.left+r.left<rr.right){
+       visibleTextRects++;
+      }
+     }
+    }catch{}
+   }
+   p.frames.push({t:Math.round(performance.now()),iframeCount:curFrames.length,uids,visibleTextRects});
+   requestAnimationFrame(sample);
+  };
+  requestAnimationFrame(sample);
+ });
+}
+async function stopFrameProbe(page:Page){
+ return page.evaluate(()=>{
+  const p=(window as any).__s04Probe;
+  p.running=false;
+  (window as any).__s04Obs?.disconnect();
+  const blankFrames=p.frames.filter((f:any)=>f.iframeCount===0||f.visibleTextRects===0);
+  return {
+   initialUids:p.initialUids as string[],
+   removedIframes:p.removedIframes as number,
+   totalFrames:p.frames.length as number,
+   blankFrameCount:blankFrames.length as number,
+   lastUids:(p.frames.at(-1)?.uids||[]) as string[],
+  };
+ });
+}
+
+test('stage04 P1-03: frame-by-frame reflow preserves iframe identity, highlights, selection, and zero blank frames',async({page})=>{
+ await page.setViewportSize({width:1280,height:820});
+ await open(page,'paginated','/book.epub');
+ const prevCfi=(await latestLocation(page))?.cfi;
+ await command(page,{version:1,session:'test',request_id:2,kind:'next'});
+ await expect.poll(async()=>(await latestLocation(page))?.cfi).not.toBe(prevCfi);
+ await waitForSettledAnimations(page);
+
+ // Create a highlight and keep an active selection before switching mode + typography
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ await frame.evaluate(()=>{
+  const p=document.querySelector('p')!;
+  const range=document.createRange();range.selectNodeContents(p);
+  const sel=getSelection()!;sel.removeAllRanges();sel.addRange(range);
+  p.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+ });
+ await expect(page.locator('#selection-pill')).toBeVisible();
+ await page.locator('.hl-dot[data-color="amber"]').click();
+ await expect(page.locator('[ref="glow-highlight"]')).toHaveCount(1);
+
+ // Re-select a visible paragraph so we verify selection survives reflow without loss
+ const selectedSnippet=await frame.evaluate(()=>{
+  const ps=Array.from(document.querySelectorAll('p')).filter(p=>{
+   const r=p.getBoundingClientRect();
+   return r.right>0&&r.left<innerWidth&&r.bottom>0&&r.top<innerHeight&&(p.textContent||'').trim().length>8;
+  });
+  const target=ps[0]||document.querySelector('p')!;
+  const range=document.createRange();range.selectNodeContents(target);
+  const sel=getSelection()!;sel.removeAllRanges();sel.addRange(range);
+  target.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+  return (target.textContent||'').trim().slice(0,20);
+ });
+ await expect(page.locator('#selection-pill')).toBeVisible();
+
+ // Start frame-by-frame probe BEFORE paginated -> scrolled + 24px + resize
+ await startFrameProbe(page);
+ const locBefore=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,font_size:24,line_height:2.0,width:760},mode:'scrolled'});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBefore);
+ await resizeAndWaitForReflow(page,1024,720);
+ await resizeAndWaitForReflow(page,1280,820);
+ const locBeforeBack=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:4,kind:'configure',theme:{...theme,font_size:20,line_height:1.9,width:720},mode:'paginated'});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeBack);
+ await waitForSettledAnimations(page);
+ const probe=await stopFrameProbe(page);
+
+ expect(probe.totalFrames).toBeGreaterThan(2);
+ expect(probe.blankFrameCount).toBe(0);
+ expect(probe.lastUids).toContain(probe.initialUids[0]);
+ // Selection and highlight survived in-place reflow
+ const liveSel=await frame.evaluate(()=>getSelection()?.toString().trim()||'');
+ expect(liveSel).toContain(selectedSnippet.slice(0,8));
+ await expect(page.locator('[ref="glow-highlight"]')).toHaveCount(1);
+
+ // Out-of-order request_id is ignored and failed locate retains last stable readable iframe & anchor
+ const stableCfi=(await latestLocation(page))?.cfi;
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:'missing-chapter.xhtml'});
+ await command(page,{version:1,session:'test',request_id:5,kind:'locate',href:'missing-chapter.xhtml'});
+ await expect(page.locator('#status')).toContainText('暂时没有打开');
+ expect((await latestLocation(page))?.cfi).toBe(stableCfi);
+ expect(page.frames().filter(f=>f.parentFrame()!==null).length).toBeGreaterThan(0);
+ await command(page,{version:1,session:'test',request_id:6,kind:'locate',cfi:stableCfi});
+ await expect(page.locator('#status')).toHaveText('');
+});
+
+test('stage04 P0-14: short-chapter sample stays on chapter 4 across wide/narrow, mode switches, typography, and reopen',async({page})=>{
+ for(const startSize of [{width:1280,height:820},{width:1024,height:720}]){
+  await page.setViewportSize(startSize);
+  await open(page,'scrolled','/sample-short.epub');
+  await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='location').at(-1)?.progress),{timeout:15000}).toEqual(expect.any(Number));
+  const toc=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+  expect(toc.length).toBe(6);
+
+  // Locate to chapter 4 (index 3 -> c3.xhtml, /6/8)
+  const locBeforeJump=await eventCount(page,'location');
+  await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:toc[3].href});
+  await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeJump);
+  await waitForSettledAnimations(page);
+  const atCh4=await latestLocation(page);
+  expect(atCh4.cfi).toMatch(/^epubcfi\(\/6\/8!/);
+  expect(atCh4.progress).toBeLessThan(1);
+
+  // Plant a stale selection inside an off-screen earlier chapter iframe (c0.xhtml)
+  // to verify reflow NEVER teleports back to an off-screen chapter (P0-14 native repro).
+  await page.evaluate(()=>{
+   const rr=document.querySelector('#reader')!.getBoundingClientRect();
+   for(const f of document.querySelectorAll('iframe')){
+    const fr=f.getBoundingClientRect();
+    if(fr.bottom<=rr.top&&f.contentDocument?.body?.textContent?.includes('把今天放在门外')){
+     const p=f.contentDocument.querySelector('p');
+     if(p){
+      const r=f.contentDocument.createRange();
+      r.selectNodeContents(p);
+      const s=f.contentDocument.getSelection();
+      s?.removeAllRanges();
+      s?.addRange(r);
+      break;
+     }
+    }
+   }
+  });
+
+  await startFrameProbe(page);
+  // Bidirectional mode switches + typography + wide<->narrow resize
+  const seq=[
+   {req:3,mode:'paginated',font_size:22,line_height:2.0,width:700},
+   {req:4,mode:'scrolled',font_size:24,line_height:2.1,width:760},
+   {req:5,mode:'scrolled',font_size:36,line_height:1.9,width:640},
+   {req:6,mode:'paginated',font_size:20,line_height:1.9,width:720},
+   {req:7,mode:'scrolled',font_size:20,line_height:1.9,width:720},
+  ];
+  for(const step of seq){
+   const n=await eventCount(page,'location');
+   await command(page,{version:1,session:'test',request_id:step.req,kind:'configure',theme:{...theme,font_size:step.font_size,line_height:step.line_height,width:step.width},mode:step.mode});
+   await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(n);
+   await waitForSettledAnimations(page);
+   const cur=await latestLocation(page);
+   expect(cur.cfi).toMatch(/^epubcfi\(\/6\/8!/);
+   expect(cur.progress).toBeLessThan(1);
+   const check=await page.evaluate(([pre,m])=>(window as any).__glowCheckRestore(pre,m),[atCh4.cfi,step.mode]);
+   expect(check.ok).toBe(true);
+   expect(check.sameChapter).toBe(true);
+   expect(check.atBookEnd).toBe(false);
+  }
+  const otherSize=startSize.width===1280?{width:1024,height:720}:{width:1280,height:820};
+  await resizeAndWaitForReflow(page,otherSize.width,otherSize.height);
+  await resizeAndWaitForReflow(page,startSize.width,startSize.height);
+  const afterResize=await latestLocation(page);
+  expect(afterResize.cfi).toMatch(/^epubcfi\(\/6\/8!/);
+  expect(afterResize.progress).toBeLessThan(1);
+  const frameProbe=await stopFrameProbe(page);
+  expect(frameProbe.blankFrameCount).toBe(0);
+
+  // Reopen at saved CFI restores chapter 4 cleanly
+  await page.reload();
+  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='ready'))).toBeTruthy();
+  await command(page,{version:1,session:'test',request_id:1,kind:'open',url:'/sample-short.epub',theme,mode:'scrolled',cfi:afterResize.cfi});
+  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='opened'))).toBeTruthy();
+  await waitForSettledAnimations(page);
+  const reopened=await latestLocation(page);
+  expect(reopened.cfi).toMatch(/^epubcfi\(\/6\/8!/);
+ }
+});
+
+test('stage04 P0-14: long-chapter mid-passage, backward multi-line selection active-end, and strict end-of-book gate',async({page})=>{
+ await page.setViewportSize({width:1280,height:820});
+ await open(page,'scrolled','/sample-long.epub');
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='location').at(-1)?.progress),{timeout:15000}).toEqual(expect.any(Number));
+ const toc=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+ expect(toc.length).toBe(3);
+
+ // 1. Jump to chapter 2 mid-chapter (with image) and test backward multi-line selection active-end preservation
+ const locCh2=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:toc[1].href});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locCh2);
+ await waitForSettledAnimations(page);
+
+ // Scroll to mid-chapter paragraph p10 and create a BACKWARD multi-line selection (anchor on p12 -> focus on p10)
+ const activeAnchorText=await page.evaluate(()=>{
+  const container=document.querySelector<HTMLElement>('.epub-container')!;
+  for(const f of document.querySelectorAll('iframe')){
+   const doc=f.contentDocument;
+   if(!doc?.body?.textContent?.includes('第二章'))continue;
+   const p10=doc.getElementById('p10');
+   const p12=doc.getElementById('p12');
+   if(!p10||!p12)continue;
+   const fr=f.getBoundingClientRect();
+   const cr=container.getBoundingClientRect();
+   container.scrollTop=Math.max(0,container.scrollTop+(fr.top-cr.top)+p10.getBoundingClientRect().top-40);
+   const sel=doc!.getSelection()!;
+   sel.setBaseAndExtent(p12.firstChild!,10,p10.firstChild!,4);
+   p10.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+   return p10.textContent!.trim();
+  }
+  return '';
+ });
+ expect(activeAnchorText).toContain('S2P10');
+ await expect.poll(()=>page.evaluate(()=>(window as any).__glowDebug().activeSelectionReversed)).toBe(true);
+
+ await startFrameProbe(page);
+ const locBeforeMode=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,font_size:24},mode:'paginated'});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeMode);
+ await waitForSettledAnimations(page);
+ const afterPag=await latestLocation(page);
+ expect(afterPag.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+ expect(afterPag.progress).toBeLessThan(1);
+ // Verify active-end paragraph p10 is visible inside viewport after paginated switch
+ const p10Visible=await page.evaluate(()=>{
+  const rr=document.querySelector('#reader')!.getBoundingClientRect();
+  for(const f of document.querySelectorAll('iframe')){
+   const doc=f.contentDocument;
+   if(!doc?.body?.textContent?.includes('第二章'))continue;
+   const p10=doc.getElementById('p10');
+   if(!p10)continue;
+   const fr=f.getBoundingClientRect();
+   const r=p10.getBoundingClientRect();
+   return fr.left+r.right>rr.left&&fr.left+r.left<rr.right&&fr.top+r.bottom>rr.top&&fr.top+r.top<rr.bottom;
+  }
+  return false;
+ });
+ expect(p10Visible).toBe(true);
+ expect((await stopFrameProbe(page)).blankFrameCount).toBe(0);
+
+ // 2. Start of last chapter (chapter 3, page 1) MUST NOT report progress=1 or 100%
+ const locCh3=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:4,kind:'locate',href:toc[2].href});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locCh3);
+ await waitForSettledAnimations(page);
+ const ch3Start=await latestLocation(page);
+ expect(ch3Start.cfi).toMatch(/^epubcfi\(\/6\/6!/);
+ expect(ch3Start.progress).toBeLessThan(1);
+ expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
+ expect(await page.locator('#reading-progress').getAttribute('aria-valuetext')).not.toBe('100%');
+
+ // 3. Switch to scrolled and scroll all the way to the true final line -> progress === 1 and atBookEnd === true
+ const locCh3Scroll=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:5,kind:'configure',theme:{...theme,font_size:20},mode:'scrolled'});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locCh3Scroll);
+ await waitForSettledAnimations(page);
+ expect((await latestLocation(page)).progress).toBeLessThan(1);
+
+ await page.evaluate(()=>{
+  const container=document.querySelector<HTMLElement>('.epub-container')!;
+  container.scrollTop=container.scrollHeight;
+ });
+ await expect.poll(async()=>(await latestLocation(page))?.progress,{timeout:8000}).toBe(1);
+ expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(true);
+ expect(await page.locator('#reading-progress').getAttribute('aria-valuetext')).toBe('100%');
+
+ // 4. Scroll back up away from final line -> progress drops strictly below 1 again
+ await page.evaluate(()=>{
+  const container=document.querySelector<HTMLElement>('.epub-container')!;
+  container.scrollTop=0;
+ });
+ await expect.poll(async()=>(await latestLocation(page))?.progress,{timeout:8000}).toBeLessThan(1);
+ expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
+});
+
+test('stage04 P0-14/P1-03: delayed image and delayed webfont preserve pre-shift anchor without off-screen jump or blank frames',async({page})=>{
+ // Part A: Delayed upstream image in scrolled mode (960px tall image > 820px viewport pushes p10 off-screen unless pre-shift anchor is restored)
+ await page.setViewportSize({width:1280,height:820});
+ let releaseImg!:()=>void;
+ const imgGate=new Promise<void>(r=>{releaseImg=r;});
+ await page.route('**/late-tall.png',async route=>{
+  await imgGate;
+  await route.continue();
+ });
+ await open(page,'scrolled','/sample-long-late.epub');
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='location').at(-1)?.progress),{timeout:15000}).toEqual(expect.any(Number));
+ const toc=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+ expect(toc.length).toBe(3);
+
+ const locBeforeCh2=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:toc[1].href});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeCh2);
+ await waitForSettledAnimations(page);
+
+ // Scroll to mid-chapter paragraph p10 and wait for location to settle on p10
+ const locBeforeScroll=await eventCount(page,'location');
+ await page.evaluate(()=>{
+  const container=document.querySelector<HTMLElement>('.epub-container')!;
+  for(const f of document.querySelectorAll('iframe')){
+   const doc=f.contentDocument;
+   if(!doc?.body?.textContent?.includes('第二章'))continue;
+   const p10=doc.getElementById('p10');
+   if(!p10)continue;
+   const fr=f.getBoundingClientRect();
+   const cr=container.getBoundingClientRect();
+   container.scrollTop=Math.max(0,container.scrollTop+(fr.top-cr.top)+p10.getBoundingClientRect().top-2);
+   break;
+  }
+ });
+ await expect.poll(()=>eventCount(page,'location'),{timeout:8000}).toBeGreaterThan(locBeforeScroll);
+ await waitForSettledAnimations(page);
+
+ const measureP10=async()=>page.evaluate(()=>{
+  const rr=document.querySelector('#reader')!.getBoundingClientRect();
+  for(const f of document.querySelectorAll('iframe')){
+   const doc=f.contentDocument;
+   if(!doc?.body?.textContent?.includes('第二章'))continue;
+   const p10=doc.getElementById('p10');
+   if(!p10)continue;
+   const fr=f.getBoundingClientRect();
+   const r=p10.getBoundingClientRect();
+   const relTop=fr.top+r.top-rr.top;
+   const relBottom=fr.top+r.bottom-rr.top;
+   const relLeft=fr.left+r.left-rr.left;
+   const relRight=fr.left+r.right-rr.left;
+   const img=doc.getElementById('late-img') as HTMLImageElement|null;
+   const docH=Math.max(doc.documentElement?.scrollHeight||0,doc.body?.scrollHeight||0);
+   return {
+    relTop,
+    relBottom,
+    visible:relBottom>2&&relTop<rr.height-2&&relRight>2&&relLeft<rr.width-2,
+    offsetTop:p10.offsetTop,
+    iframeHeight:fr.height,
+    docScrollHeight:docH,
+    imgComplete:Boolean(img?.complete),
+    imgNaturalHeight:img?.naturalHeight||0,
+   };
+  }
+  return null;
+ });
+
+ const preImg=await measureP10();
+ expect(preImg).not.toBeNull();
+ expect(preImg!.visible).toBe(true);
+ expect(preImg!.imgNaturalHeight).toBe(0);
+ const preImgLoc=await latestLocation(page);
+ expect(preImgLoc.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+ expect(preImgLoc.cfi).toContain('[p10]');
+
+ await startFrameProbe(page);
+ await page.evaluate(()=>{
+  for(const f of document.querySelectorAll('iframe')){
+   const img=f.contentDocument?.getElementById('late-img') as HTMLImageElement|null;
+   if(img&&img.dataset.lateSrc){img.src=img.dataset.lateSrc;break;}
+  }
+ });
+ releaseImg();
+ await expect.poll(async()=>(await measureP10())?.imgNaturalHeight,{timeout:8000}).toBe(960);
+ // Wait two animation frames for stabilization settle
+ await page.evaluate(()=>new Promise<void>(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(()=>r())))));
+
+ const postImg=await measureP10();
+ const imgProbe=await stopFrameProbe(page);
+ const postImgLoc=await latestLocation(page);
+ expect(postImg).not.toBeNull();
+ // Upstream 960px image genuinely shifted p10 inside the iframe document
+ expect(postImg!.offsetTop-preImg!.offsetTop).toBeGreaterThan(700);
+ // Stabilization kept p10 visible in the viewport near its pre-shift vertical position (NOT pushed off-screen!)
+ expect(postImg!.visible).toBe(true);
+ expect(Math.abs(postImg!.relTop-preImg!.relTop)).toBeLessThanOrEqual(48);
+ // Scrolled iframe expanded vertically to fit the grown document height
+ expect(postImg!.iframeHeight).toBeGreaterThanOrEqual(postImg!.docScrollHeight-4);
+ expect(postImgLoc.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+ expect(postImgLoc.progress).toBeLessThan(1);
+ const imgCheck=await page.evaluate(([pre])=>(window as any).__glowCheckRestore(pre,'scrolled'),[preImgLoc.cfi]);
+ expect(imgCheck.ok).toBe(true);
+ expect(imgCheck.sameChapter).toBe(true);
+ expect(imgCheck.atBookEnd).toBe(false);
+ expect(imgProbe.blankFrameCount).toBe(0);
+ expect(imgProbe.removedIframes).toBe(0);
+ await page.unroute('**/late-tall.png');
+
+ // Part B: Delayed webfont arriving via theme.font_url after timeout in scrolled mode
+ let releaseFont!:()=>void;
+ const fontGate=new Promise<void>(r=>{releaseFont=r;});
+ await page.route('**/late-font.ttf',async route=>{
+  await fontGate;
+  await route.continue();
+ });
+ const origin=new URL(page.url()).origin;
+ const locBeforeFontCfg=await eventCount(page,'location');
+ // syncIframeFont times out after 2500ms while /late-font.ttf is still pending, then settles with fallback font
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,font:'GlowLateFont',font_url:`${origin}/late-font.ttf`},mode:'scrolled'});
+ await expect.poll(()=>eventCount(page,'location'),{timeout:10000}).toBeGreaterThan(locBeforeFontCfg);
+
+ const preFont=await measureP10();
+ expect(preFont).not.toBeNull();
+ expect(preFont!.visible).toBe(true);
+ const preFontLoc=await latestLocation(page);
+ expect(preFontLoc.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+
+ await startFrameProbe(page);
+ releaseFont();
+ await expect.poll(()=>page.evaluate(()=>{
+  for(const f of document.querySelectorAll('iframe')){
+   const doc=f.contentDocument;
+   if(doc?.body?.textContent?.includes('第二章')&&doc.getElementById('p10')&&doc.fonts){
+    return doc.fonts.check('20px "GlowLateFont"');
+   }
+  }
+  return false;
+ }),{timeout:8000}).toBe(true);
+ await page.evaluate(()=>new Promise<void>(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(()=>r())))));
+
+ const postFont=await measureP10();
+ const fontProbe=await stopFrameProbe(page);
+ const postFontLoc=await latestLocation(page);
+ expect(postFont).not.toBeNull();
+ // Wide/tall synthetic TTF genuinely shifted p10 downward inside the iframe document
+ expect(postFont!.offsetTop-preFont!.offsetTop).toBeGreaterThan(200);
+ // Stabilization restored the pre-shift anchor so p10 remains visible near its pre-shift relTop
+ expect(postFont!.visible).toBe(true);
+ expect(Math.abs(postFont!.relTop-preFont!.relTop)).toBeLessThanOrEqual(48);
+ expect(postFont!.iframeHeight).toBeGreaterThanOrEqual(postFont!.docScrollHeight-4);
+ expect(postFontLoc.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+ expect(postFontLoc.progress).toBeLessThan(1);
+ const fontCheck=await page.evaluate(([pre])=>(window as any).__glowCheckRestore(pre,'scrolled'),[preFontLoc.cfi]);
+ expect(fontCheck.ok).toBe(true);
+ expect(fontCheck.sameChapter).toBe(true);
+ expect(fontCheck.atBookEnd).toBe(false);
+ expect(fontProbe.blankFrameCount).toBe(0);
+ expect(fontProbe.removedIframes).toBe(0);
+ await page.unroute('**/late-font.ttf');
+
+ // Part C: Delayed upstream image in paginated mode preserves visible anchor across column expansion
+ let releasePagImg!:()=>void;
+ const pagImgGate=new Promise<void>(r=>{releasePagImg=r;});
+ await page.route('**/late-tall.png',async route=>{
+  await pagImgGate;
+  await route.continue();
+ });
+ await open(page,'paginated','/sample-long-late.epub');
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='location').at(-1)?.progress),{timeout:15000}).toEqual(expect.any(Number));
+ const locPagCh2=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:toc[1].href});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locPagCh2);
+ // Advance one page in chapter 2 so p10/mid-chapter is past the upstream image
+ const locPagNext=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:3,kind:'next'});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locPagNext);
+ await waitForSettledAnimations(page);
+
+ const pagAnchorId=await page.evaluate(()=>{
+  const rr=document.querySelector('#reader')!.getBoundingClientRect();
+  for(const f of document.querySelectorAll('iframe')){
+   const doc=f.contentDocument;
+   if(!doc?.body?.textContent?.includes('第二章'))continue;
+   const fr=f.getBoundingClientRect();
+   for(const p of doc.querySelectorAll('p[id^="p"]')){
+    if(p.id==='pimg')continue;
+    const r=p.getBoundingClientRect();
+    if(fr.left+r.right>rr.left+2&&fr.left+r.left<rr.right-2&&fr.top+r.bottom>rr.top+2&&fr.top+r.top<rr.bottom-2){
+     return p.id;
+    }
+   }
+  }
+  return '';
+ });
+ expect(pagAnchorId).toMatch(/^p\d+$/);
+ const prePagLoc=await latestLocation(page);
+ expect(prePagLoc.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+
+ await startFrameProbe(page);
+ await page.evaluate(()=>{
+  for(const f of document.querySelectorAll('iframe')){
+   const img=f.contentDocument?.getElementById('late-img') as HTMLImageElement|null;
+   if(img&&img.dataset.lateSrc){img.src=img.dataset.lateSrc;break;}
+  }
+ });
+ releasePagImg();
+ await expect.poll(async()=>(await measureP10())?.imgNaturalHeight,{timeout:8000}).toBe(960);
+ await page.evaluate(()=>new Promise<void>(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>requestAnimationFrame(()=>r())))));
+ const pagProbe=await stopFrameProbe(page);
+ const pagAnchorStillVisible=await page.evaluate((id)=>{
+  const rr=document.querySelector('#reader')!.getBoundingClientRect();
+  for(const f of document.querySelectorAll('iframe')){
+   const doc=f.contentDocument;
+   if(!doc?.body?.textContent?.includes('第二章'))continue;
+   const el=doc.getElementById(id);
+   if(!el)continue;
+   const fr=f.getBoundingClientRect();
+   const r=el.getBoundingClientRect();
+   return fr.left+r.right>rr.left+2&&fr.left+r.left<rr.right-2&&fr.top+r.bottom>rr.top+2&&fr.top+r.top<rr.bottom-2;
+  }
+  return false;
+ },pagAnchorId);
+ const postPagLoc=await latestLocation(page);
+ expect(pagAnchorStillVisible).toBe(true);
+ expect(postPagLoc.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+ expect(postPagLoc.progress).toBeLessThan(1);
+ expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
+ expect(pagProbe.blankFrameCount).toBe(0);
+ expect(pagProbe.removedIframes).toBe(0);
+ await page.unroute('**/late-tall.png');
+});
+
+test('stage04 P0-14/P1-03: non-last long-chapter end (章末) stays anchored across mode switches, typography, resize, and reopen',async({page})=>{
+ for(const startSize of [{width:1280,height:820},{width:1024,height:720}]){
+  await page.setViewportSize(startSize);
+  await open(page,'scrolled','/sample-long.epub');
+  await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='location').at(-1)?.progress),{timeout:15000}).toEqual(expect.any(Number));
+  const toc=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+  expect(toc.length).toBe(3);
+
+  // Locate to non-last long chapter (chapter 2 -> c1.xhtml, /6/4, paragraphs p0..p21)
+  const locCh2=await eventCount(page,'location');
+  await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:toc[1].href});
+  await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locCh2);
+  await waitForSettledAnimations(page);
+
+ // Scroll to the chapter end (p21, final paragraph of chapter 2) so p21 itself is the top anchor while chapter 3 peeks below
+ const scrollP21NearTop=async()=>page.evaluate(()=>{
+  const container=document.querySelector<HTMLElement>('.epub-container')!;
+  for(const f of document.querySelectorAll('iframe')){
+   const p21=f.contentDocument?.getElementById('p21');
+   if(!p21)continue;
+   const fr=f.getBoundingClientRect();
+   const cr=container.getBoundingClientRect();
+   const before=container.scrollTop;
+   const target=Math.max(0,container.scrollTop+(fr.top-cr.top)+p21.getBoundingClientRect().top-2);
+   container.scrollTop=target;
+   return Math.abs(container.scrollTop-before)>1;
+  }
+  return false;
+ });
+ // First scroll brings chapter 2 bottom into view so continuous manager appends chapter 3 below
+ const locBeforeEnd1=await eventCount(page,'location');
+ if(await scrollP21NearTop()){
+  await expect.poll(()=>eventCount(page,'location'),{timeout:8000}).toBeGreaterThan(locBeforeEnd1);
+ }
+ await expect.poll(()=>page.evaluate(()=>Array.from(document.querySelectorAll('iframe')).some(f=>f.contentDocument?.body?.textContent?.includes('第三章')&&f.getBoundingClientRect().height>200)),{timeout:8000}).toBe(true);
+ // Second scroll (only if chapter 3 append unlocked further scroll range) positions p21 right near viewport top
+ const locBeforeEnd2=await eventCount(page,'location');
+ if(await scrollP21NearTop()){
+  await expect.poll(()=>eventCount(page,'location'),{timeout:8000}).toBeGreaterThan(locBeforeEnd2);
+ }
+ await waitForSettledAnimations(page);
+
+  const isParagraphVisible=async(id:string)=>page.evaluate((targetId)=>{
+   const rr=document.querySelector('#reader')!.getBoundingClientRect();
+   for(const f of document.querySelectorAll('iframe')){
+    const doc=f.contentDocument;
+    if(!doc?.body?.textContent?.includes('第二章'))continue;
+    const el=doc.getElementById(targetId);
+    if(!el)continue;
+    const fr=f.getBoundingClientRect();
+    const r=el.getBoundingClientRect();
+    return fr.left+r.right>rr.left+2&&fr.left+r.left<rr.right-2&&fr.top+r.bottom>rr.top+2&&fr.top+r.top<rr.bottom-2;
+   }
+   return false;
+  },id);
+  const extractParagraphId=(cfi:string)=>[...cfi.matchAll(/\[([^\]]+)\]/g)].map(m=>m[1]).find(id=>/^p\d+$/.test(id))||'';
+
+  const atEnd=await latestLocation(page);
+  expect(atEnd.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+  expect(atEnd.cfi).toContain('[p21]');
+  expect(atEnd.progress).toBeLessThan(1);
+  expect(await isParagraphVisible('p21')).toBe(true);
+  expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
+
+  await startFrameProbe(page);
+  const activeCh2Uid=await page.evaluate(()=>{
+   for(const f of document.querySelectorAll('iframe')){
+    if(f.contentDocument?.getElementById('p21'))return f.dataset.probeUid||'';
+   }
+   return '';
+  });
+  expect(activeCh2Uid).toBeTruthy();
+
+  // First verify wide<->narrow resize directly at chapter-end p21 keeps p21 visible
+  const otherSize=startSize.width===1280?{width:1024,height:720}:{width:1280,height:820};
+  await resizeAndWaitForReflow(page,otherSize.width,otherSize.height);
+  expect((await latestLocation(page)).cfi).toMatch(/^epubcfi\(\/6\/4!/);
+  expect((await latestLocation(page)).progress).toBeLessThan(1);
+  expect(await isParagraphVisible('p21')).toBe(true);
+  expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
+
+  await resizeAndWaitForReflow(page,startSize.width,startSize.height);
+  expect((await latestLocation(page)).cfi).toMatch(/^epubcfi\(\/6\/4!/);
+  expect((await latestLocation(page)).progress).toBeLessThan(1);
+  expect(await isParagraphVisible('p21')).toBe(true);
+  expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
+
+  // Bidirectional mode switches + typography at non-last chapter end:
+  // Steps 0..1 preserve p21 itself; every step preserves its pre-step anchor, sameChapter=true, atBookEnd=false, progress<1
+  const seq=[
+   {req:3,mode:'paginated',font_size:24,line_height:2.0,width:760,requireP21:true},
+   {req:4,mode:'scrolled',font_size:22,line_height:1.9,width:700,requireP21:true},
+   {req:5,mode:'paginated',font_size:20,line_height:1.9,width:720,requireP21:false},
+   {req:6,mode:'scrolled',font_size:20,line_height:1.9,width:720,requireP21:false},
+  ];
+  for(const step of seq){
+   const preStepLoc=await latestLocation(page);
+   const preStepAnchorId=extractParagraphId(preStepLoc.cfi);
+   const n=await eventCount(page,'location');
+   await command(page,{version:1,session:'test',request_id:step.req,kind:'configure',theme:{...theme,font_size:step.font_size,line_height:step.line_height,width:step.width},mode:step.mode});
+   await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(n);
+   await waitForSettledAnimations(page);
+   const cur=await latestLocation(page);
+   expect(cur.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+   expect(cur.progress).toBeLessThan(1);
+   expect(await page.locator('#reading-progress').getAttribute('aria-valuetext')).not.toBe('100%');
+   if(step.requireP21)expect(await isParagraphVisible('p21')).toBe(true);
+   if(preStepAnchorId)expect(await isParagraphVisible(preStepAnchorId)).toBe(true);
+   const check=await page.evaluate(([pre,m])=>(window as any).__glowCheckRestore(pre,m),[preStepLoc.cfi,step.mode]);
+   expect(check.ok).toBe(true);
+   expect(check.sameChapter).toBe(true);
+   expect(check.atBookEnd).toBe(false);
+  }
+
+  const afterResize=await latestLocation(page);
+  const probe=await stopFrameProbe(page);
+  expect(probe.blankFrameCount).toBe(0);
+  expect(probe.lastUids).toContain(activeCh2Uid);
+
+  // Reopen at saved chapter-end CFI restores chapter 2 end without jumping to chapter 3 or triggering book end
+  await page.reload();
+  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='ready'))).toBeTruthy();
+  await command(page,{version:1,session:'test',request_id:1,kind:'open',url:'/sample-long.epub',theme,mode:'scrolled',cfi:afterResize.cfi});
+  await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='opened'))).toBeTruthy();
+  await expect.poll(()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='location').at(-1)?.progress),{timeout:15000}).toEqual(expect.any(Number));
+  await waitForSettledAnimations(page);
+  const reopened=await latestLocation(page);
+  expect(reopened.cfi).toMatch(/^epubcfi\(\/6\/4!/);
+  expect(reopened.progress).toBeLessThan(1);
+  expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
+ }
+});
+
+test('stage05 P1-02: footnote card, pill, and visible selection lines stay pairwise disjoint across viewports, positions, reversed multi-line, soft keyboard, dark/light, EN, and 200% zoom',async({page})=>{
+ test.setTimeout(90000);
+ const rectWithinViewport=(r:{left:number;top:number;right:number;bottom:number;width:number;height:number},vw:number,vh:number)=>{
+  expect(r.width).toBeGreaterThan(20);
+  expect(r.height).toBeGreaterThan(20);
+  expect(r.left).toBeGreaterThanOrEqual(-0.5);
+  expect(r.top).toBeGreaterThanOrEqual(-0.5);
+  expect(r.right).toBeLessThanOrEqual(vw+0.5);
+  expect(r.bottom).toBeLessThanOrEqual(vh+0.5);
+ };
+ const cases=[
+  {tag:'1024x720-night',vw:1024,vh:720,t:{...theme,id:'night',paper:'#121821',text:'#e8efea',accent:'#7eb6e6',locale:'zh-CN',font_size:19},positions:['first','middle','last','multiline-rev'] as const},
+  {tag:'900x680-forest',vw:900,vh:680,t:{...theme,id:'forest',paper:'#f8fcff',text:'#1a324c',accent:'#1f66a6',locale:'zh-CN',font_size:19},positions:['first','middle','last','multiline-rev'] as const},
+  {tag:'540x720-night',vw:540,vh:720,t:{...theme,id:'night',paper:'#121821',text:'#e8efea',accent:'#7eb6e6',locale:'zh-CN',font_size:19},positions:['first','middle','last','multiline-rev'] as const},
+  {tag:'540x420-softkb-night',vw:540,vh:420,t:{...theme,id:'night',paper:'#121821',text:'#e8efea',accent:'#7eb6e6',locale:'zh-CN',font_size:19},positions:['middle','last'] as const},
+  {tag:'1024x720-en-light',vw:1024,vh:720,t:{...theme,id:'paper',paper:'#f6f0e4',text:'#2a2118',accent:'#9b5723',locale:'en-US',font_size:19},positions:['first','middle','last'] as const},
+  {tag:'1280x820-zoom200-dark',vw:1280,vh:820,t:{...theme,id:'night',paper:'#121821',text:'#e8efea',accent:'#7eb6e6',locale:'zh-CN',font_size:36},positions:['first','middle','last'] as const},
+ ];
+ for(const c of cases){
+  await page.setViewportSize({width:c.vw,height:c.vh});
+  await open(page,'scrolled','/book.epub',c.t);
+  const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+  await frame.evaluate((isEn)=>{
+   const body=document.body;
+   body.innerHTML='';
+   const mk=(id:string,txt:string)=>{const p=document.createElement('p');p.id=id;p.textContent=txt;body.appendChild(p);return p;};
+   if(isEn){
+    mk('s-first','First line with solitude under a quiet evening lamp.');
+    for(let i=1;i<=3;i++)mk(`s-pad-a${i}`,`Filler paragraph ${i} to create realistic vertical reading flow across the viewport.`);
+    mk('s-mid','In the middle of the page, serendipity arrives when the mind rests.');
+    for(let i=1;i<=12;i++)mk(`s-pad-b${i}`,`Lower filler paragraph ${i} keeping the document tall enough to test scrolling, bottom flipping, and viewport clipping.`);
+    mk('s-last','Near the end of the page, stillness and solitude settle softly.');
+   }else{
+    mk('s-first','首行对照：复行数十步，豁然开朗。');
+    for(let i=1;i<=2;i++)mk(`s-pad-a${i}`,`前导段落第${i}节，用来模拟标题下方自然阅读高度，复现原审计中段选句坐标位置。`);
+    mk('s-mid','复行数十步，豁然开朗。');
+    mk('s-multi-1','跨行第一段：林尽水源，便得一山，山有小口，仿佛若有光，便舍船从口入。');
+    mk('s-multi-2','跨行第二段：初极狭，才通人，复行数十步，豁然开朗，土地平旷，屋舍俨然。');
+    for(let i=1;i<=12;i++)mk(`s-pad-b${i}`,`中后段正文填充第${i}段：夜雨敲窗，灯下慢读，确保页面具备完整纵向滚动与末行贴底触发翻转条件。`);
+    mk('s-last','末行测试：清风徐来，豁然开朗，水波不兴。');
+   }
+  },c.t.locale==='en-US');
+
+  for(const pos of c.positions){
+   await frame.evaluate((which)=>{
+    const sel=getSelection()!;
+    sel.removeAllRanges();
+    if(which==='first'){
+     const el=document.getElementById('s-first')!;
+     el.scrollIntoView({block:'start'});
+     const r=document.createRange();r.selectNodeContents(el);sel.addRange(r);
+     el.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+    }else if(which==='middle'){
+     const el=document.getElementById('s-mid')!;
+     el.scrollIntoView({block:'center'});
+     const r=document.createRange();r.selectNodeContents(el);sel.addRange(r);
+     el.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+    }else if(which==='last'){
+     const el=document.getElementById('s-last')!;
+     el.scrollIntoView({block:'end'});
+     const r=document.createRange();r.selectNodeContents(el);sel.addRange(r);
+     el.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+    }else{
+     const p1=document.getElementById('s-multi-1')!;
+     const p2=document.getElementById('s-multi-2')!;
+     p1.scrollIntoView({block:'center'});
+     const t1=p1.firstChild!, t2=p2.firstChild!;
+     sel.setBaseAndExtent(t2,(t2.textContent||'').length,t1,0);
+     p1.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+    }
+   },pos);
+   await expect(page.locator('#selection-pill')).toBeVisible();
+   await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-disabled','false');
+   await page.locator('#footnote-btn').click();
+   await expect(page.locator('#footnote-card')).toBeVisible();
+   const probe=await page.evaluate(()=>(window as any).__glowLayoutProbe());
+   expect(probe.selectionLines.length,`[${c.tag}/${pos}] must have visible selection lines`).toBeGreaterThan(0);
+   expect(probe.overlapPillVsLines,`[${c.tag}/${pos}] pill must not overlap selection lines`).toBeLessThanOrEqual(0.01);
+   expect(probe.overlapCardVsLines,`[${c.tag}/${pos}] footnote card must not overlap selection lines`).toBeLessThanOrEqual(0.01);
+   expect(probe.overlapCardVsPill,`[${c.tag}/${pos}] footnote card must not overlap pill`).toBeLessThanOrEqual(0.01);
+   rectWithinViewport(probe.pillRect,c.vw,c.vh);
+   rectWithinViewport(probe.footnoteRect,c.vw,c.vh);
+   if(pos==='multiline-rev'){
+    expect(probe.activeSelectionReversed).toBe(true);
+    expect(probe.activeLine).toBeTruthy();
+   }
+   // Esc closes footnote card first while keeping selection and pill usable
+   const escBefore=await eventCount(page,'escape');
+   await page.keyboard.press('Escape');
+   await expect(page.locator('#footnote-card')).toBeHidden();
+   await expect(page.locator('#selection-pill')).toBeVisible();
+   expect(await eventCount(page,'escape')).toBe(escBefore);
+   const selAlive=await frame.evaluate(()=>{const s=getSelection();return Boolean(s&&!s.isCollapsed&&s.toString().trim().length>0);});
+   expect(selAlive,`[${c.tag}/${pos}] selection must remain active after closing footnote card`).toBe(true);
+   await page.keyboard.press('Escape');
+   await expect(page.locator('#selection-pill')).toBeHidden();
+  }
+ }
+});
+
+test('stage05 P2-03: unindexed footnote explanation is discoverable by keyboard/touch/screen-reader with >=4.5:1 contrast, zero auto-send, and <=140ms/<=180ms timing budgets',async({page})=>{
+ const contrastOf=async()=>{
+  return page.evaluate(()=>{
+   const parseRgb=(s:string)=>{const m=s.match(/rgba?\(([^)]+)\)/);if(!m)return [0,0,0,1];const p=m[1].split(/[\s,/]+/).filter(Boolean).map(Number);return [p[0]||0,p[1]||0,p[2]||0,p[3]??1];};
+   const blend=(fg:number[],bg:number[],op:number)=>{const a=(fg[3]??1)*op;return [fg[0]*a+bg[0]*(1-a),fg[1]*a+bg[1]*(1-a),fg[2]*a+bg[2]*(1-a)];};
+   const lum=(c:number[])=>{const lin=(v:number)=>{const x=v/255;return x<=0.04045?x/12.92:Math.pow((x+0.055)/1.055,2.4);};return 0.2126*lin(c[0])+0.7152*lin(c[1])+0.0722*lin(c[2]);};
+   const ratio=(a:number[],b:number[])=>{const la=lum(a),lb=lum(b);return (Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05);};
+   const pillEl=document.querySelector('#selection-pill')!;
+   const btnEl=document.querySelector('#footnote-btn')!;
+   const bg=parseRgb(getComputedStyle(pillEl).backgroundColor);
+   const fg=parseRgb(getComputedStyle(btnEl).color);
+   const op=Number(getComputedStyle(btnEl).opacity||'1');
+   const btnContrast=Number(ratio(blend(fg,bg,op),bg).toFixed(2));
+   let noteContrast:number|null=null;
+   let readingContrast:number|null=null;
+   const card=document.querySelector('#footnote-card')!;
+   if(card.matches(':popover-open')||card.getAttribute('data-popover-open')==='yes'){
+    const cardBg=parseRgb(getComputedStyle(card).backgroundColor);
+    const noteFg=parseRgb(getComputedStyle(document.querySelector('#fn-note')!).color);
+    const readFg=parseRgb(getComputedStyle(document.querySelector('#fn-reading')!).color);
+    noteContrast=Number(ratio(blend(noteFg,cardBg,1),cardBg).toFixed(2));
+    readingContrast=Number(ratio(blend(readFg,cardBg,1),cardBg).toFixed(2));
+   }
+   return {op,btnContrast,noteContrast,readingContrast};
+  });
+ };
+
+ for(const variant of [
+  {id:'forest',paper:'#f8fcff',text:'#1a324c',accent:'#1f66a6',locale:'zh-CN',missWord:'今天',hitWord:'豁然开朗'},
+  {id:'night',paper:'#121821',text:'#e8efea',accent:'#7eb6e6',locale:'zh-CN',missWord:'今天',hitWord:'豁然开朗'},
+  {id:'paper',paper:'#f6f0e4',text:'#2a2118',accent:'#9b5723',locale:'en-US',missWord:'today',hitWord:'solitude'},
+ ]){
+  await page.setViewportSize({width:1024,height:720});
+  await open(page,'scrolled','/book.epub',{...theme,...variant});
+  const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+  await frame.evaluate(([miss,hit])=>{
+   document.body.innerHTML=`<p id="p-miss">${miss}的风很轻。</p><p id="p-hit">复行数十步，${hit}。</p>`;
+  },[variant.missWord,variant.hitWord]);
+
+  // 1. Unindexed word ("今天" / "today") + timing budget (<=140ms mouseup -> pill)
+  const pillMs=await page.evaluate(async()=>{
+   const iframe=document.querySelector('iframe')!;
+   const doc=iframe.contentDocument!;
+   const p=doc.getElementById('p-miss')!;
+   const textNode=p.firstChild!;
+   const r=doc.createRange();
+   r.setStart(textNode,0);r.setEnd(textNode,Math.min(5,(textNode.textContent||'').length));
+   const sel=doc.getSelection()!;sel.removeAllRanges();sel.addRange(r);
+   const t0=performance.now();
+   p.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+   await new Promise<void>((resolve,reject)=>{
+    const deadline=performance.now()+1000;
+    const tick=()=>{
+     const el=document.querySelector('#selection-pill')!;
+     if(el.matches(':popover-open')||el.getAttribute('data-popover-open')==='yes'){resolve();return;}
+     if(performance.now()>deadline){reject(new Error('pill timeout'));return;}
+     requestAnimationFrame(tick);
+    };
+    tick();
+   });
+   return performance.now()-t0;
+  });
+  expect(pillMs,`[${variant.id}] release->pill latency must be <=140ms`).toBeLessThanOrEqual(140);
+  // Pill strictly retains 3 groups (4 dots + footnote + echo)
+  await expect(page.locator('#selection-pill .hl-dot')).toHaveCount(4);
+  await expect(page.locator('#selection-pill .pill-action')).toHaveCount(2);
+  await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-disabled','true');
+  await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-describedby','footnote-miss-desc');
+  expect((await page.locator('#footnote-miss-desc').textContent())?.trim().length).toBeGreaterThan(8);
+
+  const beforeOpenContrast=await contrastOf();
+  expect(beforeOpenContrast.op).toBe(1);
+  expect(beforeOpenContrast.btnContrast,`[${variant.id}] disabled footnote text contrast must be >=4.5`).toBeGreaterThanOrEqual(4.5);
+
+  // Keyboard activation (focus + Enter) reveals in-place miss explanation without emitting IPC
+  const fnBefore=await eventCount(page,'footnote');
+  const echoBefore=await eventCount(page,'echo');
+  await page.locator('#footnote-btn').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#footnote-card')).toBeVisible();
+  await expect(page.locator('#footnote-card')).toHaveAttribute('data-state','miss');
+  expect((await page.locator('#live-feedback').textContent())?.trim().length).toBeGreaterThan(8);
+  expect(await eventCount(page,'footnote')).toBe(fnBefore);
+  expect(await eventCount(page,'echo')).toBe(echoBefore);
+  const openContrast=await contrastOf();
+  expect(openContrast.noteContrast!).toBeGreaterThanOrEqual(4.5);
+  expect(openContrast.readingContrast!).toBeGreaterThanOrEqual(4.5);
+  const missProbe=await page.evaluate(()=>(window as any).__glowLayoutProbe());
+  expect(missProbe.overlapCardVsLines).toBeLessThanOrEqual(0.01);
+  expect(missProbe.overlapCardVsPill).toBeLessThanOrEqual(0.01);
+
+  // Esc closes miss card first and restores focus to #footnote-btn
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#footnote-card')).toBeHidden();
+  await expect(page.locator('#selection-pill')).toBeVisible();
+  await expect(page.locator('#footnote-btn')).toBeFocused();
+
+  // Touch/pointer click at real screen coordinates also opens the miss card cleanly
+  const btnBox=(await page.locator('#footnote-btn').boundingBox())!;
+  expect(btnBox).toBeTruthy();
+  await page.mouse.click(btnBox.x+btnBox.width/2,btnBox.y+btnBox.height/2);
+  await expect(page.locator('#footnote-card')).toBeVisible();
+  await page.locator('#fn-close').click();
+  await expect(page.locator('#footnote-card')).toBeHidden();
+
+  // 2. Hit word control ("豁然开朗" / "solitude") + dot click -> highlight timing (<=180ms)
+  await frame.evaluate(()=>{
+   const p=document.getElementById('p-hit')!;
+   const r=document.createRange();r.selectNodeContents(p);
+   const sel=getSelection()!;sel.removeAllRanges();sel.addRange(r);
+   p.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+  });
+  await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-disabled','false');
+  await page.locator('#footnote-btn').click();
+  await expect(page.locator('#footnote-card')).toHaveAttribute('data-state','hit');
+  await page.keyboard.press('Escape');
+
+  const hlMs=await page.evaluate(async()=>{
+   const dot=document.querySelector<HTMLButtonElement>('.hl-dot[data-color="amber"]')!;
+   const t0=performance.now();
+   dot.click();
+   await new Promise<void>((resolve,reject)=>{
+    const deadline=performance.now()+1000;
+    const tick=()=>{
+     if(document.querySelector('[ref="glow-highlight"]')){resolve();return;}
+     if(performance.now()>deadline){reject(new Error('highlight timeout'));return;}
+     requestAnimationFrame(tick);
+    };
+    tick();
+   });
+   return performance.now()-t0;
+  });
+  expect(hlMs,`[${variant.id}] dot click->highlight latency must be <=180ms`).toBeLessThanOrEqual(180);
+ }
+});
+
+test('stage05 P1-01 WebView resize: narrow bottom-dock shrink and side-by-side resize preserve iframe DOM, reversed selection, and active-end visibility',async({page})=>{
+ await page.setViewportSize({width:900,height:680});
+ await open(page,'scrolled','/book.epub',{...theme,id:'night',paper:'#121821',text:'#e8efea',accent:'#7eb6e6'});
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ await frame.evaluate(()=>{
+  document.body.innerHTML='';
+  for(let i=1;i<=24;i++){
+   const p=document.createElement('p');
+   p.id=`para-${i}`;
+   p.textContent=`第${i}段：微光阅读在窄窗打开回响纸条时必须保留正文与反向长选区活动端。`;
+   document.body.appendChild(p);
+  }
+ });
+ await startFrameProbe(page);
+ const initialUid=await page.evaluate(()=>document.querySelector('iframe')?.dataset.probeUid||'');
+ expect(initialUid).toBeTruthy();
+
+ // Scroll to lower-middle and create a reversed multi-paragraph selection
+ await frame.evaluate(()=>{
+  const p1=document.getElementById('para-10')!;
+  const p2=document.getElementById('para-12')!;
+  p2.scrollIntoView({block:'center'});
+  const sel=getSelection()!;
+  sel.setBaseAndExtent(p2.firstChild!,(p2.firstChild!.textContent||'').length,p1.firstChild!,0);
+  p1.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+ });
+ await expect(page.locator('#selection-pill')).toBeVisible();
+ // Click Echo (enters Tier 2; hides pill but keeps iframe DOM selection)
+ await page.locator('#echo').click();
+ await expect.poll(()=>eventCount(page,'echo')).toBe(1);
+
+ // Simulate narrow bottom-dock Echo opening: viewport height shrinks 40% (680 -> 408)
+ await resizeAndWaitForReflow(page,900,408);
+ let probe=await page.evaluate(()=>(window as any).__glowLayoutProbe());
+ expect(probe.activeSelectionReversed).toBe(true);
+ expect(probe.activeLine).toBeTruthy();
+ expect(probe.activeLine.top).toBeGreaterThanOrEqual(0);
+ expect(probe.activeLine.bottom).toBeLessThanOrEqual(408);
+
+ // Simulate soft keyboard further shrinking height (540x240)
+ await resizeAndWaitForReflow(page,540,240);
+ probe=await page.evaluate(()=>(window as any).__glowLayoutProbe());
+ expect(probe.activeSelectionReversed).toBe(true);
+ expect(probe.activeLine).toBeTruthy();
+ expect(probe.activeLine.top).toBeGreaterThanOrEqual(0);
+ expect(probe.activeLine.bottom).toBeLessThanOrEqual(240);
+
+ // Simulate widening to 1024 side-by-side (reader stage 672x642) and closing Echo back to 988x642
+ await resizeAndWaitForReflow(page,672,642);
+ await resizeAndWaitForReflow(page,988,642);
+ probe=await page.evaluate(()=>(window as any).__glowLayoutProbe());
+ expect(probe.activeSelectionReversed).toBe(true);
+ expect(probe.activeLine).toBeTruthy();
+ expect(probe.activeLine.bottom).toBeLessThanOrEqual(642);
+
+ const frames=await stopFrameProbe(page);
+ expect(frames.removedIframes).toBe(0);
+ expect(frames.blankFrameCount).toBe(0);
+ expect(frames.lastUids).toContain(initialUid);
+});

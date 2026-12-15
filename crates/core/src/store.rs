@@ -327,22 +327,38 @@ impl Store {
         Ok(())
     }
 
-    /// Searches personal highlights and journal entries using local SQLite FTS5.
+    /// Searches personal highlights and (when unlocked) journal entries using local SQLite FTS5.
     pub fn search_memories(&self, query: &str, limit: usize) -> Result<Vec<MemoryHit>> {
         let db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
-        db.search_memories(query, limit)
+        db.search_memories_filtered(query, limit, !self.state.journal_locked)
     }
 
-    /// Recalls related past highlights and journal entries for a full selected passage via CJK bigrams + BM25.
+    /// Recalls related past highlights and (when unlocked) journal entries for a full selected passage via CJK bigrams + BM25.
     pub fn recall_related_memories(&self, passage: &str, limit: usize) -> Result<Vec<MemoryHit>> {
+        self.recall_related_memories_for_book(passage, limit, None)
+    }
+
+    /// Recalls related past highlights and (when unlocked) journal entries, excluding journal rows
+    /// when locked and same-book highlights before `LIMIT` inside SQLite FTS5.
+    pub fn recall_related_memories_for_book(
+        &self,
+        passage: &str,
+        limit: usize,
+        exclude_book_id: Option<&str>,
+    ) -> Result<Vec<MemoryHit>> {
         let db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
-        db.recall_related_memories(passage, limit)
+        db.recall_related_memories_filtered(
+            passage,
+            limit,
+            !self.state.journal_locked,
+            exclude_book_id,
+        )
     }
 
     /// Returns monthly reading totals and daily breakdown from `reading_sessions`.
@@ -352,6 +368,15 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
         db.monthly_reading_summary(year_month)
+    }
+
+    #[doc(hidden)]
+    pub fn drop_memory_fts_for_test(&self) -> Result<()> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
+        db.drop_memory_fts_table()
     }
 
     pub fn db_journal_mode(&self) -> Result<String> {
@@ -407,6 +432,10 @@ impl Store {
         echo: EchoResult,
         location: Option<Location>,
     ) -> Result<()> {
+        ensure!(
+            !self.state.journal_locked,
+            "手账私密锁已开启，请先解锁手账后再写入。"
+        );
         self.state.journal.insert(
             0,
             JournalEntry {
@@ -461,7 +490,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn update_journal_entry_reply(&mut self, entry_id: &str, echo: EchoResult) -> Result<bool> {
+        ensure!(
+            !self.state.journal_locked,
+            "手账私密锁已开启，已拒绝写入手账回复；请先解锁手账后再试。"
+        );
+        let Some(idx) = self.state.journal.iter().position(|e| e.id == entry_id) else {
+            return Ok(false);
+        };
+        let previous = self.state.journal.clone();
+        self.state.journal[idx].echo = echo;
+        if let Err(error) = self.save() {
+            self.state.journal = previous;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     pub fn edit_journal(&mut self, edit: impl FnOnce(&mut Vec<JournalEntry>)) -> Result<()> {
+        ensure!(
+            !self.state.journal_locked,
+            "手账私密锁已开启，请先解锁手账后再修改手账。"
+        );
         let previous = self.state.journal.clone();
         let previous_deleted = self.state.deleted_journal_ids.clone();
         edit(&mut self.state.journal);
@@ -470,6 +520,53 @@ impl Store {
                 && !self.state.deleted_journal_ids.iter().any(|d| d == &old.id)
             {
                 self.state.deleted_journal_ids.push(old.id.clone());
+            }
+        }
+        // Keep invariant: an entry present in local journal must not simultaneously carry a local tombstone.
+        self.state
+            .deleted_journal_ids
+            .retain(|deleted_id| !self.state.journal.iter().any(|cur| cur.id == *deleted_id));
+        if self.state.deleted_journal_ids.len() > 500 {
+            let drain = self.state.deleted_journal_ids.len() - 500;
+            self.state.deleted_journal_ids.drain(0..drain);
+        }
+        if let Err(error) = self.save() {
+            self.state.journal = previous;
+            self.state.deleted_journal_ids = previous_deleted;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Atomically and idempotently deletes specific journal entries by ID and writes their sync tombstones.
+    /// Returns the number of entries actually removed. If none matched, performs no write.
+    pub fn delete_journal_entries(&mut self, ids: &[String]) -> Result<usize> {
+        ensure!(
+            !self.state.journal_locked,
+            "手账私密锁已开启，请先解锁手账后再删除手账。"
+        );
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let target_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let removed_ids: Vec<String> = self
+            .state
+            .journal
+            .iter()
+            .filter(|entry| target_set.contains(entry.id.as_str()))
+            .map(|entry| entry.id.clone())
+            .collect();
+        if removed_ids.is_empty() {
+            return Ok(0);
+        }
+        let previous = self.state.journal.clone();
+        let previous_deleted = self.state.deleted_journal_ids.clone();
+        self.state
+            .journal
+            .retain(|entry| !target_set.contains(entry.id.as_str()));
+        for id in &removed_ids {
+            if !self.state.deleted_journal_ids.iter().any(|d| d == id) {
+                self.state.deleted_journal_ids.push(id.clone());
             }
         }
         if self.state.deleted_journal_ids.len() > 500 {
@@ -481,7 +578,7 @@ impl Store {
             self.state.deleted_journal_ids = previous_deleted;
             return Err(error);
         }
-        Ok(())
+        Ok(removed_ids.len())
     }
 
     pub fn add_highlight(
@@ -782,13 +879,146 @@ impl Store {
         Ok(())
     }
 
-    /// Completes a book with a numbered ticket stub and completion letter, archiving it into Journal.
+    fn parse_legacy_ticket_title(entry: &JournalEntry) -> Option<String> {
+        if let Some(q) = entry.echo.quotes.first() {
+            let work = q.work.trim();
+            if !work.is_empty() {
+                return Some(work.to_owned());
+            }
+        }
+        let raw = entry.input.trim();
+        let (prefix, _) = raw.split_once(" · 完读纪念票根")?;
+        let book_part = prefix
+            .split_once('·')
+            .map(|(title, _)| title)
+            .unwrap_or(prefix)
+            .trim()
+            .trim_matches(&['《', '》'][..])
+            .trim();
+        (!book_part.is_empty()).then(|| book_part.to_owned())
+    }
+
+    /// Resolves the single unambiguous completion ticket entry index in `state.journal` owned by `book_id`.
+    ///
+    /// Ownership rules (shared by core updates, shelf/reader/end-of-book reopen, and journal PNG export):
+    /// 1. Primary: `entry.location.book_id == book_id` (stable book identity; never matches other books).
+    /// 2. Legacy unlinked fallback (`entry.location.is_none()` ONLY): matches ONLY when no other book
+    ///    shares `completion_ticket_no` or `title`, AND exact title + exact ticket number + exact
+    ///    `finished_at`/`finish_letter` match a single unlinked ticket. Ambiguous legacy tickets are
+    ///    never bound, mutated, or deleted.
+    pub fn find_ticket_index_for_book(state: &State, book_id: &str) -> Option<usize> {
+        if let Some((idx, _)) = state.journal.iter().enumerate().find(|(_, entry)| {
+            entry.kind == "ticket"
+                && entry
+                    .location
+                    .as_ref()
+                    .is_some_and(|loc| loc.book_id == book_id)
+        }) {
+            return Some(idx);
+        }
+
+        let book = state.books.iter().find(|b| b.id == book_id)?;
+        let ticket_no = book.completion_ticket_no?;
+        let book_title = book.title.trim();
+        if book_title.is_empty() {
+            return None;
+        }
+        let ticket_no_collides = state
+            .books
+            .iter()
+            .any(|other| other.id != book_id && other.completion_ticket_no == Some(ticket_no));
+        let title_collides = state
+            .books
+            .iter()
+            .any(|other| other.id != book_id && other.title.trim() == book_title);
+        if ticket_no_collides || title_collides {
+            return None;
+        }
+
+        let finished_at = book.finished_at.as_deref()?;
+        let finish_letter = book.finish_letter.as_deref()?;
+        let marker_id = format!("ticket-{ticket_no:04}");
+        let marker_suffix = format!("NO.{ticket_no:04}");
+
+        let matches: Vec<usize> = state
+            .journal
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                if entry.kind != "ticket" || entry.location.is_some() {
+                    return None;
+                }
+                let exact_title =
+                    Self::parse_legacy_ticket_title(entry).is_some_and(|title| title == book_title);
+                if !exact_title {
+                    return None;
+                }
+                let exact_ticket_no = entry.echo.quotes.first().is_some_and(|q| q.id == marker_id)
+                    || entry.input.ends_with(&marker_suffix);
+                if !exact_ticket_no {
+                    return None;
+                }
+                if entry.created_at == finished_at && entry.echo.reply == finish_letter {
+                    Some(idx)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if matches.len() == 1 {
+            Some(matches[0])
+        } else {
+            None
+        }
+    }
+
+    pub fn find_ticket_for_book(&self, book_id: &str) -> Option<&JournalEntry> {
+        Self::find_ticket_index_for_book(&self.state, book_id)
+            .and_then(|idx| self.state.journal.get(idx))
+    }
+
+    /// Resolves the book unambiguously associated with a completion ticket entry (if still in library).
+    pub fn find_book_for_ticket<'a>(state: &'a State, entry: &JournalEntry) -> Option<&'a Book> {
+        if entry.kind != "ticket" {
+            return None;
+        }
+        if let Some(loc) = entry.location.as_ref() {
+            return state.books.iter().find(|b| b.id == loc.book_id);
+        }
+        state.books.iter().find(|b| {
+            Self::find_ticket_index_for_book(state, &b.id)
+                .and_then(|idx| state.journal.get(idx))
+                .is_some_and(|matched| matched.id == entry.id)
+        })
+    }
+
+    /// Completes a book with a numbered ticket stub and completion letter, atomically creating
+    /// or updating its owned ticket in Journal without ever deleting other books' tickets.
     pub fn complete_book(
         &mut self,
         book_id: &str,
         letter: String,
         favorite_quote: Option<String>,
     ) -> Result<u32> {
+        self.complete_book_with_target(book_id, letter, favorite_quote, None)
+            .map(|(ticket_no, _)| ticket_no)
+    }
+
+    /// Atomically creates or updates the completion ticket for `book_id`, optionally targeting a
+    /// verified `target_entry_id` owned by `book_id`. Preserves original entry ID, original
+    /// completion timestamp (`finished_at` / `created_at`), `completion_ticket_no`, and `next_ticket_no`.
+    pub fn complete_book_with_target(
+        &mut self,
+        book_id: &str,
+        letter: String,
+        favorite_quote: Option<String>,
+        target_entry_id: Option<&str>,
+    ) -> Result<(u32, String)> {
+        ensure!(
+            !self.state.journal_locked,
+            "手账私密锁已开启，请先解锁手账后再归档完读票根。"
+        );
         let letter = letter.trim().to_owned();
         ensure!(!letter.is_empty(), "完读纪念信内容不能为空");
         let previous_book = self
@@ -799,7 +1029,27 @@ impl Store {
             .cloned()
             .context("书籍已不在书架中")?;
         let previous_next_ticket = self.state.next_ticket_no;
-        let previous_journal_len = self.state.journal.len();
+        let previous_journal = self.state.journal.clone();
+
+        let resolved_idx = Self::find_ticket_index_for_book(&self.state, book_id);
+        let existing_idx = target_entry_id
+            .and_then(|eid| {
+                self.state
+                    .journal
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, entry)| {
+                        entry.id == eid
+                            && entry.kind == "ticket"
+                            && (entry
+                                .location
+                                .as_ref()
+                                .is_some_and(|loc| loc.book_id == book_id)
+                                || resolved_idx == Some(*idx))
+                    })
+                    .map(|(idx, _)| idx)
+            })
+            .or(resolved_idx);
 
         let ticket_no = previous_book
             .completion_ticket_no
@@ -808,8 +1058,20 @@ impl Store {
             self.state.next_ticket_no = ticket_no.saturating_add(1);
         }
 
-        let finished_at = now();
-        let (title, author, minutes, location) = {
+        let updated_at = now();
+        let original_finished_at = existing_idx
+            .and_then(|idx| self.state.journal.get(idx))
+            .map(|entry| entry.created_at.clone())
+            .filter(|ts| !ts.trim().is_empty())
+            .or_else(|| {
+                previous_book
+                    .finished_at
+                    .clone()
+                    .filter(|ts| !ts.trim().is_empty())
+            })
+            .unwrap_or_else(|| updated_at.clone());
+
+        let (title, author, minutes, book_location) = {
             let book = self
                 .state
                 .books
@@ -818,10 +1080,10 @@ impl Store {
                 .context("书籍已不在书架中")?;
             book.shelf_status = Some("finished".into());
             book.progress = Some(1.0);
-            book.finished_at = Some(finished_at.clone());
+            book.finished_at = Some(original_finished_at.clone());
             book.finish_letter = Some(letter.clone());
             book.completion_ticket_no = Some(ticket_no);
-            book.updated_at = Some(finished_at.clone());
+            book.updated_at = Some(updated_at);
             (
                 book.title.clone(),
                 book.author.clone(),
@@ -829,6 +1091,20 @@ impl Store {
                 book.location.clone(),
             )
         };
+
+        let existing_location = existing_idx
+            .and_then(|idx| self.state.journal.get(idx))
+            .and_then(|entry| entry.location.clone())
+            .filter(|loc| loc.book_id == book_id);
+        let ticket_location =
+            Some(
+                book_location
+                    .or(existing_location)
+                    .unwrap_or_else(|| Location {
+                        book_id: book_id.to_owned(),
+                        cfi: String::new(),
+                    }),
+            );
 
         let quote_snippet = favorite_quote
             .map(|q| q.trim().to_owned())
@@ -853,35 +1129,49 @@ impl Store {
             })
             .unwrap_or_default();
 
-        self.state.journal.insert(
-            0,
-            JournalEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                created_at: finished_at,
-                kind: "ticket".into(),
-                input: format!("《{title}》· {author} · 完读纪念票根 NO.{ticket_no:04}"),
-                mood: Some("完读".into()),
-                echo: EchoResult {
-                    quotes,
-                    reply: letter,
-                    demo: false,
+        let formatted_input = format!("《{title}》· {author} · 完读纪念票根 NO.{ticket_no:04}");
+        let entry_id = if let Some(idx) = existing_idx {
+            let entry = &mut self.state.journal[idx];
+            entry.input = formatted_input;
+            entry.mood = Some("完读".into());
+            entry.echo = EchoResult {
+                quotes,
+                reply: letter,
+                demo: false,
+            };
+            entry.location = ticket_location;
+            entry.id.clone()
+        } else {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            self.state.journal.insert(
+                0,
+                JournalEntry {
+                    id: new_id.clone(),
+                    created_at: original_finished_at,
+                    kind: "ticket".into(),
+                    input: formatted_input,
+                    mood: Some("完读".into()),
+                    echo: EchoResult {
+                        quotes,
+                        reply: letter,
+                        demo: false,
+                    },
+                    location: ticket_location,
+                    favorite: true,
                 },
-                location,
-                favorite: true,
-            },
-        );
+            );
+            new_id
+        };
 
         if let Err(error) = self.save() {
             if let Some(book) = self.state.books.iter_mut().find(|b| b.id == book_id) {
                 *book = previous_book;
             }
             self.state.next_ticket_no = previous_next_ticket;
-            if self.state.journal.len() > previous_journal_len {
-                self.state.journal.remove(0);
-            }
+            self.state.journal = previous_journal;
             return Err(error);
         }
-        Ok(ticket_no)
+        Ok((ticket_no, entry_id))
     }
 
     pub fn add_opds_feed(&mut self, name: String, url: String) -> Result<OpdsFeedConfig> {
@@ -1947,5 +2237,554 @@ mod tests {
         assert_eq!(sniff_radio_bg_media(b"\x00\x00\x00\x18ftypwebm"), None);
         assert_eq!(sniff_radio_bg_media(b"<svg></svg>"), None);
         assert_eq!(sniff_radio_bg_media(&[0xFF, 0xD8]), None);
+    }
+
+    #[test]
+    fn privacy_lock_filters_fts5_before_limit_and_blocks_journal_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+        let book1 = store.install_catalog_book("taohuayuan").unwrap();
+        let book2 = store.install_catalog_book("chibi-sushi").unwrap();
+
+        store
+            .add_highlight_styled(
+                &book1,
+                "HL_RECALL_ALLOWED_02 星河落松林".into(),
+                "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+                Some("amber".into()),
+                Some("HL_NOTE_02".into()),
+            )
+            .unwrap();
+        // Same-book highlight in book2 that should be excluded when reading book2
+        store
+            .add_highlight_styled(
+                &book2,
+                "SAME_BOOK_HL_02 星河落松林".into(),
+                "epubcfi(/6/2!/4/2,/1:0,/1:12)".into(),
+                Some("sage".into()),
+                None,
+            )
+            .unwrap();
+        // >12 high-scoring journal entries matching the same query term
+        for i in 0..15 {
+            store
+                .record(
+                    "mood",
+                    format!("JRN_HIGH_SCORE_{i:02} 星河落松林 星河落松林 星河落松林"),
+                    Some("安静".into()),
+                    EchoResult {
+                        quotes: vec![],
+                        reply: format!("JRN_REPLY_{i:02}"),
+                        demo: false,
+                    },
+                    None,
+                )
+                .unwrap();
+        }
+
+        // Unlocked: journal entries are recalled
+        let unlocked_hits = store
+            .recall_related_memories_for_book("星河落松林", 12, Some(&book2))
+            .unwrap();
+        assert!(unlocked_hits.iter().any(|h| h.kind == "journal"));
+
+        // Lock: SQLite FTS5 excludes kind='journal' BEFORE LIMIT 12, so book1 highlight is NOT starved
+        store.state.journal_locked = true;
+        store.save().unwrap();
+
+        let locked_recall = store
+            .recall_related_memories_for_book("星河落松林", 12, Some(&book2))
+            .unwrap();
+        assert!(!locked_recall.is_empty());
+        assert!(locked_recall.iter().all(|h| h.kind != "journal"));
+        assert!(
+            locked_recall
+                .iter()
+                .all(|h| h.book_id.as_deref() != Some(book2.as_str()))
+        );
+        assert!(
+            locked_recall
+                .iter()
+                .any(|h| h.excerpt.contains("HL_RECALL_ALLOWED_02")),
+            "valid cross-book highlight must be recalled despite >12 high-scoring locked journal entries"
+        );
+
+        let locked_search = store.search_memories("星河落松林", 12).unwrap();
+        assert!(!locked_search.is_empty());
+        assert!(locked_search.iter().all(|h| h.kind != "journal"));
+
+        // Locked: writes and Obsidian vault export are rejected at core layer
+        assert!(
+            store
+                .record(
+                    "mood",
+                    "BLOCKED_WRITE".into(),
+                    None,
+                    EchoResult {
+                        quotes: vec![],
+                        reply: String::new(),
+                        demo: false,
+                    },
+                    None,
+                )
+                .is_err()
+        );
+        assert!(store.edit_journal(Vec::clear).is_err());
+        assert!(store.complete_book(&book1, "letter".into(), None).is_err());
+        let vault_dir = dir.path().join("blocked-vault");
+        assert!(crate::exporter::export_obsidian_vault(&store.state, &vault_dir).is_err());
+        assert!(!vault_dir.exists());
+    }
+
+    #[test]
+    fn stage02_p0_03_delete_journal_entries_is_atomic_idempotent_and_keeps_tombstone_invariant() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store
+            .record(
+                "mood",
+                "ENTRY_A".into(),
+                Some("安静".into()),
+                EchoResult {
+                    quotes: vec![],
+                    reply: String::new(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+        store
+            .record(
+                "mood",
+                "ENTRY_B".into(),
+                None,
+                EchoResult {
+                    quotes: vec![],
+                    reply: String::new(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+        let entry_b = store.state.journal[0].clone();
+        let entry_a = store.state.journal[1].clone();
+
+        // Direct delete + reinsert via edit_journal clears local tombstone invariant
+        store
+            .edit_journal(|entries| entries.retain(|e| e.id != entry_a.id))
+            .unwrap();
+        assert!(store.state.deleted_journal_ids.contains(&entry_a.id));
+        store
+            .edit_journal(|entries| entries.push(entry_a.clone()))
+            .unwrap();
+        assert!(
+            !store.state.deleted_journal_ids.contains(&entry_a.id),
+            "reinserting entry locally must clear local tombstone"
+        );
+
+        // Save failure during delete_journal_entries rolls back both journal and tombstones
+        fs::remove_file(dir.path().join("state.json")).unwrap();
+        fs::create_dir(dir.path().join("state.json")).unwrap();
+        assert!(
+            store
+                .delete_journal_entries(std::slice::from_ref(&entry_a.id))
+                .is_err()
+        );
+        assert!(store.state.journal.iter().any(|e| e.id == entry_a.id));
+        assert!(!store.state.deleted_journal_ids.contains(&entry_a.id));
+        fs::remove_dir(dir.path().join("state.json")).unwrap();
+
+        // Successful commit deletes exactly once, records tombstone, and leaves entry_b intact
+        assert_eq!(
+            store
+                .delete_journal_entries(std::slice::from_ref(&entry_a.id))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .delete_journal_entries(std::slice::from_ref(&entry_a.id))
+                .unwrap(),
+            0
+        );
+        assert!(!store.state.journal.iter().any(|e| e.id == entry_a.id));
+        assert!(store.state.journal.iter().any(|e| e.id == entry_b.id));
+        assert_eq!(
+            store
+                .state
+                .deleted_journal_ids
+                .iter()
+                .filter(|id| *id == &entry_a.id)
+                .count(),
+            1
+        );
+
+        // Reopen SQLite confirms persistence
+        let reopened = Store::open(dir.path().into()).unwrap();
+        assert!(!reopened.state.journal.iter().any(|e| e.id == entry_a.id));
+        assert!(reopened.state.journal.iter().any(|e| e.id == entry_b.id));
+        assert!(reopened.state.deleted_journal_ids.contains(&entry_a.id));
+    }
+
+    #[test]
+    fn stage02_p0_07_and_p0_08_atomic_ticket_update_preserves_other_books_orphans_id_and_date() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut dev1 = Store::open(dir1.path().into()).unwrap();
+        let mut dev2 = Store::open(dir2.path().into()).unwrap();
+
+        let book_a = dev1.install_catalog_book("taohuayuan").unwrap();
+        let book_b = dev2.install_catalog_book("chibi-sushi").unwrap();
+        dev1.update_book_meta(&book_a, "三体".into(), "刘慈欣".into())
+            .unwrap();
+        dev2.update_book_meta(&book_b, "三体：黑暗森林".into(), "刘慈欣".into())
+            .unwrap();
+
+        // Both finish offline as their first book -> colliding ticket_no = 1, even with book.location == None!
+        let tno_a = dev1
+            .complete_book(
+                &book_a,
+                "三体初版完读信".into(),
+                Some("给岁月以文明".into()),
+            )
+            .unwrap();
+        let tno_b = dev2
+            .complete_book(
+                &book_b,
+                "黑暗森林完读信".into(),
+                Some("宇宙就是一座黑暗森林".into()),
+            )
+            .unwrap();
+        assert_eq!(tno_a, 1);
+        assert_eq!(tno_b, 1);
+        let ticket_a_orig_id = dev1.state.journal[0].id.clone();
+        let ticket_b_orig = dev2.state.journal[0].clone();
+        assert_eq!(
+            dev1.state.journal[0]
+                .location
+                .as_ref()
+                .map(|l| l.book_id.as_str()),
+            Some(book_a.as_str()),
+            "book completed without reading CFI must still carry stable book_id in ticket location"
+        );
+
+        // Add two same-title different-ID books (小王子) on dev1 and dev2
+        let book_c1 = dev1.install_catalog_book("wangwei-autumn").unwrap();
+        let book_c2 = dev2.install_catalog_book("walden-solitude").unwrap();
+        dev1.update_book_meta(&book_c1, "小王子".into(), "圣埃克苏佩里".into())
+            .unwrap();
+        dev2.update_book_meta(&book_c2, "小王子".into(), "圣埃克苏佩里".into())
+            .unwrap();
+        dev1.complete_book(&book_c1, "小王子一版信".into(), Some("驯服一只狐狸".into()))
+            .unwrap();
+        dev2.complete_book(&book_c2, "小王子二版信".into(), Some("玫瑰独一无二".into()))
+            .unwrap();
+        let ticket_c1_orig = dev1
+            .find_ticket_for_book(&book_c1)
+            .cloned()
+            .expect("c1 ticket linked");
+        let ticket_c2_orig = dev2
+            .find_ticket_for_book(&book_c2)
+            .cloned()
+            .expect("c2 ticket linked");
+
+        // Merge dev2 into dev1
+        let snap2 = crate::sync::SyncSnapshot::from_state(&dev2.state, "dev2".into());
+        let (merged12, _) = crate::sync::merge_state_with_snapshot(&dev1.state, &snap2);
+        dev1.state = merged12;
+
+        // Backdate book_a's original completion date and insert an unlinked orphan legacy ticket (location: None)
+        if let Some(t) = dev1
+            .state
+            .journal
+            .iter_mut()
+            .find(|e| e.id == ticket_a_orig_id)
+        {
+            t.created_at = "2025-05-01T10:00:00Z".into();
+        }
+        if let Some(b) = dev1.state.books.iter_mut().find(|b| b.id == book_a) {
+            b.finished_at = Some("2025-05-01T10:00:00Z".into());
+        }
+        let orphan_ticket = JournalEntry {
+            id: "legacy-orphan-ticket-0001".into(),
+            created_at: "2024-01-01T08:00:00Z".into(),
+            kind: "ticket".into(),
+            input: "《三体》· 刘慈欣 · 完读纪念票根 NO.0001".into(),
+            mood: Some("完读".into()),
+            echo: EchoResult {
+                quotes: vec![Quote {
+                    id: "ticket-0001".into(),
+                    text: "旧孤立票根原文".into(),
+                    author: "刘慈欣".into(),
+                    work: "三体".into(),
+                    edition: "完读纪念票根 NO.0001".into(),
+                    chapter: "静夜完读".into(),
+                    source: "完读仪式".into(),
+                    tags: vec!["完读".into()],
+                    spoiler: false,
+                }],
+                reply: "旧孤立票根信件".into(),
+                demo: false,
+            },
+            location: None,
+            favorite: true,
+        };
+        dev1.state.journal.push(orphan_ticket.clone());
+        dev1.save().unwrap();
+
+        let next_ticket_before = dev1.state.next_ticket_no;
+
+        // Inject real save failure on update -> atomic rollback, zero duplicates, zero tombstones
+        fs::remove_file(dir1.path().join("state.json")).unwrap();
+        fs::create_dir(dir1.path().join("state.json")).unwrap();
+        assert!(
+            dev1.complete_book(&book_a, "失败不应落盘".into(), Some("不应写入".into()))
+                .is_err()
+        );
+        assert_eq!(
+            dev1.find_ticket_for_book(&book_a).unwrap().echo.reply,
+            "三体初版完读信"
+        );
+        assert!(dev1.state.deleted_journal_ids.is_empty());
+        fs::remove_dir(dir1.path().join("state.json")).unwrap();
+
+        // Retry + rapid double-update on book_a
+        let (u1_no, u1_id) = dev1
+            .complete_book_with_target(
+                &book_a,
+                "三体修订完读信".into(),
+                Some("不要回答！".into()),
+                Some(&ticket_a_orig_id),
+            )
+            .unwrap();
+        let (u2_no, u2_id) = dev1
+            .complete_book_with_target(
+                &book_a,
+                "三体终版完读信".into(),
+                Some("给时光以生命".into()),
+                Some(&u1_id),
+            )
+            .unwrap();
+        assert_eq!(u1_no, 1);
+        assert_eq!(u2_no, 1);
+        assert_eq!(u1_id, ticket_a_orig_id);
+        assert_eq!(u2_id, ticket_a_orig_id);
+        assert_eq!(dev1.state.next_ticket_no, next_ticket_before);
+        assert!(
+            dev1.state.deleted_journal_ids.is_empty(),
+            "updating a ticket must never write tombstones"
+        );
+
+        // Verify book_a has exactly 1 ticket, original ID, original date 2025-05-01, updated content
+        let book_a_tickets: Vec<_> = dev1
+            .state
+            .journal
+            .iter()
+            .filter(|e| {
+                e.kind == "ticket" && e.location.as_ref().is_some_and(|l| l.book_id == book_a)
+            })
+            .collect();
+        assert_eq!(book_a_tickets.len(), 1);
+        assert_eq!(book_a_tickets[0].id, ticket_a_orig_id);
+        assert_eq!(book_a_tickets[0].created_at, "2025-05-01T10:00:00Z");
+        assert_eq!(book_a_tickets[0].echo.reply, "三体终版完读信");
+        assert_eq!(book_a_tickets[0].echo.quotes[0].text, "给时光以生命");
+
+        // Verify book_b, book_c1, book_c2, and orphan_ticket are 100% untouched field-for-field
+        let after_b = dev1
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == ticket_b_orig.id)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(after_b).unwrap(),
+            serde_json::to_value(&ticket_b_orig).unwrap()
+        );
+        let after_c1 = dev1
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == ticket_c1_orig.id)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(after_c1).unwrap(),
+            serde_json::to_value(&ticket_c1_orig).unwrap()
+        );
+        let after_c2 = dev1
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == ticket_c2_orig.id)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(after_c2).unwrap(),
+            serde_json::to_value(&ticket_c2_orig).unwrap()
+        );
+        let after_orphan = dev1
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == orphan_ticket.id)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(after_orphan).unwrap(),
+            serde_json::to_value(&orphan_ticket).unwrap()
+        );
+
+        // Sync dev1 back to dev2 and reopen both stores
+        let snap1 = crate::sync::SyncSnapshot::from_state(&dev1.state, "dev1".into());
+        let (merged21, report21) = crate::sync::merge_state_with_snapshot(&dev2.state, &snap1);
+        assert!(report21.changed_local);
+        dev2.state = merged21;
+        dev2.save().unwrap();
+
+        let reopen1 = Store::open(dir1.path().into()).unwrap();
+        let reopen2 = Store::open(dir2.path().into()).unwrap();
+        for store in [&reopen1, &reopen2] {
+            let ta = store.find_ticket_for_book(&book_a).unwrap();
+            assert_eq!(ta.id, ticket_a_orig_id);
+            assert_eq!(ta.created_at, "2025-05-01T10:00:00Z");
+            assert_eq!(ta.echo.reply, "三体终版完读信");
+            assert_eq!(ta.echo.quotes[0].text, "给时光以生命");
+            let tb = store.find_ticket_for_book(&book_b).unwrap();
+            assert_eq!(tb.id, ticket_b_orig.id);
+            assert_eq!(tb.echo.reply, ticket_b_orig.echo.reply);
+            assert!(store.state.journal.iter().any(|e| e.id == orphan_ticket.id));
+            assert!(store.state.deleted_journal_ids.is_empty());
+        }
+    }
+
+    #[test]
+    fn stage06_p1_07_and_p1_08_fts_excludes_demo_and_ticket_no_and_surfaces_fault_until_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let mut store = Store::open(data.clone()).unwrap();
+        let book_id = store.install_catalog_book("starlight-post").unwrap();
+        // Ticket with NO.0001 in stored input, real excerpt & real letter
+        store
+            .complete_book(
+                &book_id,
+                "旧票真信：灯火与晚风相伴。".into(),
+                Some("星光落在木桌的纸页上".into()),
+            )
+            .unwrap();
+        // Legacy demo entry with pre-written reflection & poem
+        let demo_echo = crate::echo::respond("月", Some("疲惫"));
+        let demo_phrase = "今天走到这里";
+        assert!(demo_echo.reply.contains(demo_phrase));
+        store
+            .record(
+                "mood",
+                "雨声停了".into(),
+                Some("疲惫".into()),
+                demo_echo,
+                None,
+            )
+            .unwrap();
+        // User-written text with user NO.0001, #tag, real poem & authorized AI reply
+        store
+            .record(
+                "mood",
+                "自编序列 NO.0001 #星夜 举头望明月低头思故乡".into(),
+                None,
+                EchoResult {
+                    quotes: vec![],
+                    reply: "授权回信：月色清澈如水。".into(),
+                    demo: false,
+                },
+                None,
+            )
+            .unwrap();
+
+        // Demo pre-written reflection MUST NOT be recalled by FTS
+        let demo_hits = store.search_memories(demo_phrase, 10).unwrap();
+        assert!(
+            demo_hits.is_empty(),
+            "demo template reply must not be indexed in memory_fts: {demo_hits:?}"
+        );
+        // Ticket system NO.0001 MUST NOT match the ticket row; only the user-authored NO.0001 note matches
+        let no_hits = store.search_memories("NO.0001", 10).unwrap();
+        assert_eq!(no_hits.len(), 1);
+        assert!(no_hits[0].excerpt.contains("自编序列 NO.0001"));
+        // Real ticket excerpt & completion letter ARE indexed cleanly without NO.0001
+        let ticket_hits = store.search_memories("星光落在木桌", 10).unwrap();
+        assert_eq!(ticket_hits.len(), 1);
+        assert!(!ticket_hits[0].excerpt.contains("NO.0001"));
+        assert_eq!(
+            ticket_hits[0].note.as_deref(),
+            Some("旧票真信：灯火与晚风相伴。")
+        );
+        // Rebuilding FTS preserves exact same clean index
+        store.db_optimize_and_rebuild().unwrap();
+        assert!(store.search_memories(demo_phrase, 10).unwrap().is_empty());
+        assert_eq!(store.search_memories("星光落在木桌", 10).unwrap().len(), 1);
+
+        // P1-08: Real FTS fault injection surfaces Err instead of silent empty Vec, and repair recovers
+        store.drop_memory_fts_for_test().unwrap();
+        assert!(
+            store
+                .recall_related_memories_for_book("星光落在木桌的纸页上", 12, None)
+                .is_err()
+        );
+        store.db_optimize_and_rebuild().unwrap();
+        let recovered = store
+            .recall_related_memories_for_book("星光落在木桌的纸页上", 12, None)
+            .unwrap();
+        assert!(!recovered.is_empty());
+
+        // P0-12: update_journal_entry_reply updates target entry only, respects lock, and persists
+        let target_id = store.state.journal[0].id.clone();
+        let other_id = store.state.journal[1].id.clone();
+        let other_before = store.state.journal[1].echo.reply.clone();
+        store.state.journal_locked = true;
+        assert!(
+            store
+                .update_journal_entry_reply(
+                    &target_id,
+                    EchoResult {
+                        quotes: vec![],
+                        reply: "锁态不可写".into(),
+                        demo: false,
+                    }
+                )
+                .is_err()
+        );
+        store.state.journal_locked = false;
+        assert!(
+            store
+                .update_journal_entry_reply(
+                    &target_id,
+                    EchoResult {
+                        quotes: vec![],
+                        reply: "更新后的单条心情回复".into(),
+                        demo: false,
+                    }
+                )
+                .unwrap()
+        );
+        let reopened = Store::open(data).unwrap();
+        assert_eq!(
+            reopened
+                .state
+                .journal
+                .iter()
+                .find(|e| e.id == target_id)
+                .unwrap()
+                .echo
+                .reply,
+            "更新后的单条心情回复"
+        );
+        assert_eq!(
+            reopened
+                .state
+                .journal
+                .iter()
+                .find(|e| e.id == other_id)
+                .unwrap()
+                .echo
+                .reply,
+            other_before
+        );
     }
 }

@@ -68,39 +68,40 @@ impl ReadingApp {
         if self.is_dark() { 0xdfac60 } else { 0x8d551a }
     }
     pub(super) fn input_border_hex(&self) -> u32 {
-        if self.is_dark() {
+        let t = self.theme();
+        let paper = hex(&t.paper);
+        let ink = hex(&t.text);
+        let preferred = if self.is_dark() {
             0x64788e
-        } else if matches!(self.theme().id.as_str(), "paper" | "spirited" | "kiki") {
+        } else if matches!(t.id.as_str(), "paper" | "spirited" | "kiki") {
             0x7b736a
         } else {
             0x6b7f94
-        }
-    }
-    /// Adapts a public-domain catalog card accent hex so it stays WCAG AA legible on both light and dark paper.
-    pub(super) fn catalog_accent_hex(&self, raw_hex: &str) -> u32 {
-        if !self.is_dark() {
-            return hex(raw_hex);
-        }
-        let paper = &self.theme().paper;
-        if glow_core::theme::contrast(raw_hex, paper) >= 4.5 {
-            return hex(raw_hex);
-        }
-        let c = hex(raw_hex);
-        let lift = |channel: u32| -> u32 {
-            let v = channel as f32 / 255.0;
-            let lifted = (v * 0.45 + 0.52).clamp(0.0, 1.0);
-            (lifted * 255.0).round() as u32
         };
-        let r = lift((c >> 16) & 0xff);
-        let g = lift((c >> 8) & 0xff);
-        let b = lift(c & 0xff);
-        let adapted = (r << 16) | (g << 8) | b;
-        let adapted_str = format!("#{adapted:06X}");
-        if glow_core::theme::contrast(&adapted_str, paper) >= 4.5 {
-            adapted
-        } else {
-            hex(&self.theme().accent)
+        glow_core::theme::derive_functional_border(paper, ink, preferred)
+    }
+    /// Adapts a public-domain catalog card accent hex so it stays WCAG AA legible (<80% sat) on both light and dark paper.
+    pub(super) fn catalog_accent_hex(&self, raw_hex: &str) -> u32 {
+        let t = self.theme();
+        let paper = hex(&t.paper);
+        let accent = hex(&t.accent);
+        let raw = hex(raw_hex);
+        let ok = |c: u32| {
+            glow_core::theme::contrast_u32(c, paper) >= 4.5
+                && glow_core::theme::hsl_saturation(c) < 0.80
+        };
+        if ok(raw) {
+            return raw;
         }
+        let target = hex(&t.text);
+        for step in 1..=10 {
+            let alpha = step as f32 * 0.08;
+            let blended = glow_core::theme::blend_over(target, alpha, raw);
+            if ok(blended) {
+                return blended;
+            }
+        }
+        accent
     }
     #[allow(dead_code)]
     pub(super) fn is_prism(&self) -> bool {
@@ -182,15 +183,68 @@ impl ReadingApp {
         }
     }
     pub(super) fn theme_cover_palette(&self) -> [u32; 4] {
-        match self.theme().id.as_str() {
+        let t = self.theme();
+        match t.id.as_str() {
             "forest" => [0x2b6294, 0x3b729c, 0x385e82, 0x4b6b8e],
+            "paper" => [0x7a573b, 0x62584c, 0x566458, 0x6b564a],
             "totoro" => [0x365c43, 0x4b6f50, 0x5c6d4c, 0x3d5c52],
             "spirited" => [0x8c4442, 0x6b4c5e, 0x456278, 0x995d4c],
             "howl" => [0x554c82, 0x6e5a88, 0x48667d, 0x7b6078],
             "kiki" => [0x9c5739, 0x7c5a44, 0x3f6478, 0xa16f43],
+            "night" => [0x284d42, 0x2d4854, 0x3c5246, 0x2f434a],
             "lantern" => [0x6e322e, 0x4d354a, 0x7a5032, 0x384359],
-            _ => [0x385043, 0x69503d, 0x364d56, 0x524656],
+            "prism" => [0x2a3e54, 0x344a62, 0x2c4252, 0x394b5e],
+            _ => {
+                let bg = hex(&t.background);
+                let paper = hex(&t.paper);
+                let text = hex(&t.text);
+                let accent = hex(&t.accent);
+                let muted = hex(&t.muted);
+                [
+                    glow_core::theme::blend_over(accent, 0.72, bg),
+                    glow_core::theme::blend_over(muted, 0.68, paper),
+                    glow_core::theme::blend_over(text, 0.52, accent),
+                    glow_core::theme::blend_over(accent, 0.55, text),
+                ]
+            }
         }
+    }
+    /// Theme-derived book spine shadow crease (replaces hardcoded pure black).
+    pub(super) fn spine_shadow_color(&self) -> Hsla {
+        let t = self.theme();
+        let base = if self.is_dark() {
+            glow_core::theme::blend_over(hex(&t.background), 0.78, 0x0a0d12)
+        } else {
+            hex(&t.text)
+        };
+        rgb(base)
+            .opacity(if self.is_dark() { 0.34 } else { 0.24 })
+            .into()
+    }
+    /// Theme-derived book spine highlight seam (replaces hardcoded pure white).
+    pub(super) fn spine_highlight_color(&self) -> Hsla {
+        let t = self.theme();
+        let tint = if self.is_dark() {
+            hex(&t.text)
+        } else {
+            hex(&t.paper)
+        };
+        rgb(tint)
+            .opacity(if self.is_dark() { 0.16 } else { 0.24 })
+            .into()
+    }
+    /// Unified theme-derived modal backdrop scrim (replaces scattered hardcoded dark overlays).
+    pub(super) fn modal_scrim(&self) -> Hsla {
+        let t = self.theme();
+        let dark = self.is_dark();
+        let scrim_rgb = if dark {
+            glow_core::theme::blend_over(hex(&t.background), 0.72, 0x080b10)
+        } else {
+            glow_core::theme::blend_over(hex(&t.text), 0.80, hex(&t.background))
+        };
+        rgb(scrim_rgb)
+            .opacity(if dark { 0.72 } else { 0.48 })
+            .into()
     }
     #[allow(dead_code)]
     pub(super) fn theme_hud_palette(&self) -> (u32, Rgba) {
@@ -208,10 +262,8 @@ impl ReadingApp {
         if self.frame_scheduled || self.theme().reduced_motion {
             return;
         }
-        #[cfg(all(test, feature = "ui-test"))]
-        {
-            self.motion_frame_requests += 1;
-        }
+        self.motion_frame_requests += 1;
+        self.record_perf_motion_frame("schedule_motion_frame");
         if cfg!(test) || self.is_smoke() {
             return;
         }
@@ -291,12 +343,14 @@ impl ReadingApp {
             }
         }
         if pool.is_empty() && !self.store.state.journal_locked {
-            for entry in self.store.state.journal.iter().filter(|e| e.favorite) {
-                let text = if !entry.input.trim().is_empty() {
-                    entry.input.clone()
-                } else {
-                    entry.echo.reply.clone()
-                };
+            let en = self.locale().is_english();
+            for entry in self
+                .store
+                .state
+                .journal
+                .iter()
+                .filter(|e| e.favorite && !self.is_journal_entry_pending_delete(&e.id))
+            {
                 let target = entry
                     .location
                     .as_ref()
@@ -305,12 +359,32 @@ impl ReadingApp {
                             && self.store.state.books.iter().any(|b| b.id == loc.book_id)
                     })
                     .map(|loc| (loc.book_id.clone(), loc.cfi.clone()));
-                let en = self.locale().is_english();
-                pool.push((
-                    text,
-                    entry
+                if entry.kind == "ticket" {
+                    let (clean_title, clean_author) = echo::clean_ticket_title_parts(entry, en);
+                    let text = echo::ticket_primary_excerpt(entry)
+                        .or_else(|| echo::real_journal_reply(entry))
+                        .map(str::to_owned);
+                    let Some(text) = text else {
+                        continue;
+                    };
+                    let source = match clean_author {
+                        Some(author) => format!("{clean_title} · {author}"),
+                        None => clean_title,
+                    };
+                    pool.push((text, source, target));
+                } else {
+                    let text = if !entry.input.trim().is_empty() {
+                        Some(entry.input.trim().to_owned())
+                    } else {
+                        echo::real_journal_reply(entry).map(str::to_owned)
+                    };
+                    let Some(text) = text else {
+                        continue;
+                    };
+                    let source = entry
                         .mood
                         .as_ref()
+                        .filter(|m| !m.trim().is_empty())
                         .map(|m| {
                             let m_label = i18n::mood_name(self.locale(), m);
                             if en {
@@ -319,9 +393,9 @@ impl ReadingApp {
                                 format!("收藏心情 · {m_label}")
                             }
                         })
-                        .unwrap_or_else(|| self.tr("收藏回响", "Starred Echo").into()),
-                    target,
-                ));
+                        .unwrap_or_else(|| self.tr("收藏回响", "Starred Echo").into());
+                    pool.push((text, source, target));
+                }
             }
         }
         let total = pool.len();
@@ -335,34 +409,13 @@ impl ReadingApp {
         let (text, source, target) = pool.into_iter().nth(idx)?;
         Some((text, source, target, total))
     }
-    #[allow(dead_code)]
-    pub(super) fn pet_dock(&self, id: &'static str, cx: &Context<Self>) -> impl IntoElement {
-        let snap = self.motion_snapshot();
-        div()
-            .id(id)
-            .cursor_pointer()
-            .rounded_xl()
-            .px_1()
-            .min_w(px(32.))
-            .min_h(px(32.))
-            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                this.act(Action::PetInteract(event.position()), window, cx);
-            }))
-            .child(prism::prism_companion_canvas(snap))
-    }
     pub(super) fn border_subtle(&self) -> Hsla {
-        if self.is_dark() {
-            rgb(0xe7edf5).opacity(0.12).into()
-        } else {
-            rgb(hex(&self.theme().text)).opacity(0.12).into()
-        }
+        rgb(hex(&self.theme().text)).opacity(0.12).into()
     }
     pub(super) fn border_strong(&self) -> Hsla {
-        if self.is_dark() {
-            rgb(0xe7edf5).opacity(0.22).into()
-        } else {
-            rgb(hex(&self.theme().text)).opacity(0.20).into()
-        }
+        rgb(hex(&self.theme().text))
+            .opacity(if self.is_dark() { 0.24 } else { 0.22 })
+            .into()
     }
     pub(super) fn card_surface(&self) -> Rgba {
         rgb(hex(&self.theme().paper))
@@ -391,7 +444,7 @@ impl ReadingApp {
         div()
             .w_full()
             .h(px(1.))
-            .bg(rgb(0xffffff).opacity(if self.is_dark() { 0.14 } else { 0.62 }))
+            .bg(rgb(hex(&self.theme().accent)).opacity(if self.is_dark() { 0.26 } else { 0.20 }))
     }
     pub(super) fn waveform_bars(&self, active: bool, heights: &[f32]) -> Div {
         if !active {
@@ -573,7 +626,7 @@ impl ReadingApp {
     pub(super) fn render_segmented_control<T: Clone + PartialEq + 'static>(
         &self,
         prefix: &'static str,
-        options: Vec<(&str, &'static str, T)>,
+        options: Vec<SegmentedOption<'_, T>>,
         current: &T,
         to_action: impl Fn(T) -> Action + Clone + 'static,
         cx: &Context<Self>,
@@ -588,13 +641,16 @@ impl ReadingApp {
             .bg(self.subtle_surface())
             .border_1()
             .border_color(self.border_subtle());
-        for (idx, (label, selector, val)) in options.into_iter().enumerate() {
-            let active = &val == current;
-            let action = to_action(val);
+        for (idx, opt) in options.into_iter().enumerate() {
+            let active = &opt.value == current;
+            let action = to_action(opt.value);
+            let selector = opt.selector;
+            let label = opt.label.to_owned();
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("{prefix}-{idx}")))
                     .debug_selector(move || selector.to_owned())
+                    .aria_label(label.clone())
                     .cursor_pointer()
                     .min_h(px(32.))
                     .px_3()
@@ -630,7 +686,7 @@ impl ReadingApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.act(action.clone(), window, cx);
                     }))
-                    .child(label.to_owned()),
+                    .child(label),
             );
         }
         bar
@@ -660,7 +716,7 @@ impl ReadingApp {
         let snapped = (((value.clamp(min, max) - min) / step).round() * step + min).clamp(min, max);
         match target {
             SliderTarget::ReaderFontSize => {
-                let next = snapped.round().clamp(14.0, 36.0);
+                let next = snapped.round().clamp(16.0, 32.0);
                 let changed = self.store.state.reader_font_size != Some(next);
                 self.store.state.reader_font_size = Some(next);
                 if changed || commit {
@@ -671,7 +727,7 @@ impl ReadingApp {
                 }
             }
             SliderTarget::ReaderLineHeight => {
-                let next = ((snapped * 10.0).round() / 10.0).clamp(1.3, 2.6);
+                let next = ((snapped * 10.0).round() / 10.0).clamp(1.5, 2.2);
                 let changed = self.store.state.reader_line_height != Some(next);
                 self.store.state.reader_line_height = Some(next);
                 if changed || commit {
@@ -682,7 +738,7 @@ impl ReadingApp {
                 }
             }
             SliderTarget::ReaderWidth => {
-                let next = (snapped.round() as u32).clamp(400, 1100);
+                let next = (snapped.round() as u32).clamp(540, 820);
                 let changed = self.store.state.reader_width != Some(next);
                 self.store.state.reader_width = Some(next);
                 if changed || commit {
@@ -768,26 +824,34 @@ impl ReadingApp {
             }
         }
     }
+    pub(super) fn step_slider_via_action(
+        &mut self,
+        target: SliderTarget,
+        delta: i8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            SliderTarget::ReaderFontSize => self.act(Action::TypeSize(delta), window, cx),
+            SliderTarget::ReaderLineHeight => self.act(Action::TypeLeading(delta), window, cx),
+            SliderTarget::ReaderWidth => self.act(Action::TypeWidth(delta as i16), window, cx),
+            SliderTarget::MasterVolume => self.act(Action::AudioVolume(delta), window, cx),
+            _ => {
+                let (min, max, step) = target.spec();
+                let cur = self.current_slider_value(target);
+                let next_val = (cur + delta as f32 * step).clamp(min, max);
+                self.apply_slider_value(target, next_val, true, Some(window), cx);
+                cx.notify();
+            }
+        }
+    }
     pub(super) fn current_slider_value(&self, target: SliderTarget) -> f32 {
         match target {
-            SliderTarget::ReaderFontSize => self
-                .store
-                .state
-                .reader_font_size
-                .unwrap_or_else(|| self.theme().font_size),
-            SliderTarget::ReaderLineHeight => self
-                .store
-                .state
-                .reader_line_height
-                .unwrap_or_else(|| self.theme().line_height),
-            SliderTarget::ReaderWidth => {
-                self.store
-                    .state
-                    .reader_width
-                    .unwrap_or_else(|| self.theme().width) as f32
-            }
+            SliderTarget::ReaderFontSize => self.effective_reader_font_size(),
+            SliderTarget::ReaderLineHeight => self.effective_reader_line_height(),
+            SliderTarget::ReaderWidth => self.effective_reader_width() as f32,
             SliderTarget::MixTrack(preset) => preset.mix_value(&self.store.state.soundscape_mix),
-            SliderTarget::MasterVolume => self.theme().volume,
+            SliderTarget::MasterVolume => self.theme().volume.clamp(0.05, 1.0),
             SliderTarget::DraftFontSize => self
                 .draft
                 .as_ref()
@@ -883,16 +947,10 @@ impl ReadingApp {
             .aria_numeric_value_step(step as f64)
             .track_focus(focus_handle)
             .on_action(cx.listener(move |this, _: &Previous, window, cx| {
-                let cur = this.current_slider_value(target);
-                let next_val = (cur - step).clamp(min, max);
-                this.apply_slider_value(target, next_val, true, Some(window), cx);
-                cx.notify();
+                this.step_slider_via_action(target, -1, window, cx);
             }))
             .on_action(cx.listener(move |this, _: &Next, window, cx| {
-                let cur = this.current_slider_value(target);
-                let next_val = (cur + step).clamp(min, max);
-                this.apply_slider_value(target, next_val, true, Some(window), cx);
-                cx.notify();
+                this.step_slider_via_action(target, 1, window, cx);
             }))
             .cursor(if is_dragging {
                 CursorStyle::ClosedHand
@@ -912,18 +970,26 @@ impl ReadingApp {
                 }),
             )
             .capture_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                let cur = this.current_slider_value(target);
-                let next = match event.keystroke.key.as_str() {
-                    "left" | "down" => Some((cur - step).clamp(min, max)),
-                    "right" | "up" => Some((cur + step).clamp(min, max)),
-                    "home" => Some(min),
-                    "end" => Some(max),
-                    _ => None,
-                };
-                if let Some(next_val) = next {
-                    this.apply_slider_value(target, next_val, true, Some(window), cx);
-                    cx.stop_propagation();
-                    cx.notify();
+                match event.keystroke.key.as_str() {
+                    "left" | "down" => {
+                        this.step_slider_via_action(target, -1, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "right" | "up" => {
+                        this.step_slider_via_action(target, 1, window, cx);
+                        cx.stop_propagation();
+                    }
+                    "home" => {
+                        this.apply_slider_value(target, min, true, Some(window), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    "end" => {
+                        this.apply_slider_value(target, max, true, Some(window), cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }))
             .child(
@@ -1461,8 +1527,40 @@ pub(super) fn circadian_daylight_stage_for(en: bool) -> (&'static str, bool) {
 pub(super) fn format_journal_markdown(entries: &[JournalEntry]) -> String {
     let mut out = String::from("# 微光手账 · Glow Reading Journal\n\n");
     for entry in entries {
-        let tag = entry.mood.as_deref().unwrap_or("阅读回响");
         let star = if entry.favorite { " ★" } else { "" };
+        if entry.kind == "ticket" {
+            let (clean_title, clean_author) = echo::clean_ticket_title_parts(entry, false);
+            let title_line = match clean_author {
+                Some(author) => format!("{clean_title} · {author}"),
+                None => clean_title,
+            };
+            out.push_str(&format!(
+                "## {} · 完读纸签{}\n\n",
+                display_time(&entry.created_at),
+                star
+            ));
+            if !title_line.trim().is_empty() {
+                out.push_str(&format!("### {title_line}\n\n"));
+            }
+            if let Some(excerpt) = echo::ticket_primary_excerpt(entry) {
+                out.push_str(&format!("> {}\n\n", excerpt.replace('\n', "\n> ")));
+            }
+            if let Some(letter) = echo::real_journal_reply(entry) {
+                out.push_str(letter);
+                out.push_str("\n\n");
+            }
+            out.push_str("---\n\n");
+            continue;
+        }
+        let tag = entry
+            .mood
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(if entry.kind == "selection" {
+                "阅读回响"
+            } else {
+                "随笔"
+            });
         out.push_str(&format!(
             "## {} · {}{}\n\n",
             display_time(&entry.created_at),
@@ -1475,7 +1573,8 @@ pub(super) fn format_journal_markdown(entries: &[JournalEntry]) -> String {
                 entry.input.trim().replace('\n', "\n> ")
             ));
         }
-        for q in &entry.echo.quotes {
+        let real_quotes = echo::real_journal_quotes(entry);
+        for q in &real_quotes {
             out.push_str(&format!(
                 "- 「{}」—— {}《{}》\n",
                 q.text.trim(),
@@ -1483,11 +1582,14 @@ pub(super) fn format_journal_markdown(entries: &[JournalEntry]) -> String {
                 q.work
             ));
         }
-        if !entry.echo.quotes.is_empty() {
+        if !real_quotes.is_empty() {
             out.push('\n');
         }
-        out.push_str(entry.echo.reply.trim());
-        out.push_str("\n\n---\n\n");
+        if let Some(reply) = echo::real_journal_reply(entry) {
+            out.push_str(reply);
+            out.push_str("\n\n");
+        }
+        out.push_str("---\n\n");
     }
     out
 }

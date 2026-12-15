@@ -422,14 +422,16 @@ pub extern "C" fn glow_mobile_daily_rediscovery_json(handle: *mut GlowMobileHand
                     }
                 }
             }
-            for entry in &store.state.journal {
-                if !entry.input.trim().is_empty() {
-                    pool.push((
-                        entry.input.trim().to_owned(),
-                        "微光手账".into(),
-                        entry.mood.clone(),
-                        entry.created_at.clone(),
-                    ));
+            if !store.state.journal_locked {
+                for entry in &store.state.journal {
+                    if !entry.input.trim().is_empty() {
+                        pool.push((
+                            entry.input.trim().to_owned(),
+                            "微光手账".into(),
+                            entry.mood.clone(),
+                            entry.created_at.clone(),
+                        ));
+                    }
                 }
             }
             if pool.is_empty() {
@@ -818,6 +820,78 @@ mod tests {
                 chapter.len()
             );
         }
+
+        unsafe { glow_mobile_close(handle) };
+    }
+
+    #[test]
+    fn mobile_ffi_respects_journal_privacy_lock_for_search_rediscovery_and_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+            let book_id = store.install_catalog_book("taohuayuan").unwrap();
+            store
+                .add_highlight_styled(
+                    &book_id,
+                    "MOBILE_ALLOWED_HL 星河松风".into(),
+                    "epubcfi(/6/2!/4/2,/1:0,/1:10)".into(),
+                    Some("amber".into()),
+                    None,
+                )
+                .unwrap();
+            for i in 0..14 {
+                store
+                    .record(
+                        "mood",
+                        format!("MOBILE_LOCKED_JRN_{i:02} 星河松风 星河松风"),
+                        Some("安静".into()),
+                        EchoResult {
+                            quotes: vec![],
+                            reply: String::new(),
+                            demo: false,
+                        },
+                        None,
+                    )
+                    .unwrap();
+            }
+            store.state.journal_locked = true;
+            store.save().unwrap();
+        }
+
+        let path = CString::new(dir.path().to_string_lossy().as_ref()).unwrap();
+        let handle = glow_mobile_open(path.as_ptr());
+        assert!(!handle.is_null());
+
+        let q = CString::new("星河松风").unwrap();
+        let hits = take_json(glow_mobile_search_memories_json(handle, q.as_ptr(), 12));
+        assert_eq!(hits["ok"], true);
+        let arr = hits["data"].as_array().unwrap();
+        assert!(!arr.is_empty());
+        assert!(arr.iter().all(|h| h["kind"] != "journal"));
+        assert!(arr.iter().any(|h| {
+            h["excerpt"]
+                .as_str()
+                .unwrap_or("")
+                .contains("MOBILE_ALLOWED_HL")
+        }));
+
+        let rediscovery = take_json(glow_mobile_daily_rediscovery_json(handle));
+        assert_eq!(rediscovery["ok"], true);
+        assert!(
+            !rediscovery["data"]["quote"]
+                .as_str()
+                .unwrap_or("")
+                .contains("MOBILE_LOCKED_JRN_")
+        );
+
+        let mood = CString::new("平静").unwrap();
+        let note = CString::new("SHOULD_BE_BLOCKED").unwrap();
+        let add_res = take_json(glow_mobile_add_journal_note(
+            handle,
+            mood.as_ptr(),
+            note.as_ptr(),
+        ));
+        assert_eq!(add_res["ok"], false);
 
         unsafe { glow_mobile_close(handle) };
     }

@@ -1571,9 +1571,23 @@ enum RadioCommand {
     NextSegment,
 }
 
+struct SharedRadioStatus {
+    inner: Mutex<RadioStatus>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl SharedRadioStatus {
+    fn new(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self {
+            inner: Mutex::new(RadioStatus::default()),
+            on_change,
+        }
+    }
+}
+
 pub struct RadioPlayer {
     cmd_tx: mpsc::Sender<RadioCommand>,
-    status: Arc<Mutex<RadioStatus>>,
+    status: Arc<SharedRadioStatus>,
     audio_level: Arc<AtomicU32>,
     telemetry: Arc<AtomicTelemetry>,
     fade_multiplier: Arc<AtomicU32>,
@@ -1583,9 +1597,14 @@ pub struct RadioPlayer {
 }
 
 impl RadioPlayer {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::new_with_notifier(None)
+    }
+
+    pub fn new_with_notifier(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<RadioCommand>();
-        let status = Arc::new(Mutex::new(RadioStatus::default()));
+        let status = Arc::new(SharedRadioStatus::new(on_change));
         let audio_level = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let telemetry = Arc::new(AtomicTelemetry::new());
         let fade_multiplier = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
@@ -1623,7 +1642,11 @@ impl RadioPlayer {
     }
 
     pub fn status(&self) -> RadioStatus {
-        self.status.lock().map(|g| g.clone()).unwrap_or_default()
+        self.status
+            .inner
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn audio_level(&self) -> f32 {
@@ -1748,14 +1771,17 @@ impl Drop for RadioPlayer {
     }
 }
 
-fn update_status(status: &Arc<Mutex<RadioStatus>>, edit: impl FnOnce(&mut RadioStatus)) {
-    if let Ok(mut g) = status.lock() {
+fn update_status(status: &Arc<SharedRadioStatus>, edit: impl FnOnce(&mut RadioStatus)) {
+    if let Ok(mut g) = status.inner.lock() {
         edit(&mut g);
+    }
+    if let Some(cb) = &status.on_change {
+        cb();
     }
 }
 
 fn update_status_if_current(
-    status: &Arc<Mutex<RadioStatus>>,
+    status: &Arc<SharedRadioStatus>,
     generation: &Arc<AtomicU64>,
     expected_gen: u64,
     edit: impl FnOnce(&mut RadioStatus),
@@ -1910,7 +1936,7 @@ fn start_bed_playback(
 #[allow(clippy::too_many_arguments)]
 fn radio_worker_loop(
     cmd_rx: mpsc::Receiver<RadioCommand>,
-    status: Arc<Mutex<RadioStatus>>,
+    status: Arc<SharedRadioStatus>,
     audio_level: Arc<AtomicU32>,
     telemetry: Arc<AtomicTelemetry>,
     fade_multiplier: Arc<AtomicU32>,
@@ -2527,7 +2553,7 @@ fn start_local_track_playback(
     fade_multiplier: &Arc<AtomicU32>,
     paused: &Arc<AtomicBool>,
     with_static: bool,
-    status: &Arc<Mutex<RadioStatus>>,
+    status: &Arc<SharedRadioStatus>,
 ) -> Option<ActivePlayback> {
     let path = tracks.get(idx)?;
     let title = path

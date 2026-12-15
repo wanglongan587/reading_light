@@ -1,19 +1,14 @@
 use super::*;
 use crate::soundscape::MIXER_RECIPES;
 use glow_core::book_context;
-use std::collections::HashMap;
-use std::sync::OnceLock;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CompletionUiState {
     pub book_id: String,
+    pub ticket_entry_id: Option<String>,
+    pub finished_date: Option<String>,
     pub selected_highlight_id: Option<String>,
     pub custom_mode: bool,
-}
-
-fn completion_ui_map() -> &'static Mutex<HashMap<PathBuf, CompletionUiState>> {
-    static MAP: OnceLock<Mutex<HashMap<PathBuf, CompletionUiState>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 impl ReadingApp {
@@ -29,32 +24,69 @@ impl ReadingApp {
             .or_else(|| self.active_completion_book_id().map(str::to_owned))
     }
 
+    pub(super) fn resolve_completion_date(&self, book_id: &str) -> String {
+        if let Some(ticket) = self.store.find_ticket_for_book(book_id)
+            && let Some(ymd) = ticket.created_at.get(..10)
+            && !ymd.trim().is_empty()
+        {
+            return ymd.to_owned();
+        }
+        if let Some(book) = self.store.state.books.iter().find(|b| b.id == book_id)
+            && let Some(ymd) = book.finished_at.as_deref().and_then(|ts| ts.get(..10))
+            && !ymd.trim().is_empty()
+        {
+            return ymd.to_owned();
+        }
+        today_ymd()
+    }
+
     pub(super) fn completion_ui_state(&self, book_id: &str) -> CompletionUiState {
-        if let Ok(map) = completion_ui_map().lock()
-            && let Some(state) = map.get(&self.store.root)
+        if let Some(state) = self.completion_ui_state.as_ref()
             && state.book_id == book_id
         {
             return state.clone();
         }
         let book = self.store.state.books.iter().find(|b| b.id == book_id);
+        let existing_ticket = self.store.find_ticket_for_book(book_id);
+        if let Some(ticket) = existing_ticket {
+            let saved_quote = ticket
+                .echo
+                .quotes
+                .first()
+                .map(|q| q.text.trim())
+                .filter(|s| !s.is_empty());
+            let matched_hl_id = saved_quote.and_then(|qtext| {
+                book.and_then(|b| {
+                    b.highlights
+                        .iter()
+                        .find(|h| h.text.trim() == qtext)
+                        .map(|h| h.id.clone())
+                })
+            });
+            return CompletionUiState {
+                book_id: book_id.to_owned(),
+                ticket_entry_id: Some(ticket.id.clone()),
+                finished_date: Some(self.resolve_completion_date(book_id)),
+                custom_mode: matched_hl_id.is_none(),
+                selected_highlight_id: matched_hl_id,
+            };
+        }
         let latest_id = book.and_then(|b| b.highlights.last()).map(|h| h.id.clone());
         CompletionUiState {
             book_id: book_id.to_owned(),
+            ticket_entry_id: None,
+            finished_date: Some(self.resolve_completion_date(book_id)),
             custom_mode: latest_id.is_none(),
             selected_highlight_id: latest_id,
         }
     }
 
-    pub(super) fn set_completion_ui_state(&self, state: CompletionUiState) {
-        if let Ok(mut map) = completion_ui_map().lock() {
-            map.insert(self.store.root.clone(), state);
-        }
+    pub(super) fn set_completion_ui_state(&mut self, state: CompletionUiState) {
+        self.completion_ui_state = Some(state);
     }
 
-    pub(super) fn clear_completion_ui_state(&self) {
-        if let Ok(mut map) = completion_ui_map().lock() {
-            map.remove(&self.store.root);
-        }
+    pub(super) fn clear_completion_ui_state(&mut self) {
+        self.completion_ui_state = None;
     }
 
     pub(super) fn resolve_completion_quote(
@@ -72,7 +104,12 @@ impl ReadingApp {
             .selected_highlight_id
             .as_deref()
             .and_then(|hid| book.highlights.iter().find(|h| h.id == hid))
-            .or_else(|| book.highlights.last());
+            .or_else(|| {
+                ui.ticket_entry_id
+                    .is_none()
+                    .then(|| book.highlights.last())
+                    .flatten()
+            });
         selected
             .map(|h| h.text.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -85,32 +122,87 @@ impl ReadingApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked,
+            "{}",
+            self.tr(
+                "手账私密锁已开启，请先解锁手账后再打开完读仪式。",
+                "Journal Privacy Lock is active. Unlock your journal before opening the closing ritual."
+            )
+        );
         let book = self
             .store
             .state
             .books
             .iter()
             .find(|b| b.id == book_id)
-            .context(self.tr("未找到这本书", "Book not found"))?;
+            .context(self.tr("未找到这本书", "Book not found"))?
+            .clone();
+        let existing_ticket = self.store.find_ticket_for_book(book_id).cloned();
         let highlights: Vec<String> = book.highlights.iter().map(|h| h.text.clone()).collect();
-        let latest_hl_id = book.highlights.last().map(|h| h.id.clone());
-        let draft_letter = book.finish_letter.clone().unwrap_or_else(|| {
-            mood::offline_completion_letter(
-                &book.title,
-                &book.author,
-                &highlights,
-                book.total_reading_minutes,
-            )
-        });
+        let draft_letter = existing_ticket
+            .as_ref()
+            .map(|entry| entry.echo.reply.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                book.finish_letter
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| {
+                mood::offline_completion_letter(
+                    &book.title,
+                    &book.author,
+                    &highlights,
+                    book.total_reading_minutes,
+                )
+            });
+
+        let (selected_highlight_id, custom_mode, custom_input) =
+            if let Some(ticket) = existing_ticket.as_ref() {
+                if let Some(saved_quote) = ticket
+                    .echo
+                    .quotes
+                    .first()
+                    .map(|q| q.text.trim())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(matched) = book
+                        .highlights
+                        .iter()
+                        .find(|h| h.text.trim() == saved_quote)
+                    {
+                        (Some(matched.id.clone()), false, String::new())
+                    } else {
+                        (None, true, saved_quote.to_owned())
+                    }
+                } else {
+                    (None, true, String::new())
+                }
+            } else {
+                // Recent highlight is ONLY a candidate for a brand-new ticket
+                let latest_hl_id = book.highlights.last().map(|h| h.id.clone());
+                let is_custom = latest_hl_id.is_none();
+                (latest_hl_id, is_custom, String::new())
+            };
+
+        let finished_date = self.resolve_completion_date(book_id);
+        self.completion_letter_req_gen = self.completion_letter_req_gen.wrapping_add(1);
         self.completion_letter_rx = None;
+        self.completion_letter_rx_book_id = None;
         self.completion_draft_letter = draft_letter;
         self.highlight_note_target = None;
         self.highlight_note_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+            .update(cx, |s, cx| s.set_value(custom_input, window, cx));
         self.set_completion_ui_state(CompletionUiState {
             book_id: book_id.to_owned(),
-            custom_mode: latest_hl_id.is_none(),
-            selected_highlight_id: latest_hl_id,
+            ticket_entry_id: existing_ticket.map(|e| e.id),
+            finished_date: Some(finished_date),
+            custom_mode,
+            selected_highlight_id,
         });
         if inline {
             self.spoilers
@@ -139,7 +231,9 @@ impl ReadingApp {
     }
 
     pub(super) fn close_completion_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.completion_letter_req_gen = self.completion_letter_req_gen.wrapping_add(1);
         self.completion_letter_rx = None;
+        self.completion_letter_rx_book_id = None;
         self.spoilers
             .retain(|flag| !flag.starts_with("__inline_completion_book:"));
         self.clear_completion_ui_state();
@@ -148,35 +242,342 @@ impl ReadingApp {
         }
     }
 
+    pub(super) fn build_completion_ticket_draft_for_book(
+        &self,
+        book_id: &str,
+        cx: &Context<Self>,
+    ) -> anyhow::Result<CompletionTicketDraft> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked,
+            "{}",
+            self.tr(
+                "手账私密锁已开启，请先解锁手账后再保存完读票根。",
+                "Journal Privacy Lock is active. Unlock your journal before saving a completion ticket."
+            )
+        );
+        let book = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .context(self.tr("书籍已不在书架中", "Book is no longer in your library"))?;
+        let chosen_quote = self.resolve_completion_quote(book_id, cx);
+        anyhow::ensure!(
+            chosen_quote.is_some(),
+            "{}",
+            self.tr(
+                "请先从本书划线中点选一句，或手写一句完读寄语。",
+                "Please select a highlight or write a closing line first."
+            )
+        );
+        let letter = self.completion_draft_letter.trim().to_owned();
+        anyhow::ensure!(
+            !letter.is_empty(),
+            "{}",
+            self.tr(
+                "完读纪念信内容不能为空。",
+                "Closing letter cannot be empty."
+            )
+        );
+        Ok(CompletionTicketDraft {
+            ticket_no: book
+                .completion_ticket_no
+                .unwrap_or(self.store.state.next_ticket_no.max(1)),
+            title: book.title.clone(),
+            author: book.author.clone(),
+            finished_date: self.resolve_completion_date(book_id),
+            reading_minutes: 0,
+            highlight: chosen_quote,
+            letter,
+            style: QuoteCardStyle::from_theme_id(&self.theme().id),
+            palette: Some(QuoteCardPalette::from_theme(self.theme())),
+            english: self.locale().is_english(),
+        })
+    }
+
+    pub(super) fn build_completion_ticket_draft_for_journal_entry(
+        &self,
+        entry_id: &str,
+    ) -> anyhow::Result<CompletionTicketDraft> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked,
+            "{}",
+            self.tr(
+                "手账私密遮罩已开启，请先解锁手账后再保存完读票根。",
+                "Privacy Lock is active. Unlock your journal before saving a completion ticket."
+            )
+        );
+        anyhow::ensure!(
+            !self.is_journal_entry_pending_delete(entry_id),
+            "{}",
+            self.tr(
+                "该完读票根处于待删除状态",
+                "Completion ticket is pending deletion"
+            )
+        );
+        let entry = self
+            .store
+            .state
+            .journal
+            .iter()
+            .find(|e| e.id == entry_id && e.kind == "ticket")
+            .context(self.tr("未找到该完读票根", "Completion ticket not found"))?;
+        let linked_book = Store::find_book_for_ticket(&self.store.state, entry);
+        let (title, author, highlight) = entry
+            .echo
+            .quotes
+            .first()
+            .map(|q| {
+                let text = q.text.trim();
+                (
+                    q.work.clone(),
+                    q.author.clone(),
+                    (!text.is_empty()).then(|| text.to_owned()),
+                )
+            })
+            .unwrap_or_else(|| {
+                if let Some(book) = linked_book {
+                    (book.title.clone(), book.author.clone(), None)
+                } else {
+                    let (clean_title, clean_author) =
+                        super::mood_journal::clean_ticket_display_title(
+                            entry,
+                            self.locale().is_english(),
+                        );
+                    (
+                        clean_title.trim_matches(&['《', '》'][..]).to_owned(),
+                        clean_author.unwrap_or_else(|| "微光藏书".into()),
+                        None,
+                    )
+                }
+            });
+        let finished_date = entry
+            .created_at
+            .get(..10)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                linked_book
+                    .and_then(|b| b.finished_at.as_deref())
+                    .and_then(|ts| ts.get(..10))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(today_ymd);
+        let ticket_no = linked_book
+            .and_then(|b| b.completion_ticket_no)
+            .unwrap_or(1);
+        Ok(CompletionTicketDraft {
+            ticket_no,
+            title,
+            author,
+            finished_date,
+            reading_minutes: 0,
+            highlight,
+            letter: entry.echo.reply.clone(),
+            style: QuoteCardStyle::from_theme_id(&self.theme().id),
+            palette: Some(QuoteCardPalette::from_theme(self.theme())),
+            english: self.locale().is_english(),
+        })
+    }
+
+    pub(super) fn commit_save_ticket_png(
+        &self,
+        draft: &CompletionTicketDraft,
+        path: &std::path::Path,
+        expected_lock_epoch: u64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked && self.journal_lock_epoch == expected_lock_epoch,
+            "{}",
+            self.tr(
+                "手账私密锁状态已变更，完读纪念票根导出已取消，请解锁后重新发起。",
+                "Journal privacy lock state changed; ticket PNG export canceled. Unlock and retry."
+            )
+        );
+        quotecard::save_ticket_png(draft, path)?;
+        Ok(())
+    }
+
+    pub(super) fn commit_export_obsidian_vault(
+        &self,
+        dir: &std::path::Path,
+        expected_lock_epoch: u64,
+    ) -> anyhow::Result<exporter::ObsidianExportReport> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked && self.journal_lock_epoch == expected_lock_epoch,
+            "{}",
+            self.tr(
+                "手账私密锁状态已变更，Obsidian 笔记库导出已取消，请解锁后重新发起。",
+                "Journal privacy lock state changed; Obsidian vault export canceled. Unlock and retry."
+            )
+        );
+        exporter::export_obsidian_vault(&self.store.state, dir)
+    }
+
+    pub(super) fn commit_export_book_markdown(
+        &self,
+        book_id: &str,
+        path: &std::path::Path,
+        expected_lock_epoch: u64,
+        started_locked: bool,
+    ) -> anyhow::Result<()> {
+        if !started_locked
+            && (self.store.state.journal_locked || self.journal_lock_epoch != expected_lock_epoch)
+        {
+            anyhow::bail!(
+                "{}",
+                self.tr(
+                    "手账私密锁状态已变更，本次单书笔记导出已取消，请重新发起。",
+                    "Journal privacy lock state changed; book Markdown export canceled. Please retry."
+                )
+            );
+        }
+        let book = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .context("未找到这本书")?;
+        let journal_slice: &[JournalEntry] = if self.store.state.journal_locked {
+            &[]
+        } else {
+            &self.store.state.journal
+        };
+        // DESIGN §5 (D180): the completion letter is ticket/journal content mirrored onto the book,
+        // so a locked single-book export must omit it as well as the journal slice.
+        let scope = if self.store.state.journal_locked {
+            exporter::BookMarkdownScope::JournalLocked
+        } else {
+            exporter::BookMarkdownScope::Unlocked
+        };
+        let md = exporter::render_book_markdown_scoped(book, journal_slice, scope);
+        glow_core::store::atomic_write(path, md.as_bytes())?;
+        Ok(())
+    }
+
+    pub(super) fn commit_export_full_backup(
+        &self,
+        dest: &std::path::Path,
+        passphrase: Option<&str>,
+        expected_lock_epoch: u64,
+    ) -> anyhow::Result<diagnostics::BackupReport> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked && self.journal_lock_epoch == expected_lock_epoch,
+            "{}",
+            self.tr(
+                "手账私密锁状态已变更，完整备份导出已取消，请解锁后重新发起。",
+                "Journal privacy lock state changed; full backup export canceled. Unlock and retry."
+            )
+        );
+        self.store.export_full_backup(dest, passphrase)
+    }
+
+    pub(super) fn commit_restore_full_backup(
+        &mut self,
+        src: &std::path::Path,
+        passphrase: Option<&str>,
+        expected_lock_epoch: u64,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<diagnostics::RestoreReport> {
+        anyhow::ensure!(
+            !self.store.state.journal_locked && self.journal_lock_epoch == expected_lock_epoch,
+            "{}",
+            self.tr(
+                "手账私密锁状态已变更，完整备份恢复已取消，请解锁后重新发起。",
+                "Journal privacy lock state changed; full backup restore canceled. Unlock and retry."
+            )
+        );
+        let report = self.store.restore_backup(src, passphrase)?;
+        self.health_report = self.store.health_report().ok();
+        self.install_native_theme(cx);
+        self.configure(cx);
+        Ok(report)
+    }
+
     pub(super) fn ensure_tts(&mut self) -> &tts::TtsPlayer {
-        self.tts_player.get_or_insert_with(tts::TtsPlayer::new)
+        let notifier = self.event_wakeup.notifier_fn();
+        self.tts_player
+            .get_or_insert_with(move || tts::TtsPlayer::new_with_notifier(Some(notifier)))
     }
 
     pub(super) fn tick_features(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 0. Expire 5-second Journal delete undo window cleanly
-        if self.expire_journal_undo_if_needed() {
+        // 0. Commit any expired 5-second Journal deferred-delete deadlines cleanly
+        if self.commit_due_journal_deletes() {
             cx.notify();
         }
 
         // 1. Poll Spoiler-Free AI Companion generation
         if let Some(res) = self.companion_rx.as_ref().map(|rx| rx.try_recv()) {
             match res {
-                Ok(Ok((book_id, cache))) => {
+                Ok(async_res) => {
                     self.companion_rx = None;
-                    if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == book_id)
+                    let stale_reason = if self.store.state.journal_locked
+                        || async_res.lock_epoch != self.journal_lock_epoch
                     {
-                        book.companion = Some(cache);
-                        book.updated_at = Some(glow_core::model::now());
+                        Some("companion_discarded:privacy_lock_epoch_mismatch")
+                    } else if async_res.req_gen != self.companion_req_gen {
+                        Some("companion_discarded:stale_request_generation")
+                    } else if async_res.session != self.session {
+                        Some("companion_discarded:session_changed")
+                    } else if self.active_book.as_deref() != Some(async_res.book_id.as_str()) {
+                        Some("companion_discarded:book_switched")
+                    } else {
+                        match self.build_book_spoiler_context_by_id(&async_res.book_id) {
+                            Ok((_, current_ctx)) => {
+                                let current_bound = self
+                                    .store
+                                    .state
+                                    .books
+                                    .iter()
+                                    .find(|b| b.id == async_res.book_id)
+                                    .map(|b| ReadPositionKey::from_book_and_ctx(b, &current_ctx));
+                                if current_bound.as_ref().is_some_and(|cur| {
+                                    cur.total_read_chars > 0 && async_res.boundary.is_within(cur)
+                                }) {
+                                    None
+                                } else {
+                                    Some("companion_discarded:rewound_past_request_boundary")
+                                }
+                            }
+                            Err(_) => Some("companion_discarded:current_boundary_unverifiable"),
+                        }
+                    };
+                    if let Some(reason) = stale_reason {
+                        self.last_discarded_ai_reason = Some(reason.into());
+                        cx.notify();
+                    } else {
+                        match async_res.result {
+                            Ok(cache) => {
+                                if let Some(book) = self
+                                    .store
+                                    .state
+                                    .books
+                                    .iter_mut()
+                                    .find(|b| b.id == async_res.book_id)
+                                {
+                                    let generated_at = cache.generated_at.clone();
+                                    book.companion = Some(cache);
+                                    book.updated_at = Some(glow_core::model::now());
+                                    self.companion_runtime_bounds.insert(
+                                        async_res.book_id.clone(),
+                                        (generated_at, async_res.boundary),
+                                    );
+                                }
+                                self.companion_selected_char = 0;
+                                self.save();
+                                self.notice =
+                                    Some("已根据当前已读进度生成防剧透前情提要与人物图谱。".into());
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                self.error = Some(err.to_string());
+                                cx.notify();
+                            }
+                        }
                     }
-                    self.companion_selected_char = 0;
-                    self.save();
-                    self.notice = Some("已根据当前已读进度生成防剧透前情提要与人物图谱。".into());
-                    cx.notify();
-                }
-                Ok(Err(err)) => {
-                    self.companion_rx = None;
-                    self.error = Some(err.to_string());
-                    cx.notify();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.companion_rx = None;
@@ -288,10 +689,23 @@ impl ReadingApp {
             match res {
                 Ok(Ok(outcome)) => {
                     self.sync_rx = None;
+                    let was_locked = self.store.state.journal_locked;
                     self.store.state = outcome.merged_state;
+                    if was_locked {
+                        self.store.state.journal_locked = true;
+                    }
+                    self.prune_pending_journal_deletes_after_sync();
                     self.save();
                     self.health_report = self.store.health_report().ok();
-                    self.notice = Some(outcome.summary);
+                    self.notice = Some(if self.store.state.journal_locked {
+                        self.tr(
+                            "双向同步已完成（手账内容受隐私锁保护）。",
+                            "Bidirectional sync complete (journal protected by privacy lock).",
+                        )
+                        .into()
+                    } else {
+                        outcome.summary
+                    });
                     cx.notify();
                 }
                 Ok(Err(err)) => {
@@ -360,15 +774,67 @@ impl ReadingApp {
         // 6. Poll AI paper-margin footnote generation
         if let Some(res) = self.footnote_ai_rx.as_ref().map(|rx| rx.try_recv()) {
             match res {
-                Ok(Ok(reply)) => {
+                Ok(async_res) => {
                     self.footnote_ai_rx = None;
-                    self.footnote_ai_reply = Some(reply);
-                    cx.notify();
-                }
-                Ok(Err(err)) => {
-                    self.footnote_ai_rx = None;
-                    self.error = Some(err.to_string());
-                    cx.notify();
+                    let stale_reason = if self.store.state.journal_locked
+                        || async_res.lock_epoch != self.journal_lock_epoch
+                    {
+                        Some("footnote_discarded:privacy_lock_epoch_mismatch")
+                    } else if async_res.req_gen != self.footnote_ai_req_gen {
+                        Some("footnote_discarded:stale_request_generation")
+                    } else if async_res.session != self.session {
+                        Some("footnote_discarded:session_changed")
+                    } else if async_res.selection_gen != self.footnote_selection_gen {
+                        Some("footnote_discarded:selection_changed")
+                    } else if self.active_book.as_deref() != Some(async_res.book_id.as_str()) {
+                        Some("footnote_discarded:book_switched")
+                    } else if self.footnote_cfi != async_res.cfi
+                        || self.footnote_term.trim() != async_res.term
+                    {
+                        Some("footnote_discarded:term_or_cfi_changed")
+                    } else {
+                        match self.build_book_spoiler_context_by_id(&async_res.book_id) {
+                            Ok((epub_bytes, current_ctx)) => {
+                                let current_bound = self
+                                    .store
+                                    .state
+                                    .books
+                                    .iter()
+                                    .find(|b| b.id == async_res.book_id)
+                                    .map(|b| ReadPositionKey::from_book_and_ctx(b, &current_ctx));
+                                let still_in_bounds = current_bound.as_ref().is_some_and(|cur| {
+                                    cur.total_read_chars > 0
+                                        && async_res.boundary.is_within(cur)
+                                        && book_context::is_cfi_within_boundary(
+                                            &epub_bytes,
+                                            &async_res.cfi,
+                                            &current_ctx,
+                                        )
+                                });
+                                if still_in_bounds {
+                                    None
+                                } else {
+                                    Some("footnote_discarded:rewound_past_boundary")
+                                }
+                            }
+                            Err(_) => Some("footnote_discarded:current_boundary_unverifiable"),
+                        }
+                    };
+                    if let Some(reason) = stale_reason {
+                        self.last_discarded_ai_reason = Some(reason.into());
+                        cx.notify();
+                    } else {
+                        match async_res.result {
+                            Ok(reply) => {
+                                self.footnote_ai_reply = Some(reply);
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                self.error = Some(err.to_string());
+                                cx.notify();
+                            }
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.footnote_ai_rx = None;
@@ -381,22 +847,69 @@ impl ReadingApp {
         // 7. Poll AI completion letter polish
         if let Some(res) = self.completion_letter_rx.as_ref().map(|rx| rx.try_recv()) {
             match res {
-                Ok(Ok(letter)) => {
+                Ok(async_res) => {
                     self.completion_letter_rx = None;
-                    self.completion_draft_letter = letter;
-                    self.notice = Some(
-                        self.tr("已为你润色完读信。", "Polished your closing letter.")
-                            .into(),
-                    );
-                    cx.notify();
-                }
-                Ok(Err(err)) => {
-                    self.completion_letter_rx = None;
-                    self.error = Some(err.to_string());
-                    cx.notify();
+                    let expected_book = self.completion_letter_rx_book_id.take();
+                    let stale_reason = if self.store.state.journal_locked
+                        || async_res.lock_epoch != self.journal_lock_epoch
+                        || self.completion_letter_rx_lock_epoch != self.journal_lock_epoch
+                    {
+                        Some("completion_letter_discarded:privacy_lock_epoch_mismatch")
+                    } else if async_res.req_gen != self.completion_letter_req_gen {
+                        Some("completion_letter_discarded:stale_request_generation")
+                    } else if expected_book.as_deref() != Some(async_res.book_id.as_str())
+                        || self.resolve_completion_book_id().as_deref()
+                            != Some(async_res.book_id.as_str())
+                    {
+                        Some("completion_letter_discarded:book_or_session_changed")
+                    } else if let Some(req_bound) = &async_res.boundary {
+                        match self.build_book_spoiler_context_by_id(&async_res.book_id) {
+                            Ok((_, current_ctx)) => {
+                                let current_bound = self
+                                    .store
+                                    .state
+                                    .books
+                                    .iter()
+                                    .find(|b| b.id == async_res.book_id)
+                                    .map(|b| ReadPositionKey::from_book_and_ctx(b, &current_ctx));
+                                if current_bound.as_ref().is_some_and(|cur| {
+                                    cur.total_read_chars > 0 && req_bound.is_within(cur)
+                                }) {
+                                    None
+                                } else {
+                                    Some("completion_letter_discarded:rewound_past_boundary")
+                                }
+                            }
+                            Err(_) => {
+                                Some("completion_letter_discarded:current_boundary_unverifiable")
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = stale_reason {
+                        self.last_discarded_ai_reason = Some(reason.into());
+                        cx.notify();
+                    } else {
+                        match async_res.result {
+                            Ok(letter) => {
+                                self.completion_draft_letter = letter;
+                                self.notice = Some(
+                                    self.tr("已为你润色完读信。", "Polished your closing letter.")
+                                        .into(),
+                                );
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                self.error = Some(err.to_string());
+                                cx.notify();
+                            }
+                        }
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.completion_letter_rx = None;
+                    self.completion_letter_rx_book_id = None;
                     cx.notify();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -624,40 +1137,109 @@ impl ReadingApp {
                 self.companion_selected_char = idx;
             }
             Action::RefreshCompanion => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，锁态下已禁止发起 AI 共读请求。",
+                        "Journal Privacy Lock is active. AI companion requests are blocked while locked."
+                    )
+                );
                 if self.companion_rx.is_some() {
                     return Ok(());
                 }
-                let (book_id, ctx) = self.build_active_book_spoiler_context()?;
+                let Some(preview) = self.companion_preview.as_ref() else {
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "请先打开防剧透前情预览确认当前已读范围后再发起分析。",
+                            "Open the spoiler-free preview to confirm your current read scope before analyzing."
+                        )
+                    );
+                };
+                let (book_id, current_ctx) = self.build_active_book_spoiler_context()?;
+                anyhow::ensure!(
+                    current_ctx.total_read_chars > 0 && !current_ctx.excerpt.trim().is_empty(),
+                    "{}",
+                    self.tr(
+                        "当前阅读进度为 0%，尚无已读正文可供分析。",
+                        "Reading progress is 0%; no read text is available to analyze."
+                    )
+                );
+                let current_book = self
+                    .store
+                    .state
+                    .books
+                    .iter()
+                    .find(|b| b.id == book_id)
+                    .context("请先打开一本书")?;
+                let current_bound = ReadPositionKey::from_book_and_ctx(current_book, &current_ctx);
+                if preview.session != self.session
+                    || preview.lock_epoch != self.journal_lock_epoch
+                    || preview.book_id != book_id
+                    || !preview.boundary.matches_boundary(&current_bound)
+                {
+                    self.companion_preview = None;
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "阅读位置或状态已变更，旧预览授权已作废，请重新确认范围后再发起。",
+                            "Reading position or state changed; stale preview authorization invalidated. Re-confirm scope first."
+                        )
+                    );
+                }
+                let ctx = preview.ctx.clone();
+                let boundary = preview.boundary.clone();
+                let req_gen = self.companion_req_gen.wrapping_add(1);
+                self.companion_req_gen = req_gen;
+                let session = self.session.clone();
+                let lock_epoch = self.journal_lock_epoch;
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.companion_rx = Some(rx);
                 self.notice = Some(format!(
                     "正在仅依据前 {}% 已读正文生成防剧透提要与人物图谱…",
                     ctx.progress_percent
                 ));
                 std::thread::spawn(move || {
-                    let result = mood::generate_book_companion(&ai_settings, &secrets, &ctx)
-                        .map(|cache| (book_id, cache));
-                    let _ = tx.send(result);
+                    let result = mood::generate_book_companion(&ai_settings, &secrets, &ctx);
+                    let _ = tx.send(CompanionAsyncResult {
+                        req_gen,
+                        session,
+                        lock_epoch,
+                        book_id,
+                        boundary,
+                        result,
+                    });
                 });
             }
             Action::CancelCompanion => {
+                self.companion_req_gen = self.companion_req_gen.wrapping_add(1);
                 self.companion_rx = None;
                 self.notice = Some("已取消 AI 伴读解析。".into());
             }
             Action::OpenCompanionPoster => {
+                let (book_id, ctx) = self.build_active_book_spoiler_context()?;
+                anyhow::ensure!(
+                    ctx.total_read_chars > 0,
+                    "{}",
+                    self.tr(
+                        "当前尚无可证已读进度，无法生成防剧透海报。",
+                        "No verified read progress is available to export a spoiler-free poster."
+                    )
+                );
                 let book = self
                     .store
                     .state
                     .books
                     .iter()
-                    .find(|b| Some(&b.id) == self.active_book.as_ref())
+                    .find(|b| b.id == book_id)
                     .context("请先打开一本书")?;
-                let cache = book
-                    .companion
-                    .as_ref()
-                    .context("请先生成前情提要与人物图谱")?;
+                let cache = self
+                    .validated_companion_cache_for_book(book, &ctx)
+                    .context("当前已读进度下没有有效的前情提要缓存，请先重新生成本地预览")?;
+                let bound = ReadPositionKey::from_book_and_ctx(book, &ctx);
                 let mut body = format!("【{}】\n{}", cache.headline, cache.story_summary);
                 let rel_lines: Vec<String> = cache
                     .relations
@@ -675,16 +1257,27 @@ impl ReadingApp {
                 if body.chars().count() > 260 {
                     body = format!("{}…", body.chars().take(258).collect::<String>());
                 }
+                self.quote_card_companion_bound = Some(bound);
+                let en = self.locale().is_english();
+                let attr = if en {
+                    format!(
+                        "{} · {}% Spoiler-Free Companion",
+                        book.title, cache.progress_percent
+                    )
+                } else {
+                    format!(
+                        "《{}》 · 读至 {}% 防剧透共读手账",
+                        book.title, cache.progress_percent
+                    )
+                };
                 self.open_modal(
-                    ActiveModal::QuoteCard(QuoteCardDraft {
-                        text: body,
-                        attribution: format!(
-                            "《{}》 · 读至 {}% 防剧透共读手账",
-                            book.title, cache.progress_percent
-                        ),
+                    ActiveModal::QuoteCard(QuoteCardDraft::from_active_theme(
+                        self.theme(),
+                        body,
+                        attr,
                         note,
-                        style: QuoteCardStyle::from_theme_id(&self.theme().id),
-                    }),
+                        en,
+                    )),
                     window,
                     cx,
                 );
@@ -881,7 +1474,7 @@ impl ReadingApp {
                 self.sync_ai_inputs_to_store(cx)?;
                 let settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.ai_test_rx = Some(rx);
                 self.notice = Some(format!(
                     "正在检测 {} 连接状态…",
@@ -974,7 +1567,7 @@ impl ReadingApp {
                 self.sync_remote_inputs_to_store(cx)?;
                 let settings = self.store.state.sync.clone();
                 let token = self.store.load_secrets().github_token;
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.sync_test_rx = Some(rx);
                 self.notice = Some(
                     self.tr("正在验证多端同步目标…", "Verifying sync destination…")
@@ -999,7 +1592,7 @@ impl ReadingApp {
                 let passphrase = secrets.sync_passphrase;
                 let root = self.store.root.clone();
                 let state_snapshot = self.store.state.clone();
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.sync_rx = Some(rx);
                 self.notice = Some(if settings.e2ee_enabled {
                     self.tr(
@@ -1030,10 +1623,19 @@ impl ReadingApp {
                 self.store.state.privacy_seen = true;
                 self.save();
                 self.open(&book_id, window, cx)?;
-                self.notice = Some("欢迎来到微光书房，慢慢读这一页吧。".into());
+                self.notice = Some(
+                    self.tr(
+                        "欢迎来到微光书房，慢慢读这一页吧。",
+                        "Welcome to Glow Study. Take your time with this page.",
+                    )
+                    .into(),
+                );
             }
             Action::ShelfTab(tab) => {
                 self.shelf_tab = tab;
+                if tab != ShelfTab::Library {
+                    self.shelf_discover_open = true;
+                }
                 self.editing_book_id = None;
             }
             Action::ShelfMoodPick(mood) => {
@@ -1076,10 +1678,12 @@ impl ReadingApp {
                     })
                     .unwrap_or("reading");
                 self.store.set_book_status(&book_id, next_status)?;
-                self.notice = Some(format!(
-                    "已将书架状态切换为「{}」。",
-                    glow_core::Book::status_label(next_status)
-                ));
+                let label = i18n::book_status(self.locale(), next_status);
+                self.notice = Some(if self.locale().is_english() {
+                    format!("Book status updated to {label}.")
+                } else {
+                    format!("已将书架状态切换为「{label}」。")
+                });
             }
             Action::EditBookMeta(book_id) => {
                 if let Some(book) = self.store.state.books.iter().find(|b| b.id == book_id) {
@@ -1096,7 +1700,10 @@ impl ReadingApp {
                 }
             }
             Action::SaveBookMeta => {
-                let book_id = self.editing_book_id.clone().context("没有正在编辑的书籍")?;
+                let book_id = self
+                    .editing_book_id
+                    .clone()
+                    .context(self.tr("没有正在编辑的书籍", "No book is being edited"))?;
                 let title = self.book_meta_title_input.read(cx).value().to_string();
                 let author = self.book_meta_author_input.read(cx).value().to_string();
                 let raw_tags = self.book_meta_tags_input.read(cx).value().to_string();
@@ -1109,7 +1716,13 @@ impl ReadingApp {
                 self.store.set_book_tags(&book_id, tags)?;
                 self.editing_book_id = None;
                 window.focus(&self.focus, cx);
-                self.notice = Some("已更新书名、作者与书单标签。".into());
+                self.notice = Some(
+                    self.tr(
+                        "已更新书名、作者与书单标签。",
+                        "Updated book metadata and tags.",
+                    )
+                    .into(),
+                );
             }
             Action::CancelBookMeta => {
                 self.editing_book_id = None;
@@ -1127,7 +1740,10 @@ impl ReadingApp {
             }
             Action::OpdsRemoveFeed(id) => {
                 self.store.remove_opds_feed(&id)?;
-                self.notice = Some("已移除该 OPDS 书源。".into());
+                self.notice = Some(
+                    self.tr("已移除该 OPDS 书源。", "Removed OPDS catalog.")
+                        .into(),
+                );
             }
             Action::OpdsFetchFeed(url) => {
                 if self.opds_fetch_rx.is_some() {
@@ -1137,7 +1753,7 @@ impl ReadingApp {
                     glow_core::model::valid_radio_stream_url(&url),
                     "OPDS 书源地址无效"
                 );
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.opds_fetch_rx = Some(rx);
                 self.notice = Some(format!("正在连接 OPDS 书源 {url} …"));
                 std::thread::spawn(move || {
@@ -1155,7 +1771,7 @@ impl ReadingApp {
                     .cloned()
                     .context("未找到该 OPDS 书目")?;
                 if let Some(epub_url) = entry.epub_url {
-                    let (tx, rx) = mpsc::channel();
+                    let (tx, rx) = self.notifying_channel();
                     self.opds_import_rx = Some(rx);
                     self.notice = Some(format!("正在下载《{}》…", entry.title));
                     std::thread::spawn(move || {
@@ -1168,59 +1784,155 @@ impl ReadingApp {
             }
             Action::DismissReunion => {
                 self.reunion_dismissed = true;
-                self.spoilers
-                    .retain(|flag| !flag.starts_with("__reunion_eligible:"));
+                self.spoilers.retain(|flag| {
+                    !flag.starts_with("__reunion_eligible:")
+                        && !flag.starts_with("__reunion_manual:")
+                });
             }
             Action::OpenFootnote(term) => {
                 let cleaned = term.trim().to_owned();
                 anyhow::ensure!(!cleaned.is_empty(), "请先选择要查询纸边注脚的词句");
                 self.footnote_dict = dictionary::lookup(&cleaned);
                 self.footnote_term = cleaned;
+                if self.drawer == "echo" && !self.echo_cfi.trim().is_empty() {
+                    self.footnote_cfi = self.echo_cfi.clone();
+                }
+                self.footnote_selection_gen = self.footnote_selection_gen.wrapping_add(1);
+                self.footnote_ai_req_gen = self.footnote_ai_req_gen.wrapping_add(1);
+                self.footnote_ai_preview = None;
+                self.spoilers.remove("__footnote_ai_preview");
                 self.footnote_ai_reply = None;
                 self.footnote_ai_rx = None;
                 self.drawer = "footnote".into();
             }
             Action::AskAiFootnote => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，锁态下已禁止发起 AI 注脚请求。",
+                        "Journal Privacy Lock is active. AI footnote requests are blocked while locked."
+                    )
+                );
                 if self.footnote_ai_rx.is_some() {
                     return Ok(());
                 }
-                let term = self.footnote_term.trim().to_owned();
-                anyhow::ensure!(!term.is_empty(), "没有待释义的词句");
-                let book_title = self
+                let Some(preview_state) = self.footnote_ai_preview.clone() else {
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "请先打开范围预览并确认发送范围后再请求 AI 纸边注脚。",
+                            "Open and confirm the local scope preview before sending an AI footnote request."
+                        )
+                    );
+                };
+                let auth = match preview_state {
+                    FootnoteAiPreviewState::Blocked(reason) => anyhow::bail!("{reason}"),
+                    FootnoteAiPreviewState::Authorized(auth) => *auth,
+                };
+                let current_term = self.footnote_term.trim().to_owned();
+                anyhow::ensure!(!current_term.is_empty(), "没有待释义的词句");
+                if auth.session != self.session
+                    || auth.lock_epoch != self.journal_lock_epoch
+                    || auth.selection_gen != self.footnote_selection_gen
+                    || self.active_book.as_deref() != Some(auth.book_id.as_str())
+                    || self.footnote_cfi != auth.cfi
+                    || current_term != auth.term
+                {
+                    self.footnote_ai_preview = None;
+                    self.spoilers.remove("__footnote_ai_preview");
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "选区、书籍或锁态已变更，旧注脚范围授权已失效，请重新预览确认。",
+                            "Selection, book, or lock state changed; footnote scope authorization invalidated."
+                        )
+                    );
+                }
+                let (epub_bytes, current_ctx) =
+                    self.build_book_spoiler_context_by_id(&auth.book_id)?;
+                let current_book = self
                     .store
                     .state
                     .books
                     .iter()
-                    .find(|b| Some(&b.id) == self.active_book.as_ref())
-                    .map(|b| b.title.clone())
-                    .unwrap_or_else(|| "微光藏书".into());
+                    .find(|b| b.id == auth.book_id)
+                    .context("请先打开一本书")?;
+                let current_bound = ReadPositionKey::from_book_and_ctx(current_book, &current_ctx);
+                if !auth.boundary.matches_boundary(&current_bound)
+                    || !book_context::is_cfi_within_boundary(&epub_bytes, &auth.cfi, &current_ctx)
+                {
+                    self.footnote_ai_preview = None;
+                    self.spoilers.remove("__footnote_ai_preview");
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "当前阅读边界已变化，旧注脚范围授权已作废，请重新预览确认。",
+                            "Read boundary changed; stale footnote scope authorization invalidated."
+                        )
+                    );
+                }
+                self.footnote_ai_preview = None;
+                self.spoilers.remove("__footnote_ai_preview");
+                let req_gen = self.footnote_ai_req_gen.wrapping_add(1);
+                self.footnote_ai_req_gen = req_gen;
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.footnote_ai_rx = Some(rx);
                 self.notice = Some("正在生成克制的防剧透纸边注脚…".into());
                 std::thread::spawn(move || {
-                    let _ = tx.send(mood::generate_margin_footnote(
+                    let result = mood::generate_margin_footnote_with_spoiler_context(
                         &ai_settings,
                         &secrets,
-                        &term,
-                        &book_title,
-                    ));
+                        &auth.term,
+                        &auth.scope,
+                    );
+                    let _ = tx.send(FootnoteAsyncResult {
+                        req_gen,
+                        session: auth.session,
+                        lock_epoch: auth.lock_epoch,
+                        selection_gen: auth.selection_gen,
+                        book_id: auth.book_id,
+                        cfi: auth.cfi,
+                        term: auth.term,
+                        boundary: auth.boundary,
+                        result,
+                    });
                 });
             }
             Action::CloseFootnote => {
+                self.footnote_ai_req_gen = self.footnote_ai_req_gen.wrapping_add(1);
                 self.footnote_ai_rx = None;
+                self.footnote_ai_preview = None;
+                self.spoilers.remove("__footnote_ai_preview");
                 if self.drawer == "footnote" {
                     self.drawer.clear();
                     self.send(BridgeCommand::Restore {}, cx);
                 }
             }
             Action::OpenCompletionModal(book_id) => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再打开完读仪式。",
+                        "Journal Privacy Lock is active. Unlock your journal before opening the closing ritual."
+                    )
+                );
                 let inline = self.page == Page::Reader
                     && self.active_book.as_deref() == Some(book_id.as_str());
                 self.init_completion_session(&book_id, inline, window, cx)?;
             }
             Action::GenerateAiCompletionLetter => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再润色完读信。",
+                        "Journal Privacy Lock is active. Unlock your journal before polishing the closing letter."
+                    )
+                );
                 if self.completion_letter_rx.is_some() {
                     return Ok(());
                 }
@@ -1235,29 +1947,80 @@ impl ReadingApp {
                     .find(|b| b.id == book_id)
                     .context(self.tr("书籍已不在书架中", "Book is no longer in your library"))?
                     .clone();
+                let is_finished = Self::book_is_finished_for_completion(&book);
+                let (safe_highlights, req_boundary) = if is_finished {
+                    (book.highlights.clone(), None)
+                } else {
+                    let (epub_bytes, ctx) = self.build_book_spoiler_context_by_id(&book_id)?;
+                    anyhow::ensure!(
+                        ctx.total_read_chars > 0,
+                        "{}",
+                        self.tr(
+                            "当前阅读进度为 0%，未读完的书籍需有已读范围才可润色完读信。",
+                            "Reading progress is 0%; cannot polish closing letter without verified read progress."
+                        )
+                    );
+                    let bound = ReadPositionKey::from_book_and_ctx(&book, &ctx);
+                    let filtered: Vec<glow_core::Highlight> = book
+                        .highlights
+                        .iter()
+                        .filter(|h| book_context::is_cfi_within_boundary(&epub_bytes, &h.cfi, &ctx))
+                        .cloned()
+                        .collect();
+                    (filtered, Some(bound))
+                };
+
                 let mut highlights: Vec<String> = Vec::new();
-                if let Some(chosen) = self.resolve_completion_quote(&book_id, cx) {
-                    highlights.push(chosen);
+                let ui = self.completion_ui_state(&book_id);
+                if ui.custom_mode {
+                    let custom = self.highlight_note_input.read(cx).value().trim().to_owned();
+                    if !custom.is_empty() {
+                        highlights.push(custom);
+                    }
+                } else if let Some(selected_id) = ui.selected_highlight_id.as_deref() {
+                    if let Some(hl) = safe_highlights.iter().find(|h| h.id == selected_id) {
+                        highlights.push(hl.text.clone());
+                    } else if !is_finished {
+                        anyhow::bail!(
+                            "{}",
+                            self.tr(
+                                "所选划线位于当前已读进度之后，已拒绝将其发送给 AI 润色。",
+                                "Selected highlight lies beyond current read progress; refused AI polish request."
+                            )
+                        );
+                    }
                 }
-                for h in &book.highlights {
+                for h in &safe_highlights {
                     if !highlights.contains(&h.text) {
                         highlights.push(h.text.clone());
                     }
                 }
                 let ai_settings = self.store.state.ai.clone();
                 let secrets = self.store.load_secrets();
-                let (tx, rx) = mpsc::channel();
+                let req_gen = self.completion_letter_req_gen.wrapping_add(1);
+                self.completion_letter_req_gen = req_gen;
+                let lock_epoch = self.journal_lock_epoch;
+                let (tx, rx) = self.notifying_channel();
+                self.completion_letter_rx_lock_epoch = lock_epoch;
+                self.completion_letter_rx_book_id = Some(book_id.clone());
                 self.completion_letter_rx = Some(rx);
                 self.set_notice(self.tr("正在为你润色完读信…", "Polishing your closing letter…"));
                 std::thread::spawn(move || {
-                    let _ = tx.send(mood::generate_completion_letter(
+                    let result = mood::generate_completion_letter(
                         &ai_settings,
                         &secrets,
                         &book.title,
                         &book.author,
                         &highlights,
                         book.total_reading_minutes,
-                    ));
+                    );
+                    let _ = tx.send(CompletionLetterAsyncResult {
+                        req_gen,
+                        lock_epoch,
+                        book_id,
+                        boundary: req_boundary,
+                        result,
+                    });
                 });
             }
             Action::ConfirmCompleteBook => {
@@ -1281,68 +2044,30 @@ impl ReadingApp {
                         "Please select a highlight or write a closing line first."
                     )
                 );
-                let prev_ticket_no = self
-                    .store
-                    .state
-                    .books
-                    .iter()
-                    .find(|b| b.id == book_id)
-                    .and_then(|b| b.completion_ticket_no);
+                let target_entry_id = self
+                    .completion_ui_state
+                    .as_ref()
+                    .filter(|s| s.book_id == book_id)
+                    .and_then(|s| s.ticket_entry_id.clone());
                 let letter = self.completion_draft_letter.clone();
-                let ticket_no = self.store.complete_book(&book_id, letter, favorite_quote)?;
-                if prev_ticket_no.is_some() {
-                    let marker_id = format!("ticket-{ticket_no:04}");
-                    let marker_suffix = format!("NO.{ticket_no:04}");
-                    let _ = self.store.edit_journal(|entries| {
-                        let mut seen_first = false;
-                        entries.retain(|entry| {
-                            if entry.kind != "ticket" {
-                                return true;
-                            }
-                            let same_book = entry
-                                .location
-                                .as_ref()
-                                .is_some_and(|loc| loc.book_id == book_id)
-                                || entry.echo.quotes.first().is_some_and(|q| q.id == marker_id)
-                                || entry.input.contains(&marker_suffix);
-                            if !same_book {
-                                return true;
-                            }
-                            if !seen_first {
-                                seen_first = true;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    });
-                }
+                let (_ticket_no, entry_id) = self.store.complete_book_with_target(
+                    &book_id,
+                    letter,
+                    favorite_quote,
+                    target_entry_id.as_deref(),
+                )?;
+                let mut next_ui = self.completion_ui_state(&book_id);
+                next_ui.ticket_entry_id = Some(entry_id);
+                next_ui.finished_date = Some(self.resolve_completion_date(&book_id));
+                self.set_completion_ui_state(next_ui);
                 self.play_chime();
             }
             Action::SaveCompletionTicketPng => {
                 let book_id = self
                     .resolve_completion_book_id()
                     .context(self.tr("请先打开完读仪式", "Open the closing ritual first"))?;
-                let book = self
-                    .store
-                    .state
-                    .books
-                    .iter()
-                    .find(|b| b.id == book_id)
-                    .context(self.tr("书籍已不在书架中", "Book is no longer in your library"))?;
-                let chosen_quote = self.resolve_completion_quote(&book_id, cx);
-                let draft = CompletionTicketDraft {
-                    ticket_no: book
-                        .completion_ticket_no
-                        .unwrap_or(self.store.state.next_ticket_no.max(1)),
-                    title: book.title.clone(),
-                    author: book.author.clone(),
-                    finished_date: today_ymd(),
-                    reading_minutes: 0,
-                    highlight: chosen_quote,
-                    letter: self.completion_draft_letter.clone(),
-                    style: QuoteCardStyle::from_theme_id(&self.theme().id),
-                };
+                let draft = self.build_completion_ticket_draft_for_book(&book_id, cx)?;
+                let lock_epoch = self.journal_lock_epoch;
                 self.hide(cx);
                 let dialog_title = self
                     .tr("保存高清完读纪念票根 PNG", "Save Completion Ticket PNG")
@@ -1355,9 +2080,8 @@ impl ReadingApp {
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
-                        let res = quotecard::save_ticket_png(&draft, &path);
                         let _ = this.update(cx, |this, cx| {
-                            match res {
+                            match this.commit_save_ticket_png(&draft, &path, lock_epoch) {
                                 Ok(()) => {
                                     this.set_notice(this.tr(
                                         "完读纪念票根已保存为高清 PNG。",
@@ -1373,52 +2097,8 @@ impl ReadingApp {
                 .detach();
             }
             Action::SaveJournalTicketPng(entry_id) => {
-                anyhow::ensure!(
-                    !self.store.state.journal_locked,
-                    self.tr(
-                        "手账私密遮罩已开启，请先解锁手账后再保存完读票根。",
-                        "Privacy Lock is active. Unlock your journal before saving a completion ticket."
-                    )
-                    .to_owned()
-                );
-                let entry = self
-                    .store
-                    .state
-                    .journal
-                    .iter()
-                    .find(|e| e.id == entry_id)
-                    .context(self.tr("未找到该完读票根", "Completion ticket not found"))?;
-                let (title, author, highlight) = entry
-                    .echo
-                    .quotes
-                    .first()
-                    .map(|q| (q.work.clone(), q.author.clone(), Some(q.text.clone())))
-                    .unwrap_or_else(|| {
-                        let (clean_title, clean_author) =
-                            super::mood_journal::clean_ticket_display_title(
-                                entry,
-                                self.locale().is_english(),
-                            );
-                        (
-                            clean_title.trim_matches(&['《', '》'][..]).to_owned(),
-                            clean_author.unwrap_or_else(|| "微光藏书".into()),
-                            None,
-                        )
-                    });
-                let draft = CompletionTicketDraft {
-                    ticket_no: 1,
-                    title,
-                    author,
-                    finished_date: entry
-                        .created_at
-                        .get(..10)
-                        .unwrap_or(&today_ymd())
-                        .to_owned(),
-                    reading_minutes: 0,
-                    highlight,
-                    letter: entry.echo.reply.clone(),
-                    style: QuoteCardStyle::from_theme_id(&self.theme().id),
-                };
+                let draft = self.build_completion_ticket_draft_for_journal_entry(&entry_id)?;
+                let lock_epoch = self.journal_lock_epoch;
                 self.hide(cx);
                 let dialog_title = self
                     .tr("保存高清完读纪念票根 PNG", "Save Completion Ticket PNG")
@@ -1431,9 +2111,8 @@ impl ReadingApp {
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
-                        let res = quotecard::save_ticket_png(&draft, &path);
                         let _ = this.update(cx, |this, cx| {
-                            match res {
+                            match this.commit_save_ticket_png(&draft, &path, lock_epoch) {
                                 Ok(()) => {
                                     this.set_notice(this.tr(
                                         "完读纪念票根已保存为高清 PNG。",
@@ -1454,9 +2133,7 @@ impl ReadingApp {
             Action::ToggleJournalLock => {
                 self.store.state.journal_locked = !self.store.state.journal_locked;
                 if self.store.state.journal_locked {
-                    self.close_journal_secondary_layers();
-                    self.clear_journal_undo();
-                    self.mood_rx = None;
+                    self.invalidate_sensitive_state_on_lock(window, cx);
                 }
                 self.save();
                 self.notice = Some(
@@ -1596,7 +2273,7 @@ impl ReadingApp {
                     glow_core::model::valid_radio_stream_url(&url),
                     "请输入以 http:// 或 https:// 开头的文章链接"
                 );
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.clip_rx = Some(rx);
                 self.notice = Some(format!("正在提纯网页长文 {url} …"));
                 std::thread::spawn(move || {
@@ -1616,7 +2293,7 @@ impl ReadingApp {
             }
             Action::RssRemoveFeed(id) => {
                 self.store.remove_rss_feed(&id)?;
-                self.notice = Some("已移除该慢读订阅源。".into());
+                self.notice = Some(self.tr("已移除该慢读订阅源。", "Removed RSS feed.").into());
             }
             Action::RssFetchFeed(url) => {
                 if self.rss_fetch_rx.is_some() {
@@ -1626,7 +2303,7 @@ impl ReadingApp {
                     glow_core::model::valid_radio_stream_url(&url),
                     "RSS 订阅地址无效"
                 );
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.rss_fetch_rx = Some(rx);
                 self.notice = Some(format!("正在拉取慢读订阅 {url} …"));
                 std::thread::spawn(move || {
@@ -1726,24 +2403,39 @@ impl ReadingApp {
                     )
                     .to_owned()
                 );
+                let lock_epoch = self.journal_lock_epoch;
                 self.hide(cx);
-                let state_snapshot = self.store.state.clone();
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("选择 Obsidian 笔记库导出目录");
+                    .set_title(self.tr(
+                        "选择 Obsidian 笔记库导出目录",
+                        "Choose Obsidian Vault Export Folder",
+                    ));
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.pick_folder().await {
                         let dir = handle.path().to_owned();
-                        let res = exporter::export_obsidian_vault(&state_snapshot, &dir);
                         let _ = this.update(cx, |this, cx| {
-                            match res {
-                                Ok(report) => this.set_notice(format!(
-                                    "已导出至 Obsidian 笔记库：{} 本书、{} 篇月度手账、{} 条划线（共写入 {} 个 Markdown 文件）。",
-                                    report.books_exported,
-                                    report.journal_months_exported,
-                                    report.total_highlights,
-                                    report.files_written
-                                )),
+                            match this.commit_export_obsidian_vault(&dir, lock_epoch) {
+                                Ok(report) => {
+                                    let msg = if this.locale().is_english() {
+                                        format!(
+                                            "Exported to Obsidian vault: {} books, {} monthly journals, {} highlights ({} Markdown files).",
+                                            report.books_exported,
+                                            report.journal_months_exported,
+                                            report.total_highlights,
+                                            report.files_written
+                                        )
+                                    } else {
+                                        format!(
+                                            "已导出至 Obsidian 笔记库：{} 本书、{} 篇月度手账、{} 条划线（共写入 {} 个 Markdown 文件）。",
+                                            report.books_exported,
+                                            report.journal_months_exported,
+                                            report.total_highlights,
+                                            report.files_written
+                                        )
+                                    };
+                                    this.set_notice(msg);
+                                }
                                 Err(err) => this.set_error(err.to_string()),
                             }
                             cx.notify();
@@ -1757,17 +2449,23 @@ impl ReadingApp {
                 self.hide(cx);
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("导出 Notion 书单数据库 CSV")
-                    .set_file_name("微光书单-Notion.csv")
-                    .add_filter("CSV 文件", &["csv"]);
+                    .set_title(self.tr("导出 Notion 书单数据库 CSV", "Export Notion Library CSV"))
+                    .set_file_name(self.tr("微光书单-Notion.csv", "glow-library-notion.csv"))
+                    .add_filter(self.tr("CSV 文件", "CSV File"), &["csv"]);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
                         let _ = this.update(cx, |this, cx| {
                             match glow_core::store::atomic_write(&path, csv.as_bytes()) {
-                                Ok(()) => this.set_notice(
-                                    "已导出 Notion 兼容书单 CSV（UTF-8 BOM，可直接导入数据库）。",
-                                ),
+                                Ok(()) => {
+                                    let msg = this
+                                        .tr(
+                                            "已导出 Notion 兼容书单 CSV（UTF-8 BOM，可直接导入数据库）。",
+                                            "Exported Notion-compatible library CSV (UTF-8 BOM).",
+                                        )
+                                        .to_owned();
+                                    this.set_notice(msg);
+                                }
                                 Err(err) => this.set_error(err.to_string()),
                             }
                             cx.notify();
@@ -1783,30 +2481,42 @@ impl ReadingApp {
                     .books
                     .iter()
                     .find(|b| b.id == book_id)
-                    .context("未找到这本书")?;
-                let journal_slice: &[JournalEntry] = if self.store.state.journal_locked {
-                    &[]
-                } else {
-                    &self.store.state.journal
-                };
-                let md = exporter::render_book_markdown(book, journal_slice);
+                    .context(self.tr("未找到这本书", "Book not found"))?;
                 let book_title = book.title.clone();
-                let filename = format!("{}-微光笔记.md", book_title);
+                let filename = if self.locale().is_english() {
+                    format!("{book_title}-glow-notes.md")
+                } else {
+                    format!("{book_title}-微光笔记.md")
+                };
+                let lock_epoch = self.journal_lock_epoch;
+                let started_locked = self.store.state.journal_locked;
                 self.hide(cx);
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("导出本书精排笔记 (Obsidian / Notion Markdown)")
+                    .set_title(self.tr(
+                        "导出本书精排笔记 (Obsidian / Notion Markdown)",
+                        "Export Book Notes (Obsidian / Notion Markdown)",
+                    ))
                     .set_file_name(&filename)
                     .add_filter("Markdown", &["md"]);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
                         let _ = this.update(cx, |this, cx| {
-                            match glow_core::store::atomic_write(&path, md.as_bytes()) {
-                                Ok(()) => this.set_notice(format!(
-                                    "已导出《{}》的划线与完读笔记 Markdown。",
-                                    book_title
-                                )),
+                            match this.commit_export_book_markdown(
+                                &book_id,
+                                &path,
+                                lock_epoch,
+                                started_locked,
+                            ) {
+                                Ok(()) => {
+                                    let msg = if this.locale().is_english() {
+                                        format!("Exported notes for {book_title} as Markdown.")
+                                    } else {
+                                        format!("已导出《{book_title}》的划线与完读笔记 Markdown。")
+                                    };
+                                    this.set_notice(msg);
+                                }
                                 Err(err) => this.set_error(err.to_string()),
                             }
                             cx.notify();
@@ -1819,15 +2529,21 @@ impl ReadingApp {
                 self.hide(cx);
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
-                    .set_title("选择新的书籍封面图片")
-                    .add_filter("图片", &["png", "jpg", "jpeg", "webp"]);
+                    .set_title(self.tr("选择新的书籍封面图片", "Choose Book Cover Image"))
+                    .add_filter(self.tr("图片", "Image"), &["png", "jpg", "jpeg", "webp"]);
                 cx.spawn_in(window, async move |this, cx| {
                     if let Some(handle) = dialog.pick_file().await {
                         let path = handle.path().to_owned();
                         let _ = this.update(cx, |this, cx| {
                             match this.store.set_book_cover(&book_id, &path) {
                                 Ok(()) => {
-                                    this.set_notice("已更新这本书的本地封面图片。");
+                                    let msg = this
+                                        .tr(
+                                            "已更新这本书的本地封面图片。",
+                                            "Updated local cover image.",
+                                        )
+                                        .to_owned();
+                                    this.set_notice(msg);
                                 }
                                 Err(err) => this.set_error(err.to_string()),
                             }
@@ -1848,11 +2564,26 @@ impl ReadingApp {
             }
             Action::RefreshDiagnostics => {
                 let report = self.store.health_report()?;
+                let locked = self.store.state.journal_locked;
                 let msg = if self.locale().is_english() {
+                    if locked {
+                        format!(
+                            "Health check complete: SQLite {} · {} total footprint (journal counts hidden while locked).",
+                            if report.db_ok { "OK" } else { "Warning" },
+                            diagnostics::format_bytes(report.total_bytes)
+                        )
+                    } else {
+                        format!(
+                            "Health check complete: SQLite {} · {} FTS5 memories · {} total footprint.",
+                            if report.db_ok { "OK" } else { "Warning" },
+                            report.fts_indexed_count,
+                            diagnostics::format_bytes(report.total_bytes)
+                        )
+                    }
+                } else if locked {
                     format!(
-                        "Health check complete: SQLite {} · {} FTS5 memories · {} total footprint.",
-                        if report.db_ok { "OK" } else { "Warning" },
-                        report.fts_indexed_count,
+                        "健康诊断完成：SQLite {} · 本地总占用 {}（手账已锁定保护）。",
+                        if report.db_ok { "正常" } else { "需修复" },
                         diagnostics::format_bytes(report.total_bytes)
                     )
                 } else {
@@ -1870,11 +2601,28 @@ impl ReadingApp {
             Action::RepairDatabase => {
                 let repair = self.store.repair_and_optimize()?;
                 self.health_report = self.store.health_report().ok();
+                let locked = self.store.state.journal_locked;
                 let msg = if self.locale().is_english() {
+                    if locked {
+                        format!(
+                            "Database optimized: SQLite {} · removed {} orphan folder(s) (reclaimed {}).",
+                            if repair.db_ok { "OK" } else { "Warning" },
+                            repair.orphans_removed,
+                            diagnostics::format_bytes(repair.reclaimed_bytes)
+                        )
+                    } else {
+                        format!(
+                            "Database optimized: SQLite {} · rebuilt {} FTS5 memories · removed {} orphan folder(s) (reclaimed {}).",
+                            if repair.db_ok { "OK" } else { "Warning" },
+                            repair.fts_indexed_count,
+                            repair.orphans_removed,
+                            diagnostics::format_bytes(repair.reclaimed_bytes)
+                        )
+                    }
+                } else if locked {
                     format!(
-                        "Database optimized: SQLite {} · rebuilt {} FTS5 memories · removed {} orphan folder(s) (reclaimed {}).",
-                        if repair.db_ok { "OK" } else { "Warning" },
-                        repair.fts_indexed_count,
+                        "数据库优化完成：SQLite {} · 清理冗余目录 {} 个（释放 {}）。",
+                        if repair.db_ok { "正常" } else { "异常" },
                         repair.orphans_removed,
                         diagnostics::format_bytes(repair.reclaimed_bytes)
                     )
@@ -1891,20 +2639,28 @@ impl ReadingApp {
                 self.notice = Some(msg);
             }
             Action::ExportFullBackup => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，完整备份包含手账，请先解锁手账后再导出。",
+                        "Journal Privacy Lock is active. Full backups include journal entries; unlock your journal first."
+                    )
+                );
                 self.sync_remote_inputs_to_store(cx)?;
                 let secrets = self.store.load_secrets();
-                let pass = if self.store.state.sync.e2ee_enabled
-                    || !secrets.sync_passphrase.trim().is_empty()
-                {
-                    let trimmed = secrets.sync_passphrase.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_owned())
-                    }
-                } else {
-                    None
-                };
+                let trimmed = secrets.sync_passphrase.trim();
+                if self.store.state.sync.e2ee_enabled && trimmed.is_empty() {
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "已开启端到端加密但未填写同步密钥，已中止明文完整备份导出。请先填写或生成同步密钥。",
+                            "E2EE encryption is enabled without a sync passphrase; plain full backup aborted. Set a passphrase first."
+                        )
+                    );
+                }
+                let pass = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                let lock_epoch = self.journal_lock_epoch;
                 self.hide(cx);
                 let filename = format!("glow-reading-backup-{}.glowbackup", today_ymd());
                 let dialog = rfd::AsyncFileDialog::new()
@@ -1919,7 +2675,11 @@ impl ReadingApp {
                     if let Some(handle) = dialog.save_file().await {
                         let dest = handle.path().to_owned();
                         let _ = this.update(cx, |this, cx| {
-                            match this.store.export_full_backup(&dest, pass.as_deref()) {
+                            match this.commit_export_full_backup(
+                                &dest,
+                                pass.as_deref(),
+                                lock_epoch,
+                            ) {
                                 Ok(report) => {
                                     let msg = if this.locale().is_english() {
                                         format!(
@@ -1958,10 +2718,19 @@ impl ReadingApp {
                 .detach();
             }
             Action::ImportFullBackup => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再恢复完整备份。",
+                        "Journal Privacy Lock is active. Unlock your journal before restoring a full backup."
+                    )
+                );
                 self.sync_remote_inputs_to_store(cx)?;
                 let secrets = self.store.load_secrets();
                 let pass = (!secrets.sync_passphrase.trim().is_empty())
                     .then(|| secrets.sync_passphrase.trim().to_owned());
+                let lock_epoch = self.journal_lock_epoch;
                 self.hide(cx);
                 let dialog = rfd::AsyncFileDialog::new()
                     .set_parent(window)
@@ -1974,11 +2743,13 @@ impl ReadingApp {
                     if let Some(handle) = dialog.pick_file().await {
                         let src = handle.path().to_owned();
                         let _ = this.update(cx, |this, cx| {
-                            match this.store.restore_backup(&src, pass.as_deref()) {
+                            match this.commit_restore_full_backup(
+                                &src,
+                                pass.as_deref(),
+                                lock_epoch,
+                                cx,
+                            ) {
                                 Ok(report) => {
-                                    this.health_report = this.store.health_report().ok();
-                                    this.install_native_theme(cx);
-                                    this.configure(cx);
                                     let msg = if this.locale().is_english() {
                                         format!(
                                             "Backup restored{}: +{} books, +{} journal entries, {} EPUB files restored.",
@@ -2063,7 +2834,7 @@ impl ReadingApp {
                     return Ok(());
                 }
                 let en = self.locale().is_english();
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.update_rx = Some(rx);
                 self.update_note = Some(
                     self.tr(
@@ -2167,15 +2938,23 @@ impl ReadingApp {
         Ok(())
     }
 
-    pub(super) fn build_active_book_spoiler_context(
+    pub(super) fn book_is_finished_for_completion(book: &glow_core::Book) -> bool {
+        book.finished_at.is_some()
+            || book.completion_ticket_no.is_some()
+            || book.shelf_status.as_deref() == Some("finished")
+            || book.progress.is_some_and(|p| p >= 0.999)
+    }
+
+    pub(super) fn build_book_spoiler_context_by_id(
         &self,
-    ) -> anyhow::Result<(String, book_context::SpoilerSafeContext)> {
+        book_id: &str,
+    ) -> anyhow::Result<(Vec<u8>, book_context::SpoilerSafeContext)> {
         let book = self
             .store
             .state
             .books
             .iter()
-            .find(|b| Some(&b.id) == self.active_book.as_ref())
+            .find(|b| b.id == book_id)
             .context("请先打开一本书")?;
         let epub_bytes = fs::read(
             self.store
@@ -2193,31 +2972,366 @@ impl ReadingApp {
             book.chapter.as_deref(),
             book.progress,
         )?;
-        Ok((book.id.clone(), ctx))
+        Ok((epub_bytes, ctx))
+    }
+
+    pub(super) fn build_active_book_spoiler_context(
+        &self,
+    ) -> anyhow::Result<(String, book_context::SpoilerSafeContext)> {
+        let book_id = self.active_book.clone().context("请先打开一本书")?;
+        let (_, ctx) = self.build_book_spoiler_context_by_id(&book_id)?;
+        Ok((book_id, ctx))
+    }
+
+    pub(super) fn build_active_book_passage_scope(
+        &self,
+        selection_cfi: &str,
+        selected_text: &str,
+    ) -> anyhow::Result<(String, ReadPositionKey, book_context::VerifiedPassageScope)> {
+        let book_id = self.active_book.clone().context("请先打开一本书")?;
+        let book = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .context("请先打开一本书")?;
+        let epub_bytes = fs::read(
+            self.store
+                .root
+                .join("books")
+                .join(&book.id)
+                .join("book.epub"),
+        )
+        .context("无法读取书籍文件")?;
+        let scope = book_context::build_verified_passage_scope(
+            &epub_bytes,
+            &book.title,
+            &book.author,
+            book.location.as_ref().map(|l| l.cfi.as_str()),
+            book.chapter.as_deref(),
+            book.progress,
+            selection_cfi,
+            selected_text,
+        )?;
+        let boundary = ReadPositionKey::from_book_and_ctx(book, &scope.context);
+        Ok((book_id, boundary, scope))
+    }
+
+    pub(super) fn open_echo_ai_preview(&mut self) {
+        if self.store.state.journal_locked {
+            self.echo_ai_preview = Some(EchoAiPreviewState::Blocked(
+                self.tr(
+                    "手账私密锁已开启，锁态下不能发起 AI 共读请求。",
+                    "Journal Privacy Lock is active. AI co-reading is blocked while locked.",
+                )
+                .to_owned(),
+            ));
+            self.spoilers.insert("__echo_ai_preview".into());
+            return;
+        }
+        let cfi = self.echo_cfi.clone();
+        let original_input = self.echo_input.trim().to_owned();
+        if original_input.is_empty() {
+            self.echo_ai_preview = Some(EchoAiPreviewState::Blocked(
+                self.tr(
+                    "请先在书中选中一段文字。",
+                    "Select a passage in the book first.",
+                )
+                .to_owned(),
+            ));
+            self.spoilers.insert("__echo_ai_preview".into());
+            return;
+        }
+        match self.build_active_book_passage_scope(&cfi, &original_input) {
+            Ok((book_id, boundary, scope)) => {
+                self.echo_ai_preview = Some(EchoAiPreviewState::Authorized(Box::new(
+                    AuthorizedPassageScope {
+                        session: self.session.clone(),
+                        lock_epoch: self.journal_lock_epoch,
+                        selection_gen: self.echo_selection_gen,
+                        book_id,
+                        cfi,
+                        original_input,
+                        boundary,
+                        scope,
+                    },
+                )));
+            }
+            Err(err) => {
+                self.echo_ai_preview = Some(EchoAiPreviewState::Blocked(err.to_string()));
+            }
+        }
+        self.spoilers.insert("__echo_ai_preview".into());
+    }
+
+    pub(super) fn open_footnote_ai_preview(&mut self) {
+        if self.store.state.journal_locked {
+            self.footnote_ai_preview = Some(FootnoteAiPreviewState::Blocked(
+                self.tr(
+                    "手账私密锁已开启，锁态下不能发起 AI 注脚请求。",
+                    "Journal Privacy Lock is active. AI footnote requests are blocked while locked.",
+                )
+                .to_owned(),
+            ));
+            self.spoilers.insert("__footnote_ai_preview".into());
+            return;
+        }
+        let term = self.footnote_term.trim().to_owned();
+        let cfi = self.footnote_cfi.clone();
+        if term.is_empty() {
+            self.footnote_ai_preview = Some(FootnoteAiPreviewState::Blocked(
+                self.tr("没有待释义的词句。", "No term selected for footnote.")
+                    .to_owned(),
+            ));
+            self.spoilers.insert("__footnote_ai_preview".into());
+            return;
+        }
+        match self.build_active_book_passage_scope(&cfi, &term) {
+            Ok((book_id, boundary, scope)) => {
+                self.footnote_ai_preview = Some(FootnoteAiPreviewState::Authorized(Box::new(
+                    AuthorizedFootnoteScope {
+                        session: self.session.clone(),
+                        lock_epoch: self.journal_lock_epoch,
+                        selection_gen: self.footnote_selection_gen,
+                        book_id,
+                        cfi,
+                        term,
+                        boundary,
+                        scope,
+                    },
+                )));
+            }
+            Err(err) => {
+                self.footnote_ai_preview = Some(FootnoteAiPreviewState::Blocked(err.to_string()));
+            }
+        }
+        self.spoilers.insert("__footnote_ai_preview".into());
+    }
+
+    /// Strictly validate whether `book.companion` is provably within `ctx`'s current read boundary.
+    /// - At 0% (`total_read_chars == 0`), cached companion content is never reusable.
+    /// - If a runtime exact `(chapter_index, char_offset)` bound exists for this `generated_at`,
+    ///   compare exact sub-chapter offsets (`bound <= current`).
+    /// - If loaded from disk across restart (no runtime offset bound), same-chapter + same-percent
+    ///   cannot prove sub-chapter safety (R21 / D184) and is treated as stale; only strictly
+    ///   earlier chapter or strictly lower floored percent in the same chapter is accepted.
+    pub(super) fn validated_companion_cache_for_book<'a>(
+        &self,
+        book: &'a glow_core::Book,
+        ctx: &book_context::SpoilerSafeContext,
+    ) -> Option<&'a BookCompanionCache> {
+        if ctx.total_read_chars == 0 {
+            return None;
+        }
+        let cached = book.companion.as_ref()?;
+        if cached.skipped_future_chapters < ctx.skipped_future_chapters {
+            return None;
+        }
+        if cached.progress_percent > ctx.progress_percent {
+            return None;
+        }
+        let current_bound = ReadPositionKey::from_book_and_ctx(book, ctx);
+        if let Some((gen_at, bound)) = self.companion_runtime_bounds.get(&book.id)
+            && *gen_at == cached.generated_at
+        {
+            return bound.is_within(&current_bound).then_some(cached);
+        }
+        // No runtime sub-chapter offset proof (e.g. loaded from disk across restart):
+        // check chapter index from skipped_future_chapters & title
+        let cached_ch_idx = ctx
+            .total_chapters
+            .checked_sub(cached.skipped_future_chapters + 1)?;
+        if cached_ch_idx < ctx.cutoff_chapter_index
+            || (cached_ch_idx == ctx.cutoff_chapter_index
+                && cached.cutoff_chapter == ctx.cutoff_chapter_title
+                && cached.progress_percent < ctx.progress_percent)
+        {
+            Some(cached)
+        } else {
+            None
+        }
+    }
+
+    /// Re-verify all cached/in-flight/displayed spoiler-bounded state after location changes or book open.
+    pub(super) fn invalidate_stale_spoiler_state_for_book(
+        &mut self,
+        book_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let rebuilt = self.build_book_spoiler_context_by_id(book_id).ok();
+        let current_bound = rebuilt.as_ref().and_then(|(_, ctx)| {
+            self.store
+                .state
+                .books
+                .iter()
+                .find(|b| b.id == book_id)
+                .map(|b| ReadPositionKey::from_book_and_ctx(b, ctx))
+        });
+
+        // 1. Validate or clear book.companion cache
+        let companion_is_valid = rebuilt.as_ref().is_some_and(|(_, ctx)| {
+            self.store
+                .state
+                .books
+                .iter()
+                .find(|b| b.id == book_id)
+                .and_then(|b| self.validated_companion_cache_for_book(b, ctx))
+                .is_some()
+        });
+        if !companion_is_valid {
+            if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == book_id)
+                && book.companion.is_some()
+            {
+                book.companion = None;
+                self.dirty = true;
+            }
+            self.companion_runtime_bounds.remove(book_id);
+        }
+
+        // 2. Invalidate companion preview & in-flight companion request if position moved/rewound
+        if self
+            .companion_preview
+            .as_ref()
+            .is_some_and(|p| p.book_id == book_id)
+        {
+            let still_matches = current_bound.as_ref().is_some_and(|cur| {
+                self.companion_preview
+                    .as_ref()
+                    .is_some_and(|p| p.boundary.matches_boundary(cur))
+            });
+            if !still_matches {
+                self.companion_preview = None;
+            }
+        }
+        if self.active_book.as_deref() == Some(book_id) {
+            // Invalidate Echo AI preview if boundary changed
+            if let Some(EchoAiPreviewState::Authorized(auth)) = &self.echo_ai_preview {
+                let still_matches = current_bound
+                    .as_ref()
+                    .is_some_and(|cur| auth.boundary.matches_boundary(cur));
+                if !still_matches {
+                    self.echo_ai_preview = None;
+                    self.spoilers.remove("__echo_ai_preview");
+                }
+            }
+            // Clear displayed Echo AI reply if echo_cfi is now past the read boundary
+            if self
+                .echo
+                .as_ref()
+                .is_some_and(|e| !e.demo && !e.reply.trim().is_empty())
+            {
+                let echo_still_safe = rebuilt.as_ref().is_some_and(|(epub_bytes, ctx)| {
+                    book_context::is_cfi_within_boundary(epub_bytes, &self.echo_cfi, ctx)
+                });
+                if !echo_still_safe {
+                    self.echo = Some(echo::passage_echo(&self.echo_input));
+                }
+            }
+            // Invalidate Footnote AI preview & displayed reply if footnote_cfi is now past boundary
+            if let Some(FootnoteAiPreviewState::Authorized(auth)) = &self.footnote_ai_preview {
+                let still_matches = current_bound
+                    .as_ref()
+                    .is_some_and(|cur| auth.boundary.matches_boundary(cur));
+                if !still_matches {
+                    self.footnote_ai_preview = None;
+                    self.spoilers.remove("__footnote_ai_preview");
+                }
+            }
+            if self.footnote_ai_reply.is_some() {
+                let fn_still_safe = rebuilt.as_ref().is_some_and(|(epub_bytes, ctx)| {
+                    book_context::is_cfi_within_boundary(epub_bytes, &self.footnote_cfi, ctx)
+                });
+                if !fn_still_safe {
+                    self.footnote_ai_reply = None;
+                }
+            }
+            // Close stale companion poster modal if rewound past its boundary
+            if let Some(poster_bound) = &self.quote_card_companion_bound
+                && poster_bound.book_id == book_id
+            {
+                let poster_still_safe = current_bound
+                    .as_ref()
+                    .is_some_and(|cur| cur.total_read_chars > 0 && poster_bound.is_within(cur));
+                if !poster_still_safe {
+                    self.quote_card_companion_bound = None;
+                    if matches!(self.active_modal, Some(ActiveModal::QuoteCard(_))) {
+                        self.active_modal = None;
+                    }
+                }
+            }
+        }
+
+        // 3. Invalidate shelf excerpt cache for this book
+        if self
+            .shelf_excerpt_cache
+            .as_ref()
+            .is_some_and(|c| c.book_id == book_id)
+        {
+            self.shelf_excerpt_cache = None;
+        }
+        let _ = cx;
     }
 
     fn ensure_companion_preview(&mut self) -> anyhow::Result<()> {
         let Some(book_id) = self.active_book.clone() else {
             return Ok(());
         };
-        let (_, ctx) = self.build_active_book_spoiler_context()?;
+        let Ok((_, ctx)) = self.build_active_book_spoiler_context() else {
+            if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == book_id) {
+                book.companion = None;
+            }
+            self.companion_runtime_bounds.remove(&book_id);
+            self.companion_preview = None;
+            return Ok(());
+        };
+        let boundary = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .map(|b| ReadPositionKey::from_book_and_ctx(b, &ctx));
         let cache_valid = self
             .store
             .state
             .books
             .iter()
             .find(|b| b.id == book_id)
-            .and_then(|b| b.companion.as_ref())
-            .is_some_and(|cached| {
-                cached.progress_percent <= ctx.progress_percent
-                    && cached.cutoff_chapter == ctx.cutoff_chapter_title
-            });
+            .and_then(|b| self.validated_companion_cache_for_book(b, &ctx))
+            .is_some();
+        if let Some(bound) = boundary.clone() {
+            self.companion_preview = if ctx.total_read_chars > 0 {
+                Some(AuthorizedCompanionScope {
+                    session: self.session.clone(),
+                    lock_epoch: self.journal_lock_epoch,
+                    book_id: book_id.clone(),
+                    boundary: bound,
+                    ctx: ctx.clone(),
+                })
+            } else {
+                None
+            };
+        }
         if cache_valid {
             return Ok(());
         }
+        if ctx.total_read_chars == 0 {
+            if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == book_id) {
+                book.companion = None;
+            }
+            self.companion_runtime_bounds.remove(&book_id);
+            self.companion_selected_char = 0;
+            return Ok(());
+        }
         let preview = book_context::offline_companion_preview(&ctx);
+        let generated_at = preview.generated_at.clone();
         if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == book_id) {
             book.companion = Some(preview);
+        }
+        if let Some(bound) = boundary {
+            self.companion_runtime_bounds
+                .insert(book_id, (generated_at, bound));
         }
         self.companion_selected_char = 0;
         Ok(())
@@ -2234,7 +3348,19 @@ impl ReadingApp {
             .books
             .iter()
             .find(|b| Some(&b.id) == self.active_book.as_ref());
-        let cache = book.and_then(|b| b.companion.as_ref());
+        let verified_ctx = self
+            .build_active_book_spoiler_context()
+            .ok()
+            .map(|(_, c)| c);
+        let cache = book.and_then(|b| {
+            verified_ctx
+                .as_ref()
+                .and_then(|ctx| self.validated_companion_cache_for_book(b, ctx))
+        });
+        let can_analyze = verified_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.total_read_chars > 0)
+            && !self.store.state.journal_locked;
         let loading = self.companion_rx.is_some();
 
         let mut panel = v_flex().gap_4();
@@ -2379,7 +3505,8 @@ impl ReadingApp {
                         Action::RefreshCompanion,
                         cx,
                     )
-                    .primary(),
+                    .primary()
+                    .disabled(!can_analyze),
                 )
                 .when(cache.is_some(), |el| {
                     el.child(
@@ -3315,12 +4442,16 @@ impl ReadingApp {
         let tab_bar = self.render_segmented_control(
             "ambient-popover-tab",
             vec![
-                (self.tr("声音", "Sound"), "ambient-tab-sound", 0u8),
-                (
-                    self.tr("阅读空间", "Reading Spaces"),
-                    "ambient-tab-spaces",
-                    1u8,
-                ),
+                SegmentedOption {
+                    label: self.tr("声音", "Sound"),
+                    selector: "ambient-tab-sound",
+                    value: 0u8,
+                },
+                SegmentedOption {
+                    label: self.tr("阅读空间", "Reading Spaces"),
+                    selector: "ambient-tab-spaces",
+                    value: 1u8,
+                },
             ],
             &active_tab,
             Action::AmbientPopoverTab,
@@ -3697,6 +4828,7 @@ impl ReadingApp {
 
         div()
             .id("soundscape-mixer-overlay")
+            .debug_selector(|| "soundscape-mixer-overlay".into())
             .occlude()
             .absolute()
             .inset_0()
@@ -3704,8 +4836,9 @@ impl ReadingApp {
             .items_center()
             .justify_center()
             .p_6()
-            .bg(rgb(0x060910).opacity(0.56))
+            .bg(self.modal_scrim())
             .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
                 this.act(Action::CloseMixer, window, cx);
             }))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -3742,7 +4875,6 @@ impl ReadingApp {
                     .w(px(640.))
                     .max_w_full()
                     .max_h_full()
-                    .overflow_y_scroll()
                     .p_6()
                     .gap_4()
                     .rounded(px(10.))
@@ -3752,6 +4884,12 @@ impl ReadingApp {
                     .shadow_lg()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
@@ -3765,6 +4903,7 @@ impl ReadingApp {
                     .when_some(self.modal_inline_error(), |el, err| el.child(err))
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .justify_between()
                             .items_center()
                             .flex_wrap()
@@ -3835,11 +4974,20 @@ impl ReadingApp {
                                     )),
                             ),
                     )
-                    .child(if active_tab == 0 {
-                        sound_body.into_any_element()
-                    } else {
-                        spaces_body.into_any_element()
-                    }),
+                    .child(
+                        div()
+                            .id("soundscape-mixer-scroll")
+                            .debug_selector(|| "soundscape-mixer-scroll".into())
+                            .flex_shrink(1.)
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .pr_1()
+                            .child(if active_tab == 0 {
+                                sound_body.into_any_element()
+                            } else {
+                                spaces_body.into_any_element()
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -4889,7 +6037,9 @@ impl ReadingApp {
             ))
             .child(stat_pill(
                 self.tr("FTS5 跨书记忆索引", "FTS5 Memory Index").into(),
-                if en {
+                if self.store.state.journal_locked {
+                    self.tr("手账已锁定保护", "Protected (Locked)").into()
+                } else if en {
                     format!("{} entries", report.fts_indexed_count)
                 } else {
                     format!("{} 条记忆", report.fts_indexed_count)
@@ -4899,10 +6049,19 @@ impl ReadingApp {
             .child(stat_pill(
                 self.tr("书库 / 划线 / 手账", "Books / Notes / Journal")
                     .into(),
-                format!(
-                    "{} / {} / {}",
-                    report.book_count, report.highlight_count, report.journal_count
-                ),
+                if self.store.state.journal_locked {
+                    format!(
+                        "{} / {} / {}",
+                        report.book_count,
+                        report.highlight_count,
+                        self.tr("已上锁", "Locked")
+                    )
+                } else {
+                    format!(
+                        "{} / {} / {}",
+                        report.book_count, report.highlight_count, report.journal_count
+                    )
+                },
                 false,
             ))
             .child(stat_pill(
@@ -5033,8 +6192,8 @@ impl ReadingApp {
                     .line_height(relative(1.6))
                     .text_color(rgb(hex(&t.muted)))
                     .child(self.tr(
-                        "完整备份包（.glowbackup）包含你的全部书目、划线、手账、阅读记录、自定义主题与书房 EPUB 文件，绝不包含 API Key 或 Token；若已填写同步密钥，导出时将自动以 AES-256-GCM 全包端到端加密。恢复时采用无损合并，不会覆盖设备上的新笔记。",
-                        "Full backups (.glowbackup) bundle books, highlights, journal entries, sessions, custom themes, and EPUBs, with zero API keys or tokens. When a sync passphrase is set, backups are AES-256-GCM encrypted. Restore merges cleanly without overwriting local notes.",
+                        "完整备份包（.glowbackup）包含你的全部书目、划线、手账、阅读记录、自定义主题与书房 EPUB 文件，绝不包含 API Key 或 Token，并受手账私密锁保护（上锁期间禁止导出与恢复）。若已开启端到端加密且未填写同步密钥，导出将中止；已填写密钥时自动以 AES-256-GCM 整包加密。恢复采用无损合并，不会覆盖设备上的新笔记。",
+                        "Full backups (.glowbackup) bundle books, highlights, journal entries, sessions, custom themes, and EPUBs with zero API keys or tokens, and are guarded by Journal Privacy Lock (blocked while locked). When E2EE is enabled without a passphrase, export aborts; with a passphrase set, backups are AES-256-GCM encrypted. Restore merges cleanly without overwriting local notes.",
                     )),
             )
             .child(
@@ -5048,7 +6207,8 @@ impl ReadingApp {
                             Action::ExportFullBackup,
                             cx,
                         )
-                        .primary(),
+                        .primary()
+                        .disabled(self.store.state.journal_locked),
                     )
                     .child(
                         self.button_with_icon(
@@ -5057,7 +6217,8 @@ impl ReadingApp {
                             Action::ImportFullBackup,
                             cx,
                         )
-                        .outline(),
+                        .outline()
+                        .disabled(self.store.state.journal_locked),
                     )
                     .child(
                         self.button_with_icon(

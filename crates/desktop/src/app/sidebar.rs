@@ -54,6 +54,7 @@ impl ReadingApp {
                 h_flex()
                     .id("palette-trigger")
                     .debug_selector(|| "palette-trigger".into())
+                    .aria_label(self.tr("打开快捷指令", "Open Command Palette").to_owned())
                     .cursor_pointer()
                     .flex_1()
                     .min_w_0()
@@ -95,30 +96,29 @@ impl ReadingApp {
                             .child(self.tr("微光阅读", "Glow Reading")),
                     ),
             )
-            .when(self.page == Page::Reader, |row| {
-                row.child(
-                    div()
-                        .id("sidebar-collapse-btn")
-                        .debug_selector(|| "sidebar-collapse-btn".into())
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .size(px(32.))
-                        .rounded(px(8.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(self.hover_surface()))
-                        .active(|s| s.bg(self.active_surface()))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.act(Action::ToggleSidebar, window, cx);
-                        }))
-                        .child(
-                            Icon::new(IconName::PanelLeftClose)
-                                .size(px(14.))
-                                .text_color(rgb(hex(&t.muted))),
-                        ),
-                )
-            });
+            .child(
+                div()
+                    .id("sidebar-collapse-btn")
+                    .debug_selector(|| "sidebar-collapse-btn".into())
+                    .aria_label(self.tr("收起菜单", "Collapse Menu").to_owned())
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .size(px(32.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(self.hover_surface()))
+                    .active(|s| s.bg(self.active_surface()))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.act(Action::ToggleSidebar, window, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::PanelLeftClose)
+                            .size(px(14.))
+                            .text_color(rgb(hex(&t.muted))),
+                    ),
+            );
 
         let mut sidebar = v_flex()
             .id("app-sidebar")
@@ -196,6 +196,7 @@ impl ReadingApp {
                     h_flex()
                         .id("mixer-trigger")
                         .debug_selector(|| "mixer-trigger".into())
+                        .track_focus(&self.mixer_trigger_focus)
                         .cursor_pointer()
                         .flex_1()
                         .min_w_0()
@@ -206,6 +207,12 @@ impl ReadingApp {
                         .rounded_l(px(7.))
                         .hover(|s| s.bg(self.hover_surface()))
                         .active(|s| s.bg(self.active_surface()))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.mixer_trigger_focus, cx);
+                            }),
+                        )
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.act(Action::ToggleMixer, window, cx);
                         }))
@@ -244,6 +251,7 @@ impl ReadingApp {
                     div()
                         .id("radio-trigger")
                         .debug_selector(|| "深夜电台".into())
+                        .aria_label(self.tr("深夜电台", "Late-Night Radio").to_owned())
                         .cursor_pointer()
                         .flex_shrink_0()
                         .size(px(34.))
@@ -343,6 +351,7 @@ impl ReadingApp {
                 div()
                     .id("sidebar-edge-trigger")
                     .debug_selector(|| "sidebar-edge-trigger".into())
+                    .aria_label(self.tr("展开菜单", "Open Menu").to_owned())
                     .cursor_pointer()
                     .size(px(32.))
                     .rounded(px(8.))

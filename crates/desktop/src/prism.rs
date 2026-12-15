@@ -2,45 +2,8 @@ use gpui_kit::*;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
-
-const PET_WHISPERS: &[&str] = &[
-    "棱镜喵：这页的光刚刚好，慢慢读呀",
-    "棱镜喵：风从文字间穿过，不催任何人",
-    "棱镜喵：把触动你的那句话划下来吧",
-    "棱镜喵：书页合上时，星光还会替你记着",
-    "棱镜喵：累了就去「此刻心情」坐一会儿",
-    "棱镜喵：每一束棱镜光，都在陪你翻下一页",
-];
-
-#[allow(dead_code)]
-const PET_WHISPERS_EN: &[&str] = &[
-    "Cat: The light on this page feels just right.",
-    "Cat: Take your time; there is no rush between lines.",
-    "Cat: Highlight any line that lingers with you.",
-    "Cat: Even when the book closes, starlight keeps your notes safe.",
-    "Cat: Rest in the Journal whenever your eyes need a break.",
-    "Cat: Quiet light stays with you into the next page.",
-];
-
-#[allow(dead_code)]
-pub fn pet_whisper_for(idx: usize, en: bool) -> &'static str {
-    if en {
-        PET_WHISPERS_EN[idx % PET_WHISPERS_EN.len()]
-    } else {
-        PET_WHISPERS[idx % PET_WHISPERS.len()]
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct BurstSpark {
-    pub pos: Point<Pixels>,
-    pub vel: (f32, f32),
-    pub age: f32,
-    pub duration: f32,
-    pub hue: f32,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeAtmosphere {
@@ -84,7 +47,6 @@ pub struct MotionSnapshot {
     pub reduced_motion: bool,
     #[allow(dead_code)]
     pub pet_jump: f32,
-    pub pet_sparks: Vec<BurstSpark>,
     #[allow(dead_code)]
     pub pet_happy: bool,
     #[allow(dead_code)]
@@ -94,15 +56,8 @@ pub struct MotionSnapshot {
 pub struct MotionEngine {
     pub pointer_target: Point<Pixels>,
     pub pointer_smooth: Point<Pixels>,
-    pointer_vel: (f32, f32),
-    last_pointer_move: Instant,
     pub phase: f32,
     last_frame: Instant,
-    pet_jump: f32,
-    pet_vel: f32,
-    pet_sparks: Vec<BurstSpark>,
-    pet_clicks: usize,
-    pet_happy_until: Option<Instant>,
 }
 
 impl MotionEngine {
@@ -111,71 +66,18 @@ impl MotionEngine {
         Self {
             pointer_target: initial,
             pointer_smooth: initial,
-            pointer_vel: (0.0, 0.0),
-            last_pointer_move: Instant::now() - Duration::from_secs(5),
             phase: 0.4,
             last_frame: Instant::now(),
-            pet_jump: 0.0,
-            pet_vel: 0.0,
-            pet_sparks: Vec::new(),
-            pet_clicks: 0,
-            pet_happy_until: None,
         }
     }
 
-    pub fn on_mouse_move(
-        &mut self,
-        pos: Point<Pixels>,
-        _reduced_motion: bool,
-        _emit_prism_fx: bool,
-    ) {
-        self.pointer_target = pos;
-        self.pointer_smooth = pos;
-        self.last_pointer_move = Instant::now();
-    }
-
-    pub fn on_click(&mut self, pos: Point<Pixels>, _reduced_motion: bool, _is_prism: bool) {
-        self.pointer_target = pos;
-        self.last_pointer_move = Instant::now();
-    }
-
-    pub fn trigger_pet(&mut self, origin: Point<Pixels>, reduced_motion: bool) -> &'static str {
-        let whisper = PET_WHISPERS[self.pet_clicks % PET_WHISPERS.len()];
-        self.pet_clicks = self.pet_clicks.wrapping_add(1);
-        self.trigger_pet_celebration(origin, reduced_motion);
-        whisper
-    }
-
-    pub fn trigger_pet_celebration(&mut self, origin: Point<Pixels>, reduced_motion: bool) {
-        self.pet_happy_until = Some(Instant::now() + Duration::from_millis(2800));
-        if !reduced_motion {
-            self.pet_vel = -185.0;
-            self.pet_jump = -1.5;
-            for i in 0..10 {
-                let angle = -std::f32::consts::PI * (0.12 + 0.76 * (i as f32 / 9.0));
-                let speed = 58.0 + ((i * 29) % 52) as f32;
-                self.pet_sparks.push(BurstSpark {
-                    pos: origin,
-                    vel: (angle.cos() * speed, angle.sin() * speed - 20.0),
-                    age: 0.0,
-                    duration: 0.68 + (i % 3) as f32 * 0.12,
-                    hue: (i as f32 / 10.0 + self.phase * 0.1).rem_euclid(1.0),
-                });
-            }
-            if self.pet_sparks.len() > 28 {
-                let excess = self.pet_sparks.len() - 28;
-                self.pet_sparks.drain(0..excess);
-            }
-        }
-    }
-
-    /// Advances spring physics, ripples, trail sparks, and ambient phase.
-    /// Returns `true` when another animation frame is needed; drops cleanly to 0 FPS when idle.
+    /// Advances ambient phase ONLY while `continuous_flow` is active (e.g. visible breathing orb or live native radio fallback).
+    /// Decorative cursor tracking, pet jumps, sparks, and 1.2s pointer tail frames are retired per DESIGN.md §6.3 / UI_TRIAGE_CONTRACT §3.
     pub fn step(
         &mut self,
         reduced_motion: bool,
         continuous_flow: bool,
-        track_pointer: bool,
+        _track_pointer: bool,
     ) -> bool {
         let now = Instant::now();
         let dt = now
@@ -184,79 +86,15 @@ impl MotionEngine {
             .clamp(0.004, 0.042);
         self.last_frame = now;
 
-        if reduced_motion {
-            self.pointer_smooth = self.pointer_target;
-            self.pointer_vel = (0.0, 0.0);
-            self.pet_sparks.clear();
-            self.pet_jump = 0.0;
-            self.pet_vel = 0.0;
+        self.pointer_smooth = self.pointer_target;
+
+        if reduced_motion || !continuous_flow {
             return false;
         }
 
-        // Advance continuous wave phase
-        if continuous_flow || track_pointer {
-            self.phase = (self.phase + dt * 1.42) % (std::f32::consts::TAU * 64.0);
-        }
-
-        let mut spring_moving = false;
-        if track_pointer {
-            // Smooth damped spring for optional companion eye tracking
-            let tx = f32::from(self.pointer_target.x);
-            let ty = f32::from(self.pointer_target.y);
-            let mut sx = f32::from(self.pointer_smooth.x);
-            let mut sy = f32::from(self.pointer_smooth.y);
-            let (mut vx, mut vy) = self.pointer_vel;
-            let stiffness_1 = 175.0_f32;
-            let damping_1 = 21.0_f32;
-            let ax = (tx - sx) * stiffness_1 - vx * damping_1;
-            let ay = (ty - sy) * stiffness_1 - vy * damping_1;
-            vx += ax * dt;
-            vy += ay * dt;
-            sx += vx * dt;
-            sy += vy * dt;
-            self.pointer_smooth = point(px(sx), px(sy));
-            self.pointer_vel = (vx, vy);
-
-            spring_moving = (tx - sx).abs() > 0.45
-                || (ty - sy).abs() > 0.45
-                || vx.abs() > 2.5
-                || vy.abs() > 2.5;
-        } else {
-            self.pointer_smooth = self.pointer_target;
-            self.pointer_vel = (0.0, 0.0);
-        }
-
-        // Advance pet jump physics
-        if self.pet_jump < 0.0 || self.pet_vel.abs() > 0.4 {
-            self.pet_vel += 620.0 * dt;
-            self.pet_jump += self.pet_vel * dt;
-            if self.pet_jump >= 0.0 {
-                self.pet_jump = 0.0;
-                if self.pet_vel.abs() > 38.0 {
-                    self.pet_vel = -self.pet_vel * 0.34;
-                } else {
-                    self.pet_vel = 0.0;
-                }
-            }
-        }
-
-        // Advance pet burst sparks
-        for spark in &mut self.pet_sparks {
-            spark.age += dt;
-            spark.vel.1 += 180.0 * dt;
-            spark.pos = point(
-                px(f32::from(spark.pos.x) + spark.vel.0 * dt),
-                px(f32::from(spark.pos.y) + spark.vel.1 * dt),
-            );
-        }
-        self.pet_sparks.retain(|s| s.age < s.duration);
-
-        let fx_active =
-            !self.pet_sparks.is_empty() || self.pet_jump < -0.1 || self.pet_vel.abs() > 0.4;
-        let recently_moved =
-            track_pointer && self.last_pointer_move.elapsed() < Duration::from_millis(1200);
-
-        continuous_flow || spring_moving || fx_active || recently_moved
+        // Advance continuous wave phase only for active visible flows.
+        self.phase = (self.phase + dt * 1.42) % (std::f32::consts::TAU * 64.0);
+        true
     }
 
     pub fn snapshot(
@@ -269,9 +107,6 @@ impl MotionEngine {
     ) -> MotionSnapshot {
         let is_prism = atmosphere == ThemeAtmosphere::Prism;
         let is_sky = atmosphere == ThemeAtmosphere::Sky;
-        let pet_happy = self
-            .pet_happy_until
-            .is_some_and(|until| Instant::now() < until);
         MotionSnapshot {
             pointer_smooth: self.pointer_smooth,
             phase: self.phase,
@@ -281,9 +116,8 @@ impl MotionEngine {
             is_dark,
             accent,
             reduced_motion,
-            pet_jump: self.pet_jump,
-            pet_sparks: self.pet_sparks.clone(),
-            pet_happy,
+            pet_jump: 0.0,
+            pet_happy: false,
             pet_mood,
         }
     }
@@ -366,40 +200,10 @@ pub fn ambient_stage_canvas(_snap: MotionSnapshot, _is_reader: bool) -> impl Int
     div()
 }
 
-/// Foreground non-blocking overlay for optional companion pet burst sparks (cursor trails and ripples removed).
-pub fn cursor_fx_overlay_canvas(snap: MotionSnapshot) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |_bounds, _, window, _| {
-            if snap.reduced_motion || snap.pet_sparks.is_empty() {
-                return;
-            }
-            for spark in &snap.pet_sparks {
-                let t = (spark.age / spark.duration).clamp(0.0, 1.0);
-                let fade = (1.0 - t).powi(2);
-                let sz = 4.0 * (0.5 + 0.5 * (1.0 - t));
-                let color = spectral_color(spark.hue, fade * 0.92);
-                window.paint_quad(PaintQuad {
-                    bounds: Bounds::new(
-                        point(
-                            px(f32::from(spark.pos.x) - sz * 0.5),
-                            px(f32::from(spark.pos.y) - sz * 0.5),
-                        ),
-                        size(px(sz), px(sz)),
-                    ),
-                    corner_radii: Corners::all(px(1.0)),
-                    background: color.into(),
-                    border_widths: Edges::default(),
-                    border_color: transparent_black(),
-                    border_style: BorderStyle::default(),
-                });
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
+/// Decorative cursor trails, ripples, and pet sparks are retired per DESIGN.md §6.3 / UI_TRIAGE_CONTRACT §3.
+#[allow(dead_code)]
+pub fn cursor_fx_overlay_canvas(_snap: MotionSnapshot) -> impl IntoElement {
+    div()
 }
 
 /// Rainbow border beams are permanently retired by DESIGN.md; kept as an inert zero-cost placeholder.

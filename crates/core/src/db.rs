@@ -357,23 +357,20 @@ impl Database {
                     .and_then(|bid| state.books.iter().find(|b| b.id == bid))
                     .map(|b| b.title.as_str())
                     .unwrap_or("微光手账");
-                let combined = format!(
-                    "{} {} {} {}",
-                    book_title,
-                    entry.mood.as_deref().unwrap_or_default(),
-                    entry.input,
-                    entry.echo.reply
-                );
-                fts_ins.execute(params![
-                    entry.id,
-                    "journal",
-                    book_id,
-                    book_title,
-                    entry.input,
-                    Some(entry.echo.reply.as_str()),
-                    entry.created_at,
-                    tokenize_for_fts(&combined),
-                ])?;
+                if let Some((fts_excerpt, fts_note, combined)) =
+                    crate::echo::journal_fts_projection(entry, book_title)
+                {
+                    fts_ins.execute(params![
+                        entry.id,
+                        "journal",
+                        book_id,
+                        book_title,
+                        fts_excerpt,
+                        fts_note.as_deref(),
+                        entry.created_at,
+                        tokenize_for_fts(&combined),
+                    ])?;
+                }
             }
 
             let mut s_ins = tx.prepare(
@@ -399,17 +396,34 @@ impl Database {
     /// Full-text search across personal highlights and journal entries via SQLite FTS5.
     /// Supports both CJK characters (1+ chars) and Latin/ASCII words with BM25 relevance ranking.
     pub fn search_memories(&self, query: &str, limit: usize) -> Result<Vec<MemoryHit>> {
+        self.search_memories_filtered(query, limit, true)
+    }
+
+    /// Full-text search via SQLite FTS5 with lock-aware filtering applied BEFORE `LIMIT`.
+    pub fn search_memories_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        include_journal: bool,
+    ) -> Result<Vec<MemoryHit>> {
         let Some(fts_query) = build_fts_query(query) else {
             return Ok(vec![]);
         };
         let cap = limit.clamp(1, 50) as i64;
-        let mut stmt = self.conn.prepare(
+        let sql = if include_journal {
             "SELECT entry_id, kind, book_id, book_title, excerpt, note, created_at, bm25(memory_fts) AS rank
              FROM memory_fts
              WHERE memory_fts MATCH ?1
              ORDER BY rank ASC, created_at DESC
-             LIMIT ?2",
-        )?;
+             LIMIT ?2"
+        } else {
+            "SELECT entry_id, kind, book_id, book_title, excerpt, note, created_at, bm25(memory_fts) AS rank
+             FROM memory_fts
+             WHERE memory_fts MATCH ?1 AND kind != 'journal'
+             ORDER BY rank ASC, created_at DESC
+             LIMIT ?2"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![fts_query, cap], |row| {
             Ok(MemoryHit {
                 entry_id: row.get(0)?,
@@ -432,18 +446,23 @@ impl Database {
     /// Recalls top related past highlights & journal memories for a full reading passage
     /// using CJK 2-character phrase bigrams and significant Latin words ranked by BM25.
     pub fn recall_related_memories(&self, passage: &str, limit: usize) -> Result<Vec<MemoryHit>> {
+        self.recall_related_memories_filtered(passage, limit, true, None)
+    }
+
+    /// Recalls related past highlights and (when unlocked) journal memories, pushing privacy-lock
+    /// and same-book highlight exclusions into SQLite BEFORE `ORDER BY ... LIMIT`.
+    pub fn recall_related_memories_filtered(
+        &self,
+        passage: &str,
+        limit: usize,
+        include_journal: bool,
+        exclude_highlight_book_id: Option<&str>,
+    ) -> Result<Vec<MemoryHit>> {
         let Some(fts_query) = build_related_fts_query(passage) else {
             return Ok(vec![]);
         };
         let cap = limit.clamp(1, 50) as i64;
-        let mut stmt = self.conn.prepare(
-            "SELECT entry_id, kind, book_id, book_title, excerpt, note, created_at, bm25(memory_fts) AS rank
-             FROM memory_fts
-             WHERE memory_fts MATCH ?1
-             ORDER BY rank ASC, created_at DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![fts_query, cap], |row| {
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MemoryHit> {
             Ok(MemoryHit {
                 entry_id: row.get(0)?,
                 kind: row.get(1)?,
@@ -454,10 +473,57 @@ impl Database {
                 created_at: row.get(6)?,
                 score: row.get(7)?,
             })
-        })?;
+        };
         let mut hits = Vec::new();
-        for row in rows {
-            hits.push(row?);
+        match (include_journal, exclude_highlight_book_id) {
+            (true, None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT entry_id, kind, book_id, book_title, excerpt, note, created_at, bm25(memory_fts) AS rank
+                     FROM memory_fts
+                     WHERE memory_fts MATCH ?1
+                     ORDER BY rank ASC, created_at DESC
+                     LIMIT ?2",
+                )?;
+                for row in stmt.query_map(params![fts_query, cap], map_row)? {
+                    hits.push(row?);
+                }
+            }
+            (false, None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT entry_id, kind, book_id, book_title, excerpt, note, created_at, bm25(memory_fts) AS rank
+                     FROM memory_fts
+                     WHERE memory_fts MATCH ?1 AND kind != 'journal'
+                     ORDER BY rank ASC, created_at DESC
+                     LIMIT ?2",
+                )?;
+                for row in stmt.query_map(params![fts_query, cap], map_row)? {
+                    hits.push(row?);
+                }
+            }
+            (true, Some(book_id)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT entry_id, kind, book_id, book_title, excerpt, note, created_at, bm25(memory_fts) AS rank
+                     FROM memory_fts
+                     WHERE memory_fts MATCH ?1 AND (kind != 'highlight' OR book_id IS NULL OR book_id != ?3)
+                     ORDER BY rank ASC, created_at DESC
+                     LIMIT ?2",
+                )?;
+                for row in stmt.query_map(params![fts_query, cap, book_id], map_row)? {
+                    hits.push(row?);
+                }
+            }
+            (false, Some(book_id)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT entry_id, kind, book_id, book_title, excerpt, note, created_at, bm25(memory_fts) AS rank
+                     FROM memory_fts
+                     WHERE memory_fts MATCH ?1 AND kind != 'journal' AND (kind != 'highlight' OR book_id IS NULL OR book_id != ?3)
+                     ORDER BY rank ASC, created_at DESC
+                     LIMIT ?2",
+                )?;
+                for row in stmt.query_map(params![fts_query, cap, book_id], map_row)? {
+                    hits.push(row?);
+                }
+            }
         }
         Ok(hits)
     }
@@ -519,10 +585,30 @@ impl Database {
     }
 
     pub fn optimize_and_rebuild_fts(&mut self, state: &State) -> Result<usize> {
+        self.conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                entry_id UNINDEXED,
+                kind UNINDEXED,
+                book_id UNINDEXED,
+                book_title UNINDEXED,
+                excerpt UNINDEXED,
+                note UNINDEXED,
+                created_at UNINDEXED,
+                search_tokens,
+                tokenize = 'unicode61'
+            );",
+        )?;
         self.save_state(state)?;
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         self.conn.execute_batch("VACUUM;")?;
         self.fts_row_count()
+    }
+
+    #[doc(hidden)]
+    pub fn drop_memory_fts_table(&self) -> Result<()> {
+        self.conn
+            .execute_batch("DROP TABLE IF EXISTS memory_fts;")?;
+        Ok(())
     }
 }
 

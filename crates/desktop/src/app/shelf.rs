@@ -48,10 +48,19 @@ impl ReadingApp {
         let cover_colors = self.theme_cover_palette();
         let query = self.shelf_search.read(cx).value().trim().to_lowercase();
         let is_filtering = !query.is_empty() || self.shelf_filter != ShelfFilter::All;
+        let is_searching = self.shelf_search_open || is_filtering;
+        let is_discovering = self.shelf_discover_open || self.shelf_tab != ShelfTab::Library;
         let narrow_viewport = window.viewport_size().width < px(760.);
+        let empty_library = self.store.state.books.is_empty();
 
         let resume_entry = self.current_study_resume_book();
-        let show_hero_area = self.shelf_tab == ShelfTab::Library && !is_filtering;
+        let invalid_resume_entry = if resume_entry.is_none() {
+            self.invalid_study_resume_book()
+        } else {
+            None
+        };
+        let show_hero_area =
+            self.shelf_tab == ShelfTab::Library && !is_searching && !is_discovering;
         let hero_book_id = if show_hero_area {
             resume_entry.map(|(_, b)| b.id.as_str())
         } else {
@@ -114,10 +123,23 @@ impl ReadingApp {
                     }
                 };
 
-                // Real excerpt: latest highlight -> cached current chapter text -> companion summary
-                let preview_block: Option<(&str, String)> = if let Some(hl) = book.highlights.last()
-                    && !hl.text.trim().is_empty()
-                {
+                // Real excerpt: boundary-verified highlight -> cached current chapter text -> verified companion summary
+                let verified_shelf = self.build_book_spoiler_context_by_id(&book.id).ok();
+                let safe_highlight = verified_shelf
+                    .as_ref()
+                    .filter(|(_, ctx)| ctx.total_read_chars > 0)
+                    .and_then(|(epub_bytes, ctx)| {
+                        book.highlights.iter().rev().find(|hl| {
+                            !hl.text.trim().is_empty()
+                                && glow_core::book_context::is_cfi_within_boundary(
+                                    epub_bytes, &hl.cfi, ctx,
+                                )
+                        })
+                    });
+                let safe_companion = verified_shelf
+                    .as_ref()
+                    .and_then(|(_, ctx)| self.validated_companion_cache_for_book(book, ctx));
+                let preview_block: Option<(&str, String)> = if let Some(hl) = safe_highlight {
                     Some((
                         self.tr("最近划线", "Recent highlight"),
                         truncate_excerpt(&hl.text, 176),
@@ -128,7 +150,7 @@ impl ReadingApp {
                     && !excerpt.trim().is_empty()
                 {
                     Some((chapter, excerpt.to_owned()))
-                } else if let Some(comp) = book.companion.as_ref() {
+                } else if let Some(comp) = safe_companion {
                     let snippet = if !comp.resume_moment.trim().is_empty() {
                         comp.resume_moment.trim()
                     } else {
@@ -168,7 +190,7 @@ impl ReadingApp {
                                 .top_0()
                                 .w(px(5.))
                                 .h_full()
-                                .bg(rgb(0x000000).opacity(0.22)),
+                                .bg(self.spine_shadow_color()),
                         )
                         .child(
                             div()
@@ -177,7 +199,7 @@ impl ReadingApp {
                                 .top_0()
                                 .w(px(1.))
                                 .h_full()
-                                .bg(rgb(0xffffff).opacity(0.22)),
+                                .bg(self.spine_highlight_color()),
                         )
                         .into_any_element()
                 };
@@ -267,6 +289,7 @@ impl ReadingApp {
                                 div()
                                     .id(SharedString::from(format!("book-more-{orig_idx}")))
                                     .debug_selector(move || format!("book-more-{orig_idx}"))
+                                    .aria_label(self.tr("书目更多操作", "Book options").to_owned())
                                     .cursor_pointer()
                                     .flex_shrink_0()
                                     .size(px(32.))
@@ -371,8 +394,8 @@ impl ReadingApp {
                 );
 
                 Some(paper_card.into_any_element())
-            } else {
-                // Seamless fallback: built-in public-domain / original short essay first-paragraph preview card
+            } else if empty_library {
+                // Empty library: built-in readable short essay first paragraph + single primary Import + Browse Public Library (D40/D116)
                 let demo_id = if en {
                     "lantern-bilingual-notes"
                 } else {
@@ -390,67 +413,32 @@ impl ReadingApp {
                 } else {
                     demo.author.to_owned()
                 };
-                let existing_demo_id = self
-                    .store
-                    .state
-                    .books
-                    .iter()
-                    .find(|b| b.title == demo.title)
-                    .map(|b| b.id.clone());
-                let open_demo_action = if let Some(existing_id) = existing_demo_id {
-                    Action::Open(existing_id)
-                } else {
-                    Action::InstallCatalogBook(demo.id.into(), true)
-                };
-                let empty_library = self.store.state.books.is_empty();
 
-                let mut demo_actions = h_flex().gap_2p5().items_center().flex_wrap().child(
-                    self.button_with_icon(
-                        if empty_library {
-                            self.tr("翻开试读", "Start Reading")
-                        } else {
-                            self.tr("一键开读", "Read Now")
-                        },
-                        IconName::BookOpen,
-                        open_demo_action,
-                        cx,
-                    )
-                    .primary(),
-                );
-                if empty_library {
-                    demo_actions = demo_actions
-                        .child(
-                            self.button_with_icon(
-                                self.tr("导入书籍", "Import Book"),
-                                IconName::Plus,
-                                Action::Import,
-                                cx,
-                            )
-                            .outline(),
+                let demo_actions = h_flex()
+                    .gap_2p5()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        self.button_with_icon(
+                            self.tr("导入书籍", "Import Book"),
+                            IconName::Plus,
+                            Action::Import,
+                            cx,
                         )
-                        .child(
-                            self.button(
-                                self.tr("浏览微光公版馆", "Browse Public Library"),
-                                Action::ShelfTab(ShelfTab::Catalog),
-                                cx,
-                            )
-                            .outline(),
-                        );
-                }
+                        .primary(),
+                    )
+                    .child(
+                        self.button(
+                            self.tr("浏览微光公版馆", "Browse Public Library"),
+                            Action::ShelfTab(ShelfTab::Catalog),
+                            cx,
+                        )
+                        .outline(),
+                    );
 
-                let mut preview_card = v_flex()
-                    .id(if empty_library {
-                        "shelf-empty-state"
-                    } else {
-                        "study-demo-preview-card"
-                    })
-                    .debug_selector(move || {
-                        if empty_library {
-                            "shelf-empty-state".into()
-                        } else {
-                            "study-demo-preview-card".into()
-                        }
-                    })
+                let preview_card = v_flex()
+                    .id("shelf-empty-state")
+                    .debug_selector(|| "shelf-empty-state".into())
                     .relative()
                     .overflow_hidden()
                     .w_full()
@@ -515,36 +503,106 @@ impl ReadingApp {
                                     .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
-                                    .child(if empty_library {
-                                        self.tr(
-                                            "内置原创短篇 · 也可拖入 EPUB / PDF / MD / DOCX / TXT",
-                                            "Built-in short read · Or drop EPUB, PDF, MD, DOCX, or TXT",
-                                        )
-                                    } else {
-                                        self.tr(
-                                            "内置短篇试读 · 也可从下方书列翻开藏书",
-                                            "Built-in short read · Or open a book from your library below",
-                                        )
-                                    }),
+                                    .child(self.tr(
+                                        "内置示范短篇 · 拖入 EPUB / PDF / MD / DOCX / TXT 即可开始阅读",
+                                        "Built-in short read · Drop EPUB, PDF, MD, DOCX, or TXT to begin",
+                                    )),
                             )
                             .child(demo_actions),
-                    );
-                if empty_library {
-                    preview_card = preview_card.child(
+                    )
+                    .child(
                         div()
                             .id("study-demo-preview-card")
                             .debug_selector(|| "study-demo-preview-card".into())
                             .h(px(0.)),
                     );
-                }
                 Some(preview_card.into_any_element())
+            } else if let Some((_, inv_book)) = invalid_resume_entry {
+                // Invalid resume CFI recovery banner preserving old location (D115)
+                let retry_id = inv_book.id.clone();
+                let toc_id = inv_book.id.clone();
+                let inv_card = h_flex()
+                    .id("shelf-invalid-resume-notice")
+                    .debug_selector(|| "shelf-invalid-resume-notice".into())
+                    .w_full()
+                    .px_5()
+                    .py_3p5()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .rounded(px(8.))
+                    .bg(self.card_surface())
+                    .border_1()
+                    .border_color(rgb(self.warning_hex()).opacity(0.45))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(220.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_BODY))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(if en {
+                                        format!("Saved reading spot for \"{}\" could not be resolved", inv_book.title)
+                                    } else {
+                                        format!("《{}》上次的续读位置暂时失效", inv_book.title)
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(self.tr(
+                                        "已保留原位置记录，可重试打开或进入目录重新定位。",
+                                        "Original position preserved. Retry opening or jump via Table of Contents.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                self.button_with_icon_id(
+                                    "shelf-invalid-resume-retry",
+                                    self.tr("重试打开", "Retry"),
+                                    IconName::RefreshCw,
+                                    Action::Open(retry_id),
+                                    cx,
+                                )
+                                .outline(),
+                            )
+                            .child(
+                                self.button_with_icon_id(
+                                    "shelf-invalid-resume-toc",
+                                    self.tr("从目录定位", "Open TOC"),
+                                    IconName::ListTree,
+                                    Action::Open(toc_id),
+                                    cx,
+                                )
+                                .primary(),
+                            ),
+                    );
+                Some(inv_card.into_any_element())
+            } else {
+                // Non-empty library without a resumable position: move book list straight up (D115, zero duplicate demo card)
+                None
             }
         } else {
             None
         };
 
         // Compact low-radius spine book rows
-        let mut books = v_flex().w_full().gap_2();
+        let mut books = v_flex()
+            .id("shelf-book-list")
+            .debug_selector(|| "shelf-book-list".into())
+            .w_full()
+            .gap_2();
         for (i, b) in filtered_books.iter().copied() {
             let status = b.effective_status();
             let status_text = i18n::book_status(self.locale(), status);
@@ -582,7 +640,7 @@ impl ReadingApp {
                             .top_0()
                             .w(px(5.))
                             .h_full()
-                            .bg(rgb(0x000000).opacity(0.22)),
+                            .bg(self.spine_shadow_color()),
                     )
                     .child(
                         div()
@@ -591,7 +649,7 @@ impl ReadingApp {
                             .top_0()
                             .w(px(1.))
                             .h_full()
-                            .bg(rgb(0xffffff).opacity(0.24)),
+                            .bg(self.spine_highlight_color()),
                     )
                     .into_any_element()
             };
@@ -716,6 +774,7 @@ impl ReadingApp {
                     div()
                         .id(SharedString::from(format!("book-more-{i}")))
                         .debug_selector(move || format!("book-more-{i}"))
+                        .aria_label(self.tr("书目更多操作", "Book options").to_owned())
                         .cursor_pointer()
                         .flex_shrink_0()
                         .size(px(32.))
@@ -937,47 +996,134 @@ impl ReadingApp {
             import_btn.primary()
         };
 
+        // Compact Study bar at rest: Search trigger, Import, Find Books (strictly within D §1.2 <= 6 budget)
+        let compact_study_bar = h_flex()
+            .id("shelf-compact-bar")
+            .debug_selector(|| "shelf-compact-bar".into())
+            .w_full()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("shelf-search-trigger")
+                            .ghost()
+                            .icon(IconName::Search)
+                            .label(self.tr("搜索", "Search"))
+                            .font_family(self.ui_font())
+                            .text_size(px(TEXT_SM))
+                            .debug_selector(|| "shelf-search-trigger".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.shelf_tab = ShelfTab::Library;
+                                this.shelf_search_open = true;
+                                let focus = this.shelf_search.read(cx).focus_handle(cx).clone();
+                                window.focus(&focus, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("shelf-discover-trigger")
+                            .ghost()
+                            .icon(IconName::BookOpen)
+                            .label(self.tr("找书", "Find Books"))
+                            .font_family(self.ui_font())
+                            .text_size(px(TEXT_SM))
+                            .debug_selector(|| "shelf-discover-trigger".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.shelf_discover_open = true;
+                                this.shelf_search_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(import_btn);
+
         let mut root = v_flex()
             .w_full()
             .max_w(px(1160.))
             .mx_auto()
             .gap_4()
-            .when_some(hero_card, |el, card| el.child(card))
-            .child(
+            .when_some(hero_card, |el, card| el.child(card));
+
+        if is_discovering {
+            root = root.child(
                 h_flex()
+                    .id("shelf-discover-bar")
+                    .debug_selector(|| "shelf-discover-bar".into())
                     .w_full()
                     .justify_between()
                     .items_end()
+                    .flex_wrap()
                     .gap_4()
                     .border_b_1()
                     .border_color(self.border_subtle())
-                    .child(study_tabs),
-            )
-            .when(
-                self.shelf_tab == ShelfTab::Library && !self.store.state.books.is_empty(),
-                |this| {
-                    this.child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(filter_segments)
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .w(px(220.))
-                                            .child(Input::new(&self.shelf_search).w_full()),
-                                    )
-                                    .child(import_btn),
-                            ),
-                    )
-                },
+                    .child(study_tabs)
+                    .child(
+                        div().pb_1().child(
+                            Button::new("shelf-discover-close")
+                                .ghost()
+                                .icon(IconName::X)
+                                .label(self.tr("收起找书", "Done"))
+                                .font_family(self.ui_font())
+                                .text_size(px(TEXT_SM))
+                                .debug_selector(|| "shelf-discover-close".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.shelf_discover_open = false;
+                                    this.shelf_tab = ShelfTab::Library;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
             );
+        } else if !empty_library && !is_searching {
+            root = root.child(compact_study_bar);
+        }
+
+        if self.shelf_tab == ShelfTab::Library && !empty_library && is_searching {
+            root = root.child(
+                h_flex()
+                    .id("shelf-search-bar")
+                    .debug_selector(|| "shelf-search-bar".into())
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(filter_segments)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(220.))
+                                    .child(Input::new(&self.shelf_search).w_full()),
+                            )
+                            .child(
+                                Button::new("shelf-search-close")
+                                    .ghost()
+                                    .icon(IconName::X)
+                                    .label(self.tr("收起搜索", "Close"))
+                                    .font_family(self.ui_font())
+                                    .text_size(px(TEXT_SM))
+                                    .debug_selector(|| "shelf-search-close".into())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.shelf_search_open = false;
+                                        this.shelf_filter = ShelfFilter::All;
+                                        this.shelf_search
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        window.focus(&this.focus, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
 
         // Optional inline metadata editor card
         if self.shelf_tab == ShelfTab::Library

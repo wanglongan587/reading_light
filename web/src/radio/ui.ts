@@ -205,7 +205,6 @@ export class RadioUiController {
     this.initStaggerFallback();
     this.initGlass();
     this.updateClock();
-    this.clockTimer = window.setInterval(() => this.updateClock(), 15000);
     this.syncRangeVisuals();
   }
 
@@ -287,6 +286,21 @@ export class RadioUiController {
 
   public setActive(active: boolean): void {
     this.root.dataset.active = active ? 'true' : 'false';
+    if (active && !document.hidden) {
+      this.updateClock();
+      if (this.clockTimer === undefined) {
+        this.clockTimer = window.setInterval(() => this.updateClock(), 15000);
+      }
+    } else {
+      if (this.clockTimer !== undefined) {
+        clearInterval(this.clockTimer);
+        this.clockTimer = undefined;
+      }
+      if (this.topIdleTimer !== undefined) {
+        clearTimeout(this.topIdleTimer);
+        this.topIdleTimer = undefined;
+      }
+    }
   }
 
   public syncStations(stations: RadioStationSummary[]): void {

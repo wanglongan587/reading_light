@@ -12,26 +12,118 @@ const HEIGHT: usize = 1240;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuoteCardStyle {
+    /// Inherit the active reading space (including custom light/dark themes).
+    Active,
     Sky,
+    Paper,
     Totoro,
     Spirited,
     Howl,
     Kiki,
+    Night,
     Lantern,
     Prism,
-    Paper,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuoteCardPalette {
+    pub bg_hex: u32,
+    pub paper_hex: u32,
+    pub text_hex: u32,
+    pub muted_hex: u32,
+    pub accent_hex: u32,
+    pub border_hex: u32,
+    pub note_bg_hex: u32,
+    pub is_dark: bool,
+    pub space_name_zh: String,
+    pub space_name_en: String,
+}
+
+impl QuoteCardPalette {
+    pub fn from_theme(theme: &glow_core::Theme) -> Self {
+        let bg_hex = glow_core::theme::color(&theme.background).unwrap_or(0xdcebf8);
+        let paper_hex = glow_core::theme::color(&theme.paper).unwrap_or(0xf8fcff);
+        let text_hex = glow_core::theme::color(&theme.text).unwrap_or(0x1a324c);
+        let muted_hex = glow_core::theme::color(&theme.muted).unwrap_or(0x425f7d);
+        let accent_hex = glow_core::theme::color(&theme.accent).unwrap_or(0x1f66a6);
+        let is_dark = glow_core::theme::is_dark_hex(&theme.paper);
+        let border_hex =
+            glow_core::theme::blend_over(accent_hex, if is_dark { 0.42 } else { 0.34 }, paper_hex);
+        let note_bg_hex =
+            glow_core::theme::blend_over(bg_hex, if is_dark { 0.45 } else { 0.52 }, paper_hex);
+        let space_name_zh = theme.name.clone();
+        let space_name_en = match theme.id.as_str() {
+            "forest" => "Sunlit Study".into(),
+            "paper" => "Morning Paper".into(),
+            "totoro" => "Camphor Shade".into(),
+            "spirited" => "Evening Tide".into(),
+            "howl" => "Meadow Breeze".into(),
+            "kiki" => "Harbor Bakery".into(),
+            "night" => "Night Lamp".into(),
+            "lantern" => "Lantern Alley".into(),
+            "prism" => "Moonlit Slate".into(),
+            _ => theme.name.clone(),
+        };
+        Self {
+            bg_hex,
+            paper_hex,
+            text_hex,
+            muted_hex,
+            accent_hex,
+            border_hex,
+            note_bg_hex,
+            is_dark,
+            space_name_zh,
+            space_name_en,
+        }
+    }
+
+    pub fn from_style(style: QuoteCardStyle) -> Self {
+        let id = match style {
+            QuoteCardStyle::Active | QuoteCardStyle::Sky => "forest",
+            QuoteCardStyle::Paper => "paper",
+            QuoteCardStyle::Totoro => "totoro",
+            QuoteCardStyle::Spirited => "spirited",
+            QuoteCardStyle::Howl => "howl",
+            QuoteCardStyle::Kiki => "kiki",
+            QuoteCardStyle::Night => "night",
+            QuoteCardStyle::Lantern => "lantern",
+            QuoteCardStyle::Prism => "prism",
+        };
+        let themes = glow_core::model::themes();
+        let theme = themes.iter().find(|t| t.id == id).unwrap_or(&themes[0]);
+        Self::from_theme(theme)
+    }
+
+    pub fn header_tag(&self, english: bool) -> String {
+        if english {
+            format!("{} · Excerpt", self.space_name_en)
+        } else {
+            format!("{} · 书摘", self.space_name_zh)
+        }
+    }
+
+    #[inline]
+    pub fn rgb_bytes(hex_color: u32) -> [u8; 3] {
+        [
+            ((hex_color >> 16) & 255) as u8,
+            ((hex_color >> 8) & 255) as u8,
+            (hex_color & 255) as u8,
+        ]
+    }
 }
 
 impl QuoteCardStyle {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Sky,
+        Self::Paper,
         Self::Totoro,
         Self::Spirited,
         Self::Howl,
         Self::Kiki,
+        Self::Night,
         Self::Lantern,
         Self::Prism,
-        Self::Paper,
     ];
 
     #[allow(dead_code)]
@@ -41,35 +133,41 @@ impl QuoteCardStyle {
 
     pub fn label_for(self, en: bool) -> &'static str {
         match (self, en) {
-            (Self::Sky, false) => "晴空旧书房 · 蓝天流云",
-            (Self::Totoro, false) => "夏风樟树下 · 林荫晴雨",
-            (Self::Spirited, false) => "浅海晚风号 · 浅海黄昏",
-            (Self::Howl, false) => "山谷秘密花园 · 晨雾花海",
-            (Self::Kiki, false) => "海港烘焙屋 · 海风暖阳",
-            (Self::Lantern, false) => "雨夜灯笼巷 · 暖灯夜读",
-            (Self::Prism, false) => "月夜星砂",
+            (Self::Active, false) => "当前空间",
+            (Self::Sky, false) => "晴空旧书房",
             (Self::Paper, false) => "素纸晨光",
-            (Self::Sky, true) => "Clear Sky Study · Daylight",
-            (Self::Totoro, true) => "Camphor Grove · Forest Mist",
-            (Self::Spirited, true) => "Sea Wind · Quiet Dusk",
-            (Self::Howl, true) => "Secret Meadow · Morning Bloom",
-            (Self::Kiki, true) => "Harbor Bakery · Warm Sun",
-            (Self::Lantern, true) => "Lantern Alley · Night Glow",
+            (Self::Totoro, false) => "夏风樟树下",
+            (Self::Spirited, false) => "浅海晚风号",
+            (Self::Howl, false) => "山谷秘密花园",
+            (Self::Kiki, false) => "海港烘焙屋",
+            (Self::Night, false) => "静夜台灯",
+            (Self::Lantern, false) => "雨夜灯笼巷",
+            (Self::Prism, false) => "月夜星砂",
+            (Self::Active, true) => "Active Space",
+            (Self::Sky, true) => "Sunlit Study",
+            (Self::Paper, true) => "Morning Paper",
+            (Self::Totoro, true) => "Camphor Shade",
+            (Self::Spirited, true) => "Evening Tide",
+            (Self::Howl, true) => "Meadow Breeze",
+            (Self::Kiki, true) => "Harbor Bakery",
+            (Self::Night, true) => "Night Lamp",
+            (Self::Lantern, true) => "Lantern Alley",
             (Self::Prism, true) => "Moonlit Slate",
-            (Self::Paper, true) => "Warm Paper · Morning",
         }
     }
 
     pub fn from_theme_id(id: &str) -> Self {
         match id {
+            "forest" => Self::Sky,
+            "paper" => Self::Paper,
             "totoro" => Self::Totoro,
             "spirited" => Self::Spirited,
             "howl" => Self::Howl,
             "kiki" => Self::Kiki,
+            "night" => Self::Night,
             "lantern" => Self::Lantern,
-            "prism" | "night" => Self::Prism,
-            "paper" => Self::Paper,
-            _ => Self::Sky,
+            "prism" => Self::Prism,
+            _ => Self::Active,
         }
     }
 }
@@ -80,6 +178,36 @@ pub struct QuoteCardDraft {
     pub attribution: String,
     pub note: Option<String>,
     pub style: QuoteCardStyle,
+    pub inherited_palette: Option<QuoteCardPalette>,
+    pub english: bool,
+}
+
+impl QuoteCardDraft {
+    pub fn from_active_theme(
+        theme: &glow_core::Theme,
+        text: String,
+        attribution: String,
+        note: Option<String>,
+        english: bool,
+    ) -> Self {
+        Self {
+            text,
+            attribution,
+            note,
+            style: QuoteCardStyle::Active,
+            inherited_palette: Some(QuoteCardPalette::from_theme(theme)),
+            english,
+        }
+    }
+
+    pub fn resolved_palette(&self) -> QuoteCardPalette {
+        if self.style == QuoteCardStyle::Active
+            && let Some(palette) = &self.inherited_palette
+        {
+            return palette.clone();
+        }
+        QuoteCardPalette::from_style(self.style)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +224,17 @@ pub struct CompletionTicketDraft {
     pub highlight: Option<String>,
     pub letter: String,
     pub style: QuoteCardStyle,
+    pub palette: Option<QuoteCardPalette>,
+    pub english: bool,
+}
+
+impl CompletionTicketDraft {
+    pub fn resolved_palette(&self) -> QuoteCardPalette {
+        if let Some(palette) = &self.palette {
+            return palette.clone();
+        }
+        QuoteCardPalette::from_style(self.style)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -359,227 +498,64 @@ fn render_png_with_font_system(
     );
     let mut text_ctx = TextCtx::new(font_system);
     let mut canvas = Canvas::new(WIDTH, HEIGHT);
-    let (ink, muted, accent, card_bg, card_alpha, card_border, note_bg) = match draft.style {
-        QuoteCardStyle::Sky => {
-            canvas.fill_vertical_gradient(&[
-                (0.0, [62, 152, 224]),
-                (0.38, [142, 203, 246]),
-                (0.76, [218, 238, 253]),
-                (1.0, [245, 251, 255]),
-            ]);
-            // Original sunlit cumulus clouds in a bright reading sky
-            for &(cx, cy, rad, col, a) in &[
-                (170.0, 190.0, 210.0, [255, 255, 255], 0.52),
-                (310.0, 140.0, 175.0, [255, 252, 244], 0.44),
-                (790.0, 220.0, 240.0, [255, 255, 255], 0.58),
-                (880.0, 310.0, 190.0, [232, 245, 255], 0.48),
-                (140.0, 1080.0, 260.0, [255, 255, 255], 0.72),
-                (440.0, 1140.0, 240.0, [255, 255, 255], 0.68),
-                (790.0, 1090.0, 270.0, [255, 255, 255], 0.72),
-                (640.0, 155.0, 130.0, [255, 245, 215], 0.34),
-            ] {
-                canvas.fill_radial_glow(cx, cy, rad, col, a);
-            }
-            (
-                [26, 50, 76],
-                [79, 110, 142],
-                [37, 115, 184],
-                [249, 253, 255],
-                0.93,
-                [160, 205, 238],
-                [225, 240, 252],
-            )
-        }
-        QuoteCardStyle::Totoro => {
-            canvas.fill_vertical_gradient(&[
-                (0.0, [134, 189, 146]),
-                (0.42, [196, 224, 194]),
-                (0.78, [232, 244, 226]),
-                (1.0, [246, 251, 241]),
-            ]);
-            for &(cx, cy, rad, col, a) in &[
-                (180.0, 175.0, 230.0, [255, 246, 206], 0.56),
-                (790.0, 210.0, 240.0, [164, 216, 168], 0.44),
-                (300.0, 1110.0, 260.0, [242, 250, 235], 0.68),
-                (760.0, 1080.0, 250.0, [255, 247, 214], 0.54),
-                (670.0, 165.0, 110.0, [255, 244, 196], 0.44),
-            ] {
-                canvas.fill_radial_glow(cx, cy, rad, col, a);
-            }
-            (
-                [31, 54, 38],
-                [78, 107, 86],
-                [61, 122, 82],
-                [249, 252, 246],
-                0.94,
-                [172, 208, 178],
-                [231, 242, 228],
-            )
-        }
-        QuoteCardStyle::Spirited => {
-            canvas.fill_vertical_gradient(&[
-                (0.0, [152, 168, 214]),
-                (0.36, [235, 184, 176]),
-                (0.72, [248, 220, 205]),
-                (1.0, [214, 226, 245]),
-            ]);
-            for &(cx, cy, rad, col, a) in &[
-                (210.0, 210.0, 240.0, [255, 236, 214], 0.52),
-                (780.0, 230.0, 230.0, [248, 198, 188], 0.48),
-                (480.0, 1110.0, 320.0, [255, 244, 234], 0.64),
-                (760.0, 1070.0, 220.0, [255, 224, 176], 0.42),
-            ] {
-                canvas.fill_radial_glow(cx, cy, rad, col, a);
-            }
-            (
-                [59, 36, 39],
-                [116, 84, 88],
-                [184, 75, 66],
-                [255, 249, 245],
-                0.94,
-                [226, 182, 174],
-                [247, 232, 226],
-            )
-        }
-        QuoteCardStyle::Howl => {
-            canvas.fill_vertical_gradient(&[
-                (0.0, [145, 166, 232]),
-                (0.40, [202, 198, 242]),
-                (0.76, [238, 235, 250]),
-                (1.0, [248, 247, 238]),
-            ]);
-            for &(cx, cy, rad, col, a) in &[
-                (190.0, 185.0, 220.0, [255, 255, 255], 0.54),
-                (780.0, 210.0, 240.0, [255, 248, 212], 0.46),
-                (240.0, 1100.0, 250.0, [250, 218, 228], 0.46),
-                (740.0, 1090.0, 260.0, [255, 246, 204], 0.52),
-            ] {
-                canvas.fill_radial_glow(cx, cy, rad, col, a);
-            }
-            (
-                [43, 39, 64],
-                [95, 90, 122],
-                [99, 84, 158],
-                [252, 251, 247],
-                0.94,
-                [196, 188, 230],
-                [238, 235, 248],
-            )
-        }
-        QuoteCardStyle::Kiki => {
-            canvas.fill_vertical_gradient(&[
-                (0.0, [148, 198, 226]),
-                (0.38, [238, 214, 182]),
-                (0.76, [247, 234, 214]),
-                (1.0, [253, 248, 238]),
-            ]);
-            for &(cx, cy, rad, col, a) in &[
-                (180.0, 180.0, 230.0, [255, 246, 220], 0.58),
-                (790.0, 220.0, 235.0, [242, 196, 158], 0.42),
-                (480.0, 1110.0, 300.0, [255, 250, 238], 0.68),
-            ] {
-                canvas.fill_radial_glow(cx, cy, rad, col, a);
-            }
-            (
-                [59, 42, 30],
-                [117, 93, 74],
-                [174, 87, 42],
-                [255, 253, 247],
-                0.95,
-                [222, 192, 164],
-                [247, 238, 224],
-            )
-        }
-        QuoteCardStyle::Lantern => {
-            canvas.fill_vertical_gradient(&[
-                (0.0, [17, 15, 27]),
-                (0.50, [29, 23, 40]),
-                (1.0, [19, 15, 28]),
-            ]);
-            for &(cx, cy, rad, col, a) in &[
-                (210.0, 200.0, 290.0, [112, 76, 146], 0.24),
-                (770.0, 260.0, 310.0, [230, 159, 82], 0.28),
-                (680.0, 1050.0, 300.0, [196, 86, 68], 0.20),
-                (220.0, 1080.0, 240.0, [245, 194, 108], 0.16),
-            ] {
-                canvas.fill_radial_glow(cx, cy, rad, col, a);
-            }
-            (
-                [245, 233, 214],
-                [188, 168, 149],
-                [230, 159, 82],
-                [32, 27, 38],
-                0.95,
-                [230, 159, 82],
-                [46, 37, 52],
-            )
-        }
-        QuoteCardStyle::Prism => {
-            canvas.fill_vertical_gradient(&[
-                (0.0, [15, 21, 30]),
-                (0.55, [20, 29, 41]),
-                (1.0, [15, 21, 30]),
-            ]);
-            canvas.fill_radial_glow(240.0, 220.0, 320.0, [127, 169, 206], 0.14);
-            canvas.fill_radial_glow(740.0, 980.0, 300.0, [100, 120, 142], 0.12);
-            (
-                [231, 237, 245],
-                [155, 169, 188],
-                [127, 169, 206],
-                [22, 31, 43],
-                0.96,
-                [100, 120, 142],
-                [30, 42, 58],
-            )
-        }
-        QuoteCardStyle::Paper => {
-            canvas.fill_vertical_gradient(&[
-                (0.0, [244, 238, 225]),
-                (0.5, [249, 245, 236]),
-                (1.0, [236, 228, 212]),
-            ]);
-            // Subtle tactile paper warmth grain
-            let mut seed = 0x517C_C1B7_2722_0A95u64;
-            for y in (0..HEIGHT).step_by(2) {
-                for x in (0..WIDTH).step_by(2) {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    if (seed & 7) == 0 {
-                        let dark = (seed & 8) != 0;
-                        let col = if dark {
-                            [160, 142, 118]
-                        } else {
-                            [255, 253, 248]
-                        };
-                        canvas.blend_px(x as i32, y as i32, col, 0.06);
-                    }
-                }
-            }
-            (
-                [46, 41, 35],
-                [112, 102, 90],
-                [138, 94, 59],
-                [255, 252, 245],
-                0.96,
-                [206, 192, 172],
-                [243, 236, 224],
-            )
-        }
-    };
+    let palette = draft.resolved_palette();
+    let ink = QuoteCardPalette::rgb_bytes(palette.text_hex);
+    let muted = QuoteCardPalette::rgb_bytes(palette.muted_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
+    let card_bg = QuoteCardPalette::rgb_bytes(palette.paper_hex);
+    let bg_rgb = QuoteCardPalette::rgb_bytes(palette.bg_hex);
+    let card_border = QuoteCardPalette::rgb_bytes(palette.border_hex);
+    let note_bg = QuoteCardPalette::rgb_bytes(palette.note_bg_hex);
+    let bg_top = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+        palette.accent_hex,
+        if palette.is_dark { 0.08 } else { 0.14 },
+        palette.bg_hex,
+    ));
+    let bg_bot = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+        palette.paper_hex,
+        if palette.is_dark { 0.18 } else { 0.35 },
+        palette.bg_hex,
+    ));
+    canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_rgb), (1.0, bg_bot)]);
+    let glow_a = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+        palette.paper_hex,
+        0.55,
+        palette.bg_hex,
+    ));
+    canvas.fill_radial_glow(
+        210.0,
+        200.0,
+        260.0,
+        glow_a,
+        if palette.is_dark { 0.16 } else { 0.38 },
+    );
+    canvas.fill_radial_glow(
+        760.0,
+        1040.0,
+        280.0,
+        accent,
+        if palette.is_dark { 0.14 } else { 0.12 },
+    );
+    let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
 
-    // Soft outer shadow beneath inner stationery card
+    // Soft outer shadow beneath inner stationery card (derived from theme ink/bg, zero pure black)
+    let shadow_col = QuoteCardPalette::rgb_bytes(if palette.is_dark {
+        glow_core::theme::blend_over(0x080c12, 0.55, palette.bg_hex)
+    } else {
+        palette.text_hex
+    });
     let (cx, cy, cw, ch) = (76, 86, WIDTH as i32 - 152, HEIGHT as i32 - 172);
     for layer in 0..6 {
         let spread = (layer + 1) * 5;
-        let shadow_alpha = match draft.style {
-            QuoteCardStyle::Prism | QuoteCardStyle::Lantern => 0.10 - layer as f32 * 0.014,
-            _ => 0.045 - layer as f32 * 0.006,
+        let shadow_alpha = if palette.is_dark {
+            0.09 - layer as f32 * 0.012
+        } else {
+            0.042 - layer as f32 * 0.0055
         };
         canvas.fill_rounded_rect(
             BoxRect::new(cx - spread / 2, cy + spread, cw + spread, ch + spread / 2),
             34.0,
-            [12, 22, 38],
+            shadow_col,
             shadow_alpha.max(0.005),
         );
     }
@@ -599,73 +575,28 @@ fn render_png_with_font_system(
         );
     }
 
-    // Top & bottom signature light beams
-    let beam_stops: &[(f32, [u8; 3])] = match draft.style {
-        QuoteCardStyle::Prism => &[
-            (0.0, [100, 120, 142]),
-            (0.5, [127, 169, 206]),
-            (1.0, [155, 169, 188]),
-        ],
-        QuoteCardStyle::Sky => &[
-            (0.0, [147, 197, 253]),
-            (0.5, [37, 115, 184]),
-            (1.0, [186, 230, 253]),
-        ],
-        QuoteCardStyle::Totoro => &[
-            (0.0, [186, 228, 184]),
-            (0.5, [61, 122, 82]),
-            (1.0, [242, 224, 166]),
-        ],
-        QuoteCardStyle::Spirited => &[
-            (0.0, [245, 194, 168]),
-            (0.5, [184, 75, 66]),
-            (1.0, [166, 188, 230]),
-        ],
-        QuoteCardStyle::Howl => &[
-            (0.0, [199, 190, 242]),
-            (0.5, [99, 84, 158]),
-            (1.0, [248, 224, 170]),
-        ],
-        QuoteCardStyle::Kiki => &[
-            (0.0, [242, 200, 155]),
-            (0.5, [174, 87, 42]),
-            (1.0, [158, 206, 232]),
-        ],
-        QuoteCardStyle::Lantern => &[
-            (0.0, [196, 86, 68]),
-            (0.5, [230, 159, 82]),
-            (1.0, [253, 228, 168]),
-        ],
-        QuoteCardStyle::Paper => &[
-            (0.0, [214, 188, 154]),
-            (0.5, [138, 94, 59]),
-            (1.0, [214, 188, 154]),
-        ],
-    };
+    // Top & bottom signature light beams derived from resolved palette
+    let beam_edge = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+        palette.accent_hex,
+        0.42,
+        palette.paper_hex,
+    ));
+    let beam_stops: &[(f32, [u8; 3])] = &[(0.0, beam_edge), (0.5, accent), (1.0, beam_edge)];
     canvas.fill_horizontal_gradient_bar(cx + 42, cy + 2, cw - 84, 5, beam_stops, 0.92);
     canvas.fill_horizontal_gradient_bar(cx + 42, cy + ch - 7, cw - 84, 4, beam_stops, 0.68);
 
     // Top studio pill badge & decorative quotation accent bar
     let pad_x = cx + 68;
     let content_w = cw - 136;
-    canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 56, 256, 36), 18.0, accent, 0.14);
+    canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 56, 300, 36), 18.0, accent, 0.14);
     canvas.fill_rounded_rect(BoxRect::new(pad_x + 16, cy + 70, 8, 8), 4.0, accent, 0.92);
 
-    let header_tag = match draft.style {
-        QuoteCardStyle::Sky => "晴空旧书房 · 书摘",
-        QuoteCardStyle::Totoro => "夏风樟树下 · 书摘",
-        QuoteCardStyle::Spirited => "浅海晚风号 · 书摘",
-        QuoteCardStyle::Howl => "山谷秘密花园 · 书摘",
-        QuoteCardStyle::Kiki => "海港烘焙屋 · 书摘",
-        QuoteCardStyle::Lantern => "雨夜灯笼巷 · 书摘",
-        QuoteCardStyle::Prism => "月夜星砂 · 书摘",
-        QuoteCardStyle::Paper => "素纸晨光 · 书摘",
-    };
+    let header_tag = palette.header_tag(draft.english);
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        header_tag,
-        BoxRect::new(pad_x + 34, cy + 61, 220, 28),
+        &header_tag,
+        BoxRect::new(pad_x + 34, cy + 61, 258, 28),
         TextStyle::fixed("Microsoft YaHei UI", 19, 600, accent),
     );
 
@@ -740,7 +671,11 @@ fn render_png_with_font_system(
         draw_text(
             &mut canvas,
             &mut text_ctx,
-            "读时批注",
+            if draft.english {
+                "Reader Note"
+            } else {
+                "读时批注"
+            },
             BoxRect::new(pad_x + 24, box_y + 16, content_w - 40, 26),
             TextStyle::fixed("Microsoft YaHei UI", 17, 600, accent),
         );
@@ -796,21 +731,29 @@ fn render_png_with_font_system(
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "微",
+        if draft.english { "G" } else { "微" },
         BoxRect::new(pad_x + 11, seal_y + 8, 36, 36),
-        TextStyle::fixed("KaiTi", 30, 700, [255, 255, 255]),
+        TextStyle::fixed("KaiTi", 30, 700, card_bg),
     );
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "微光阅读",
+        if draft.english {
+            "Glow Reading"
+        } else {
+            "微光阅读"
+        },
         BoxRect::new(pad_x + 68, seal_y + 4, 420, 28),
         TextStyle::fixed("Microsoft YaHei UI", 20, 600, ink),
     );
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "一盏灯，一本书 · 把触动留给时间",
+        if draft.english {
+            "A quiet lamp, an open page"
+        } else {
+            "一盏灯，一本书 · 把触动留给时间"
+        },
         BoxRect::new(pad_x + 68, seal_y + 30, 460, 24),
         TextStyle::fixed("Microsoft YaHei UI", 17, 400, muted),
     );
@@ -871,77 +814,37 @@ fn render_ticket_png_with_font_system(
     );
     let mut text_ctx = TextCtx::new(font_system);
     let mut canvas = Canvas::new(WIDTH, HEIGHT);
-    let (bg_top, bg_mid, bg_bot, ink, muted, accent, card_bg, card_border, seal_bg) =
-        match draft.style {
-            QuoteCardStyle::Lantern => (
-                [16, 15, 28],
-                [26, 22, 42],
-                [14, 14, 24],
-                [245, 235, 218],
-                [186, 170, 152],
-                [217, 152, 82],
-                [32, 28, 42],
-                [217, 152, 82],
-                [186, 68, 56],
-            ),
-            QuoteCardStyle::Prism => (
-                [15, 21, 30],
-                [22, 31, 43],
-                [15, 21, 30],
-                [231, 237, 245],
-                [155, 169, 188],
-                [127, 169, 206],
-                [22, 31, 43],
-                [100, 120, 142],
-                [180, 61, 44],
-            ),
-            QuoteCardStyle::Totoro => (
-                [152, 200, 160],
-                [214, 234, 212],
-                [244, 250, 238],
-                [31, 54, 38],
-                [78, 107, 86],
-                [61, 122, 82],
-                [250, 253, 247],
-                [166, 202, 172],
-                [178, 66, 56],
-            ),
-            QuoteCardStyle::Spirited => (
-                [168, 180, 218],
-                [238, 198, 188],
-                [248, 232, 222],
-                [59, 36, 39],
-                [116, 84, 88],
-                [184, 75, 66],
-                [255, 250, 246],
-                [224, 184, 176],
-                [184, 75, 66],
-            ),
-            QuoteCardStyle::Paper | QuoteCardStyle::Kiki => (
-                [240, 232, 216],
-                [248, 242, 230],
-                [234, 224, 206],
-                [46, 38, 30],
-                [112, 96, 80],
-                [154, 92, 48],
-                [255, 253, 246],
-                [206, 186, 160],
-                [176, 58, 48],
-            ),
-            _ => (
-                [84, 164, 226],
-                [176, 218, 248],
-                [242, 249, 255],
-                [26, 50, 76],
-                [79, 110, 142],
-                [37, 115, 184],
-                [250, 253, 255],
-                [162, 202, 235],
-                [184, 68, 56],
-            ),
-        };
+    let palette = draft.resolved_palette();
+    let ink = QuoteCardPalette::rgb_bytes(palette.text_hex);
+    let muted = QuoteCardPalette::rgb_bytes(palette.muted_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
+    let card_bg = QuoteCardPalette::rgb_bytes(palette.paper_hex);
+    let card_border = QuoteCardPalette::rgb_bytes(palette.border_hex);
+    let bg_mid = QuoteCardPalette::rgb_bytes(palette.bg_hex);
+    let bg_top = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+        palette.accent_hex,
+        if palette.is_dark { 0.08 } else { 0.14 },
+        palette.bg_hex,
+    ));
+    let bg_bot = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+        palette.paper_hex,
+        if palette.is_dark { 0.16 } else { 0.30 },
+        palette.bg_hex,
+    ));
+    let seal_bg = QuoteCardPalette::rgb_bytes(0xb43d2c);
     canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.52, bg_mid), (1.0, bg_bot)]);
-    canvas.fill_radial_glow(220.0, 210.0, 280.0, [255, 248, 225], 0.32);
+    let glow_tint = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+        palette.paper_hex,
+        0.55,
+        palette.bg_hex,
+    ));
+    canvas.fill_radial_glow(
+        220.0,
+        210.0,
+        280.0,
+        glow_tint,
+        if palette.is_dark { 0.16 } else { 0.30 },
+    );
     canvas.fill_radial_glow(770.0, 1020.0, 290.0, accent, 0.16);
 
     // Ticket body with soft shadow
@@ -980,12 +883,16 @@ fn render_ticket_png_with_font_system(
     let content_w = cw - 124;
 
     // Header badge + quiet completion date (zero serial number, zero streak or rank)
-    canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 52, 188, 36), 18.0, accent, 0.14);
+    canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 52, 216, 36), 18.0, accent, 0.14);
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "完读纪念票根",
-        BoxRect::new(pad_x + 22, cy + 58, 152, 26),
+        if draft.english {
+            "Completion Ticket"
+        } else {
+            "完读纪念票根"
+        },
+        BoxRect::new(pad_x + 22, cy + 58, 176, 26),
         TextStyle::fixed("Microsoft YaHei UI", 18, 600, accent),
     );
     let header_date = draft.finished_date.trim();
@@ -1007,7 +914,12 @@ fn render_ticket_png_with_font_system(
     }
 
     // Book title & author
-    let title_clean = normalize_card_text(&format!("《{}》", draft.title.trim()), 46);
+    let title_formatted = if draft.english {
+        draft.title.trim().to_owned()
+    } else {
+        format!("《{}》", draft.title.trim())
+    };
+    let title_clean = normalize_card_text(&title_formatted, 46);
     draw_text_fitted(
         &mut canvas,
         &mut text_ctx,
@@ -1022,11 +934,19 @@ fn render_ticket_png_with_font_system(
             single_line: false,
         },
     );
-    let meta = format!(
-        "{}  ·  完读于 {}",
-        draft.author.trim(),
-        draft.finished_date.trim()
-    );
+    let meta = if draft.english {
+        format!(
+            "{}  ·  Finished {}",
+            draft.author.trim(),
+            draft.finished_date.trim()
+        )
+    } else {
+        format!(
+            "{}  ·  完读于 {}",
+            draft.author.trim(),
+            draft.finished_date.trim()
+        )
+    };
     draw_text_fitted(
         &mut canvas,
         &mut text_ctx,
@@ -1092,19 +1012,27 @@ fn render_ticket_png_with_font_system(
         },
     );
 
-    // Stub footer + cinnabar red "完读" collector seal
+    // Stub footer + collector seal
     let stub_y = tear_y + 42;
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "微光阅读",
+        if draft.english {
+            "Glow Reading"
+        } else {
+            "微光阅读"
+        },
         BoxRect::new(pad_x, stub_y + 12, 420, 30),
         TextStyle::fixed("Microsoft YaHei UI", 22, 700, ink),
     );
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "合上书页，让余温慢下来 · 离线私密珍藏",
+        if draft.english {
+            "Close the cover, keep the quiet · Offline archive"
+        } else {
+            "合上书页，让余温慢下来 · 离线私密珍藏"
+        },
         BoxRect::new(pad_x, stub_y + 52, 480, 28),
         TextStyle::fixed("Microsoft YaHei UI", 18, 400, muted),
     );
@@ -1121,9 +1049,14 @@ fn render_ticket_png_with_font_system(
     draw_text(
         &mut canvas,
         &mut text_ctx,
-        "完读",
+        if draft.english { "FIN" } else { "完读" },
         BoxRect::new(seal_x + 17, seal_y + 30, 72, 42),
-        TextStyle::fixed("KaiTi", 34, 700, [255, 248, 242]),
+        TextStyle::fixed(
+            "KaiTi",
+            if draft.english { 28 } else { 34 },
+            700,
+            [255, 248, 242],
+        ),
     );
 
     ensure!(
@@ -1632,8 +1565,24 @@ mod tests {
 
     #[test]
     fn renders_valid_png_for_all_styles_and_maps_glow_space_themes() {
-        assert_eq!(QuoteCardStyle::ALL.len(), 8);
+        assert_eq!(QuoteCardStyle::ALL.len(), 9);
         assert_eq!(QuoteCardStyle::from_theme_id("forest"), QuoteCardStyle::Sky);
+        assert_eq!(
+            QuoteCardStyle::from_theme_id("paper"),
+            QuoteCardStyle::Paper
+        );
+        assert_eq!(
+            QuoteCardStyle::from_theme_id("night"),
+            QuoteCardStyle::Night
+        );
+        assert_eq!(
+            QuoteCardStyle::from_theme_id("prism"),
+            QuoteCardStyle::Prism
+        );
+        assert_eq!(
+            QuoteCardStyle::from_theme_id("custom-midnight"),
+            QuoteCardStyle::Active
+        );
         assert_eq!(
             QuoteCardStyle::from_theme_id("totoro"),
             QuoteCardStyle::Totoro
@@ -1654,6 +1603,8 @@ mod tests {
                 attribution: "《在林间，慢慢来》 · 微光阅读".into(),
                 note: Some("这一句读着很安静。".into()),
                 style,
+                inherited_palette: None,
+                english: false,
             };
             let bytes = render_png(&draft).unwrap();
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -1681,6 +1632,8 @@ mod tests {
                 .into(),
             note: Some(long_note),
             style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
         };
         let bytes = render_png(&draft).unwrap();
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -1694,6 +1647,8 @@ mod tests {
             attribution: "".into(),
             note: Some("   \n  ".into()),
             style: QuoteCardStyle::Prism,
+            inherited_palette: None,
+            english: false,
         };
         assert!(
             render_png(&empty)
@@ -1718,6 +1673,8 @@ mod tests {
                 highlight: Some("惟江上之清风，与山间之明月，耳得之而为声，目遇之而成色。".into()),
                 letter: "恭喜你安静地走完了这本书的最后一页。".into(),
                 style,
+                palette: None,
+                english: false,
             };
             let bytes = render_ticket_png(&draft).unwrap();
             assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -1814,6 +1771,8 @@ mod tests {
                 attribution: "《在林间，慢慢来》 · 微光阅读".into(),
                 note: Some("这一句读着很安静，值得留在书摘里。".into()),
                 style,
+                inherited_palette: None,
+                english: false,
             };
             let bytes = render_png(&draft).expect("render quote card png");
             let (w, h, rgb) = decode_rgb(&bytes);
@@ -1838,6 +1797,8 @@ mod tests {
             highlight: Some("我步入丛林，因为我希望生活得有意义。".into()),
             letter: "你已经安静地走完这本书的最后一页，愿微光继续陪着你。".into(),
             style: QuoteCardStyle::Lantern,
+            palette: None,
+            english: false,
         };
         let t_bytes = render_ticket_png(&ticket).expect("render ticket png");
         let (tw, th, trgb) = decode_rgb(&t_bytes);
@@ -1860,6 +1821,8 @@ mod tests {
             attribution: "《诏问山中何所有赋诗以答》 · 陶弘景".into(),
             note: Some("云朵在纸页之间慢慢舒展。".into()),
             style: QuoteCardStyle::Paper,
+            inherited_palette: None,
+            english: false,
         };
         let bytes = render_png(&draft).unwrap();
         let (w, _, rgb) = decode_rgb(&bytes);
@@ -1886,6 +1849,8 @@ mod tests {
             highlight: Some("惟江上之清风，与山间之明月。".into()),
             letter: "合上最后一页，晚风正好。".into(),
             style: QuoteCardStyle::Sky,
+            palette: None,
+            english: false,
         };
         let t_bytes = render_ticket_png(&ticket).unwrap();
         let (tw, _, trgb) = decode_rgb(&t_bytes);
@@ -1912,6 +1877,8 @@ mod tests {
             attribution: "微光阅读".into(),
             note: None,
             style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
         };
         // Writing to an existing directory path must fail cleanly without panicking
         assert!(save_png(&draft, dir.path()).is_err());
@@ -1924,6 +1891,8 @@ mod tests {
             highlight: None,
             letter: "晚安".into(),
             style: QuoteCardStyle::Sky,
+            palette: None,
+            english: false,
         };
         assert!(save_ticket_png(&ticket, dir.path()).is_err());
     }
@@ -1937,6 +1906,8 @@ mod tests {
             attribution: "微光阅读".into(),
             note: None,
             style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
         };
         assert!(
             render_png_with_font_system(&draft, &mut empty_fs).is_err(),
@@ -1951,6 +1922,8 @@ mod tests {
             highlight: None,
             letter: "晚安".into(),
             style: QuoteCardStyle::Lantern,
+            palette: None,
+            english: false,
         };
         assert!(
             render_ticket_png_with_font_system(&ticket, &mut empty_fs).is_err(),

@@ -348,6 +348,7 @@ fn with_radio_stage_builder<R>(
     session: String,
     root: PathBuf,
     tx: SyncSender<String>,
+    on_ipc: Arc<dyn Fn() + Send + Sync>,
     build_fn: impl FnOnce(wry::WebViewBuilder<'_>) -> anyhow::Result<R>,
 ) -> anyhow::Result<R> {
     let url = format!("{}/radio.html?session={session}", radio_origin());
@@ -485,8 +486,11 @@ fn with_radio_stage_builder<R>(
             ));
         })
         .with_ipc_handler(move |request| {
-            if request.uri().to_string() == ipc_url && request.body().len() <= 32 * 1024 {
-                let _ = tx.try_send(request.body().clone());
+            if request.uri().to_string() == ipc_url
+                && request.body().len() <= 32 * 1024
+                && tx.try_send(request.body().clone()).is_ok()
+            {
+                on_ipc();
             }
         })
         .with_navigation_handler(move |next| next == expected || next.starts_with("blob:"))
@@ -503,8 +507,9 @@ pub fn build_radio_stage_raw(
     session: String,
     root: PathBuf,
     tx: SyncSender<String>,
+    on_ipc: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<wry::WebView> {
-    with_radio_stage_builder(session, root, tx, |builder| {
+    with_radio_stage_builder(session, root, tx, on_ipc, |builder| {
         builder.build_as_child(&RawParent(raw_handle)).map_err(|e| {
             anyhow::anyhow!(
                 "深夜电台动态舞台启动失败：{e}。Windows 请确认已安装 Microsoft Edge WebView2 Runtime。"
@@ -520,8 +525,9 @@ pub fn create_radio_stage(
     session: String,
     root: PathBuf,
     tx: SyncSender<String>,
+    on_ipc: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<Entity<WebView>> {
-    with_radio_stage_builder(session, root, tx, |builder| {
+    with_radio_stage_builder(session, root, tx, on_ipc, |builder| {
         let mut outcome = None;
         let entity = cx.new(|cx| {
             let result = WebView::build(builder, window, cx);
@@ -544,28 +550,64 @@ pub fn create_radio_stage(
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct ReaderBootTheme {
+    pub paper_hex: String,
+    pub text_hex: String,
+    pub dark: bool,
+}
+
 fn with_reader_builder<R>(
     session: String,
     book: Vec<u8>,
     root: PathBuf,
+    boot_theme: ReaderBootTheme,
     tx: SyncSender<String>,
+    on_ipc: Arc<dyn Fn() + Send + Sync>,
     build_fn: impl FnOnce(wry::WebViewBuilder<'_>) -> anyhow::Result<R>,
 ) -> anyhow::Result<R> {
     let book = Arc::new(book);
     let url = format!("{}/index.html?session={session}", origin());
     let expected = url.clone();
     let ipc_url = url.clone();
+    let paper_u32 = glow_core::theme::color(&boot_theme.paper_hex).unwrap_or(0xf8fcff);
+    let bg_rgba = (
+        ((paper_u32 >> 16) & 255) as u8,
+        ((paper_u32 >> 8) & 255) as u8,
+        (paper_u32 & 255) as u8,
+        255u8,
+    );
+    let safe_paper = if glow_core::theme::color(&boot_theme.paper_hex).is_some() {
+        boot_theme.paper_hex
+    } else {
+        "#f8fcff".to_owned()
+    };
+    let safe_text = if glow_core::theme::color(&boot_theme.text_hex).is_some() {
+        boot_theme.text_hex
+    } else {
+        "#1a324c".to_owned()
+    };
+    let initial_dark = boot_theme.dark;
     let webview_data = root.join("webview");
     std::fs::create_dir_all(&webview_data)?;
     let mut web_context = wry::WebContext::new(Some(webview_data));
     let builder = wry::WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_background_color(bg_rgba)
         .with_custom_protocol("glow".into(), move |_, request| {
             let path = request.uri().path().trim_start_matches('/');
             let (mime, data): (&str, Option<Vec<u8>>) = match path {
-                "index.html" => (
-                    "text/html; charset=utf-8",
-                    Some(include_bytes!("../../../web/dist/index.html").to_vec()),
-                ),
+                "index.html" => {
+                    let raw = include_str!("../../../web/dist/index.html");
+                    let dark_attr = if initial_dark { " data-dark=\"yes\"" } else { "" };
+                    let scheme = if initial_dark { "dark" } else { "light" };
+                    let boot_style = format!(
+                        "<style id=\"glow-boot-theme\">:root{{color-scheme:{scheme};--paper:{safe_paper};--ink:{safe_text}}}html,body{{background:{safe_paper};color:{safe_text}}}</style></head>"
+                    );
+                    let patched = raw
+                        .replacen("<html ", &format!("<html{dark_attr} "), 1)
+                        .replacen("</head>", &boot_style, 1);
+                    ("text/html; charset=utf-8", Some(patched.into_bytes()))
+                }
                 "reader.js" => (
                     "text/javascript; charset=utf-8",
                     Some(include_bytes!("../../../web/dist/reader.js").to_vec()),
@@ -609,8 +651,11 @@ fn with_reader_builder<R>(
                 .expect("constant headers")
         })
         .with_ipc_handler(move |request| {
-            if request.uri().to_string() == ipc_url && request.body().len() <= 128 * 1024 {
-                let _ = tx.try_send(request.body().clone());
+            if request.uri().to_string() == ipc_url
+                && request.body().len() <= 128 * 1024
+                && tx.try_send(request.body().clone()).is_ok()
+            {
+                on_ipc();
             }
         })
         .with_navigation_handler(move |next| next == expected || next.starts_with("blob:"))
@@ -627,9 +672,11 @@ pub fn build_reader_raw(
     session: String,
     book: Vec<u8>,
     root: PathBuf,
+    boot_theme: ReaderBootTheme,
     tx: SyncSender<String>,
+    on_ipc: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<wry::WebView> {
-    with_reader_builder(session, book, root, tx, |builder| {
+    with_reader_builder(session, book, root, boot_theme, tx, on_ipc, |builder| {
         builder.build_as_child(&RawParent(raw_handle)).map_err(|e| {
             anyhow::anyhow!(
                 "阅读组件启动失败：{e}。Windows 请确认已安装 Microsoft Edge WebView2 Runtime。"
@@ -638,16 +685,18 @@ pub fn build_reader_raw(
     })
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn create_reader(
     window: &mut Window,
     cx: &mut App,
     session: String,
     book: Vec<u8>,
     root: PathBuf,
+    boot_theme: ReaderBootTheme,
     tx: SyncSender<String>,
+    on_ipc: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<Entity<WebView>> {
-    with_reader_builder(session, book, root, tx, |builder| {
+    with_reader_builder(session, book, root, boot_theme, tx, on_ipc, |builder| {
         let mut outcome = None;
         let entity = cx.new(|cx| {
             let result = WebView::build(builder, window, cx);

@@ -22,8 +22,9 @@ const SLEEP_PRESETS_MINS: &[u32] = &[0, 15, 30, 45, 60];
 
 impl ReadingApp {
     pub(super) fn ensure_radio(&mut self) -> &radio::RadioPlayer {
+        let notifier = self.event_wakeup.notifier_fn();
         self.radio_player
-            .get_or_insert_with(radio::RadioPlayer::new)
+            .get_or_insert_with(move || radio::RadioPlayer::new_with_notifier(Some(notifier)))
     }
 
     pub(super) fn all_radio_stations(&self) -> Vec<RadioStation> {
@@ -202,6 +203,7 @@ impl ReadingApp {
             && !self.busy
             && self.active_modal.is_none()
             && self.store.state.privacy_seen
+            && self.is_window_foreground_visible()
             && self.radio_webview.is_some()
     }
 
@@ -210,27 +212,22 @@ impl ReadingApp {
             && !self.busy
             && self.active_modal.is_none()
             && self.store.state.privacy_seen
+            && self.is_window_foreground_visible()
             && self.radio_webview_ready
             && (self.radio_webview.is_some() || cfg!(test))
     }
 
-    /// Park the radio WebView with zero bounds instead of hiding it.
-    ///
-    /// A hidden WebView2 suspends composition, so the first time it is shown again it paints
-    /// a black frame for a moment (the "black flash" on the first click on 电台). Keeping it
-    /// visible with zero bounds keeps the stage warm and composited: entering the Radio page
-    /// then shows the real stage immediately.
+    /// Hide and park the radio WebView so WebView2 suspends composition (zero background stage rendering).
     pub(super) fn park_radio_webview<C: AppContext>(&self, cx: &mut C) {
         if let Some(view) = &self.radio_webview {
             view.update(cx, |v, _| {
-                v.show();
-                // Real size, parked far outside the client area: WebView2 keeps compositing
-                // (and the page keeps its layout) so revealing the stage is a plain move.
+                v.hide();
                 let _ = v.set_bounds(wry::Rect {
                     position: wry::dpi::LogicalPosition::new(-8192.0, -8192.0).into(),
-                    size: wry::dpi::LogicalSize::new(1280.0, 800.0).into(),
+                    size: wry::dpi::LogicalSize::new(0.0, 0.0).into(),
                 });
             });
+            self.record_perf_radio_webview("park_hide");
         }
     }
 
@@ -253,6 +250,8 @@ impl ReadingApp {
         self.last_sent_radio_state = None;
         let (tx, rx) = mpsc::sync_channel(128);
         self.radio_rx = Some(rx);
+        let on_ipc = self.event_wakeup.notifier_fn();
+        self.record_perf_radio_webview("create");
 
         #[cfg(target_os = "windows")]
         {
@@ -283,7 +282,8 @@ impl ReadingApp {
                     });
                     return;
                 }
-                let built = platform::build_radio_stage_raw(raw_handle, session.clone(), root, tx);
+                let built =
+                    platform::build_radio_stage_raw(raw_handle, session.clone(), root, tx, on_ipc);
                 let _ = this.update_in(cx, |app, window, cx| {
                     if app.radio_session != session {
                         return;
@@ -293,12 +293,10 @@ impl ReadingApp {
                         Ok(raw_webview) => {
                             let view = cx.new(|cx| WebView::new(raw_webview, window, cx));
                             app.radio_webview = Some(view);
-                            // Stay parked (zero bounds) until the page is ready, so the boot
-                            // stage - never a blank WebView - is what the user sees first.
+                            // Keep hidden/parked until page reports Ready and stage is foreground-visible.
                             if !app.is_radio_webview_ready_visible() {
                                 app.park_radio_webview(cx);
                             }
-                            app.ensure_radio_telemetry_loop(window, cx);
                             cx.notify();
                         }
                         Err(err) => {
@@ -316,10 +314,19 @@ impl ReadingApp {
         }
         #[cfg(not(target_os = "windows"))]
         {
-            match platform::create_radio_stage(window, cx, session, self.store.root.clone(), tx) {
+            match platform::create_radio_stage(
+                window,
+                cx,
+                session,
+                self.store.root.clone(),
+                tx,
+                on_ipc,
+            ) {
                 Ok(view) => {
                     self.radio_webview = Some(view);
-                    self.ensure_radio_telemetry_loop(window, cx);
+                    if !self.is_radio_webview_ready_visible() {
+                        self.park_radio_webview(cx);
+                    }
                 }
                 Err(err) => {
                     self.radio_webview = None;
@@ -332,11 +339,31 @@ impl ReadingApp {
         }
     }
 
-    fn ensure_radio_telemetry_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(test) || self.radio_telemetry_loop_started {
+    pub(super) fn should_run_radio_telemetry(&self) -> bool {
+        if !self.is_radio_webview_ready_visible()
+            || self.theme().reduced_motion
+            || self.radio_frozen
+        {
+            return false;
+        }
+        let playing_active = self.radio_status.playing && !self.radio_status.paused;
+        let breathe_478 = self.store.state.radio.lamp_mode == "breathe_478";
+        let scatter_active = self
+            .radio_scatter_until
+            .is_some_and(|until| Instant::now() < until);
+        playing_active || breathe_478 || scatter_active
+    }
+
+    pub(super) fn ensure_radio_telemetry_loop(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if cfg!(test) || self.radio_telemetry_loop_started || !self.should_run_radio_telemetry() {
             return;
         }
         self.radio_telemetry_loop_started = true;
+        self.record_perf_radio_webview("telemetry_start");
         let window_handle = window.window_handle();
         let view = cx.weak_entity();
         cx.spawn(async move |_, cx| {
@@ -345,9 +372,22 @@ impl ReadingApp {
                 let Some(view) = view.upgrade() else {
                     break;
                 };
-                let _ = window_handle.update(cx, |_, _, cx| {
-                    view.update(cx, |app, cx| app.push_radio_telemetry(cx));
-                });
+                let keep_going = window_handle
+                    .update(cx, |_, _, cx| {
+                        view.update(cx, |app, cx| {
+                            if !app.should_run_radio_telemetry() {
+                                app.radio_telemetry_loop_started = false;
+                                app.record_perf_radio_webview("telemetry_stop");
+                                return false;
+                            }
+                            app.push_radio_telemetry(cx);
+                            true
+                        })
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
             }
         })
         .detach();
@@ -772,8 +812,10 @@ impl ReadingApp {
                 // Already tuned to this station: smoothly snap the needle back without interrupting audio
                 if cfg!(test) || self.theme().reduced_motion {
                     self.radio_dial_display_mhz = st.frequency_mhz;
-                }
-                if !self.is_radio_webview_ready_visible() {
+                } else if self.page == Page::Radio
+                    && self.is_window_foreground_visible()
+                    && !self.is_radio_webview_ready_visible()
+                {
                     self.schedule_motion_frame(window, cx);
                 }
                 cx.notify();
@@ -941,9 +983,14 @@ impl ReadingApp {
             self.radio_audio_level = 0.42;
         }
         self.radio_scatter_until = Some(Instant::now() + Duration::from_millis(1200));
-        if !self.is_radio_webview_ready_visible() {
+        if self.page == Page::Radio
+            && self.is_window_foreground_visible()
+            && !self.is_radio_webview_ready_visible()
+            && !self.radio_frozen
+        {
             self.schedule_motion_frame(window, cx);
         }
+        self.ensure_radio_telemetry_loop(window, cx);
     }
 
     fn execute_tune_mhz(&mut self, mhz: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -1033,6 +1080,12 @@ impl ReadingApp {
                 || next_status.error != self.radio_status.error;
             let level_changed = (next_level - self.radio_audio_level).abs() > 0.015;
             let radio_wv_ready_visible = self.is_radio_webview_ready_visible();
+            let fg_visible = self.is_window_foreground_visible();
+            let error_changed = next_status.error != self.radio_status.error;
+            let chrome_status_changed = next_status.playing != self.radio_status.playing
+                || next_status.paused != self.radio_status.paused
+                || next_status.station_id != self.radio_status.station_id
+                || next_status.station_name != self.radio_status.station_name;
             if let Some(err) = next_status.error.clone()
                 && self.radio_status.error.as_deref() != Some(err.as_str())
             {
@@ -1049,21 +1102,37 @@ impl ReadingApp {
             }
             self.radio_status = next_status;
             self.radio_audio_level = next_level;
-            if status_changed || (!radio_wv_ready_visible && level_changed) {
+            // Background radio audio NEVER redraws Shelf/Reader/Journal for RMS level fluctuations.
+            let native_radio_meter_visible = fg_visible
+                && self.page == Page::Radio
+                && !radio_wv_ready_visible
+                && !self.theme().reduced_motion
+                && !self.radio_frozen;
+            let should_notify_ui = if self.page == Page::Radio {
+                status_changed || (native_radio_meter_visible && level_changed)
+            } else {
+                error_changed
+                    || (fg_visible
+                        && (self.is_sidebar_visible() || self.is_mixer_open())
+                        && chrome_status_changed)
+            };
+            if should_notify_ui {
                 cx.notify();
             }
-            if self.radio_webview_ready {
+            if self.radio_webview_ready && self.is_radio_webview_ready_visible() {
                 self.sync_radio_state_if_changed(cx);
+                self.ensure_radio_telemetry_loop(window, cx);
             }
         }
 
-        // 3. Sleep-timer smooth fade-out (audio + lamp dimming synchronously)
+        // 3. Sleep-timer smooth fade-out (audio + lamp dimming synchronously; zero background UI redraws)
         if let Some(started) = self.radio_sleep_started {
             let elapsed = started.elapsed().as_secs_f32();
             let total = (self.radio_sleep_total_secs as f32).max(1.0);
             if elapsed >= total {
                 self.radio_sleep_started = None;
                 self.last_radio_sleep_sec = None;
+                self.last_radio_sleep_min = None;
                 self.stop_radio_if_playing();
                 self.set_radio_toast(
                     self.tr(
@@ -1072,7 +1141,7 @@ impl ReadingApp {
                     ),
                     cx,
                 );
-                if self.radio_webview_ready {
+                if self.radio_webview_ready && self.is_radio_webview_ready_visible() {
                     self.sync_radio_state_if_changed(cx);
                 }
                 cx.notify();
@@ -1082,12 +1151,16 @@ impl ReadingApp {
                     player.set_fade_multiplier(dim);
                 }
                 let rem_secs = (total - elapsed).max(0.0).ceil() as u32;
-                if self.last_radio_sleep_sec != Some(rem_secs) {
+                let rem_mins = rem_secs.div_ceil(60).max(1);
+                let fg_radio = self.is_window_foreground_visible() && self.page == Page::Radio;
+                let wv_visible = self.is_radio_webview_ready_visible();
+                if fg_radio && !wv_visible && self.last_radio_sleep_sec != Some(rem_secs) {
                     self.last_radio_sleep_sec = Some(rem_secs);
-                    if !self.is_radio_webview_ready_visible() || !self.radio_hide_sidebar {
-                        cx.notify();
-                    }
-                    if self.radio_webview_ready {
+                    cx.notify();
+                } else if fg_radio && wv_visible {
+                    let min_changed = self.last_radio_sleep_min != Some(rem_mins);
+                    if min_changed || rem_secs <= 60 {
+                        self.last_radio_sleep_min = Some(rem_mins);
                         self.sync_radio_state_if_changed(cx);
                     }
                 }
@@ -1113,15 +1186,27 @@ impl ReadingApp {
                 RadioBridgeEvent::Action { action } => match action {
                     RadioUiAction::Ready => {
                         self.radio_webview_ready = true;
+                        self.record_perf_radio_webview("ready");
                         self.last_sent_radio_state = None;
                         self.send_radio_stations(cx);
                         self.sync_radio_state_if_changed(cx);
-                        let visible = self.is_radio_webview_visible();
+                        let visible = self.is_radio_webview_ready_visible();
                         self.radio_webview_was_visible = visible;
+                        self.record_perf_radio_webview(if visible {
+                            "set_active_true"
+                        } else {
+                            "set_active_false"
+                        });
                         self.send_radio(RadioBridgeCommand::SetActive { active: visible }, cx);
-                        if visible && let Some(view) = &self.radio_webview {
-                            view.update(cx, |v, _| v.show());
-                            let _ = view.read(cx).raw().focus();
+                        if visible {
+                            if let Some(view) = &self.radio_webview {
+                                view.update(cx, |v, _| v.show());
+                                let _ = view.read(cx).raw().focus();
+                            }
+                            self.record_perf_radio_webview("show");
+                            self.ensure_radio_telemetry_loop(window, cx);
+                        } else {
+                            self.park_radio_webview(cx);
                         }
                         cx.notify();
                     }
@@ -1284,16 +1369,25 @@ impl ReadingApp {
                             p.resume();
                         }
                         self.radio_status.paused = false;
-                        if !self.is_radio_webview_ready_visible() {
+                        if self.page == Page::Radio
+                            && self.is_window_foreground_visible()
+                            && !self.is_radio_webview_ready_visible()
+                            && !self.radio_frozen
+                        {
                             self.schedule_motion_frame(window, cx);
                         }
+                        self.ensure_radio_telemetry_loop(window, cx);
                     } else {
                         if let Some(p) = &self.radio_player {
                             p.pause();
                         }
                         self.radio_status.paused = true;
                         self.radio_audio_level = 0.0;
-                        if !self.is_radio_webview_ready_visible() {
+                        if self.page == Page::Radio
+                            && self.is_window_foreground_visible()
+                            && !self.is_radio_webview_ready_visible()
+                            && self.radio_vinyl_vel.abs() > 0.002
+                        {
                             self.schedule_motion_frame(window, cx);
                         }
                     }
@@ -1417,9 +1511,6 @@ impl ReadingApp {
                 let resolved = RadioLampColor::from_id(&color);
                 self.store.state.radio.lamp_color = resolved.id().into();
                 self.save();
-                if !self.is_radio_webview_ready_visible() {
-                    self.schedule_motion_frame(window, cx);
-                }
                 self.set_radio_toast(
                     if en {
                         format!("Lamp tone switched to {}.", resolved.label_for(true))
@@ -1437,9 +1528,14 @@ impl ReadingApp {
                     self.radio_breathe_started = Instant::now();
                 }
                 self.save();
-                if !self.is_radio_webview_ready_visible() {
+                if self.page == Page::Radio
+                    && self.is_window_foreground_visible()
+                    && !self.is_radio_webview_ready_visible()
+                    && resolved == RadioLampMode::Breathe478
+                {
                     self.schedule_motion_frame(window, cx);
                 }
+                self.ensure_radio_telemetry_loop(window, cx);
                 self.set_radio_toast(
                     if en {
                         format!(
@@ -1479,24 +1575,15 @@ impl ReadingApp {
                 if self.radio_pure_glow && self.is_radio_drawer_open() {
                     self.close_modal(window, cx);
                 }
-                if !self.is_radio_webview_ready_visible() {
-                    self.schedule_motion_frame(window, cx);
-                }
             }
             Action::RadioToggleImmersive => {
                 self.radio_hide_sidebar = !self.radio_hide_sidebar;
                 if !self.radio_hide_sidebar {
                     self.radio_pure_glow = false;
                 }
-                if !self.is_radio_webview_ready_visible() {
-                    self.schedule_motion_frame(window, cx);
-                }
             }
             Action::RadioToggleVisualMode => {
                 self.radio_visual_mode = if self.radio_visual_mode == 0 { 1 } else { 0 };
-                if !self.is_radio_webview_ready_visible() {
-                    self.schedule_motion_frame(window, cx);
-                }
                 self.set_radio_toast(
                     if self.radio_visual_mode == 0 {
                         self.tr(
@@ -1586,7 +1673,7 @@ impl ReadingApp {
                     )
                 );
                 let custom = self.store.state.radio.custom_stations.clone();
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.radio_search_rx = Some(rx);
                 self.set_radio_toast(
                     if self.locale().is_english() {
@@ -1606,7 +1693,7 @@ impl ReadingApp {
                 }
                 let tag_owned = tag.to_owned();
                 let custom = self.store.state.radio.custom_stations.clone();
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = self.notifying_channel();
                 self.radio_search_rx = Some(rx);
                 self.set_radio_toast(
                     if self.locale().is_english() {
@@ -1880,6 +1967,14 @@ impl ReadingApp {
                 );
             }
             Action::RadioSaveLineToJournal => {
+                anyhow::ensure!(
+                    !self.store.state.journal_locked,
+                    "{}",
+                    self.tr(
+                        "手账私密锁已开启，请先解锁手账后再收入夜话。",
+                        "Journal Privacy Lock is active. Unlock your journal before saving."
+                    )
+                );
                 let en = self.locale().is_english();
                 let cur = self.current_radio_station();
                 let line = if !self.radio_status.current_line.trim().is_empty()

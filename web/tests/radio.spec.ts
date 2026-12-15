@@ -759,4 +759,371 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     );
     expect(violations).toEqual([]);
   });
+
+  test('P1-13: custom image -> H.264 MP4 -> other backdrop -> MP4 -> exit, plus failure/retry/rapid-switch/reduced-motion/paused-idle', async ({
+    page,
+    baseURL,
+  }) => {
+    const resolvedBase = baseURL || 'http://127.0.0.1:4178';
+    const mediaLog: Array<{ url: string; status: number; range: string | null; contentRange: string | null; bytes: number }> = [];
+    page.on('response', async (resp) => {
+      const url = resp.url();
+      if (url.includes('/custom-bg/')) {
+        const headers = resp.headers();
+        mediaLog.push({
+          url,
+          status: resp.status(),
+          range: resp.request().headers()['range'] ?? null,
+          contentRange: headers['content-range'] ?? null,
+          bytes: Number(headers['content-length'] ?? 0),
+        });
+      }
+    });
+
+    await installHarness(page);
+    await page.goto(`/radio.html?session=${SESSION}&particleDensity=0.35`);
+    await expect
+      .poll(async () =>
+        page.evaluate(() => window.__glowRadioEvents?.map((e) => (e.kind === 'action' ? e.action : e.kind)) ?? []),
+      )
+      .toContain('ready');
+
+    // Before set_active(true), renderer stays inactive (zero continuous RAF frames)
+    const preActiveA = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(preActiveA.active).toBe(false);
+    await page.waitForTimeout(350);
+    const preActiveB = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(preActiveB.rafCount).toBe(preActiveA.rafCount);
+
+    let req = 1;
+    let rev = 1;
+    await sendCommand(page, req++, { kind: 'sync_stations', stations: makeStations(resolvedBase) });
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        custom_bg_url: `${resolvedBase}/custom-bg/mock.png`,
+        custom_bg_is_video: false,
+        visual: {
+          scene: 'pure_glass',
+          backdrop_mode: 'custom',
+          mood_preset: 'balanced',
+          intensity: 0.68,
+          mist: 0.25,
+          refraction: 0.4,
+          reactivity: 0.55,
+          camera_motion: 0.2,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    await sendCommand(page, req++, { kind: 'set_active', active: true });
+
+    // Step 1: Custom image ready
+    await expect
+      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 6000 })
+      .toBe('custom_image');
+
+    // Step 2: Custom image -> H.264 MP4 video #1
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        custom_bg_url: `${resolvedBase}/custom-bg/mock.mp4`,
+        custom_bg_is_video: true,
+        visual: {
+          scene: 'pure_glass',
+          backdrop_mode: 'custom',
+          mood_preset: 'balanced',
+          intensity: 0.68,
+          mist: 0.25,
+          refraction: 0.4,
+          reactivity: 0.55,
+          camera_motion: 0.2,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    await expect
+      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 8000 })
+      .toBe('custom_video');
+    const vid1 = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(vid1.videoState).toBe('ready');
+    expect(vid1.videoCommittedReadyState).toBeGreaterThanOrEqual(2);
+    expect(vid1.videoWidth).toBeGreaterThan(0);
+    expect(vid1.videoHeight).toBeGreaterThan(0);
+    expect(vid1.videoFramesPresented).toBeGreaterThanOrEqual(1);
+    expect(vid1.videoErrorCode).toBe(0);
+    expect(vid1.compileOk).toBe(true);
+    expect(vid1.linkOk).toBe(true);
+    expect(vid1.glError).toBe(0);
+    const vid1Sample = await sampleCanvasGrid(page);
+    expect(vid1Sample.securityError).toBeNull();
+    expect(vid1Sample.nonBlackCount).toBeGreaterThan(4);
+
+    // Step 3: Video -> Other backdrop (fluid) -> Video #2 (re-entry)
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        visual: {
+          scene: 'rain_glass',
+          backdrop_mode: 'fluid',
+          mood_preset: 'balanced',
+          intensity: 0.68,
+          mist: 0.4,
+          refraction: 0.5,
+          reactivity: 0.55,
+          camera_motion: 0.3,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    await expect
+      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 6000 })
+      .toBe('fluid');
+
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        custom_bg_url: `${resolvedBase}/custom-bg/mock-alt.mp4`,
+        custom_bg_is_video: true,
+        visual: {
+          scene: 'moonlit_caustics',
+          backdrop_mode: 'custom',
+          mood_preset: 'balanced',
+          intensity: 0.72,
+          mist: 0.4,
+          refraction: 0.55,
+          reactivity: 0.6,
+          camera_motion: 0.3,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    await expect
+      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 8000 })
+      .toBe('custom_video');
+    const vid2 = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(vid2.videoState).toBe('ready');
+    expect(vid2.videoFramesPresented).toBeGreaterThan(vid1.videoFramesPresented);
+    const vid2Sample = await sampleCanvasGrid(page);
+    expect(vid2Sample.nonBlackCount).toBeGreaterThan(4);
+
+    // Step 4: Invalid file (bad.mp4) & HTTP 500 failure (fail-500.mp4) degrade cleanly, then valid retry recovers
+    await page.evaluate(() => {
+      if (window.__glowRadioEvents) window.__glowRadioEvents.length = 0;
+    });
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        custom_bg_url: `${resolvedBase}/custom-bg/bad.mp4`,
+        custom_bg_is_video: true,
+        visual: {
+          scene: 'pure_glass',
+          backdrop_mode: 'custom',
+          mood_preset: 'balanced',
+          intensity: 0.68,
+          mist: 0.25,
+          refraction: 0.4,
+          reactivity: 0.55,
+          camera_motion: 0.2,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    await expect
+      .poll(
+        async () => page.evaluate(() => (window.__glowRadioEvents ?? []).filter((e) => e.kind === 'backdrop_error').length),
+        { timeout: 6000 },
+      )
+      .toBeGreaterThanOrEqual(1);
+    const badDbg = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(badDbg.backdropKind).toBe('none');
+    expect(badDbg.videoState).toBe('error');
+
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        custom_bg_url: `${resolvedBase}/custom-bg/fail-500.mp4`,
+        custom_bg_is_video: true,
+        visual: {
+          scene: 'pure_glass',
+          backdrop_mode: 'custom',
+          mood_preset: 'balanced',
+          intensity: 0.68,
+          mist: 0.25,
+          refraction: 0.4,
+          reactivity: 0.55,
+          camera_motion: 0.2,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    await expect
+      .poll(
+        async () => page.evaluate(() => (window.__glowRadioEvents ?? []).filter((e) => e.kind === 'backdrop_error').length),
+        { timeout: 6000 },
+      )
+      .toBeGreaterThanOrEqual(2);
+
+    // Step 5: Rapid switching (bad -> image -> video -> station -> video) — stale callbacks ignored, final video wins
+    for (const step of [
+      { url: `${resolvedBase}/custom-bg/bad.mp4`, isVid: true, mode: 'custom' },
+      { url: `${resolvedBase}/custom-bg/mock.png`, isVid: false, mode: 'custom' },
+      { url: `${resolvedBase}/custom-bg/mock.mp4`, isVid: true, mode: 'custom' },
+      { url: undefined, isVid: false, mode: 'station' },
+      { url: `${resolvedBase}/custom-bg/mock.mp4`, isVid: true, mode: 'custom' },
+    ]) {
+      await sendCommand(page, req++, {
+        kind: 'sync_state',
+        state_rev: rev++,
+        state: makeState({
+          dim_factor: 1.0,
+          custom_bg_url: step.url,
+          custom_bg_is_video: step.isVid,
+          visual: {
+            scene: 'pure_glass',
+            backdrop_mode: step.mode,
+            mood_preset: 'balanced',
+            intensity: 0.68,
+            mist: 0.25,
+            refraction: 0.4,
+            reactivity: 0.55,
+            camera_motion: 0.2,
+            glass_opacity: 0.5,
+          },
+        }),
+      });
+    }
+    await expect
+      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 8000 })
+      .toBe('custom_video');
+    const rapidSample = await sampleCanvasGrid(page);
+    expect(rapidSample.nonBlackCount).toBeGreaterThan(4);
+
+    // Step 6: Reduced motion & Paused-idle stop continuous RAF while preserving real video frame
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        reduced_motion: true,
+        custom_bg_url: `${resolvedBase}/custom-bg/mock.mp4`,
+        custom_bg_is_video: true,
+        visual: {
+          scene: 'pure_glass',
+          backdrop_mode: 'custom',
+          mood_preset: 'balanced',
+          intensity: 0.68,
+          mist: 0.25,
+          refraction: 0.4,
+          reactivity: 0.55,
+          camera_motion: 0.2,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    const rmA = await page.evaluate(() => window.__glowRadioDebug!());
+    await page.waitForTimeout(450);
+    const rmB = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(rmB.backdropKind).toBe('custom_video');
+    expect(rmB.timeDelta).toBe(0);
+    expect(rmB.rafCount).toBe(rmA.rafCount);
+
+    // Paused (playing: false, paused: true, lamp_mode: audio) -> 0 continuous RAF
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        reduced_motion: false,
+        playing: false,
+        paused: true,
+        lamp_mode: 'audio',
+        custom_bg_url: `${resolvedBase}/custom-bg/mock.mp4`,
+        custom_bg_is_video: true,
+        visual: {
+          scene: 'pure_glass',
+          backdrop_mode: 'custom',
+          mood_preset: 'balanced',
+          intensity: 0.68,
+          mist: 0.25,
+          refraction: 0.4,
+          reactivity: 0.55,
+          camera_motion: 0.2,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    const pauseA = await page.evaluate(() => window.__glowRadioDebug!());
+    await page.waitForTimeout(450);
+    const pauseB = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(pauseB.timeDelta).toBe(0);
+    expect(pauseB.rafCount).toBe(pauseA.rafCount);
+
+    // Step 7: Exit (set_active: false) stops all frames, then re-enter (set_active: true) resumes cleanly
+    await sendCommand(page, req++, { kind: 'set_active', active: false });
+    const exitA = await page.evaluate(() => window.__glowRadioDebug!());
+    await page.waitForTimeout(450);
+    const exitB = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(exitB.active).toBe(false);
+    expect(exitB.timeDelta).toBe(0);
+    expect(exitB.rafCount).toBe(exitA.rafCount);
+
+    // Re-enter active & playing -> video frame still ready and stage animates again
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({
+        dim_factor: 1.0,
+        reduced_motion: false,
+        playing: true,
+        paused: false,
+        custom_bg_url: `${resolvedBase}/custom-bg/mock.mp4`,
+        custom_bg_is_video: true,
+        visual: {
+          scene: 'pure_glass',
+          backdrop_mode: 'custom',
+          mood_preset: 'balanced',
+          intensity: 0.68,
+          mist: 0.25,
+          refraction: 0.4,
+          reactivity: 0.55,
+          camera_motion: 0.2,
+          glass_opacity: 0.5,
+        },
+      }),
+    });
+    await sendCommand(page, req++, { kind: 'set_active', active: true });
+    await expect
+      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).rafCount, { timeout: 5000 })
+      .toBeGreaterThan(exitB.rafCount);
+    // Final exit before context teardown
+    await sendCommand(page, req++, { kind: 'set_active', active: false });
+
+    const outDir = process.env.GLOW_STAGE08_VIDEO_DIR;
+    if (outDir) {
+      const fs = await import('node:fs/promises');
+      const path = await import('node:path');
+      await fs.mkdir(outDir, { recursive: true });
+      await page.screenshot({ path: path.join(outDir, 'video-first-frame.png') });
+      await fs.writeFile(
+        path.join(outDir, 'video-trace.json'),
+        JSON.stringify({ vid1, vid2, badDbg, mediaLog }, null, 2),
+      );
+    }
+
+    expect(mediaLog.some((m) => m.url.includes('mock.mp4') && (m.status === 200 || m.status === 206) && m.bytes > 0)).toBe(true);
+    expect(mediaLog.some((m) => m.url.includes('fail-500.mp4') && m.status === 500)).toBe(true);
+  });
 });

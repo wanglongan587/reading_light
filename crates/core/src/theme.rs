@@ -35,6 +35,7 @@ pub fn color(value: &str) -> Option<u32> {
     }
     u32::from_str_radix(&value[1..], 16).ok()
 }
+
 pub fn relative_luminance(hex_color: u32) -> f32 {
     let channel = |v: u32| {
         let f = v as f32 / 255.0;
@@ -54,11 +55,202 @@ pub fn is_dark_hex(value: &str) -> bool {
     color(value).is_some_and(|c| relative_luminance(c) < 0.179)
 }
 
-pub fn contrast(a: &str, b: &str) -> f32 {
-    let a = relative_luminance(color(a).unwrap_or(0));
-    let b = relative_luminance(color(b).unwrap_or(0));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+/// Unrounded WCAG contrast ratio between two `0xRRGGBB` sRGB colors.
+pub fn contrast_u32(a: u32, b: u32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
+
+pub fn contrast(a: &str, b: &str) -> f32 {
+    contrast_u32(color(a).unwrap_or(0), color(b).unwrap_or(0))
+}
+
+/// Exact HSL saturation in `[0.0, 1.0]` for `0xRRGGBB`.
+pub fn hsl_saturation(hex_color: u32) -> f32 {
+    let r = ((hex_color >> 16) & 255) as f32 / 255.0;
+    let g = ((hex_color >> 8) & 255) as f32 / 255.0;
+    let b = (hex_color & 255) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    if delta <= f32::EPSILON {
+        return 0.0;
+    }
+    let l = (max + min) * 0.5;
+    let denom = 1.0 - (2.0 * l - 1.0).abs();
+    if denom <= f32::EPSILON {
+        0.0
+    } else {
+        (delta / denom).clamp(0.0, 1.0)
+    }
+}
+
+/// Standard sRGB source-over alpha composite of `fg` at `alpha` over opaque `bg`.
+pub fn blend_over(fg: u32, alpha: f32, bg: u32) -> u32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let mix = |f: u32, b: u32| -> u32 {
+        ((f as f32 * a + b as f32 * inv).round() as i32).clamp(0, 255) as u32
+    };
+    let r = mix((fg >> 16) & 255, (bg >> 16) & 255);
+    let g = mix((fg >> 8) & 255, (bg >> 8) & 255);
+    let b = mix(fg & 255, bg & 255);
+    (r << 16) | (g << 8) | b
+}
+
+/// CSS `mix-blend-mode: multiply` composited with `alpha` over opaque `base`.
+pub fn blend_multiply(overlay: u32, alpha: f32, base: u32) -> u32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let ch = |o: u32, b: u32| -> u32 {
+        let of = o as f32 / 255.0;
+        let bf = b as f32 / 255.0;
+        let multiplied = of * bf;
+        let out = bf * (1.0 - a) + multiplied * a;
+        ((out * 255.0).round() as i32).clamp(0, 255) as u32
+    };
+    let r = ch((overlay >> 16) & 255, (base >> 16) & 255);
+    let g = ch((overlay >> 8) & 255, (base >> 8) & 255);
+    let b = ch(overlay & 255, base & 255);
+    (r << 16) | (g << 8) | b
+}
+
+/// CSS `mix-blend-mode: screen` composited with `alpha` over opaque `base`.
+pub fn blend_screen(overlay: u32, alpha: f32, base: u32) -> u32 {
+    let a = alpha.clamp(0.0, 1.0);
+    let ch = |o: u32, b: u32| -> u32 {
+        let of = o as f32 / 255.0;
+        let bf = b as f32 / 255.0;
+        let screened = 1.0 - (1.0 - of) * (1.0 - bf);
+        let out = bf * (1.0 - a) + screened * a;
+        ((out * 255.0).round() as i32).clamp(0, 255) as u32
+    };
+    let r = ch((overlay >> 16) & 255, (base >> 16) & 255);
+    let g = ch((overlay >> 8) & 255, (base >> 8) & 255);
+    let b = ch(overlay & 255, base & 255);
+    (r << 16) | (g << 8) | b
+}
+
+/// Derives an interactive boundary color that meets `>= 3.0:1` contrast against `surface`.
+/// Uses `preferred` when compliant, otherwise blends `surface` toward `ink` until `>= 3.2:1`.
+pub fn derive_functional_border(surface: u32, ink: u32, preferred: u32) -> u32 {
+    if contrast_u32(preferred, surface) >= 3.0 {
+        return preferred;
+    }
+    for step in 20..=100 {
+        let cand = blend_over(ink, step as f32 / 100.0, surface);
+        if contrast_u32(cand, surface) >= 3.2 {
+            return cand;
+        }
+    }
+    ink
+}
+
+/// Steps highlight fill opacity down from `base_alpha` (0.24 light / 0.30 dark) so `text`
+/// over the composited highlight surface remains `>= 7.0:1` (AAA, DESIGN.md §2.2).
+pub fn derive_compliant_highlight_alpha(ink: u32, paper: u32, text: u32, base_alpha: f32) -> f32 {
+    let mut a = base_alpha.clamp(0.06, 0.40);
+    while a > 0.08 {
+        let surface = blend_over(ink, a, paper);
+        if contrast_u32(text, surface) >= 7.0 {
+            return a;
+        }
+        a = (a - 0.02).max(0.08);
+    }
+    a
+}
+
+#[derive(Debug, Clone)]
+pub struct ThemeContrastReport {
+    pub text_on_paper: f32,
+    pub muted_on_paper: f32,
+    pub accent_on_paper: f32,
+    pub accent_on_background: f32,
+    pub accent_saturation: f32,
+}
+
+impl ThemeContrastReport {
+    pub fn is_passing(&self) -> bool {
+        self.text_on_paper >= 7.0
+            && self.muted_on_paper >= 4.5
+            && self.accent_on_paper >= 4.5
+            && self.accent_on_background >= 4.5
+            && self.accent_saturation < 0.80
+    }
+
+    pub fn failing_pairs(&self, english: bool) -> Vec<String> {
+        let mut issues = Vec::new();
+        if self.text_on_paper < 7.0 {
+            issues.push(if english {
+                format!("Text/Paper {:.2}:1 (requires >= 7.0:1)", self.text_on_paper)
+            } else {
+                format!("正文/纸面 {:.2}:1（要求 >= 7.0:1）", self.text_on_paper)
+            });
+        }
+        if self.muted_on_paper < 4.5 {
+            issues.push(if english {
+                format!(
+                    "Muted/Paper {:.2}:1 (requires >= 4.5:1)",
+                    self.muted_on_paper
+                )
+            } else {
+                format!(
+                    "次要文字/纸面 {:.2}:1（要求 >= 4.5:1）",
+                    self.muted_on_paper
+                )
+            });
+        }
+        if self.accent_on_paper < 4.5 {
+            issues.push(if english {
+                format!(
+                    "Accent/Paper {:.2}:1 (requires >= 4.5:1)",
+                    self.accent_on_paper
+                )
+            } else {
+                format!("强调色/纸面 {:.2}:1（要求 >= 4.5:1）", self.accent_on_paper)
+            });
+        }
+        if self.accent_on_background < 4.5 {
+            issues.push(if english {
+                format!(
+                    "Accent/Backdrop {:.2}:1 (requires >= 4.5:1)",
+                    self.accent_on_background
+                )
+            } else {
+                format!(
+                    "强调色/底色 {:.2}:1（要求 >= 4.5:1）",
+                    self.accent_on_background
+                )
+            });
+        }
+        if self.accent_saturation >= 0.80 {
+            issues.push(if english {
+                format!(
+                    "Accent saturation {:.1}% (requires < 80%)",
+                    self.accent_saturation * 100.0
+                )
+            } else {
+                format!(
+                    "强调色饱和度 {:.1}%（要求 < 80%）",
+                    self.accent_saturation * 100.0
+                )
+            });
+        }
+        issues
+    }
+}
+
+pub fn audit_theme(theme: &Theme) -> ThemeContrastReport {
+    let accent_u32 = color(&theme.accent).unwrap_or(0);
+    ThemeContrastReport {
+        text_on_paper: contrast(&theme.text, &theme.paper),
+        muted_on_paper: contrast(&theme.muted, &theme.paper),
+        accent_on_paper: contrast(&theme.accent, &theme.paper),
+        accent_on_background: contrast(&theme.accent, &theme.background),
+        accent_saturation: hsl_saturation(accent_u32),
+    }
+}
+
 pub fn validate(theme: &Theme) -> Result<()> {
     ensure!(theme.version == 1, "不支持的主题包版本");
     ensure!(
@@ -122,6 +314,21 @@ pub fn validate(theme: &Theme) -> Result<()> {
     Ok(())
 }
 
+/// Strict DESIGN.md §2.2 validation for applying, saving, or importing custom themes.
+/// Enforces unrounded WCAG AAA body text (>=7:1), AA muted & accent (>=4.5:1 on paper & backdrop),
+/// and accent HSL saturation (<80%). Legacy persisted archives use `validate()` to preserve compatibility.
+pub fn validate_strict(theme: &Theme) -> Result<()> {
+    validate(theme)?;
+    let report = audit_theme(theme);
+    let failures = report.failing_pairs(false);
+    ensure!(
+        failures.is_empty(),
+        "配色未通过对比度或饱和度校验：{}",
+        failures.join("；")
+    );
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct ThemePackagePreview {
     pub theme: Theme,
@@ -140,7 +347,7 @@ pub fn inspect_theme_package(path: &Path) -> Result<ThemePackagePreview> {
     let files = unpack(&fs::read(path)?)?;
     let mut theme: Theme =
         serde_json::from_slice(files.get("theme.json").context("主题包缺少 theme.json")?)?;
-    validate(&theme)?;
+    validate_strict(&theme)?;
     for name in [&theme.image, &theme.font_asset, &theme.audio]
         .into_iter()
         .flatten()
@@ -182,7 +389,7 @@ pub fn inspect_theme_package(path: &Path) -> Result<ThemePackagePreview> {
 
 impl Store {
     pub fn save_theme(&mut self, theme: Theme) -> Result<()> {
-        validate(&theme)?;
+        validate_strict(&theme)?;
         self.state.custom_themes.retain(|t| t.id != theme.id);
         self.state.custom_themes.push(theme.clone());
         self.state.theme = theme;

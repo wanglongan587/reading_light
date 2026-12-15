@@ -1,0 +1,6 @@
+# Pin generated contract bindings and web dist bundles to LF across all platforms
+# (including Windows with core.autocrlf=true) so generators and Rust
+# include_bytes!/include_str! produce deterministic, byte-identical output and
+# git status remains clean after repeated generation.
+web/src/bridge.generated.ts text eol=lf
+web/dist/** text eol=lf

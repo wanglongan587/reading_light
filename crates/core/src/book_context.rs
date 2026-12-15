@@ -2,9 +2,12 @@ use crate::{
     library::{safe_path, unpack},
     model::{BookCompanionCache, CharacterNode, CharacterRelation, now},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use percent_encoding::percent_decode_str;
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    rc::Rc,
+};
 
 #[derive(Debug, Clone)]
 pub struct BookChapter {
@@ -15,17 +18,36 @@ pub struct BookChapter {
     pub paragraphs: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCfiSpan {
+    pub chapter_index: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+    pub is_range: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SpoilerSafeContext {
     pub book_title: String,
     pub book_author: String,
     pub cutoff_chapter_index: usize,
+    pub cutoff_char_offset: usize,
+    pub total_read_chars: usize,
     pub total_chapters: usize,
     pub cutoff_chapter_title: String,
     pub progress_percent: u8,
     pub skipped_future_chapters: usize,
     pub excerpt: String,
     pub recent_tail: String,
+    pub verified_cfi: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedPassageScope {
+    pub context: SpoilerSafeContext,
+    pub allowed_passage: String,
+    pub selection_span: VerifiedCfiSpan,
+    pub truncated_selection: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +55,21 @@ pub struct TtsSegment {
     pub chapter_index: usize,
     pub chapter_title: String,
     pub text: String,
+}
+
+struct SpineChapterMeta {
+    chapter: BookChapter,
+    spine_index: usize,
+    itemref_id: Option<String>,
+    manifest_id: String,
+    xhtml: String,
+}
+
+struct ParsedEpubBook {
+    spine_element_step: usize,
+    spine_id: Option<String>,
+    total_spine_items: usize,
+    chapters: Vec<SpineChapterMeta>,
 }
 
 fn resolve_epub_href(base_file: &str, href: &str) -> Option<String> {
@@ -56,91 +93,219 @@ fn resolve_epub_href(base_file: &str, href: &str) -> Option<String> {
     safe_path(&resolved).then_some(resolved)
 }
 
-fn extract_paragraphs_from_xhtml(source: &str) -> (Option<String>, Vec<String>) {
+struct IndexedXhtml {
+    dom: markup5ever_rcdom::RcDom,
+    heading: Option<String>,
+    paragraphs: Vec<String>,
+    node_spans: HashMap<usize, (usize, usize)>,
+    text_utf16_map: HashMap<usize, Vec<usize>>,
+}
+
+fn index_xhtml(source: &str) -> IndexedXhtml {
     use html5ever::driver::parse_document;
     use html5ever::tendril::TendrilSink;
     use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
-    let Ok(dom) = parse_document(RcDom::default(), Default::default())
+    let dom = parse_document(RcDom::default(), Default::default())
         .from_utf8()
         .read_from(&mut std::io::Cursor::new(source.as_bytes()))
-    else {
-        return (None, vec![]);
-    };
+        .unwrap_or_default();
 
-    fn collect_text(node: &Handle, out: &mut String) {
+    struct BlockCollector {
+        raw: String,
+        prev_space: bool,
+        emitted_chars: usize,
+        text_maps: Vec<(usize, Vec<usize>)>,
+        elem_spans: Vec<(usize, usize, usize)>,
+    }
+
+    fn collect_block(node: &Handle, col: &mut BlockCollector) {
+        let key = Rc::as_ptr(node) as usize;
+        let start = col.emitted_chars;
         match &node.data {
-            NodeData::Text { contents } => out.push_str(&contents.borrow()),
+            NodeData::Text { contents } => {
+                let text = contents.borrow();
+                let mut map = Vec::with_capacity(text.encode_utf16().count() + 1);
+                for ch in text.chars() {
+                    let pos = col.emitted_chars;
+                    for _ in 0..ch.len_utf16() {
+                        map.push(pos);
+                    }
+                    if ch.is_whitespace() || ch == '\u{3000}' {
+                        if !col.prev_space && !col.raw.is_empty() {
+                            col.raw.push(' ');
+                            col.emitted_chars += 1;
+                            col.prev_space = true;
+                        }
+                    } else {
+                        col.raw.push(ch);
+                        col.emitted_chars += 1;
+                        col.prev_space = false;
+                    }
+                }
+                map.push(col.emitted_chars);
+                col.text_maps.push((key, map));
+            }
             NodeData::Element { name, .. } => {
                 let tag = name.local.as_ref();
                 if matches!(tag, "script" | "style" | "head" | "rt" | "rp") {
+                    col.elem_spans.push((key, start, start));
                     return;
                 }
                 if tag == "br" {
-                    out.push('\n');
+                    if !col.prev_space && !col.raw.is_empty() {
+                        col.raw.push(' ');
+                        col.emitted_chars += 1;
+                        col.prev_space = true;
+                    }
+                    col.elem_spans.push((key, start, col.emitted_chars));
                     return;
                 }
                 for child in node.children.borrow().iter() {
-                    collect_text(child, out);
+                    collect_block(child, col);
                 }
+                col.elem_spans.push((key, start, col.emitted_chars));
             }
             _ => {
                 for child in node.children.borrow().iter() {
-                    collect_text(child, out);
+                    collect_block(child, col);
                 }
             }
         }
     }
 
-    fn walk(node: &Handle, heading: &mut Option<String>, paragraphs: &mut Vec<String>) {
+    struct WalkState {
+        heading: Option<String>,
+        paragraphs: Vec<String>,
+        total_chars: usize,
+        node_spans: HashMap<usize, (usize, usize)>,
+        text_utf16_map: HashMap<usize, Vec<usize>>,
+    }
+
+    fn walk(node: &Handle, st: &mut WalkState) {
+        let key = Rc::as_ptr(node) as usize;
         if let NodeData::Element { name, .. } = &node.data {
             let tag = name.local.as_ref();
             if matches!(tag, "script" | "style" | "head" | "nav") {
+                st.node_spans.insert(key, (st.total_chars, st.total_chars));
                 return;
             }
-            if matches!(tag, "h1" | "h2" | "h3") {
-                let mut text = String::new();
-                collect_text(node, &mut text);
-                let clean = normalize_ws(&text);
-                if !clean.is_empty() {
-                    if heading.is_none() {
-                        *heading = Some(clean.clone());
+            let is_heading = matches!(tag, "h1" | "h2" | "h3");
+            let is_block = is_heading || matches!(tag, "p" | "li" | "blockquote" | "dd" | "dt");
+            if is_block {
+                let mut col = BlockCollector {
+                    raw: String::new(),
+                    prev_space: false,
+                    emitted_chars: 0,
+                    text_maps: Vec::new(),
+                    elem_spans: Vec::new(),
+                };
+                for child in node.children.borrow().iter() {
+                    collect_block(child, &mut col);
+                }
+                let trimmed = col.raw.trim_end();
+                let trimmed_chars = trimmed.chars().count();
+                if trimmed_chars > 0 {
+                    let base = if st.paragraphs.is_empty() {
+                        0
+                    } else {
+                        st.total_chars + 1
+                    };
+                    if is_heading && st.heading.is_none() {
+                        st.heading = Some(trimmed.to_owned());
                     }
-                    paragraphs.push(clean);
-                }
-                return;
-            }
-            if matches!(tag, "p" | "li" | "blockquote" | "dd" | "dt") {
-                let mut text = String::new();
-                collect_text(node, &mut text);
-                let clean = normalize_ws(&text);
-                if !clean.is_empty() {
-                    paragraphs.push(clean);
+                    st.paragraphs.push(trimmed.to_owned());
+                    for (tkey, mut map) in col.text_maps {
+                        for v in &mut map {
+                            *v = base + (*v).min(trimmed_chars);
+                        }
+                        st.text_utf16_map.insert(tkey, map);
+                    }
+                    for (ekey, s, e) in col.elem_spans {
+                        st.node_spans.insert(
+                            ekey,
+                            (base + s.min(trimmed_chars), base + e.min(trimmed_chars)),
+                        );
+                    }
+                    let end = base + trimmed_chars;
+                    st.node_spans.insert(key, (base, end));
+                    st.total_chars = end;
+                } else {
+                    let cur = st.total_chars;
+                    for (tkey, mut map) in col.text_maps {
+                        map.fill(cur);
+                        st.text_utf16_map.insert(tkey, map);
+                    }
+                    for (ekey, _, _) in col.elem_spans {
+                        st.node_spans.insert(ekey, (cur, cur));
+                    }
+                    st.node_spans.insert(key, (cur, cur));
                 }
                 return;
             }
         }
+        let before_count = st.paragraphs.len();
+        let before_chars = st.total_chars;
         for child in node.children.borrow().iter() {
-            walk(child, heading, paragraphs);
+            walk(child, st);
         }
+        let start = if st.paragraphs.len() > before_count && before_count > 0 {
+            before_chars + 1
+        } else {
+            before_chars
+        };
+        st.node_spans.insert(key, (start, st.total_chars));
     }
 
-    let mut heading = None;
-    let mut paragraphs = Vec::new();
-    walk(&dom.document, &mut heading, &mut paragraphs);
+    let mut st = WalkState {
+        heading: None,
+        paragraphs: Vec::new(),
+        total_chars: 0,
+        node_spans: HashMap::new(),
+        text_utf16_map: HashMap::new(),
+    };
+    walk(&dom.document, &mut st);
 
     // Fallback for EPUBs that place text directly inside <div> / <body> without <p>
-    if paragraphs.is_empty() {
-        let mut all = String::new();
-        collect_text(&dom.document, &mut all);
-        for line in all.lines() {
-            let clean = normalize_ws(line);
-            if !clean.is_empty() {
-                paragraphs.push(clean);
+    if st.paragraphs.is_empty() {
+        let mut col = BlockCollector {
+            raw: String::new(),
+            prev_space: false,
+            emitted_chars: 0,
+            text_maps: Vec::new(),
+            elem_spans: Vec::new(),
+        };
+        collect_block(&dom.document, &mut col);
+        let trimmed = col.raw.trim_end();
+        let trimmed_chars = trimmed.chars().count();
+        if trimmed_chars > 0 {
+            st.paragraphs.push(trimmed.to_owned());
+            for (tkey, mut map) in col.text_maps {
+                for v in &mut map {
+                    *v = (*v).min(trimmed_chars);
+                }
+                st.text_utf16_map.insert(tkey, map);
             }
+            for (ekey, s, e) in col.elem_spans {
+                st.node_spans
+                    .insert(ekey, (s.min(trimmed_chars), e.min(trimmed_chars)));
+            }
+            st.total_chars = trimmed_chars;
         }
     }
-    (heading, paragraphs)
+
+    IndexedXhtml {
+        dom,
+        heading: st.heading,
+        paragraphs: st.paragraphs,
+        node_spans: st.node_spans,
+        text_utf16_map: st.text_utf16_map,
+    }
+}
+
+fn extract_paragraphs_from_xhtml(source: &str) -> (Option<String>, Vec<String>) {
+    let indexed = index_xhtml(source);
+    (indexed.heading, indexed.paragraphs)
 }
 
 fn normalize_ws(input: &str) -> String {
@@ -199,8 +364,7 @@ fn parse_nav_labels(
     labels
 }
 
-/// Extract readable chapters in exact EPUB OPF `<spine>` order.
-pub fn extract_epub_chapters(epub_bytes: &[u8]) -> Result<Vec<BookChapter>> {
+fn parse_epub_book(epub_bytes: &[u8]) -> Result<ParsedEpubBook> {
     let files = unpack(epub_bytes)?;
     let container = std::str::from_utf8(
         files
@@ -217,6 +381,15 @@ pub fn extract_epub_chapters(epub_bytes: &[u8]) -> Result<Vec<BookChapter>> {
     let opf = std::str::from_utf8(files.get(&opf_path).context("找不到 EPUB 清单")?)?;
     let opf_doc = roxmltree::Document::parse(opf)?;
 
+    let (spine_element_step, spine_id) = opf_doc
+        .root_element()
+        .children()
+        .filter(|n| n.is_element())
+        .enumerate()
+        .find(|(_, n)| n.has_tag_name("spine"))
+        .map(|(idx, n)| ((idx + 1) * 2, n.attribute("id").map(str::to_owned)))
+        .unwrap_or((6, None));
+
     let nav_labels = parse_nav_labels(&files, &opf_path, &opf_doc);
     let mut manifest = HashMap::<String, (String, String)>::new();
     for item in opf_doc.descendants().filter(|n| n.has_tag_name("item")) {
@@ -229,7 +402,10 @@ pub fn extract_epub_chapters(epub_bytes: &[u8]) -> Result<Vec<BookChapter>> {
     }
 
     let mut chapters = Vec::new();
+    let mut total_spine_items = 0usize;
     for itemref in opf_doc.descendants().filter(|n| n.has_tag_name("itemref")) {
+        let spine_index = total_spine_items;
+        total_spine_items += 1;
         let Some(idref) = itemref.attribute("idref") else {
             continue;
         };
@@ -256,32 +432,106 @@ pub fn extract_epub_chapters(epub_bytes: &[u8]) -> Result<Vec<BookChapter>> {
             .or(heading)
             .unwrap_or_else(|| format!("第 {} 节", index + 1));
         let text = paragraphs.join("\n");
-        chapters.push(BookChapter {
-            index,
-            title,
-            href: path.clone(),
-            text,
-            paragraphs,
+        chapters.push(SpineChapterMeta {
+            chapter: BookChapter {
+                index,
+                title,
+                href: path.clone(),
+                text,
+                paragraphs,
+            },
+            spine_index,
+            itemref_id: itemref.attribute("id").map(str::to_owned),
+            manifest_id: idref.to_owned(),
+            xhtml: xhtml.to_owned(),
         });
     }
     ensure!(!chapters.is_empty(), "未能从本书提取可阅读章节内容");
-    Ok(chapters)
+    Ok(ParsedEpubBook {
+        spine_element_step,
+        spine_id,
+        total_spine_items,
+        chapters,
+    })
+}
+
+/// Extract readable chapters in exact EPUB OPF `<spine>` order.
+pub fn extract_epub_chapters(epub_bytes: &[u8]) -> Result<Vec<BookChapter>> {
+    Ok(parse_epub_book(epub_bytes)?
+        .chapters
+        .into_iter()
+        .map(|meta| meta.chapter)
+        .collect())
+}
+
+#[derive(Debug, Clone)]
+struct CfiStep {
+    step: usize,
+    id_assertion: Option<String>,
+    char_offset: Option<usize>,
+}
+
+fn parse_cfi_steps(path: &str) -> Result<Vec<CfiStep>> {
+    let trimmed = path.trim();
+    ensure!(trimmed.starts_with('/'), "CFI 路径格式无效（缺少起始斜杠）");
+    let mut steps = Vec::new();
+    for raw in trimmed.split('/').skip(1) {
+        ensure!(!raw.is_empty(), "CFI 路径包含空步骤");
+        let bytes = raw.as_bytes();
+        let mut idx = 0usize;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        ensure!(idx > 0, "CFI 步骤缺少有效数字");
+        let step: usize = raw[..idx].parse().context("CFI 步骤数字溢出")?;
+        ensure!(step >= 1, "CFI 步骤必须为正整数");
+        let mut rest = &raw[idx..];
+        let mut id_assertion = None;
+        let mut char_offset = None;
+
+        if let Some(after_open) = rest.strip_prefix('[') {
+            let close = after_open.find(']').context("CFI 缺少闭合方括号")?;
+            let id_part = after_open[..close].split(';').next().unwrap_or("").trim();
+            ensure!(!id_part.is_empty(), "CFI 断言标识为空");
+            id_assertion = Some(id_part.to_owned());
+            rest = &after_open[close + 1..];
+        }
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let digits_end = after_colon
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            ensure!(digits_end > 0, "CFI 字符偏移无效");
+            let offset: usize = after_colon[..digits_end]
+                .parse()
+                .context("CFI 字符偏移溢出")?;
+            char_offset = Some(offset);
+            rest = &after_colon[digits_end..];
+            if let Some(after_open) = rest.strip_prefix('[') {
+                let close = after_open.find(']').context("CFI 偏移后缺少闭合方括号")?;
+                rest = &after_open[close + 1..];
+            }
+        }
+        ensure!(rest.is_empty(), "CFI 包含未识别后缀：{rest}");
+        steps.push(CfiStep {
+            step,
+            id_assertion,
+            char_offset,
+        });
+    }
+    ensure!(!steps.is_empty(), "CFI 路径不能为空");
+    Ok(steps)
 }
 
 /// Parse the 0-based spine index from an EPUB CFI such as `epubcfi(/6/8!/4/2/1:0)`.
 pub fn spine_index_from_cfi(cfi: &str) -> Option<usize> {
-    let inner = cfi.strip_prefix("epubcfi(")?.strip_suffix(')')?;
+    let inner = cfi.trim().strip_prefix("epubcfi(")?.strip_suffix(')')?;
     let base = inner.split('!').next()?;
-    let steps: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
+    let steps = parse_cfi_steps(base).ok()?;
     if steps.len() < 2 {
         return None;
     }
-    let step_num: usize = steps[1]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()?;
+    let step_num = steps[1].step;
     if step_num >= 2 && step_num.is_multiple_of(2) {
         Some((step_num / 2).saturating_sub(1))
     } else {
@@ -289,83 +539,375 @@ pub fn spine_index_from_cfi(cfi: &str) -> Option<usize> {
     }
 }
 
-/// Determine the highest chapter index & approximate character cutoff that the user has read,
-/// strictly excluding all unread future chapters so AI can NEVER spoil the plot.
+fn resolve_dom_path_offset(indexed: &IndexedXhtml, content_path: &str) -> Result<usize> {
+    use markup5ever_rcdom::{Handle, NodeData};
+
+    let steps = parse_cfi_steps(content_path)?;
+    let html_root: Handle = indexed
+        .dom
+        .document
+        .children
+        .borrow()
+        .iter()
+        .find(|n| matches!(n.data, NodeData::Element { .. }))
+        .cloned()
+        .context("章节缺少根元素")?;
+
+    let mut cur = html_root;
+    for (pos, step) in steps.iter().enumerate() {
+        let is_last = pos + 1 == steps.len();
+        if step.step.is_multiple_of(2) {
+            ensure!(step.char_offset.is_none(), "CFI 元素步骤不允许携带字符偏移");
+            let elem_idx = step.step / 2;
+            let elem_children: Vec<Handle> = cur
+                .children
+                .borrow()
+                .iter()
+                .filter(|n| matches!(n.data, NodeData::Element { .. }))
+                .cloned()
+                .collect();
+            let next = elem_children
+                .get(elem_idx.saturating_sub(1))
+                .cloned()
+                .context("CFI 元素步骤超出章节 DOM 结构")?;
+            if let Some(expected_id) = &step.id_assertion {
+                let actual_id = match &next.data {
+                    NodeData::Element { attrs, .. } => attrs
+                        .borrow()
+                        .iter()
+                        .find(|a| &*a.name.local == "id")
+                        .map(|a| a.value.to_string()),
+                    _ => None,
+                };
+                ensure!(
+                    actual_id.as_deref() == Some(expected_id.as_str()),
+                    "CFI 元素标识与本书不匹配"
+                );
+            }
+            cur = next;
+            if is_last {
+                let key = Rc::as_ptr(&cur) as usize;
+                let (start, _) = indexed.node_spans.get(&key).copied().unwrap_or((0, 0));
+                return Ok(start);
+            }
+        } else {
+            ensure!(is_last, "CFI 文本节点步骤必须是路径终点");
+            ensure!(
+                step.id_assertion.is_none(),
+                "CFI 文本步骤不允许元素 ID 断言"
+            );
+            let chunk_idx = (step.step - 1) / 2;
+            let mut chunks: Vec<Vec<Handle>> = vec![Vec::new()];
+            let mut elem_after: Vec<Option<Handle>> = Vec::new();
+            for child in cur.children.borrow().iter() {
+                match &child.data {
+                    NodeData::Element { .. } => {
+                        elem_after.push(Some(child.clone()));
+                        chunks.push(Vec::new());
+                    }
+                    NodeData::Text { .. } => {
+                        if let Some(last) = chunks.last_mut() {
+                            last.push(child.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            elem_after.push(None);
+            let chunk = chunks.get(chunk_idx).context("CFI 文本块索引超出范围")?;
+            let mut total_utf16 = 0usize;
+            for node in chunk {
+                if let NodeData::Text { contents } = &node.data {
+                    total_utf16 += contents.borrow().encode_utf16().count();
+                }
+            }
+            let target_offset = step.char_offset.unwrap_or(0);
+            ensure!(
+                target_offset <= total_utf16,
+                "CFI 字符偏移超出当前文本节点长度"
+            );
+            if total_utf16 == 0 {
+                if let Some(Some(next_elem)) = elem_after.get(chunk_idx) {
+                    let key = Rc::as_ptr(next_elem) as usize;
+                    if let Some((start, _)) = indexed.node_spans.get(&key) {
+                        return Ok(*start);
+                    }
+                }
+                let parent_key = Rc::as_ptr(&cur) as usize;
+                let (p_start, p_end) = indexed
+                    .node_spans
+                    .get(&parent_key)
+                    .copied()
+                    .unwrap_or((0, 0));
+                return Ok(if chunk_idx == 0 { p_start } else { p_end });
+            }
+            let mut acc_utf16 = 0usize;
+            for node in chunk {
+                if let NodeData::Text { contents } = &node.data {
+                    let node_utf16 = contents.borrow().encode_utf16().count();
+                    if target_offset <= acc_utf16 + node_utf16 {
+                        let local = target_offset - acc_utf16;
+                        let key = Rc::as_ptr(node) as usize;
+                        if let Some(map) = indexed.text_utf16_map.get(&key) {
+                            let idx = local.min(map.len().saturating_sub(1));
+                            return Ok(map[idx]);
+                        }
+                        let parent_key = Rc::as_ptr(&cur) as usize;
+                        let (p_start, _) = indexed
+                            .node_spans
+                            .get(&parent_key)
+                            .copied()
+                            .unwrap_or((0, 0));
+                        return Ok(p_start);
+                    }
+                    acc_utf16 += node_utf16;
+                }
+            }
+            bail!("无法映射 CFI 文本偏移");
+        }
+    }
+    bail!("CFI 路径为空")
+}
+
+fn resolve_cfi_in_parsed(parsed: &ParsedEpubBook, cfi: &str) -> Result<VerifiedCfiSpan> {
+    let trimmed = cfi.trim();
+    let inner = trimmed
+        .strip_prefix("epubcfi(")
+        .and_then(|s| s.strip_suffix(')'))
+        .context("CFI 必须以 epubcfi(...) 包裹")?;
+    let mut bang_parts = inner.split('!');
+    let spine_part = bang_parts.next().context("CFI 缺少脊柱路径")?;
+    let content_part = bang_parts.next().context("CFI 缺少章节内定位路径")?;
+    ensure!(bang_parts.next().is_none(), "CFI 不允许包含多个感叹号");
+    ensure!(
+        !spine_part.is_empty() && !content_part.is_empty(),
+        "CFI 脊柱或内容路径为空"
+    );
+
+    let spine_steps = parse_cfi_steps(spine_part)?;
+    ensure!(spine_steps.len() == 2, "CFI 脊柱路径层级无效");
+    ensure!(
+        spine_steps[0].step == parsed.spine_element_step && spine_steps[0].char_offset.is_none(),
+        "CFI 脊柱根步骤与本书 OPF 不匹配"
+    );
+    if let Some(expected_spine_id) = &spine_steps[0].id_assertion {
+        ensure!(
+            parsed.spine_id.as_deref() == Some(expected_spine_id.as_str()),
+            "CFI 脊柱 ID 与本书不匹配"
+        );
+    }
+    ensure!(
+        spine_steps[1].step >= 2
+            && spine_steps[1].step.is_multiple_of(2)
+            && spine_steps[1].char_offset.is_none(),
+        "CFI 章节脊柱步骤无效"
+    );
+    let spine_idx = (spine_steps[1].step / 2) - 1;
+    ensure!(
+        spine_idx < parsed.total_spine_items,
+        "CFI 章节索引超出本书总章数"
+    );
+    let meta = parsed
+        .chapters
+        .iter()
+        .find(|m| m.spine_index == spine_idx)
+        .context("CFI 指向的章节在本书中不可读或不存在")?;
+    if let Some(expected_item_id) = &spine_steps[1].id_assertion {
+        let matches_itemref = meta.itemref_id.as_deref() == Some(expected_item_id.as_str());
+        let matches_manifest = meta.manifest_id == expected_item_id.as_str();
+        ensure!(
+            matches_itemref || matches_manifest,
+            "CFI 章节标识与本书不匹配"
+        );
+    }
+
+    let indexed = index_xhtml(&meta.xhtml);
+    if content_part.contains(',') {
+        let range_parts: Vec<&str> = content_part.split(',').collect();
+        ensure!(range_parts.len() == 3, "CFI 选区范围格式无效");
+        let (base, start_rel, end_rel) = (range_parts[0], range_parts[1], range_parts[2]);
+        ensure!(
+            !start_rel.is_empty() && !end_rel.is_empty(),
+            "CFI 选区起止相对路径不能为空"
+        );
+        let start_path = format!("{base}{start_rel}");
+        let end_path = format!("{base}{end_rel}");
+        let start_char = resolve_dom_path_offset(&indexed, &start_path)?;
+        let end_char = resolve_dom_path_offset(&indexed, &end_path)?;
+        ensure!(start_char <= end_char, "CFI 选区起点晚于终点");
+        Ok(VerifiedCfiSpan {
+            chapter_index: meta.chapter.index,
+            start_char,
+            end_char,
+            is_range: true,
+        })
+    } else {
+        let pos = resolve_dom_path_offset(&indexed, content_part)?;
+        Ok(VerifiedCfiSpan {
+            chapter_index: meta.chapter.index,
+            start_char: pos,
+            end_char: pos,
+            is_range: false,
+        })
+    }
+}
+
+/// Strictly parse and verify an EPUB CFI against the given EPUB's OPF spine and chapter DOM.
+pub fn resolve_cfi_in_epub(epub_bytes: &[u8], cfi: &str) -> Result<VerifiedCfiSpan> {
+    let parsed = parse_epub_book(epub_bytes)?;
+    resolve_cfi_in_parsed(&parsed, cfi)
+}
+
+/// Host-side cross-check for DESIGN §7.2 (D237): returns true iff `cfi` resolves cleanly
+/// inside this EPUB's last readable spine chapter.
+pub fn is_cfi_in_last_readable_chapter(epub_bytes: &[u8], cfi: &str) -> bool {
+    let Ok(parsed) = parse_epub_book(epub_bytes) else {
+        return false;
+    };
+    let Some(last_chapter_idx) = parsed.chapters.len().checked_sub(1) else {
+        return false;
+    };
+    match resolve_cfi_in_parsed(&parsed, cfi) {
+        Ok(span) => span.chapter_index == last_chapter_idx,
+        Err(_) => false,
+    }
+}
+
+fn match_chapter_title(chapters: &[BookChapter], raw_title: &str) -> Option<usize> {
+    let target = raw_title.trim();
+    if target.is_empty() {
+        return None;
+    }
+    chapters.iter().position(|c| c.title == target).or_else(|| {
+        chapters
+            .iter()
+            .position(|c| c.title.contains(target) || target.contains(&c.title))
+    })
+}
+
+fn progress_to_boundary(chapters: &[BookChapter], progress: f32) -> Result<(usize, usize)> {
+    ensure!(
+        progress.is_finite() && (-0.0001..=1.0001).contains(&progress),
+        "阅读进度数值无效"
+    );
+    let p = progress.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return Ok((0, 0));
+    }
+    let total_chars: usize = chapters.iter().map(|c| c.text.chars().count()).sum();
+    if total_chars == 0 {
+        return Ok((0, 0));
+    }
+    if p >= 1.0 {
+        let last = chapters.len() - 1;
+        return Ok((last, chapters[last].text.chars().count()));
+    }
+    let target_chars = ((total_chars as f64) * (p as f64)).floor() as usize;
+    let mut acc = 0usize;
+    for (i, ch) in chapters.iter().enumerate() {
+        let len = ch.text.chars().count();
+        if acc + len >= target_chars || i + 1 == chapters.len() {
+            let inside = target_chars.saturating_sub(acc).min(len);
+            return Ok((i, inside));
+        }
+        acc += len;
+    }
+    Ok((0, 0))
+}
+
+struct ResolvedBoundary {
+    cutoff_idx: usize,
+    cutoff_chars: usize,
+    total_read_chars: usize,
+    progress_percent: u8,
+    verified_cfi: Option<String>,
+}
+
+/// Strictly determine the earliest provably read `(chapter_index, char_offset)` boundary.
+/// - Missing all location evidence -> Err (refuse)
+/// - Invalid, corrupted, or foreign CFI -> Err (refuse)
+/// - 0% progress -> (0, 0), 0 chars of unread body text
+/// - Conflicting signals (CFI vs chapter title vs progress) -> strictly take the EARLIEST bound
+/// - Zero artificial minimum char floor (no 800/1200/3500 fallback)
 fn resolve_read_boundary(
-    chapters: &[BookChapter],
+    parsed: &ParsedEpubBook,
     current_cfi: Option<&str>,
     current_chapter: Option<&str>,
     progress: Option<f32>,
-) -> (usize, usize, u8) {
-    let total_chars: usize = chapters.iter().map(|c| c.text.chars().count()).sum();
-    let total_chars = total_chars.max(1);
+) -> Result<ResolvedBoundary> {
+    let chapters: Vec<&BookChapter> = parsed.chapters.iter().map(|m| &m.chapter).collect();
+    let owned_chapters: Vec<BookChapter> = chapters.iter().map(|c| (*c).clone()).collect();
+    let total_chars: usize = owned_chapters.iter().map(|c| c.text.chars().count()).sum();
 
-    // 1) Try chapter title match first (most accurate for nav-labeled chapters)
-    let matched_by_title = current_chapter
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .and_then(|target| {
-            chapters.iter().position(|c| {
-                c.title == target || c.title.contains(target) || target.contains(&c.title)
-            })
-        });
+    let mut bounds: Vec<(usize, usize)> = Vec::new();
+    let mut verified_cfi = None;
 
-    // 2) Try CFI spine index
-    let matched_by_cfi = current_cfi
-        .and_then(spine_index_from_cfi)
-        .filter(|&idx| idx < chapters.len());
+    // 1) Verified CFI against this book's OPF spine + XHTML DOM
+    if let Some(raw_cfi) = current_cfi.map(str::trim).filter(|s| !s.is_empty()) {
+        let span = resolve_cfi_in_parsed(parsed, raw_cfi)?;
+        // For reading position boundary, use start_char (point CFI: start == end; range CFI: conservative start)
+        bounds.push((span.chapter_index, span.start_char));
+        verified_cfi = Some(raw_cfi.to_owned());
+    }
 
-    // 3) Progress fallback
-    let clamped_progress = progress.map(|p| p.clamp(0.0, 1.0));
-    let matched_by_progress = clamped_progress.map(|p| {
-        let target_chars = ((total_chars as f64) * (p as f64)).round() as usize;
-        let mut acc = 0usize;
-        for (i, ch) in chapters.iter().enumerate() {
-            let len = ch.text.chars().count();
-            if acc + len >= target_chars || i + 1 == chapters.len() {
-                let inside = target_chars.saturating_sub(acc).max(800);
-                return (i, inside.min(len));
-            }
-            acc += len;
-        }
-        (0, chapters[0].text.chars().count().min(3000))
-    });
+    // 2) Exact floored progress boundary (no artificial 800/1200 minimum)
+    if let Some(p) = progress {
+        bounds.push(progress_to_boundary(&owned_chapters, p)?);
+    }
 
-    let (cutoff_idx, cutoff_chars_in_chapter) =
-        if let Some(idx) = matched_by_title.or(matched_by_cfi) {
-            let ch_len = chapters[idx].text.chars().count();
-            // If progress also exists and maps inside this exact chapter, honor sub-chapter cutoff!
-            let within = if let Some((p_idx, p_chars)) = matched_by_progress
-                && p_idx == idx
-            {
-                p_chars.max(1200).min(ch_len)
+    // 3) Chapter title cap (never expands past verified CFI or progress; alone cannot prove unread text inside the chapter)
+    if let Some(raw_ch) = current_chapter.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(ch_idx) = match_chapter_title(&owned_chapters, raw_ch) {
+            let cap_chars = if bounds.is_empty() {
+                0
             } else {
-                ch_len
+                owned_chapters[ch_idx].text.chars().count()
             };
-            (idx, within)
-        } else if let Some((p_idx, p_chars)) = matched_by_progress {
-            (p_idx, p_chars)
-        } else {
-            // Brand-new book at 0%: only read up to the first 3500 chars of chapter 0
-            (0, chapters[0].text.chars().count().min(3500))
-        };
+            bounds.push((ch_idx, cap_chars));
+        } else if verified_cfi.is_none() {
+            bail!("当前章节名称无法在本书目录中定位，已拒绝构造上下文");
+        }
+    }
 
-    let read_chars: usize = chapters[..cutoff_idx]
+    let (cutoff_idx, cutoff_chars) = bounds
+        .into_iter()
+        .min()
+        .ok_or_else(|| anyhow!("缺少有效的阅读定位，无法确认已读范围"))?;
+
+    let total_read_chars: usize = owned_chapters[..cutoff_idx]
         .iter()
         .map(|c| c.text.chars().count())
         .sum::<usize>()
-        + cutoff_chars_in_chapter;
-    let computed_pct = ((read_chars as f64 / total_chars as f64) * 100.0).round() as u8;
-    let progress_percent = clamped_progress
-        .map(|p| (p * 100.0).round() as u8)
-        .unwrap_or(computed_pct)
-        .clamp(1, 100);
+        + cutoff_chars;
 
-    (cutoff_idx, cutoff_chars_in_chapter, progress_percent)
+    let progress_percent = if total_read_chars == 0 || total_chars == 0 {
+        0u8
+    } else if total_read_chars >= total_chars {
+        100u8
+    } else {
+        (((total_read_chars as f64) / (total_chars as f64)) * 100.0)
+            .floor()
+            .clamp(0.0, 99.0) as u8
+    };
+
+    Ok(ResolvedBoundary {
+        cutoff_idx,
+        cutoff_chars,
+        total_read_chars,
+        progress_percent,
+        verified_cfi,
+    })
+}
+
+fn slice_chars(input: &str, start: usize, end: usize) -> String {
+    if start >= end {
+        return String::new();
+    }
+    input.chars().skip(start).take(end - start).collect()
 }
 
 /// Build a strictly spoiler-free context window containing ONLY chapters/text up to the user's
-/// current reading location. Future chapters are completely excluded.
+/// verified current reading location. Future chapters and unread same-chapter text are excluded.
 pub fn build_spoiler_safe_context(
     epub_bytes: &[u8],
     book_title: &str,
@@ -374,30 +916,52 @@ pub fn build_spoiler_safe_context(
     current_chapter: Option<&str>,
     progress: Option<f32>,
 ) -> Result<SpoilerSafeContext> {
-    let chapters = extract_epub_chapters(epub_bytes)?;
-    let (cutoff_idx, cutoff_chars, progress_percent) =
-        resolve_read_boundary(&chapters, current_cfi, current_chapter, progress);
+    let parsed = parse_epub_book(epub_bytes)?;
+    let boundary = resolve_read_boundary(&parsed, current_cfi, current_chapter, progress)?;
+    let chapters: Vec<&BookChapter> = parsed.chapters.iter().map(|m| &m.chapter).collect();
 
-    let read_chapters = &chapters[..=cutoff_idx];
+    let cutoff_idx = boundary.cutoff_idx;
+    let cutoff_chars = boundary.cutoff_chars;
     let skipped_future_chapters = chapters.len().saturating_sub(cutoff_idx + 1);
     let cutoff_chapter_title = chapters[cutoff_idx].title.clone();
 
-    // Budget up to ~12,000 CJK/Latin characters:
-    // - Prioritize full recent tail of the current chapter (up to 4,500 chars)
-    // - Distribute remaining ~7,500 chars across earlier read chapters evenly
+    if boundary.total_read_chars == 0 {
+        return Ok(SpoilerSafeContext {
+            book_title: book_title.to_owned(),
+            book_author: book_author.to_owned(),
+            cutoff_chapter_index: cutoff_idx,
+            cutoff_char_offset: 0,
+            total_read_chars: 0,
+            total_chapters: chapters.len(),
+            cutoff_chapter_title,
+            progress_percent: 0,
+            skipped_future_chapters,
+            excerpt: String::new(),
+            recent_tail: String::new(),
+            verified_cfi: boundary.verified_cfi,
+        });
+    }
+
     let current_text: String = chapters[cutoff_idx]
         .text
         .chars()
         .take(cutoff_chars)
         .collect();
-    let recent_tail: String = {
+    let recent_tail: String = if !current_text.is_empty() {
         let total = current_text.chars().count();
         let start = total.saturating_sub(1200);
         current_text.chars().skip(start).collect()
+    } else if cutoff_idx > 0 {
+        let prev = &chapters[cutoff_idx - 1].text;
+        let total = prev.chars().count();
+        let start = total.saturating_sub(1200);
+        prev.chars().skip(start).collect()
+    } else {
+        String::new()
     };
 
     let mut sections = Vec::new();
-    let earlier = &read_chapters[..cutoff_idx];
+    let earlier = &chapters[..cutoff_idx];
     if !earlier.is_empty() {
         let per_chapter_budget = (7200 / earlier.len()).clamp(280, 2200);
         for ch in earlier {
@@ -420,32 +984,138 @@ pub fn build_spoiler_safe_context(
 
     let cur_budget = 4800usize;
     let cur_len = current_text.chars().count();
-    let cur_snippet = if cur_len <= cur_budget {
-        current_text
-    } else {
-        let head: String = current_text.chars().take(1200).collect();
-        let tail: String = current_text
-            .chars()
-            .skip(cur_len.saturating_sub(cur_budget - 1200))
-            .collect();
-        format!("{head}\n…\n{tail}")
-    };
-    sections.push(format!(
-        "【当前读至：{}】\n{}",
-        cutoff_chapter_title, cur_snippet
-    ));
+    if cur_len > 0 {
+        let cur_snippet = if cur_len <= cur_budget {
+            current_text
+        } else {
+            let head: String = current_text.chars().take(1200).collect();
+            let tail: String = current_text
+                .chars()
+                .skip(cur_len.saturating_sub(cur_budget - 1200))
+                .collect();
+            format!("{head}\n…\n{tail}")
+        };
+        sections.push(format!(
+            "【当前读至：{}】\n{}",
+            cutoff_chapter_title, cur_snippet
+        ));
+    }
 
     Ok(SpoilerSafeContext {
         book_title: book_title.to_owned(),
         book_author: book_author.to_owned(),
         cutoff_chapter_index: cutoff_idx,
+        cutoff_char_offset: cutoff_chars,
+        total_read_chars: boundary.total_read_chars,
         total_chapters: chapters.len(),
         cutoff_chapter_title,
-        progress_percent,
+        progress_percent: boundary.progress_percent,
         skipped_future_chapters,
         excerpt: sections.join("\n\n"),
         recent_tail,
+        verified_cfi: boundary.verified_cfi,
     })
+}
+
+/// Build an immutable, verified passage/footnote scope strictly bounded by the current read
+/// boundary. If the selection CFI is missing/corrupted/foreign, or starts beyond the read
+/// boundary, returns Err. If a range selection straddles the boundary in the current chapter,
+/// clips it strictly to the allowed read prefix taken directly from the verified EPUB text.
+#[allow(clippy::too_many_arguments)]
+pub fn build_verified_passage_scope(
+    epub_bytes: &[u8],
+    book_title: &str,
+    book_author: &str,
+    current_cfi: Option<&str>,
+    current_chapter: Option<&str>,
+    progress: Option<f32>,
+    selection_cfi: &str,
+    selected_text: &str,
+) -> Result<VerifiedPassageScope> {
+    let trimmed_sel_cfi = selection_cfi.trim();
+    ensure!(
+        !trimmed_sel_cfi.is_empty(),
+        "缺少选区定位（CFI），无法确认是否处于已读范围"
+    );
+    let parsed = parse_epub_book(epub_bytes)?;
+    let ctx = build_spoiler_safe_context(
+        epub_bytes,
+        book_title,
+        book_author,
+        current_cfi,
+        current_chapter,
+        progress,
+    )?;
+    ensure!(
+        ctx.total_read_chars > 0,
+        "当前阅读进度为 0%，尚无可证已读正文，已拒绝发送"
+    );
+
+    let span = resolve_cfi_in_parsed(&parsed, trimmed_sel_cfi)?;
+    ensure!(
+        span.chapter_index <= ctx.cutoff_chapter_index,
+        "所选片段位于未读章节中，已拒绝发送"
+    );
+    if span.chapter_index == ctx.cutoff_chapter_index {
+        ensure!(
+            span.start_char < ctx.cutoff_char_offset,
+            "所选片段超出当前已读位置，已拒绝发送"
+        );
+    }
+
+    let ch_text = &parsed.chapters[span.chapter_index].chapter.text;
+    let max_allowed_end = if span.chapter_index == ctx.cutoff_chapter_index {
+        ctx.cutoff_char_offset
+    } else {
+        ch_text.chars().count()
+    };
+
+    let (allowed_passage, truncated_selection) = if span.is_range {
+        let truncated = span.end_char > max_allowed_end;
+        let clipped_end = span.end_char.min(max_allowed_end);
+        let dom_slice = slice_chars(ch_text, span.start_char, clipped_end)
+            .trim()
+            .to_owned();
+        ensure!(
+            !dom_slice.is_empty(),
+            "所选范围在当前已读边界内无有效正文，已拒绝发送"
+        );
+        (dom_slice, truncated)
+    } else {
+        let candidate = selected_text.trim();
+        ensure!(!candidate.is_empty(), "选区内容为空，无法发送");
+        let allowed_prefix = slice_chars(ch_text, 0, max_allowed_end);
+        ensure!(
+            allowed_prefix.contains(candidate),
+            "所选内容未出现在当前已读正文范围内，已拒绝发送"
+        );
+        (candidate.to_owned(), false)
+    };
+
+    Ok(VerifiedPassageScope {
+        context: ctx,
+        allowed_passage,
+        selection_span: span,
+        truncated_selection,
+    })
+}
+
+/// Check whether a CFI (e.g. a saved highlight or selection) strictly lies within the verified
+/// read boundary `(ctx.cutoff_chapter_index, ctx.cutoff_char_offset)`.
+pub fn is_cfi_within_boundary(epub_bytes: &[u8], cfi: &str, ctx: &SpoilerSafeContext) -> bool {
+    if ctx.total_read_chars == 0 {
+        return false;
+    }
+    let Ok(span) = resolve_cfi_in_epub(epub_bytes, cfi) else {
+        return false;
+    };
+    if span.chapter_index < ctx.cutoff_chapter_index {
+        true
+    } else if span.chapter_index == ctx.cutoff_chapter_index {
+        span.end_char <= ctx.cutoff_char_offset && ctx.cutoff_char_offset > 0
+    } else {
+        false
+    }
 }
 
 /// Split chapter text into crisp speakable segments (~80-220 chars each) starting at the user's
@@ -456,9 +1126,25 @@ pub fn extract_tts_segments(
     current_chapter: Option<&str>,
     progress: Option<f32>,
 ) -> Result<(Vec<TtsSegment>, usize)> {
-    let chapters = extract_epub_chapters(epub_bytes)?;
-    let (start_chapter_idx, _, _) =
-        resolve_read_boundary(&chapters, current_cfi, current_chapter, progress);
+    let parsed = parse_epub_book(epub_bytes)?;
+    let chapters: Vec<BookChapter> = parsed.chapters.iter().map(|m| m.chapter.clone()).collect();
+    let start_chapter_idx = current_cfi
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|cfi| resolve_cfi_in_parsed(&parsed, cfi).ok())
+        .map(|span| span.chapter_index)
+        .or_else(|| {
+            current_chapter
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|title| match_chapter_title(&chapters, title))
+        })
+        .or_else(|| {
+            progress
+                .and_then(|p| progress_to_boundary(&chapters, p).ok())
+                .map(|(idx, _)| idx)
+        })
+        .unwrap_or(0);
 
     let mut segments = Vec::new();
     let mut start_segment_idx = 0usize;
@@ -528,6 +1214,25 @@ fn split_into_tts_chunks(paragraph: &str, max_chars: usize) -> Vec<String> {
 /// Offline zero-API-key preview builder so users can immediately inspect the Spoiler-Free Recap
 /// & Character Graph experience before configuring DeepSeek / Qwen / OpenAI / Ollama.
 pub fn offline_companion_preview(ctx: &SpoilerSafeContext) -> BookCompanionCache {
+    if ctx.total_read_chars == 0 || ctx.excerpt.trim().is_empty() {
+        return BookCompanionCache {
+            generated_at: now(),
+            progress_percent: 0,
+            cutoff_chapter: ctx.cutoff_chapter_title.clone(),
+            skipped_future_chapters: ctx.skipped_future_chapters,
+            is_ai: false,
+            headline: "读至 0% · 尚未开始正文阅读".into(),
+            story_summary: format!(
+                "当前位于《{}》起始位置（0%），系统未读取任何未读正文。开始阅读后再打开即可查看防剧透脉络。",
+                ctx.book_title
+            ),
+            open_threads: vec![],
+            resume_moment: String::new(),
+            characters: vec![],
+            relations: vec![],
+        };
+    }
+
     let recent_lines: Vec<&str> = ctx
         .recent_tail
         .lines()
@@ -537,7 +1242,7 @@ pub fn offline_companion_preview(ctx: &SpoilerSafeContext) -> BookCompanionCache
     let resume_moment = recent_lines
         .last()
         .copied()
-        .unwrap_or("正停留在当前章节的字里行间。")
+        .unwrap_or("")
         .chars()
         .take(110)
         .collect::<String>();
@@ -682,7 +1387,8 @@ mod tests {
         )
         .unwrap();
 
-        let ctx = build_spoiler_safe_context(
+        // Counterexample (D184 / P0-04): 30% of 96 chars is 28 chars, strictly BEFORE "苏晚说"
+        let early_ctx = build_spoiler_safe_context(
             &epub,
             "灯塔之夜",
             "测试作者",
@@ -691,10 +1397,30 @@ mod tests {
             Some(0.30),
         )
         .unwrap();
+        assert_eq!(early_ctx.cutoff_chapter_index, 0);
+        assert_eq!(early_ctx.skipped_future_chapters, 2);
+        assert!(early_ctx.excerpt.contains("少年林远"));
+        assert!(!early_ctx.excerpt.contains("这盏灯不能熄灭"));
+        assert!(!early_ctx.excerpt.contains("最终反派其实是镇长"));
+        assert!(!early_ctx.excerpt.contains("大结局"));
+
+        // Positive example: once reader actually finishes chapter 0 (CFI at end of p1, ~45%),
+        // "苏晚说" is provably read while chapters 1 & 2 remain strictly excluded.
+        let ctx = build_spoiler_safe_context(
+            &epub,
+            "灯塔之夜",
+            "测试作者",
+            Some("epubcfi(/6/2!/4/6/1:13)"),
+            Some("第一章 启程"),
+            Some(0.45),
+        )
+        .unwrap();
 
         assert_eq!(ctx.cutoff_chapter_index, 0);
         assert_eq!(ctx.skipped_future_chapters, 2);
         assert!(ctx.excerpt.contains("少年林远"));
+        assert!(ctx.excerpt.contains("这盏灯不能熄灭"));
+        assert!(!ctx.excerpt.contains("失踪日记"));
         assert!(!ctx.excerpt.contains("最终反派其实是镇长"));
         assert!(!ctx.excerpt.contains("大结局"));
 
@@ -702,6 +1428,148 @@ mod tests {
         assert!(!preview.is_ai);
         assert_eq!(preview.skipped_future_chapters, 2);
         assert!(preview.characters.iter().any(|c| c.name.contains("苏晚")));
+    }
+
+    #[test]
+    fn stage03_p0_04_strict_boundary_zero_progress_conflicts_and_cfi_verification() {
+        let synth_text = format!(
+            "# 第一章 海雾初起\n{}\n{}\n{}\n\n# 第二章 终局密信\n{}\n",
+            "READ_POS_ALPHA：少年在港口听见钟声，甲板上有微凉的雨雾。",
+            "中段叙事填充句子，用来拉开同章百分比区间。".repeat(60),
+            "SAME_CH_UNREAD_BETA：同章未读剧透句，钥匙其实藏在船长袖口。",
+            "FUTURE_CH_GAMMA：未来章大结局剧透，灯塔守望者就是失踪的兄长。"
+        );
+        let epub = text_epub(&synth_text, "合成书甲", "作者甲").unwrap();
+
+        // 1. Missing all location evidence -> refused
+        assert!(build_spoiler_safe_context(&epub, "合成书甲", "作者甲", None, None, None).is_err());
+
+        // 2. Zero progress cases (None, ch0, ch1) -> 0 unread body chars, future chapters skipped
+        for ch in [None, Some("第一章 海雾初起"), Some("第二章 终局密信")] {
+            let ctx = build_spoiler_safe_context(&epub, "合成书甲", "作者甲", None, ch, Some(0.0))
+                .unwrap();
+            assert_eq!(ctx.cutoff_chapter_index, 0);
+            assert_eq!(ctx.cutoff_char_offset, 0);
+            assert_eq!(ctx.total_read_chars, 0);
+            assert_eq!(ctx.progress_percent, 0);
+            assert_eq!(ctx.skipped_future_chapters, 1);
+            assert!(ctx.excerpt.is_empty());
+            assert!(ctx.recent_tail.is_empty());
+            assert!(!ctx.excerpt.contains("READ_POS_ALPHA"));
+            assert!(!ctx.excerpt.contains("SAME_CH_UNREAD_BETA"));
+            assert!(!ctx.excerpt.contains("FUTURE_CH_GAMMA"));
+            assert!(!ctx.excerpt.contains("第二章 终局密信"));
+        }
+
+        // 3. Corrupted, out-of-range, or foreign-ID CFI -> strictly refused
+        for bad_cfi in [
+            "invalid-cfi",
+            "epubcfi(/6/99!/4/2/1:0)",
+            "epubcfi(/6/2!/4/99/1:0)",
+            "epubcfi(/6/2!/4/4[foreign_p]/1:0)",
+            "epubcfi(/6/2!/4/4/1:99999)",
+        ] {
+            assert!(
+                build_spoiler_safe_context(
+                    &epub,
+                    "合成书甲",
+                    "作者甲",
+                    Some(bad_cfi),
+                    Some("第一章 海雾初起"),
+                    Some(0.5),
+                )
+                .is_err(),
+                "must reject invalid/foreign CFI: {bad_cfi}"
+            );
+        }
+
+        // 4. Conflict between early CFI and later chapter/progress -> strictly earliest bound
+        let conflict = build_spoiler_safe_context(
+            &epub,
+            "合成书甲",
+            "作者甲",
+            Some("epubcfi(/6/2!/4/4[p0]/1:20)"),
+            Some("第二章 终局密信"),
+            Some(0.85),
+        )
+        .unwrap();
+        assert_eq!(conflict.cutoff_chapter_index, 0);
+        assert_eq!(conflict.skipped_future_chapters, 1);
+        assert!(conflict.excerpt.contains("READ_POS_ALPHA"));
+        assert!(!conflict.excerpt.contains("SAME_CH_UNREAD_BETA"));
+        assert!(!conflict.excerpt.contains("FUTURE_CH_GAMMA"));
+        assert!(!conflict.excerpt.contains("第二章 终局密信"));
+
+        // 5. Same chapter, same integer percentage, different CFI offsets -> distinct exact cutoffs
+        let ctx_a = build_spoiler_safe_context(
+            &epub,
+            "合成书甲",
+            "作者甲",
+            Some("epubcfi(/6/2!/4/4/1:20)"),
+            Some("第一章 海雾初起"),
+            Some(0.05),
+        )
+        .unwrap();
+        let ctx_b = build_spoiler_safe_context(
+            &epub,
+            "合成书甲",
+            "作者甲",
+            Some("epubcfi(/6/2!/4/4/1:26)"),
+            Some("第一章 海雾初起"),
+            Some(0.05),
+        )
+        .unwrap();
+        assert!(ctx_a.cutoff_char_offset < ctx_b.cutoff_char_offset);
+        assert_eq!(ctx_a.progress_percent, ctx_b.progress_percent);
+        assert!(!ctx_a.excerpt.contains("听见钟声"));
+        assert!(ctx_b.excerpt.contains("少年在港口听见钟声"));
+        assert!(!ctx_b.excerpt.contains("SAME_CH_UNREAD_BETA"));
+
+        // 6. Straddling selection clips to verified allowed prefix; beyond-boundary selection refused
+        let clipped = build_verified_passage_scope(
+            &epub,
+            "合成书甲",
+            "作者甲",
+            Some("epubcfi(/6/2!/4/4/1:20)"),
+            Some("第一章 海雾初起"),
+            Some(0.30),
+            "epubcfi(/6/2!/4/4,/1:0,/1:32)",
+            "READ_POS_ALPHA：少年在港口听见钟声，甲板上有微凉的雨雾。",
+        )
+        .unwrap();
+        assert!(clipped.truncated_selection);
+        assert!(clipped.allowed_passage.contains("READ_POS_ALPHA"));
+        assert!(!clipped.allowed_passage.contains("甲板上有微凉的雨雾"));
+
+        // Beyond-boundary selection (same chapter unread paragraph p2) -> refused
+        assert!(
+            build_verified_passage_scope(
+                &epub,
+                "合成书甲",
+                "作者甲",
+                Some("epubcfi(/6/2!/4/4/1:20)"),
+                Some("第一章 海雾初起"),
+                Some(0.30),
+                "epubcfi(/6/2!/4/8,/1:0,/1:20)",
+                "SAME_CH_UNREAD_BETA",
+            )
+            .is_err()
+        );
+
+        // Future chapter selection -> refused
+        assert!(
+            build_verified_passage_scope(
+                &epub,
+                "合成书甲",
+                "作者甲",
+                Some("epubcfi(/6/2!/4/4/1:20)"),
+                Some("第一章 海雾初起"),
+                Some(0.30),
+                "epubcfi(/6/4!/4/4,/1:0,/1:15)",
+                "FUTURE_CH_GAMMA",
+            )
+            .is_err()
+        );
     }
 
     #[test]

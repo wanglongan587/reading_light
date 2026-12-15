@@ -153,12 +153,22 @@ function bootstrap(): void {
     renderer.setParticleDensity(urlDensity);
   }
 
-  // Low-spec doctrine: when the render governor has to scale the canvas down, drop the
-  // expensive SVG glass filters first (the stage keeps rendering, the chrome gets cheaper)
-  const perfTimer = window.setInterval(() => {
-    if (renderer.kind !== 'webgl2') return;
-    ui.setPerformancePressure(renderer.getRenderScale() < 0.8);
-  }, 2000);
+  // Low-spec doctrine: run governor pressure check ONLY while active and visible (zero idle timers)
+  let stageActive = false;
+  let perfTimer: number | undefined;
+  const syncPerfTimer = (): void => {
+    const shouldRun = stageActive && !document.hidden && renderer.kind === 'webgl2';
+    if (shouldRun && perfTimer === undefined) {
+      perfTimer = window.setInterval(() => {
+        if (renderer.kind !== 'webgl2') return;
+        ui.setPerformancePressure(renderer.getRenderScale() < 0.8);
+      }, 2000);
+    } else if (!shouldRun && perfTimer !== undefined) {
+      window.clearInterval(perfTimer);
+      perfTimer = undefined;
+    }
+  };
+  document.addEventListener('visibilitychange', syncPerfTimer);
 
   ui.setRendererKind(renderer.kind);
 
@@ -297,8 +307,15 @@ function bootstrap(): void {
         break;
       }
       case 'set_active': {
+        stageActive = env.active;
+        if (!env.active && watchdogTimer !== undefined) {
+          clearTimeout(watchdogTimer);
+          watchdogTimer = undefined;
+          renderer.setTelemetry(ZERO_TELEMETRY);
+        }
         renderer.setActive(env.active);
         ui.setActive(env.active);
+        syncPerfTimer();
         break;
       }
       case 'toast': {
@@ -324,7 +341,11 @@ function bootstrap(): void {
 
   window.addEventListener('pagehide', () => {
     if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
-    window.clearInterval(perfTimer);
+    if (perfTimer !== undefined) {
+      window.clearInterval(perfTimer);
+      perfTimer = undefined;
+    }
+    document.removeEventListener('visibilitychange', syncPerfTimer);
     ui.destroy();
     renderer.destroy();
   });

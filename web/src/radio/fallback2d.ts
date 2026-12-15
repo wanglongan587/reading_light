@@ -196,7 +196,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   private width = 1280;
   private height = 720;
   private dpr = 1;
-  private active = true;
+  private active = false;
   private frozen = false;
   private stateRev = 0;
   private state: RadioBridgeState | null = null;
@@ -207,7 +207,9 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   private lastStepTimeDelta = 0;
   private lastRafAt = 0;
   private rafId: number | null = null;
+  private rafCount = 0;
   private destroyed = false;
+  private readonly onVisibilityChange: () => void;
 
   private lastTelemetryAt = 0;
   private targetRms = 0;
@@ -223,14 +225,23 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   private dimFactor = 1.0;
   private bands = new Float32Array(24);
 
+  private backdropToken = 0;
   private backdropKind = 'none';
   private bitmap: ImageBitmap | null = null;
   private fetchAbort: AbortController | null = null;
 
   private videoEl: HTMLVideoElement | null = null;
+  private videoAbort: AbortController | null = null;
   private videoReady = false;
   private videoProbeTimer: number | null = null;
   private videoToken = 0;
+  private videoState: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
+  private videoCommittedReadyState = 0;
+  private videoFramesPresented = 0;
+  private videoErrorCode = 0;
+  private videoLoadStartedAt = 0;
+  private videoLoadMs = 0;
+  private videoEvents: string[] = [];
 
   private contextLostCount = 0;
   private densityScale = 1.0;
@@ -261,8 +272,16 @@ export class RadioFallback2DRenderer implements RadioRenderer {
         : null;
     this.onReducedMotionChange = () => {
       this.syncLoopState();
+      this.syncVideoPlayback();
     };
     this.osReducedMotionQuery?.addEventListener('change', this.onReducedMotionChange);
+    this.onVisibilityChange = () => {
+      this.syncLoopState();
+      this.syncVideoPlayback();
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
 
     this.initParticles();
     this.initRainDrops();
@@ -334,6 +353,17 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     return Boolean(this.state?.reduced_motion || this.osReducedMotionQuery?.matches);
   }
 
+  private isPausedIdle(): boolean {
+    if (!this.state) return true;
+    const playing = Boolean(this.state.playing && !this.state.paused);
+    const breathe478 = this.state.lamp_mode === 'breathe_478';
+    return !playing && !breathe478;
+  }
+
+  private isPageHidden(): boolean {
+    return typeof document !== 'undefined' && Boolean(document.hidden);
+  }
+
   private getResolvedScene(): RadioSceneKind {
     return resolveRadioScene(
       this.state?.visual.scene ?? 'auto',
@@ -342,7 +372,9 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   }
 
   private getTimeScale(): number {
-    if (this.isReducedMotion() || this.frozen || !this.active) return 0;
+    if (this.isReducedMotion() || this.frozen || !this.active || this.isPausedIdle() || this.isPageHidden()) {
+      return 0;
+    }
     const preset = this.state?.visual.mood_preset ?? 'balanced';
     if (preset === 'calm') return 0.55;
     if (preset === 'expressive') return 1.35;
@@ -362,9 +394,11 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     }
     this.syncLoopState();
     this.syncVideoPlayback();
-    if (this.isReducedMotion() || this.frozen) {
+    if (this.isReducedMotion() || this.frozen || this.isPausedIdle() || !this.active) {
       this.lastStepTimeDelta = 0;
-      this.drawFrame(0);
+      if (!this.isPageHidden()) {
+        this.drawFrame(0);
+      }
     }
   }
 
@@ -461,6 +495,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   }
 
   async setBackdropImage(url: string | null, isCustom: boolean): Promise<void> {
+    const token = ++this.backdropToken;
     this.releaseVideoElement();
     this.fetchAbort?.abort();
     this.fetchAbort = null;
@@ -476,12 +511,18 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     this.fetchAbort = controller;
     try {
       const resp = await fetch(url, { mode: 'cors', signal: controller.signal });
+      if (token !== this.backdropToken || controller.signal.aborted || this.destroyed) {
+        return;
+      }
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const blob = await resp.blob();
+      if (token !== this.backdropToken || controller.signal.aborted || this.destroyed) {
+        return;
+      }
       const bmp = await createImageBitmap(blob);
-      if (controller.signal.aborted || this.destroyed) {
+      if (token !== this.backdropToken || controller.signal.aborted || this.destroyed) {
         bmp.close();
         return;
       }
@@ -490,7 +531,14 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.backdropKind = isCustom ? 'custom_image' : 'station_image';
       this.drawFrame(0);
     } catch (err) {
-      if ((err as { name?: string })?.name === 'AbortError') return;
+      if (
+        token !== this.backdropToken ||
+        controller.signal.aborted ||
+        this.destroyed ||
+        (err as { name?: string })?.name === 'AbortError'
+      ) {
+        return;
+      }
       this.bitmap?.close();
       this.bitmap = null;
       this.backdropKind = 'none';
@@ -499,6 +547,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   }
 
   async setBackdropVideo(url: string | null): Promise<void> {
+    const bdToken = ++this.backdropToken;
     this.releaseVideoElement();
     this.fetchAbort?.abort();
     this.fetchAbort = null;
@@ -512,6 +561,10 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     }
 
     const token = ++this.videoToken;
+    const isCurrent = () =>
+      token === this.videoToken && bdToken === this.backdropToken && !this.destroyed;
+    const abort = new AbortController();
+    this.videoAbort = abort;
     const video = document.createElement('video');
     video.crossOrigin = 'anonymous';
     video.muted = true;
@@ -520,50 +573,72 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     video.preload = 'auto';
     this.videoEl = video;
     this.videoReady = false;
+    this.videoState = 'loading';
+    this.videoCommittedReadyState = 0;
+    this.videoErrorCode = 0;
+    this.videoLoadStartedAt = performance.now();
+    this.videoLoadMs = 0;
 
-    const failVideo = (reason: string) => {
-      if (token !== this.videoToken || this.destroyed) return;
+    const failVideo = (reason: string, errCode = 0) => {
+      if (!isCurrent()) return;
       this.releaseVideoElement();
       this.backdropKind = 'none';
+      this.videoState = 'error';
+      this.videoErrorCode = errCode;
+      this.videoLoadMs = Math.round(performance.now() - this.videoLoadStartedAt);
       this.options.onBackdropError?.(reason);
       this.drawFrame(0);
     };
 
     this.videoProbeTimer = window.setTimeout(() => {
-      if (!this.videoReady && token === this.videoToken) {
-        failVideo('Video backdrop readiness probe timed out after 10s');
+      if (!this.videoReady && isCurrent()) {
+        failVideo('Video backdrop readiness probe timed out after 10s', video.error?.code ?? 0);
       }
     }, 10000);
 
-    video.addEventListener('error', () => {
-      failVideo('Video backdrop failed to load or decode');
-    });
-
-    video.addEventListener('loadeddata', () => {
-      if (token !== this.videoToken || this.destroyed) return;
+    const tryCommit = () => {
+      if (!isCurrent() || this.videoReady) return;
+      if (video.readyState < 2) return;
+      if (video.videoWidth <= 0 || video.videoHeight <= 0 || Math.max(video.videoWidth, video.videoHeight) > 1920 || Math.min(video.videoWidth, video.videoHeight) > 1080) {
+        failVideo(`Video backdrop exceeds 1080p (${video.videoWidth}x${video.videoHeight})`);
+        return;
+      }
       if (this.videoProbeTimer !== null) {
         clearTimeout(this.videoProbeTimer);
         this.videoProbeTimer = null;
       }
-      if (video.videoWidth > 1920 || video.videoHeight > 1080) {
-        failVideo(`Video backdrop exceeds 1080p (${video.videoWidth}x${video.videoHeight})`);
-        return;
-      }
       this.videoReady = true;
+      this.videoState = 'ready';
+      this.videoCommittedReadyState = video.readyState;
+      this.videoLoadMs = Math.round(performance.now() - this.videoLoadStartedAt);
+      this.videoFramesPresented += 1;
       this.backdropKind =
         this.state?.visual.backdrop_mode === 'fluid' ? 'fluid' : 'custom_video';
       this.syncVideoPlayback();
       this.drawFrame(0);
-    });
+    };
+
+    video.addEventListener(
+      'error',
+      () => {
+        failVideo('Video backdrop failed to load or decode', video.error?.code ?? 0);
+      },
+      { signal: abort.signal }
+    );
+    video.addEventListener('loadeddata', tryCommit, { signal: abort.signal });
+    video.addEventListener('canplay', tryCommit, { signal: abort.signal });
 
     video.src = url;
     video.load();
+    if (video.readyState >= 2) {
+      tryCommit();
+    }
   }
 
   private syncVideoPlayback(): void {
     const video = this.videoEl;
     if (!video || !this.videoReady) return;
-    if (this.active && !this.frozen && !this.isReducedMotion()) {
+    if (this.active && !this.isPageHidden() && !this.frozen && !this.isReducedMotion() && !this.isPausedIdle()) {
       void video.play().catch(() => {
         // Autoplay restriction ignored for muted loop; first decoded frame still renders
       });
@@ -578,6 +653,8 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       clearTimeout(this.videoProbeTimer);
       this.videoProbeTimer = null;
     }
+    this.videoAbort?.abort();
+    this.videoAbort = null;
     const video = this.videoEl;
     this.videoEl = null;
     this.videoReady = false;
@@ -589,6 +666,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   }
 
   releaseMedia(): void {
+    this.backdropToken += 1;
     this.releaseVideoElement();
     this.fetchAbort?.abort();
     this.fetchAbort = null;
@@ -608,7 +686,12 @@ export class RadioFallback2DRenderer implements RadioRenderer {
 
   getDebugSnapshot(): RadioDebugSnapshot {
     this.applyTelemetryWatchdog(performance.now());
-    const stopped = this.isReducedMotion() || this.frozen || !this.active;
+    const stopped =
+      this.isReducedMotion() ||
+      this.frozen ||
+      !this.active ||
+      this.isPausedIdle() ||
+      this.isPageHidden();
     return {
       renderer: 'canvas2d',
       scene: this.getResolvedScene(),
@@ -625,6 +708,16 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       backdropKind: this.backdropKind,
       stateRev: this.stateRev,
       softwareGl: true,
+      rafCount: this.rafCount,
+      videoState: this.videoState,
+      videoReadyState: this.videoEl?.readyState ?? 0,
+      videoCommittedReadyState: this.videoCommittedReadyState,
+      videoWidth: this.videoEl?.videoWidth ?? 0,
+      videoHeight: this.videoEl?.videoHeight ?? 0,
+      videoFramesPresented: this.videoFramesPresented,
+      videoErrorCode: this.videoErrorCode,
+      videoLoadMs: this.videoLoadMs,
+      videoEvents: this.videoEvents.slice(),
     };
   }
 
@@ -635,19 +728,25 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.rafId = null;
     }
     this.osReducedMotionQuery?.removeEventListener('change', this.onReducedMotionChange);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     this.releaseMedia();
   }
 
   private syncLoopState(): void {
     if (this.destroyed) return;
-    const shouldAnimate = this.active && !this.frozen && !this.isReducedMotion();
+    const shouldAnimate =
+      this.active && !this.isPageHidden() && !this.frozen && !this.isReducedMotion() && !this.isPausedIdle();
     if (!shouldAnimate) {
       this.lastStepTimeDelta = 0;
       if (this.rafId !== null) {
         cancelAnimationFrame(this.rafId);
         this.rafId = null;
       }
-      this.drawFrame(0);
+      if (!this.isPageHidden()) {
+        this.drawFrame(0);
+      }
       return;
     }
     if (this.rafId === null) {
@@ -658,10 +757,18 @@ export class RadioFallback2DRenderer implements RadioRenderer {
 
   private onRaf = (now: number): void => {
     this.rafId = null;
-    if (this.destroyed || !this.active || this.frozen || this.isReducedMotion()) {
+    if (
+      this.destroyed ||
+      !this.active ||
+      this.isPageHidden() ||
+      this.frozen ||
+      this.isReducedMotion() ||
+      this.isPausedIdle()
+    ) {
       this.lastStepTimeDelta = 0;
       return;
     }
+    this.rafCount += 1;
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastRafAt) / 1000));
     this.lastRafAt = now;
 

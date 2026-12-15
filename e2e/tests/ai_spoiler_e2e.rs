@@ -17,8 +17,8 @@ fn ai_companion_strictly_truncates_future_unread_chapters_across_chat_and_respon
     let book_id = store.import_epub_bytes(epub.clone()).unwrap();
     let book = store.state.books.iter().find(|b| b.id == book_id).unwrap();
 
-    // Reader is at Chapter 2 (~45% progress)
-    let ctx = build_spoiler_safe_context(
+    // Counterexample (D184 / P0-04): at 45% progress, the unread tail of Chapter 2 must NOT leak
+    let early_ctx = build_spoiler_safe_context(
         &epub,
         &book.title,
         &book.author,
@@ -27,10 +27,26 @@ fn ai_companion_strictly_truncates_future_unread_chapters_across_chat_and_respon
         Some(0.45),
     )
     .unwrap();
+    assert_eq!(early_ctx.cutoff_chapter_index, 1);
+    assert_eq!(early_ctx.skipped_future_chapters, 2);
+    assert!(early_ctx.excerpt.contains("MARKER_CH1_PAST_SECRET"));
+    assert!(!early_ctx.excerpt.contains("却不知暗处有人正在注视"));
+
+    // Positive example: Reader has read past MARKER_CH2_CURRENT_READ in Chapter 2 (~48% progress)
+    let ctx = build_spoiler_safe_context(
+        &epub,
+        &book.title,
+        &book.author,
+        None,
+        Some("第二章 钟楼旧影"),
+        Some(0.48),
+    )
+    .unwrap();
     assert_eq!(ctx.cutoff_chapter_index, 1);
     assert_eq!(ctx.skipped_future_chapters, 2);
     assert!(ctx.excerpt.contains("MARKER_CH1_PAST_SECRET"));
     assert!(ctx.excerpt.contains("MARKER_CH2_CURRENT_READ"));
+    assert!(!ctx.excerpt.contains("却不知暗处有人正在注视"));
     assert!(!ctx.excerpt.contains("SPOILER_CH3_VILLAIN_MAYOR"));
     assert!(!ctx.excerpt.contains("SPOILER_CH4_FINAL_ENDING"));
 
