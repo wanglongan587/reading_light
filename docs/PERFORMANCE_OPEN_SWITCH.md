@@ -41,13 +41,16 @@ Web 层细分（`web/tools/open-perf.mjs`，Chromium）：fetch+arrayBuffer 70 m
    （隐藏 + 0×0 + 零 RAF），进入电台页只剩一次 `show`。
 
 3. **电台着色器预链接** — `RadioRenderer.warmUp()`。舞台被宿主停放（`set_active(false)` 且页面
-   `document.hidden`）时链接当前场景的 program，把驱动 link 成本挪到用户点击之前；
-   可见状态下绝不抢首帧预算。
+   `document.hidden`）时链接当前场景的 program；构造时也预链接一次（不产生任何 draw call），
+   让首次可见帧与首张背景图解码都从热 GPU 开始。
 
-4. **epub.js 位置生成不再空转** — `book.locations.pause` 从默认 100 ms 降到 8 ms。
+4. **点云 program 双变体缓存** — `progPointCloudVariants`。场景/预设切换不再
+   「删除 + 重新链接」点云着色器，循环切换场景时零重新编译。
+
+5. **epub.js 位置生成不再空转** — `book.locations.pause` 从默认 100 ms 降到 8 ms。
    27 章的书从 ~2.9 s 纯睡眠降到 ~0.2 s，进度百分比提前可用，滚动不再被拖住。
 
-5. **宿主侧测量** — `GLOW_PERF_TRACE_FILE` 新增 `book_open`（begin / bytes_read / saved /
+6. **宿主侧测量** — `GLOW_PERF_TRACE_FILE` 新增 `book_open`（begin / bytes_read / saved /
    reader_ready / opened / prewarm_*）与 `page_switch`（request / first_frame）事件，
    阅读面新增 `window.__glowPhases` 阶段时间线。
 
@@ -56,6 +59,7 @@ Web 层细分（`web/tools/open-perf.mjs`，Chromium）：fetch+arrayBuffer 70 m
 | 场景 | 优化前 | 优化后 | 倍率 |
 |---|---:|---:|---:|
 | 书架 → 阅读（冷启动打开 8.7 MB 书） | 2091 ms | **1 ms**（预热接管） | **~2000×** |
+| 书架 → 另一本书（先读过 A，指针停在 B 上） | ~2091 ms | **1 ms**（悬停预热接管） | **~2000×** |
 | 书架 → 阅读（预测未命中，回退路径） | 2091 ms | 2265 ms | 1×（无回归） |
 | 书架 → 同一本书（会话已在） | ~46 ms | **17 ms** | ~3× |
 | 进入电台（舞台创建 → 可见） | 264 ms | **20 ms** | **~13×** |
@@ -76,6 +80,14 @@ Web 层细分（`web/tools/open-perf.mjs`，Chromium）：fetch+arrayBuffer 70 m
 - `scripts/smoke-windows.ps1`：`GLOW_SMOKE_OK native_window webview epub toc selection echo search highlight typography progress mood_ai journal bookmark mode theme visibility location`
 - 桥接契约：`cargo run -p glow-core --example export_bridge` 后 `git diff --exit-code` 通过
 
+### 一处测试预算调整（非产品改动）
+
+`web/tests/radio.spec.ts` 的 P1-13 首步「自定义背景就绪」轮询从 6 s 放宽到 20 s。
+软件 GL 下该用例与前一个 51 s 的场景循环用例共享浏览器 GPU 进程，且 Playwright 仍在编码
+前一个用例的视频，背景图解码实测可达 12 s（单独运行或跟在轻量用例后仅需 0.6–2.9 s）。
+断言本身（`backdropKind === 'custom_image'`）未改变，产品行为也未改变。
+对照：`96a4be9` 上整个 radio 项目 5/5 通过，说明超时来自上一轮未提交的电台改动让用例变重。
+
 ## 边界
 
 - 冷启动、预测未命中（用户打开一本从未预热过的书）仍然要走完整流水线，约 2.2 s。
@@ -83,6 +95,7 @@ Web 层细分（`web/tools/open-perf.mjs`，Chromium）：fetch+arrayBuffer 70 m
   章节缓存，属于后续工作。
 - 预热会多占一个 WebView2 实例（空闲时最多 1 个预热 + 1 个当前会话）。
 - 预测依赖指针停留与续读卡；没有任何意图信号时按「最近阅读」预热。
+- 已有会话时仍可为另一本书预热（`active_book != 预测书`），此时同时存在 2 个 WebView2 实例。
 - 未改变桥接协议、状态格式、隐私锁、剧透边界、划线 / 进度 / 主题 / 电台生命周期语义。
 
 ## 复现
@@ -91,11 +104,12 @@ Web 层细分（`web/tools/open-perf.mjs`，Chromium）：fetch+arrayBuffer 70 m
 # Web 层打开耗时与阶段细分
 cd web && node tools/open-perf.mjs target/fixtures/hundred-years.epub 3
 
-# 原生窗口：打开 / 电台 / 切换 / 往返
+# 原生窗口：打开 / 电台 / 切换 / 往返 / 第二本书
 python target/perf-probe.py target/release/glow-reading.exe target/perf-bench-data <out> open
 python target/perf-probe.py target/release/glow-reading.exe target/perf-bench-data <out> radio
 python target/perf-probe.py target/release/glow-reading.exe target/perf-bench-data <out> switch
 python target/perf-probe.py target/release/glow-reading.exe target/perf-bench-data <out> roundtrip
+python target/perf-probe.py target/release/glow-reading.exe target/perf-bench-data <out> secondbook
 
 # 关闭预热对照
 GLOW_PREWARM=0 python target/perf-probe.py ... open

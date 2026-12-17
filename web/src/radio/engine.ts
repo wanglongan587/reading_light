@@ -319,6 +319,11 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private progRainMask: CompiledProgram | null = null;
   private progRainGlass: CompiledProgram | null = null;
   private progPointCloud: CompiledProgram | null = null;
+  /// Both point-cloud specialisations are kept so preset/scene cycling never re-links a shader.
+  private progPointCloudVariants: { dust: CompiledProgram | null; full: CompiledProgram | null } = {
+    dust: null,
+    full: null,
+  };
   private progPointComposite: CompiledProgram | null = null;
   private progHearthEmber: CompiledProgram | null = null;
   private progHearthComposite: CompiledProgram | null = null;
@@ -400,8 +405,15 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
     this.detectSoftwareGl();
     this.initGpuResources();
-    // The host supplies the viewport immediately after construction. A parked
-    // WebView can have zero area and must not allocate a desktop-sized stage.
+    // Warm the GPU pipeline without drawing: link the default scene's programs and, when the
+    // canvas already has a real viewport, allocate the framebuffers. A parked WebView has zero
+    // area and must not allocate a desktop-sized stage, so that case is skipped.
+    const initialW = Math.round(canvas.clientWidth || 0);
+    const initialH = Math.round(canvas.clientHeight || 0);
+    if (initialW > 0 && initialH > 0) {
+      this.applyImmediateResize(initialW, initialH, Math.max(1, Math.min(2, window.devicePixelRatio || 1)));
+    }
+    this.warmUp(true);
   }
 
   private detectSoftwareGl(): void {
@@ -458,11 +470,11 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
   private warmed = false;
 
-  warmUp(): void {
+  warmUp(force = false): void {
     // Only when the host really parked the stage off-screen. A visible stage must keep its
     // first-frame budget for the user, never for speculative GPU work.
     if (this.warmed || this.destroyed || this.contextLost || this.fallback) return;
-    if (!this.isPageHidden()) return;
+    if (!force && !this.isPageHidden()) return;
     this.warmed = true;
     try {
       this.ensurePrograms(this.getResolvedScene());
@@ -1132,6 +1144,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.progRainMask = null;
     this.progRainGlass = null;
     this.progPointCloud = null;
+    this.progPointCloudVariants = { dust: null, full: null };
     this.progPointComposite = null;
     this.progHearthEmber = null;
     this.progHearthComposite = null;
@@ -1315,14 +1328,16 @@ class WebGL2RadioRenderer implements RadioRenderer {
     } else {
       if (scene !== 'pure_glass') {
         const dust = scene === 'dust_particles' && this.pointPreset === 0 && this.pointMorph === 0;
-        if (!this.progPointCloud || (this.dustOnly && !dust)) {
-          if (this.progPointCloud) this.gl.deleteProgram(this.progPointCloud.program);
-          this.dustOnly = dust;
-          this.progPointCloud = this.buildProgram(dust ? DUST_VERT_SHADER : POINT_CLOUD_VERT_SHADER,
+        const slot = dust ? 'dust' : 'full';
+        if (!this.progPointCloudVariants[slot]) {
+          this.progPointCloudVariants[slot] = this.buildProgram(
+            dust ? DUST_VERT_SHADER : POINT_CLOUD_VERT_SHADER,
             POINT_CLOUD_FRAG_SHADER,
             ['uParticleSeedTex', 'uBackdropTex', 'uSeedTexWidth', 'uStride', 'uPreset', 'uPrevPreset', 'uMorph'],
-            'pointCloud');
+            dust ? 'pointCloudDust' : 'pointCloudFull');
         }
+        this.dustOnly = dust;
+        this.progPointCloud = this.progPointCloudVariants[slot];
       }
       this.progPointComposite ??= this.buildProgram(FULLSCREEN_VERT_SHADER, POINT_COMPOSITE_FRAG_SHADER,
         ['uBackdropTex', 'uPointTex', 'uPointParams'], 'pointComposite');
@@ -1587,6 +1602,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.progRainMask,
       this.progRainGlass,
       this.progPointCloud,
+      this.progPointCloudVariants.dust,
+      this.progPointCloudVariants.full,
       this.progPointComposite,
       this.progHearthEmber,
       this.progHearthComposite,
@@ -1621,6 +1638,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.progRainMask = null;
     this.progRainGlass = null;
     this.progPointCloud = null;
+    this.progPointCloudVariants = { dust: null, full: null };
     this.progPointComposite = null;
     this.progHearthEmber = null;
     this.progHearthComposite = null;

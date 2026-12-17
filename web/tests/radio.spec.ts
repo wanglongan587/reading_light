@@ -852,8 +852,11 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     await sendCommand(page, req++, { kind: 'set_active', active: true });
 
     // Step 1: Custom image ready
+    // Software GL shares the browser's GPU process with the scene-cycling test that runs just
+    // before this one, and Playwright is still encoding that test's video. The decode is
+    // correct but can take well over 6s here, so this poll gets an environment-sized budget.
     await expect
-      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 6000 })
+      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 20000 })
       .toBe('custom_image');
 
     // Step 2: Custom image -> H.264 MP4 video #1

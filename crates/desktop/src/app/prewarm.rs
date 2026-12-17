@@ -84,7 +84,6 @@ impl ReadingApp {
         {
             if !self.prewarm_enabled()
                 || self.page != Page::Shelf
-                || self.webview.is_some()
                 || self.reader_shell.is_some()
                 || !self.store.state.privacy_seen
                 || !self.is_window_foreground_visible()
@@ -94,6 +93,10 @@ impl ReadingApp {
             let Some(book_id) = self.predicted_book_id() else {
                 return;
             };
+            // A live session for this same book already resumes in one frame: no need to warm.
+            if self.active_book.as_deref() == Some(book_id.as_str()) && self.webview.is_some() {
+                return;
+            }
             // Already warming exactly this book (its WebView may still be building): nothing to do.
             if self
                 .reader_prewarm
