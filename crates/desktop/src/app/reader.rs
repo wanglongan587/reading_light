@@ -605,28 +605,24 @@ impl ReadingApp {
         }
         // Quiet, collapsible plain-paper spoiler-free reunion slip at top of chapter (away > 72h)
         if reunion_visible && let Some(active_book) = book {
-            let verified = self.build_book_spoiler_context_by_id(&active_book.id).ok();
-            let pct = verified
+            let preview = self
+                .shelf_excerpt_cache
                 .as_ref()
-                .map(|(_, ctx)| ctx.progress_percent as u32)
+                .filter(|entry| entry.book_id == active_book.id);
+            let verified = preview.and_then(|entry| entry.context.as_ref());
+            let pct = verified
+                .map(|ctx| ctx.progress_percent as u32)
                 .unwrap_or_else(|| (active_book.progress.unwrap_or(0.0) * 100.0).floor() as u32);
             let reunion_hint = verified
-                .as_ref()
-                .filter(|(_, ctx)| ctx.total_read_chars > 0)
-                .and_then(|(epub_bytes, ctx)| {
+                .filter(|ctx| ctx.total_read_chars > 0)
+                .and_then(|ctx| {
                     self.validated_companion_cache_for_book(active_book, ctx)
                         .map(|c| c.resume_moment.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .or_else(|| {
-                            active_book
-                                .highlights
-                                .iter()
-                                .rev()
-                                .find(|h| {
-                                    glow_core::book_context::is_cfi_within_boundary(
-                                        epub_bytes, &h.cfi, ctx,
-                                    )
-                                })
+                            preview
+                                .and_then(|entry| entry.latest)
+                                .and_then(|index| active_book.highlights.get(index))
                                 .map(|h| {
                                     let quote: String = h.text.chars().take(42).collect();
                                     if self.locale().is_english() {
@@ -639,8 +635,7 @@ impl ReadingApp {
                 })
                 .unwrap_or_else(|| {
                     let ch = verified
-                        .as_ref()
-                        .map(|(_, ctx)| ctx.cutoff_chapter_title.as_str())
+                        .map(|ctx| ctx.cutoff_chapter_title.as_str())
                         .or(chapter)
                         .unwrap_or_else(|| self.tr("上次停下的页面", "your last page"));
                     if self.locale().is_english() {

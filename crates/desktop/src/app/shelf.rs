@@ -42,6 +42,53 @@ fn truncate_excerpt(raw: &str, max_chars: usize) -> String {
 }
 
 impl ReadingApp {
+    fn prepare_reader_on_hover(
+        &mut self,
+        hovered: &bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(all(target_os = "windows", not(test)))]
+        if *hovered
+            && self.page == Page::Shelf
+            && self.active_book.is_none()
+            && self.reader_shell.is_none()
+            && self.webview.is_none()
+            && self.reader_prewarm.is_none()
+            && self.store.state.privacy_seen
+            && self.active_modal.is_none()
+            && !self.busy
+        {
+            // Only prepare the empty renderer on intent. No book access or state writes.
+            let _ = self.start_reader_shell(window, cx);
+        }
+        #[cfg(any(not(target_os = "windows"), test))]
+        let _ = (hovered, window, cx);
+    }
+
+    /// Pointer intent on a specific book: after a short dwell, warm that book in the background.
+    pub(super) fn note_hovered_book(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.hovered_book.as_ref().map(|(b, _)| b.as_str()) == Some(id) {
+            return;
+        }
+        let target = id.to_owned();
+        self.hovered_book = Some((target.clone(), Instant::now()));
+        cx.spawn_in(window, async move |this, cx| {
+            futures_timer::Delay::new(Duration::from_millis(280)).await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.hovered_book.as_ref().is_some_and(|(b, _)| *b == target) {
+                    app.maybe_prewarm_reader(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn shelf(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let en = self.locale().is_english();
@@ -124,28 +171,22 @@ impl ReadingApp {
                 };
 
                 // Real excerpt: boundary-verified highlight -> cached current chapter text -> verified companion summary
-                let verified_shelf = self.build_book_spoiler_context_by_id(&book.id).ok();
-                let safe_highlight = verified_shelf
+                let preview = self
+                    .shelf_excerpt_cache
                     .as_ref()
-                    .filter(|(_, ctx)| ctx.total_read_chars > 0)
-                    .and_then(|(epub_bytes, ctx)| {
-                        book.highlights.iter().rev().find(|hl| {
-                            !hl.text.trim().is_empty()
-                                && glow_core::book_context::is_cfi_within_boundary(
-                                    epub_bytes, &hl.cfi, ctx,
-                                )
-                        })
-                    });
-                let safe_companion = verified_shelf
-                    .as_ref()
-                    .and_then(|(_, ctx)| self.validated_companion_cache_for_book(book, ctx));
+                    .filter(|entry| entry.book_id == book.id);
+                let safe_highlight = preview
+                    .and_then(|entry| entry.nonempty)
+                    .and_then(|index| book.highlights.get(index));
+                let safe_companion = preview
+                    .and_then(|entry| entry.context.as_ref())
+                    .and_then(|ctx| self.validated_companion_cache_for_book(book, ctx));
                 let preview_block: Option<(&str, String)> = if let Some(hl) = safe_highlight {
                     Some((
                         self.tr("最近划线", "Recent highlight"),
                         truncate_excerpt(&hl.text, 176),
                     ))
-                } else if let Some(cached) = &self.shelf_excerpt_cache
-                    && cached.book_id == book.id
+                } else if let Some(cached) = preview
                     && let Some(excerpt) = cached.excerpt.as_deref()
                     && !excerpt.trim().is_empty()
                 {
@@ -216,6 +257,7 @@ impl ReadingApp {
                 let mut paper_card = v_flex()
                     .id("continue-reading-strip")
                     .debug_selector(|| "continue-reading-strip".into())
+                    .on_hover(cx.listener(Self::prepare_reader_on_hover))
                     .relative()
                     .overflow_hidden()
                     .w_full()
@@ -712,6 +754,13 @@ impl ReadingApp {
                     h_flex()
                         .id(SharedString::from(format!("book-open-{i}")))
                         .debug_selector(move || format!("book-open-{i}"))
+                        .on_hover(cx.listener(Self::prepare_reader_on_hover))
+                        .on_mouse_move(cx.listener({
+                            let hover_id = open_book_id.clone();
+                            move |this, _, window, cx| {
+                                this.note_hovered_book(&hover_id, window, cx);
+                            }
+                        }))
                         .cursor_pointer()
                         .flex_1()
                         .min_w_0()

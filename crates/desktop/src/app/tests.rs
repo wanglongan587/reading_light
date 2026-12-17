@@ -23,6 +23,78 @@ fn finish_test_request(app: &mut ReadingApp, window: &mut Window, cx: &mut Conte
     app.finish_mood(result, window, cx);
 }
 #[gpui::test]
+fn resume_requires_the_confirmed_book_file_and_exact_position(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    store.install_sample().unwrap();
+    let id = store.state.books[0].id.clone();
+    let path = dir.path().join("books").join(&id).join("book.epub");
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.activate_book_session(&id, true, window, cx);
+        app.reader_source = BookSource::read(&path, &id);
+        app.event(BridgeEvent::Opened {}, cx);
+        assert!(!app.can_resume_reader(&app.store.state.books[0]));
+        app.event(
+            BridgeEvent::Location {
+                cfi: "epubcfi(/6/2!/4/6/1:20)".into(),
+                chapter: String::new(),
+                progress: Some(0.32),
+            },
+            cx,
+        );
+        let book = app.store.state.books[0].clone();
+        assert!(app.can_resume_reader(&book));
+        let mut moved = book.clone();
+        moved.location.as_mut().unwrap().cfi = "epubcfi(/6/2!/4/2/1:0)".into();
+        assert!(!app.can_resume_reader(&moved));
+        app.opened = false;
+        assert!(!app.can_resume_reader(&book));
+        app.opened = true;
+        fs::write(&path, b"replaced").unwrap();
+        assert!(!app.can_resume_reader(&book));
+        fs::remove_file(path).unwrap();
+        assert!(!app.can_resume_reader(&book));
+    });
+}
+
+#[gpui::test]
+fn clean_page_switch_skips_snapshot_and_dirty_location_still_persists(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    store.install_sample().unwrap();
+    let id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.activate_book_session(&id, true, window, cx);
+        app.save();
+        let saved = app.last_save;
+        for page in [Page::Radio, Page::Shelf, Page::Journal, Page::Reader] {
+            app.act(Action::Page(page), window, cx);
+            assert_eq!(app.last_save, saved);
+        }
+        let cfi = "epubcfi(/6/2!/4/6/1:20)";
+        app.event(
+            BridgeEvent::Location {
+                cfi: cfi.into(),
+                chapter: String::new(),
+                progress: Some(0.32),
+            },
+            cx,
+        );
+        assert!(app.dirty);
+        app.act(Action::Page(Page::Shelf), window, cx);
+        assert!(!app.dirty);
+        let persisted = fs::read_to_string(dir.path().join("state.json")).unwrap();
+        assert!(persisted.contains(cfi));
+    });
+}
+
+#[gpui::test]
 fn mood_reply_is_separate_from_reader_echo_and_survives_navigation(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let dir = tempfile::tempdir().unwrap();

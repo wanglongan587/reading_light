@@ -561,6 +561,9 @@ void evaluate(int preset, vec4 seed, vec2 gridUv, out vec3 pos, out vec3 col, ou
   col = vec3(1.0);
   alpha = 0.0;
   sizePx = 1.0;
+#ifdef DUST_ONLY
+  shapeStarDust(seed, pos, col, alpha, sizePx);
+#else
   if (preset == 1) {
     shapeCoverMosaic(seed, gridUv, pos, col, alpha, sizePx);
   } else if (preset == 2) {
@@ -584,6 +587,7 @@ void evaluate(int preset, vec4 seed, vec2 gridUv, out vec3 pos, out vec3 col, ou
   } else {
     shapeStarDust(seed, pos, col, alpha, sizePx);
   }
+#endif
 }
 
 void main() {
@@ -692,6 +696,10 @@ void main() {
   vColor = vec4(col, clamp(alpha, 0.0, 1.0));
 }
 `;
+
+// The default station has no morph on entry. Let the driver discard the ten
+// unused shape functions until another preset actually needs them.
+export const DUST_VERT_SHADER = POINT_CLOUD_VERT_SHADER.replace(GLSL_HEADER, `${GLSL_HEADER}\n#define DUST_ONLY\n`);
 
 export const POINT_CLOUD_FRAG_SHADER = `${GLSL_HEADER}
 precision highp float;

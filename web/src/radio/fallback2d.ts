@@ -684,6 +684,9 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     this.drawFrame(0);
   }
 
+  /** Canvas2D has no shader programs to link; nothing to pre-build. */
+  warmUp(): void {}
+
   getDebugSnapshot(): RadioDebugSnapshot {
     this.applyTelemetryWatchdog(performance.now());
     const stopped =

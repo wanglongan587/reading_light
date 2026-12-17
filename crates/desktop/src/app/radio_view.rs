@@ -231,6 +231,35 @@ impl ReadingApp {
         }
     }
 
+    /// Create the radio stage ahead of the first visit so entering the page is a show, not a boot.
+    /// The stage stays parked (hidden, zero-size, zero RAF) until the user actually opens it.
+    pub(super) fn maybe_prewarm_radio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(test)
+            || self.is_smoke()
+            || self.radio_webview.is_some()
+            || self.radio_webview_creating
+            || !self.store.state.privacy_seen
+            || !self.is_window_foreground_visible()
+        {
+            return;
+        }
+        if matches!(
+            std::env::var("GLOW_RADIO_PREWARM").ok().as_deref(),
+            Some("0") | Some("off") | Some("false")
+        ) {
+            return;
+        }
+        if self
+            .radio_prewarm_attempted_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        self.radio_prewarm_attempted_at = Some(Instant::now());
+        self.record_perf_radio_webview("prewarm");
+        self.ensure_radio_webview(window, cx);
+    }
+
     pub(super) fn ensure_radio_webview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cfg!(test)
             || self.is_smoke()
@@ -283,7 +312,8 @@ impl ReadingApp {
                     return;
                 }
                 let built =
-                    platform::build_radio_stage_raw(raw_handle, session.clone(), root, tx, on_ipc);
+                    platform::build_radio_stage_raw(raw_handle, session.clone(), root, tx, on_ipc)
+                        .await;
                 let _ = this.update_in(cx, |app, window, cx| {
                     if app.radio_session != session {
                         return;

@@ -65,7 +65,8 @@ struct SpineChapterMeta {
     xhtml: String,
 }
 
-struct ParsedEpubBook {
+/// An immutable snapshot for verifying several positions against the same EPUB.
+pub struct ParsedEpubBook {
     spine_element_step: usize,
     spine_id: Option<String>,
     total_spine_items: usize,
@@ -364,7 +365,7 @@ fn parse_nav_labels(
     labels
 }
 
-fn parse_epub_book(epub_bytes: &[u8]) -> Result<ParsedEpubBook> {
+pub fn parse_epub_book(epub_bytes: &[u8]) -> Result<ParsedEpubBook> {
     let files = unpack(epub_bytes)?;
     let container = std::str::from_utf8(
         files
@@ -773,7 +774,7 @@ pub fn is_cfi_in_last_readable_chapter(epub_bytes: &[u8], cfi: &str) -> bool {
     }
 }
 
-fn match_chapter_title(chapters: &[BookChapter], raw_title: &str) -> Option<usize> {
+fn match_chapter_title(chapters: &[&BookChapter], raw_title: &str) -> Option<usize> {
     let target = raw_title.trim();
     if target.is_empty() {
         return None;
@@ -785,7 +786,7 @@ fn match_chapter_title(chapters: &[BookChapter], raw_title: &str) -> Option<usiz
     })
 }
 
-fn progress_to_boundary(chapters: &[BookChapter], progress: f32) -> Result<(usize, usize)> {
+fn progress_to_boundary(chapters: &[&BookChapter], progress: f32) -> Result<(usize, usize)> {
     ensure!(
         progress.is_finite() && (-0.0001..=1.0001).contains(&progress),
         "阅读进度数值无效"
@@ -836,8 +837,7 @@ fn resolve_read_boundary(
     progress: Option<f32>,
 ) -> Result<ResolvedBoundary> {
     let chapters: Vec<&BookChapter> = parsed.chapters.iter().map(|m| &m.chapter).collect();
-    let owned_chapters: Vec<BookChapter> = chapters.iter().map(|c| (*c).clone()).collect();
-    let total_chars: usize = owned_chapters.iter().map(|c| c.text.chars().count()).sum();
+    let total_chars: usize = chapters.iter().map(|c| c.text.chars().count()).sum();
 
     let mut bounds: Vec<(usize, usize)> = Vec::new();
     let mut verified_cfi = None;
@@ -852,16 +852,16 @@ fn resolve_read_boundary(
 
     // 2) Exact floored progress boundary (no artificial 800/1200 minimum)
     if let Some(p) = progress {
-        bounds.push(progress_to_boundary(&owned_chapters, p)?);
+        bounds.push(progress_to_boundary(&chapters, p)?);
     }
 
     // 3) Chapter title cap (never expands past verified CFI or progress; alone cannot prove unread text inside the chapter)
     if let Some(raw_ch) = current_chapter.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(ch_idx) = match_chapter_title(&owned_chapters, raw_ch) {
+        if let Some(ch_idx) = match_chapter_title(&chapters, raw_ch) {
             let cap_chars = if bounds.is_empty() {
                 0
             } else {
-                owned_chapters[ch_idx].text.chars().count()
+                chapters[ch_idx].text.chars().count()
             };
             bounds.push((ch_idx, cap_chars));
         } else if verified_cfi.is_none() {
@@ -874,7 +874,7 @@ fn resolve_read_boundary(
         .min()
         .ok_or_else(|| anyhow!("缺少有效的阅读定位，无法确认已读范围"))?;
 
-    let total_read_chars: usize = owned_chapters[..cutoff_idx]
+    let total_read_chars: usize = chapters[..cutoff_idx]
         .iter()
         .map(|c| c.text.chars().count())
         .sum::<usize>()
@@ -916,8 +916,25 @@ pub fn build_spoiler_safe_context(
     current_chapter: Option<&str>,
     progress: Option<f32>,
 ) -> Result<SpoilerSafeContext> {
-    let parsed = parse_epub_book(epub_bytes)?;
-    let boundary = resolve_read_boundary(&parsed, current_cfi, current_chapter, progress)?;
+    context_from_parsed(
+        &parse_epub_book(epub_bytes)?,
+        book_title,
+        book_author,
+        current_cfi,
+        current_chapter,
+        progress,
+    )
+}
+
+pub fn context_from_parsed(
+    parsed: &ParsedEpubBook,
+    book_title: &str,
+    book_author: &str,
+    current_cfi: Option<&str>,
+    current_chapter: Option<&str>,
+    progress: Option<f32>,
+) -> Result<SpoilerSafeContext> {
+    let boundary = resolve_read_boundary(parsed, current_cfi, current_chapter, progress)?;
     let chapters: Vec<&BookChapter> = parsed.chapters.iter().map(|m| &m.chapter).collect();
 
     let cutoff_idx = boundary.cutoff_idx;
@@ -1038,8 +1055,8 @@ pub fn build_verified_passage_scope(
         "缺少选区定位（CFI），无法确认是否处于已读范围"
     );
     let parsed = parse_epub_book(epub_bytes)?;
-    let ctx = build_spoiler_safe_context(
-        epub_bytes,
+    let ctx = context_from_parsed(
+        &parsed,
         book_title,
         book_author,
         current_cfi,
@@ -1106,7 +1123,18 @@ pub fn is_cfi_within_boundary(epub_bytes: &[u8], cfi: &str, ctx: &SpoilerSafeCon
     if ctx.total_read_chars == 0 {
         return false;
     }
-    let Ok(span) = resolve_cfi_in_epub(epub_bytes, cfi) else {
+    parse_epub_book(epub_bytes).is_ok_and(|parsed| cfi_within_parsed_boundary(&parsed, cfi, ctx))
+}
+
+pub fn cfi_within_parsed_boundary(
+    parsed: &ParsedEpubBook,
+    cfi: &str,
+    ctx: &SpoilerSafeContext,
+) -> bool {
+    if ctx.total_read_chars == 0 {
+        return false;
+    }
+    let Ok(span) = resolve_cfi_in_parsed(parsed, cfi) else {
         return false;
     };
     if span.chapter_index < ctx.cutoff_chapter_index {
@@ -1127,7 +1155,7 @@ pub fn extract_tts_segments(
     progress: Option<f32>,
 ) -> Result<(Vec<TtsSegment>, usize)> {
     let parsed = parse_epub_book(epub_bytes)?;
-    let chapters: Vec<BookChapter> = parsed.chapters.iter().map(|m| m.chapter.clone()).collect();
+    let chapters: Vec<&BookChapter> = parsed.chapters.iter().map(|m| &m.chapter).collect();
     let start_chapter_idx = current_cfi
         .map(str::trim)
         .filter(|s| !s.is_empty())

@@ -99,7 +99,7 @@ const RADIO_SCENE_ASSETS: &[&str] = &[
     "scene-prism.png",
 ];
 
-pub fn radio_webview_data_dir(root: &Path) -> PathBuf {
+pub fn webview_data_dir(root: &Path) -> PathBuf {
     root.join("webview")
 }
 
@@ -344,19 +344,22 @@ fn serve_custom_bg_request(
     }
 }
 
-fn with_radio_stage_builder<R>(
+fn web_context(root: &Path) -> anyhow::Result<wry::WebContext> {
+    let data = webview_data_dir(root);
+    std::fs::create_dir_all(&data)?;
+    Ok(wry::WebContext::new(Some(data)))
+}
+
+fn radio_stage_builder(
+    context: &mut wry::WebContext,
     session: String,
     root: PathBuf,
     tx: SyncSender<String>,
     on_ipc: Arc<dyn Fn() + Send + Sync>,
-    build_fn: impl FnOnce(wry::WebViewBuilder<'_>) -> anyhow::Result<R>,
-) -> anyhow::Result<R> {
+) -> anyhow::Result<wry::WebViewBuilder<'_>> {
     let url = format!("{}/radio.html?session={session}", radio_origin());
     let expected = url.clone();
     let ipc_url = url.clone();
-    let webview_data = radio_webview_data_dir(&root);
-    std::fs::create_dir_all(&webview_data)?;
-    let mut web_context = wry::WebContext::new(Some(webview_data));
 
     let (bg_tx, bg_rx) = mpsc::sync_channel::<RadioBgIoRequest>(64);
     let bg_root = root.clone();
@@ -370,7 +373,7 @@ fn with_radio_stage_builder<R>(
         })?;
 
     let static_root = root.clone();
-    let builder = wry::WebViewBuilder::new_with_web_context(&mut web_context)
+    let builder = wry::WebViewBuilder::new_with_web_context(context)
         .with_background_color((0x12, 0x0f, 0x0d, 255))
         .with_asynchronous_custom_protocol("glowradio".into(), move |_, request, responder| {
             let req_origin = request
@@ -498,24 +501,22 @@ fn with_radio_stage_builder<R>(
         .with_download_started_handler(|_, _| false)
         .with_url(url);
 
-    build_fn(builder)
+    Ok(builder)
 }
 
 #[cfg(target_os = "windows")]
-pub fn build_radio_stage_raw(
+pub async fn build_radio_stage_raw(
     raw_handle: wry::raw_window_handle::RawWindowHandle,
     session: String,
     root: PathBuf,
     tx: SyncSender<String>,
     on_ipc: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<wry::WebView> {
-    with_radio_stage_builder(session, root, tx, on_ipc, |builder| {
-        builder.build_as_child(&RawParent(raw_handle)).map_err(|e| {
-            anyhow::anyhow!(
-                "深夜电台动态舞台启动失败：{e}。Windows 请确认已安装 Microsoft Edge WebView2 Runtime。"
-            )
+    let mut context = web_context(&root)?;
+    radio_stage_builder(&mut context, session, root, tx, on_ipc)?
+        .build_as_child_async(&RawParent(raw_handle)).await.map_err(|e| {
+            anyhow::anyhow!("深夜电台动态舞台启动失败：{e}。Windows 请确认已安装 Microsoft Edge WebView2 Runtime。")
         })
-    })
 }
 
 #[allow(dead_code)]
@@ -527,7 +528,9 @@ pub fn create_radio_stage(
     tx: SyncSender<String>,
     on_ipc: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<Entity<WebView>> {
-    with_radio_stage_builder(session, root, tx, on_ipc, |builder| {
+    let mut context = web_context(&root)?;
+    let builder = radio_stage_builder(&mut context, session, root, tx, on_ipc)?;
+    {
         let mut outcome = None;
         let entity = cx.new(|cx| {
             let result = WebView::build(builder, window, cx);
@@ -547,7 +550,7 @@ pub fn create_radio_stage(
                 outcome.map(|e| e.to_string()).unwrap_or_default()
             )),
         }
-    })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -557,16 +560,19 @@ pub struct ReaderBootTheme {
     pub dark: bool,
 }
 
-fn with_reader_builder<R>(
+// Each WebView gets exactly one book. Until the user opens it the renderer
+// has access only to the application assets, never a previous book.
+pub type ReaderPayload = Arc<std::sync::OnceLock<Vec<u8>>>;
+
+fn reader_builder(
+    context: &mut wry::WebContext,
     session: String,
-    book: Vec<u8>,
+    book: ReaderPayload,
     root: PathBuf,
     boot_theme: ReaderBootTheme,
     tx: SyncSender<String>,
     on_ipc: Arc<dyn Fn() + Send + Sync>,
-    build_fn: impl FnOnce(wry::WebViewBuilder<'_>) -> anyhow::Result<R>,
-) -> anyhow::Result<R> {
-    let book = Arc::new(book);
+) -> wry::WebViewBuilder<'_> {
     let url = format!("{}/index.html?session={session}", origin());
     let expected = url.clone();
     let ipc_url = url.clone();
@@ -588,10 +594,7 @@ fn with_reader_builder<R>(
         "#1a324c".to_owned()
     };
     let initial_dark = boot_theme.dark;
-    let webview_data = root.join("webview");
-    std::fs::create_dir_all(&webview_data)?;
-    let mut web_context = wry::WebContext::new(Some(webview_data));
-    let builder = wry::WebViewBuilder::new_with_web_context(&mut web_context)
+    wry::WebViewBuilder::new_with_web_context(context)
         .with_background_color(bg_rgba)
         .with_custom_protocol("glow".into(), move |_, request| {
             let path = request.uri().path().trim_start_matches('/');
@@ -616,7 +619,7 @@ fn with_reader_builder<R>(
                     "text/css; charset=utf-8",
                     Some(include_bytes!("../../../web/dist/reader.css").to_vec()),
                 ),
-                "book.epub" => ("application/epub+zip", Some(book.as_ref().clone())),
+                "book.epub" => ("application/epub+zip", book.get().cloned()),
                 _ if path.starts_with("theme/") && glow_core::library::safe_path(path) => {
                     let local = root.join("themes").join(&path[6..]);
                     let allowed = local
@@ -661,28 +664,30 @@ fn with_reader_builder<R>(
         .with_navigation_handler(move |next| next == expected || next.starts_with("blob:"))
         .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
         .with_download_started_handler(|_, _| false)
-        .with_url(url);
-    build_fn(builder)
+        .with_url(url)
 }
 
 #[cfg(target_os = "windows")]
 #[cfg_attr(test, allow(dead_code))]
-pub fn build_reader_raw(
+pub async fn build_reader_raw(
     raw_handle: wry::raw_window_handle::RawWindowHandle,
     session: String,
-    book: Vec<u8>,
+    book: ReaderPayload,
     root: PathBuf,
     boot_theme: ReaderBootTheme,
     tx: SyncSender<String>,
     on_ipc: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<wry::WebView> {
-    with_reader_builder(session, book, root, boot_theme, tx, on_ipc, |builder| {
-        builder.build_as_child(&RawParent(raw_handle)).map_err(|e| {
+    let mut context = web_context(&root)?;
+    reader_builder(&mut context, session, book, root, boot_theme, tx, on_ipc)
+        .with_visible(false)
+        .build_as_child_async(&RawParent(raw_handle))
+        .await
+        .map_err(|e| {
             anyhow::anyhow!(
                 "阅读组件启动失败：{e}。Windows 请确认已安装 Microsoft Edge WebView2 Runtime。"
             )
         })
-    })
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -696,7 +701,17 @@ pub fn create_reader(
     tx: SyncSender<String>,
     on_ipc: Arc<dyn Fn() + Send + Sync>,
 ) -> anyhow::Result<Entity<WebView>> {
-    with_reader_builder(session, book, root, boot_theme, tx, on_ipc, |builder| {
+    let mut context = web_context(&root)?;
+    let builder = reader_builder(
+        &mut context,
+        session,
+        Arc::new(std::sync::OnceLock::from(book)),
+        root,
+        boot_theme,
+        tx,
+        on_ipc,
+    );
+    {
         let mut outcome = None;
         let entity = cx.new(|cx| {
             let result = WebView::build(builder, window, cx);
@@ -717,7 +732,7 @@ pub fn create_reader(
                 outcome.map(|e| e.to_string()).unwrap_or_default()
             )),
         }
-    })
+    }
 }
 
 pub struct Assets;

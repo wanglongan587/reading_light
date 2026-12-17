@@ -2,8 +2,10 @@ mod actions;
 mod features;
 mod modals;
 mod mood_journal;
+mod prewarm;
 mod radio_view;
 mod reader;
+mod resume;
 mod shelf;
 mod sidebar;
 #[cfg(feature = "smoke-test")]
@@ -82,13 +84,7 @@ type RediscoveryItem = (String, String, Option<RediscoveryTarget>);
 type DailyRediscovery = (String, String, Option<RediscoveryTarget>, usize);
 type ClipResult = anyhow::Result<(Vec<u8>, bool)>;
 
-pub(super) struct ShelfExcerptCache {
-    pub(super) book_id: String,
-    pub(super) cfi: Option<String>,
-    pub(super) progress_permille: Option<u32>,
-    pub(super) excerpt: Option<String>,
-}
-
+use resume::{BookSource, ShelfExcerptCache};
 pub(super) const TEXT_DISPLAY: f32 = 24.0;
 pub(super) const TEXT_HEADING: f32 = 17.0;
 pub(super) const TEXT_BODY: f32 = 14.0;
@@ -809,6 +805,18 @@ pub struct ReadingApp {
     store: Store,
     page: Page,
     webview: Option<Entity<WebView>>,
+    #[cfg(all(target_os = "windows", not(test)))]
+    reader_shell: Option<(platform::ReaderPayload, mpsc::Receiver<String>)>,
+    #[cfg_attr(test, allow(dead_code))]
+    reader_prewarm: Option<prewarm::ReaderPrewarm>,
+    #[cfg_attr(test, allow(dead_code))]
+    prewarm_last_attempt: Option<(String, Instant)>,
+    #[cfg_attr(test, allow(dead_code))]
+    prewarm_last_failure: Option<(String, Instant)>,
+    #[cfg_attr(test, allow(dead_code))]
+    hovered_book: Option<(String, Instant)>,
+    /// Set when a page switch is requested; cleared by the first frame of that page.
+    pending_page_report: Option<Page>,
     session: String,
     session_seq: u64,
     active_book: Option<String>,
@@ -969,6 +977,8 @@ pub struct ReadingApp {
     chime_audio: Option<(rodio::OutputStream, rodio::Sink)>,
     dirty: bool,
     last_save: Instant,
+    reader_source: Option<BookSource>,
+    reader_cfi: Option<String>,
     reader_load_started: Option<Instant>,
     reader_retry_used: bool,
     session_location_confirmed: bool,
@@ -1089,6 +1099,7 @@ pub struct ReadingApp {
     radio_webview_ready: bool,
     radio_webview_failed: bool,
     radio_webview_was_visible: bool,
+    radio_prewarm_attempted_at: Option<Instant>,
     radio_session: String,
     radio_request: u64,
     radio_last_event: u64,
@@ -1459,6 +1470,13 @@ impl ReadingApp {
             store,
             page: Page::Shelf,
             webview: None,
+            #[cfg(all(target_os = "windows", not(test)))]
+            reader_shell: None,
+            reader_prewarm: None,
+            prewarm_last_attempt: None,
+            prewarm_last_failure: None,
+            hovered_book: None,
+            pending_page_report: None,
             session: String::new(),
             session_seq: 0,
             active_book: None,
@@ -1623,6 +1641,8 @@ impl ReadingApp {
             chime_audio: None,
             dirty: false,
             last_save: Instant::now(),
+            reader_source: None,
+            reader_cfi: None,
             reader_load_started: None,
             reader_retry_used: false,
             session_location_confirmed: false,
@@ -1740,6 +1760,7 @@ impl ReadingApp {
             radio_webview_ready: false,
             radio_webview_failed: false,
             radio_webview_was_visible: false,
+            radio_prewarm_attempted_at: None,
             radio_session: String::new(),
             radio_request: 0,
             radio_last_event: 0,
@@ -2608,77 +2629,34 @@ impl ReadingApp {
                 .is_some_and(|l| !glow_core::model::valid_cfi(&l.cfi))
         })
     }
-    fn ensure_shelf_resume_excerpt(&mut self) {
-        let Some((_, book)) = self.current_study_resume_book() else {
-            self.shelf_excerpt_cache = None;
-            return;
-        };
-        let book_id = book.id.clone();
-        let cfi = book.location.as_ref().map(|loc| loc.cfi.clone());
-        let chapter = book.chapter.clone();
-        let progress = book.progress.map(|p| p.clamp(0.0, 1.0));
-        let permille = progress.map(|p| (p * 1000.0).round() as u32);
-        if let Some(cached) = &self.shelf_excerpt_cache
-            && cached.book_id == book_id
-            && cached.cfi == cfi
-            && cached.progress_permille == permille
-        {
-            return;
+    fn resume_excerpt(ctx: &glow_core::book_context::SpoilerSafeContext) -> Option<String> {
+        if ctx.total_read_chars == 0 || ctx.recent_tail.trim().is_empty() {
+            return None;
         }
-        let epub_path = self
-            .store
-            .root
-            .join("books")
-            .join(&book_id)
-            .join("book.epub");
-        let excerpt = fs::read(epub_path)
-            .ok()
-            .and_then(|bytes| {
-                glow_core::book_context::build_spoiler_safe_context(
-                    &bytes,
-                    &book.title,
-                    &book.author,
-                    cfi.as_deref(),
-                    chapter.as_deref(),
-                    progress,
-                )
-                .ok()
-            })
-            .filter(|ctx| ctx.total_read_chars > 0 && !ctx.recent_tail.trim().is_empty())
-            .and_then(|ctx| {
-                let mut picked = Vec::new();
-                for para in ctx.recent_tail.lines().rev() {
-                    let clean = para.trim();
-                    if clean.is_empty() || clean == ctx.cutoff_chapter_title.trim() {
-                        continue;
-                    }
-                    picked.push(clean);
-                    if picked.iter().map(|p| p.chars().count()).sum::<usize>() >= 120
-                        || picked.len() >= 2
-                    {
-                        break;
-                    }
-                }
-                picked.reverse();
-                let joined = picked.join(" ");
-                let trimmed = joined.trim();
-                if trimmed.is_empty() {
-                    None
-                } else if trimmed.chars().count() > 176 {
-                    Some(format!(
-                        "{}…",
-                        trimmed.chars().take(176).collect::<String>().trim_end()
-                    ))
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            });
-        self.shelf_excerpt_cache = Some(ShelfExcerptCache {
-            book_id,
-            cfi,
-            progress_permille: permille,
-            excerpt,
-        });
+        let mut picked = Vec::new();
+        for para in ctx.recent_tail.lines().rev() {
+            let clean = para.trim();
+            if clean.is_empty() || clean == ctx.cutoff_chapter_title.trim() {
+                continue;
+            }
+            picked.push(clean);
+            if picked.iter().map(|p| p.chars().count()).sum::<usize>() >= 120 || picked.len() >= 2 {
+                break;
+            }
+        }
+        picked.reverse();
+        let joined = picked.join(" ");
+        let trimmed = joined.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.chars().count() > 176 {
+            Some(format!(
+                "{}…",
+                trimmed.chars().take(176).collect::<String>().trim_end()
+            ))
+        } else {
+            Some(trimmed.to_owned())
+        }
     }
     pub(super) fn reader_available_width(&self, window: &Window) -> f32 {
         let chrome_w = if self.is_sidebar_visible() {
@@ -2965,6 +2943,32 @@ impl ReadingApp {
                 "count": self.motion_frame_requests,
                 "reason": reason,
                 "page": format!("{:?}", self.page),
+            }));
+        }
+    }
+
+    /// Book-open timeline for `GLOW_PERF_TRACE_FILE`: click -> bytes -> command -> opened.
+    pub(super) fn record_perf_open(&self, event: &'static str, book_id: Option<&str>) {
+        if let Some(tracer) = &self.perf_tracer {
+            tracer.log(serde_json::json!({
+                "ts_ms": tracer.ts_ms(),
+                "kind": "book_open",
+                "event": event,
+                "book_id": book_id,
+                "page": format!("{:?}", self.page),
+            }));
+        }
+    }
+
+    /// Page-switch timeline: click -> the first frame of the new page.
+    pub(super) fn record_perf_page(&self, event: &'static str, page: &Page) {
+        if let Some(tracer) = &self.perf_tracer {
+            tracer.log(serde_json::json!({
+                "ts_ms": tracer.ts_ms(),
+                "kind": "page_switch",
+                "event": event,
+                "page": format!("{page:?}"),
+                "render_count": self.perf_render_count,
             }));
         }
     }
@@ -3389,13 +3393,32 @@ impl ReadingApp {
             cx,
         );
     }
+    fn can_resume_reader(&self, book: &glow_core::Book) -> bool {
+        self.opened
+            && self.session_location_confirmed
+            && self.active_book.as_ref() == Some(&book.id)
+            && self.reader_cfi.is_some()
+            && self.reader_cfi.as_ref() == book.location.as_ref().map(|loc| &loc.cfi)
+            && self.reader_source.is_some()
+            && self.reader_source
+                == BookSource::read(
+                    &self
+                        .store
+                        .root
+                        .join("books")
+                        .join(&book.id)
+                        .join("book.epub"),
+                    &book.id,
+                )
+    }
+
     fn open(
         &mut self,
         id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        self.save();
+        self.record_perf_open("begin", Some(id));
         let book = self
             .store
             .state
@@ -3408,15 +3431,53 @@ impl ReadingApp {
                     self.tr("书籍已不在书架中", "Book is no longer in your library")
                 )
             })?;
-        let bytes = fs::read(
-            self.store
-                .root
-                .join("books")
-                .join(&book.id)
-                .join("book.epub"),
-        )?;
-        if let Some(view) = self.webview.take() {
-            view.update(cx, |v, _| v.hide());
+        let path = self
+            .store
+            .root
+            .join("books")
+            .join(&book.id)
+            .join("book.epub");
+        let source = BookSource::read(&path, &book.id);
+        // A prewarmed session for exactly this file is already open in the background:
+        // adopting it makes the click a single frame.
+        if self.adopt_prewarm(id, &source, window, cx) {
+            self.record_perf_open("saved", Some(id));
+            return Ok(());
+        }
+        let bytes = fs::read(path)?;
+        self.record_perf_open("bytes_read", Some(id));
+        #[cfg(all(target_os = "windows", not(test)))]
+        {
+            if self.reader_shell.is_none() {
+                self.start_reader_shell(window, cx)?;
+            }
+            let (payload, rx) = self.reader_shell.take().expect("fresh reader shell");
+            payload
+                .set(bytes)
+                .map_err(|_| anyhow::anyhow!("阅读会话已绑定书籍"))?;
+            self.rx = Some(rx);
+            // Ready may already be queued while the reader was hidden.
+            self.event_wakeup.signal();
+        }
+        #[cfg(any(not(target_os = "windows"), test))]
+        {
+            let (tx, rx) = mpsc::sync_channel(128);
+            let session = self.next_reader_session();
+            let view = platform::create_reader(
+                window,
+                cx,
+                session.clone(),
+                bytes,
+                self.store.root.clone(),
+                self.reader_boot_theme(),
+                tx,
+                self.event_wakeup.notifier_fn(),
+            )?;
+            if let Some(old) = self.webview.replace(view) {
+                old.update(cx, |v, _| v.hide());
+            }
+            self.session = session;
+            self.rx = Some(rx);
         }
         if self.page == Page::Radio {
             self.park_radio_webview(cx);
@@ -3425,87 +3486,100 @@ impl ReadingApp {
                 self.send_radio(RadioBridgeCommand::SetActive { active: false }, cx);
             }
         }
+        self.activate_book_session(id, false, window, cx);
+        self.reader_source = source;
+        self.save();
+        self.record_perf_open("saved", Some(id));
+        Ok(())
+    }
+
+    fn next_reader_session(&mut self) -> String {
         self.session_seq = self.session_seq.wrapping_add(1);
-        let session = format!(
-            "{}-{}-{}",
-            id,
+        format!(
+            "reader-{}-{}",
             glow_core::model::now().replace([':', '.'], "-"),
             self.session_seq
-        );
-        self.session = session.clone();
-        let (tx, rx) = mpsc::sync_channel(128);
-        let boot_theme = platform::ReaderBootTheme {
+        )
+    }
+
+    fn reader_boot_theme(&self) -> platform::ReaderBootTheme {
+        platform::ReaderBootTheme {
             paper_hex: self.theme().paper.clone(),
             text_hex: self.theme().text.clone(),
             dark: self.is_dark(),
-        };
-        let on_ipc = self.event_wakeup.notifier_fn();
-        #[cfg(all(target_os = "windows", not(test)))]
-        {
-            let raw_handle = wry::raw_window_handle::HasWindowHandle::window_handle(window)
-                .map_err(|e| anyhow::anyhow!("阅读组件启动失败：{e}"))?
-                .as_raw();
-            let root = self.store.root.clone();
-            let async_session = session.clone();
-            self.webview = None;
-            cx.spawn_in(window, async move |this, cx| {
-                futures_timer::Delay::new(Duration::ZERO).await;
-                let should_build = this
-                    .read_with(cx, |app, _| {
-                        app.session == async_session
-                            && app.webview.is_none()
-                            && app.active_book.is_some()
-                    })
-                    .unwrap_or(false);
-                if !should_build {
-                    return;
-                }
-                let built = platform::build_reader_raw(
-                    raw_handle,
-                    async_session.clone(),
-                    bytes,
-                    root,
-                    boot_theme,
-                    tx,
-                    on_ipc,
-                );
-                let _ = this.update_in(cx, |app, window, cx| {
-                    if app.session != async_session || app.active_book.is_none() {
-                        return;
-                    }
-                    match built {
-                        Ok(raw_webview) => {
-                            let view = cx.new(|cx| WebView::new(raw_webview, window, cx));
-                            app.webview = Some(view);
-                            app.schedule_next_deadline_wakeup(window, cx);
-                            cx.notify();
-                        }
-                        Err(err) => {
-                            app.reader_load_started = None;
-                            app.error = Some(err.to_string());
-                            cx.notify();
-                        }
-                    }
-                });
-            })
-            .detach();
         }
-        #[cfg(any(not(target_os = "windows"), test))]
-        {
-            self.webview = Some(platform::create_reader(
-                window,
-                cx,
-                session,
-                bytes,
-                self.store.root.clone(),
+    }
+
+    #[cfg(all(target_os = "windows", not(test)))]
+    fn start_reader_shell(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let raw_handle = wry::raw_window_handle::HasWindowHandle::window_handle(window)
+            .map_err(|e| anyhow::anyhow!("阅读组件启动失败：{e}"))?
+            .as_raw();
+        if let Some(view) = self.webview.take() {
+            view.update(cx, |v, _| v.hide());
+        }
+        let root = self.store.root.clone();
+        let (tx, rx) = mpsc::sync_channel(128);
+        let payload = platform::ReaderPayload::default();
+        self.reader_shell = Some((payload.clone(), rx));
+        let on_ipc = self.event_wakeup.notifier_fn();
+        let boot_theme = self.reader_boot_theme();
+        let async_session = self.next_reader_session();
+        self.session = async_session.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            futures_timer::Delay::new(Duration::ZERO).await;
+            let should_build = this
+                .read_with(cx, |app, _| {
+                    app.session == async_session
+                        && app.webview.is_none()
+                        && (app.reader_shell.is_some() || app.active_book.is_some())
+                })
+                .unwrap_or(false);
+            if !should_build {
+                return;
+            }
+            let built = platform::build_reader_raw(
+                raw_handle,
+                async_session.clone(),
+                payload,
+                root,
                 boot_theme,
                 tx,
                 on_ipc,
-            )?);
-        }
-        self.rx = Some(rx);
-        self.activate_book_session(id, false, window, cx);
-        self.save();
+            )
+            .await;
+            let _ = this.update_in(cx, |app, window, cx| {
+                if app.session != async_session
+                    || (app.reader_shell.is_none() && app.active_book.is_none())
+                {
+                    return;
+                }
+                match built {
+                    Ok(raw_webview) => {
+                        let view = cx.new(|cx| WebView::new(raw_webview, window, cx));
+                        app.webview = Some(view);
+                        if app.reader_shell.is_some() {
+                            return;
+                        }
+                        app.schedule_next_deadline_wakeup(window, cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        if app.reader_shell.take().is_some() {
+                            return;
+                        }
+                        app.reader_load_started = None;
+                        app.error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
         Ok(())
     }
 
@@ -3525,6 +3599,8 @@ impl ReadingApp {
                 self.session_seq
             );
         }
+        self.reader_source = None;
+        self.reader_cfi = None;
         self.request = 0;
         self.last_event = 0;
         self.opened = false;
@@ -3535,6 +3611,13 @@ impl ReadingApp {
         self.reader_retry_used = false;
         self.active_book = Some(id.into());
         self.page = Page::Reader;
+        self.reset_reader_tools(window, cx);
+        self.toc.clear();
+        self.store.state.last_book = Some(id.into());
+        self.invalidate_stale_spoiler_state_for_book(id, cx);
+    }
+
+    fn reset_reader_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reader_sidebar_open = false;
         self.drawer.clear();
         self.search_results.clear();
@@ -3570,7 +3653,13 @@ impl ReadingApp {
                 && flag != "__footnote_ai_preview"
         });
         let now_utc = self.app_utc_now();
-        if let Some(opened_book) = self.store.state.books.iter().find(|b| b.id == id) {
+        if let Some(opened_book) = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| Some(&b.id) == self.active_book.as_ref())
+        {
             self.spoilers
                 .insert(format!("__reunion_checked:{}", opened_book.id));
             if Self::book_away_over_72h_at(opened_book, now_utc) {
@@ -3578,16 +3667,13 @@ impl ReadingApp {
                     .insert(format!("__reunion_eligible:{}", opened_book.id));
             }
         }
-        self.invalidate_stale_spoiler_state_for_book(id, cx);
         self.tts_last_synced_segment = None;
         self.highlight_note_target = None;
         self.zen_reveal_top = false;
         self.zen_reveal_bottom = false;
         self.zen_revealed_at = None;
-        self.toc.clear();
         self.search_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.store.state.last_book = Some(id.into());
     }
 }
 
@@ -3697,9 +3783,13 @@ impl Render for ReadingApp {
                 }
             }
         }
-        if self.page == Page::Shelf && self.shelf_tab == ShelfTab::Library {
-            self.ensure_shelf_resume_excerpt();
+        if (self.page == Page::Shelf && self.shelf_tab == ShelfTab::Library)
+            || (self.page == Page::Reader && !self.reunion_dismissed && !self.focus_mode)
+        {
+            self.ensure_resume_preview(cx);
         }
+        self.maybe_prewarm_reader(window, cx);
+        self.maybe_prewarm_radio(window, cx);
         if self.page == Page::Themes && self.settings_tab == SettingsTab::Spaces {
             self.ensure_gallery_images_loaded(cx);
         }
@@ -3710,6 +3800,14 @@ impl Render for ReadingApp {
             Page::Journal => self.journal(cx),
             Page::Themes => self.theme_page(cx),
         };
+        if self.pending_page_report.is_some() {
+            let target = self.pending_page_report.take();
+            if target.as_ref() == Some(&self.page) {
+                self.record_perf_page("first_frame", &self.page);
+            } else {
+                self.pending_page_report = target;
+            }
+        }
         let main = v_flex().flex_1().h_full().min_w_0().child(
             div()
                 .flex_1()

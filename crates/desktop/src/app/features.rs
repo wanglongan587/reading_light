@@ -3159,7 +3159,41 @@ impl ReadingApp {
         book_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let rebuilt = self.build_book_spoiler_context_by_id(book_id).ok();
+        // Rebuild the verified boundary only when some existing state uses it.
+        // Requests and late responses always perform their own fresh verification.
+        let has_companion = self
+            .store
+            .state
+            .books
+            .iter()
+            .any(|b| b.id == book_id && b.companion.is_some());
+        let needs_boundary = has_companion
+            || self
+                .companion_preview
+                .as_ref()
+                .is_some_and(|p| p.book_id == book_id)
+            || (self.active_book.as_deref() == Some(book_id)
+                && (matches!(
+                    self.echo_ai_preview,
+                    Some(EchoAiPreviewState::Authorized(_))
+                ) || self
+                    .echo
+                    .as_ref()
+                    .is_some_and(|e| !e.demo && !e.reply.trim().is_empty())
+                    || matches!(
+                        self.footnote_ai_preview,
+                        Some(FootnoteAiPreviewState::Authorized(_))
+                    )
+                    || self.footnote_ai_reply.is_some()
+                    || self
+                        .quote_card_companion_bound
+                        .as_ref()
+                        .is_some_and(|b| b.book_id == book_id)));
+        let rebuilt = if needs_boundary {
+            self.build_book_spoiler_context_by_id(book_id).ok()
+        } else {
+            None
+        };
         let current_bound = rebuilt.as_ref().and_then(|(_, ctx)| {
             self.store
                 .state
@@ -3262,14 +3296,7 @@ impl ReadingApp {
             }
         }
 
-        // 3. Invalidate shelf excerpt cache for this book
-        if self
-            .shelf_excerpt_cache
-            .as_ref()
-            .is_some_and(|c| c.book_id == book_id)
-        {
-            self.shelf_excerpt_cache = None;
-        }
+        // The preview cache compares the exact reading position before rendering.
         let _ = cx;
     }
 

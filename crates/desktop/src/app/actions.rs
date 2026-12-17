@@ -156,6 +156,7 @@ impl ReadingApp {
         }
         self.tick_features(window, cx);
         self.tick_radio(window, cx);
+        self.pump_prewarm(cx);
         let messages = self
             .rx
             .as_ref()
@@ -285,7 +286,7 @@ impl ReadingApp {
             }
         }
     }
-    fn bridge_highlight(highlight: &glow_core::Highlight) -> BridgeHighlight {
+    pub(super) fn bridge_highlight(highlight: &glow_core::Highlight) -> BridgeHighlight {
         BridgeHighlight {
             id: highlight.id.clone(),
             cfi: highlight.cfi.clone(),
@@ -297,6 +298,7 @@ impl ReadingApp {
         match event {
             BridgeEvent::Ready {} => {
                 self.reader_load_started = Some(Instant::now());
+                self.record_perf_open("reader_ready", self.active_book.as_deref());
                 let now_utc = self.app_utc_now();
                 if let Some(book) = self
                     .store
@@ -351,6 +353,7 @@ impl ReadingApp {
                 self.opened = true;
                 self.reader_load_started = None;
                 self.reader_retry_used = false;
+                self.record_perf_open("opened", self.active_book.as_deref());
                 let current = (
                     self.bridge_theme(),
                     ReaderMode::from_state_str(&self.store.state.mode),
@@ -371,17 +374,19 @@ impl ReadingApp {
                     return;
                 }
                 let active_id = self.active_book.clone();
-                let verified_in_last_chapter = active_id.as_deref().is_some_and(|book_id| {
-                    let epub_path = self
-                        .store
-                        .root
-                        .join("books")
-                        .join(book_id)
-                        .join("book.epub");
-                    fs::read(epub_path).ok().is_some_and(|bytes| {
-                        glow_core::book_context::is_cfi_in_last_readable_chapter(&bytes, &cfi)
-                    })
-                });
+                // Full spine and DOM verification is only relevant to the 100% gate.
+                let verified_in_last_chapter = progress.is_some_and(|p| p >= 0.9999)
+                    && active_id.as_deref().is_some_and(|book_id| {
+                        let epub_path = self
+                            .store
+                            .root
+                            .join("books")
+                            .join(book_id)
+                            .join("book.epub");
+                        fs::read(epub_path).ok().is_some_and(|bytes| {
+                            glow_core::book_context::is_cfi_in_last_readable_chapter(&bytes, &cfi)
+                        })
+                    });
                 let mut reached_verified_end = false;
                 let updated_book_id = if let Some(book) = self
                     .store
@@ -390,6 +395,7 @@ impl ReadingApp {
                     .iter_mut()
                     .find(|b| Some(&b.id) == active_id.as_ref())
                 {
+                    self.reader_cfi = Some(cfi.clone());
                     book.location = Some(Location {
                         book_id: book.id.clone(),
                         cfi,
@@ -816,6 +822,10 @@ impl ReadingApp {
                 let leaving_radio = self.page == Page::Radio && page != Page::Radio;
                 let entering_radio = page == Page::Radio && self.page != Page::Radio;
                 let changed_page = self.page != page;
+                if changed_page {
+                    self.pending_page_report = Some(page.clone());
+                    self.record_perf_page("request", &page);
+                }
                 if entering_radio {
                     self.save_radio_return_point(window, cx);
                 } else if leaving_radio {
@@ -855,9 +865,11 @@ impl ReadingApp {
                 self.radio_dial_dragging = false;
                 self.radio_drag_mhz = None;
                 self.radio_vol_dragging = false;
-                self.install_native_theme(cx);
-                if was_previewing && self.opened {
-                    self.configure(cx);
+                if was_previewing {
+                    self.install_native_theme(cx);
+                    if self.opened {
+                        self.configure(cx);
+                    }
                 }
                 if page == Page::Radio {
                     if entering_radio {
@@ -881,7 +893,9 @@ impl ReadingApp {
                     }
                     self.ensure_radio_telemetry_loop(window, cx);
                 }
-                self.save();
+                if self.dirty {
+                    self.save();
+                }
             }
             Action::Import => {
                 self.hide(cx);
@@ -917,7 +931,30 @@ impl ReadingApp {
                 })
                 .detach();
             }
-            Action::Open(id) => self.open(&id, window, cx)?,
+            Action::Open(id) => {
+                if self.webview.is_some()
+                    && self
+                        .store
+                        .state
+                        .books
+                        .iter()
+                        .find(|b| b.id == id)
+                        .is_some_and(|book| self.can_resume_reader(book))
+                {
+                    self.reset_reader_tools(window, cx);
+                    self.perform(Action::Page(Page::Reader), window, cx)?;
+                    if self.last_sent_reader_config.as_ref()
+                        != Some(&(
+                            self.bridge_theme(),
+                            ReaderMode::from_state_str(&self.store.state.mode),
+                        ))
+                    {
+                        self.configure(cx);
+                    }
+                } else {
+                    self.open(&id, window, cx)?;
+                }
+            }
             Action::OpenAt(target) => {
                 let (id, cfi) = *target;
                 if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == id) {

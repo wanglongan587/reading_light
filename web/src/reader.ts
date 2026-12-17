@@ -616,6 +616,14 @@ function triggerPageTransition(){
  reader.classList.add('page-settling');
  requestAnimationFrame(()=>requestAnimationFrame(()=>reader.classList.remove('page-settling')));
 }
+// Opt-in phase timeline for the open path (window.__glowPhases). Costs one array push per phase.
+const phaseLog:{label:string;at:number}[]=[];
+let phaseT0=0;
+function phase(label:string){
+ if(!phaseT0)phaseT0=performance.now();
+ phaseLog.push({label,at:+(performance.now()-phaseT0).toFixed(1)});
+}
+(window as unknown as {__glowPhases?:typeof phaseLog}).__glowPhases=phaseLog;
 async function withTimeout<T>(task:Promise<T>,milliseconds:number,label:string):Promise<T>{
  let timer:ReturnType<typeof setTimeout>|undefined;
  try{
@@ -633,6 +641,7 @@ async function displayChapter(target?:string,displayTimeoutMs=15000){
  failureContext+=`|display=${String(target).slice(0,120)}`;
  try{
   await withTimeout(Promise.resolve(section.load(book.load.bind(book))),10000,t('章节内容','Chapter content'));
+  phase('display:section-loaded');
  }catch(error){
   if(!(error instanceof TimeoutError))throw error;
   failureContext+='|load-retry';
@@ -647,6 +656,7 @@ async function displayChapter(target?:string,displayTimeoutMs=15000){
  try{
   await withTimeout(Promise.race([active.display(target),displayError]),displayTimeoutMs,t('章节','Chapter'));
   failureContext+='|displayed';
+  phase('display:rendition-displayed');
  }finally{
   active.off('displayError',onError);
  }
@@ -1187,6 +1197,7 @@ async function syncIframeFont(doc:Document){
 }
 async function prepareContent(content:any){
  const doc:Document=content.document;
+ phase('content:start');
  syncIframeCssVars(doc);
  syncFrameTitle(content);
  // Inject CSS-variable stylesheet once per iframe document; subsequent theme/typography updates mutate CSS vars in-place.
@@ -1206,9 +1217,11 @@ async function prepareContent(content:any){
    });
   }
   try{await withTimeout(doc.fonts.ready,2500,t('字体','Font'));}catch{}
+  phase('content:fonts-ready');
  }
  if(doc.documentElement.dataset.glowBound)return;
  doc.documentElement.dataset.glowBound='yes';
+ phase('content:bound');
  if(!content.__glowTextHeightPatched&&typeof content.textHeight==='function'){
   content.__glowTextHeightPatched=true;
   const origTextHeight=content.textHeight.bind(content);
@@ -2100,7 +2113,8 @@ function patchViewManager(manager:any){
     excerpt:'',
    };
    activePinnedAnchor=targetAnchor;
-   await ContinuousProto.fill.call(this);
+   const restoreQueue=expediteSetup(this.q);
+   try{await ContinuousProto.fill.call(this);}finally{restoreQueue?.();}
    for(const v of (this.views?.displayed?.()||[])){
     if(v?.contents?.document){
      await prepareContent(v.contents);
@@ -2125,6 +2139,15 @@ function patchViewManager(manager:any){
   });
  };
 }
+// epub.js queues book.opened, start, attachTo and display on separate RAFs.
+// Keep promise ordering, but drain setup work before the next paint. The explicit
+// frame boundaries in display() still stabilize fonts, layout and the CFI.
+function expediteSetup(queue:any){
+ if(!queue||typeof queue.tick!=='function')return;
+ const tick=queue.tick;
+ queue.tick=(run:()=>void)=>queueMicrotask(run);
+ return ()=>{queue.tick=tick;};
+}
 function mountRendition(){
  if(!book)return;
  appliedHighlights.clear();
@@ -2133,6 +2156,9 @@ function mountRendition(){
  lastObservedW=reader.clientWidth;
  lastObservedH=reader.clientHeight;
  rendition=book.renderTo(reader,{width:'100%',height:'100%',flow:mode==='paginated'?'paginated':'scrolled-doc',manager:'continuous',spread:'none',allowScriptedContent:false});
+ const mounted=rendition;
+ const restoreQueue=expediteSetup(mounted.q);
+ mounted.once('attached',()=>restoreQueue?.());
  rendition.hooks.content.register(prepareContent);
  rendition.on('attached',()=>{
   if(rendition?.manager){
@@ -2174,6 +2200,7 @@ function mountRendition(){
  applyHighlights(bookHighlights);
 }
 async function open(cmd:Extract<Command,{kind:'open'}>){
+ phaseLog.length=0;phaseT0=0;phase('open:start');
  readerFailed=false;pendingReflow=false;pendingModeRemount=false;pendingLocationSync=false;anchorPinActive=false;pendingResizeAfterReflow=false;queuedConfigure=null;savedHiddenAnchor=null;lastStableState=null;lastStableAnchor=null;lastProgrammaticScroll=null;userScrollSeq++;lastReadableSpineIdx=-1;activeEndSelectionCfi='';activeSelectionReversed=false;
  const own=++generation;clearOpenWatchdog();
  theme=cmd.theme!;mode=cmd.mode||'scrolled';
@@ -2183,9 +2210,12 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  updateProgressBar(0);
  rendition?.destroy();book?.destroy();reader.replaceChildren();marginMarkers.replaceChildren();currentCfi='';currentEndCfi='';currentHref='';displayedPage=0;displayedTotal=0;selectedText='';selectedCfi='';locationsReady=false;appliedHighlights.clear();
  const response=await withTimeout(fetch(cmd.url!),15000,t('书籍文件','Book file'));if(!response.ok)throw new Error('book load');
+ phase('open:fetched');
  const data=await withTimeout(response.arrayBuffer(),30000,t('书籍内容','Book content'));if(disposed||own!==generation)return;
+ phase('open:bytes');
  book=ePub(data as any,{replacements:'blobUrl'});
  await withTimeout(Promise.resolve(book.ready),20000,t('书籍结构','Book structure'));if(disposed||own!==generation)return;
+ phase('open:book-ready');
  lastReadableSpineIdx=computeLastReadableSpineIndex();
  let entries:{label:string;href:string}[]=[];
  try{
@@ -2195,12 +2225,14 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
   if(error instanceof Error)console.error(`[GLOW_READER] ${error.message}`);
  }
  if(disposed||own!==generation)return;
+ phase('open:nav');
  tocEntries=entries;bookHighlights=cmd.highlights??[];
  send({kind:'toc',entries});
  mountRendition();
  await rendition.started;
  if(rendition?.manager)patchViewManager(rendition.manager);
  await applyTheme();
+ phase('open:mounted');
  setStatus(entries.length?t('目录已整理，正在找到你上次停留的页面…','Locating your last reading position...'):t('正在找到可阅读的正文…','Finding readable content...'));
  const firstHref=firstReadableHref(entries,book);
  const requested=cmd.cfi||firstHref;
@@ -2210,6 +2242,7 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
    if(error instanceof Error)console.error(`[GLOW_READER] ${error.message}`);
   }
  }
+ phase('open:displayed');
  if(!displayed){
   try{rendition?.destroy();}catch{}
   rendition=undefined;
@@ -2227,11 +2260,12 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  await applyTheme();
  syncScrolledBottomSpacer();
  try{await withTimeout(captureLocation(),5000,t('阅读位置','Reading position'));}catch{}
+ phase('open:located');
  if(disposed||own!==generation)return;
  if(currentCfi){
   lastStableState={cfi:currentCfi,endCfi:currentEndCfi,href:currentHref,theme:{...theme},mode};
  }
- setStatus('');clearOpenWatchdog();send({kind:'opened'});
+ setStatus('');clearOpenWatchdog();phase('open:opened');send({kind:'opened'});
  void generateLocations(own);
 }
 async function captureLocation(preserveStableAnchor=false){
@@ -2249,7 +2283,12 @@ async function captureLocation(preserveStableAnchor=false){
 }
 async function generateLocations(own:number){
  try{
+  // epub.js sleeps 100ms between spine sections by default, which turns a 27-chapter book
+  // into ~3s of dead time before the progress percentage exists. Yield just enough to keep
+  // scrolling and input responsive.
+  if(book?.locations&&typeof book.locations.pause==='number')book.locations.pause=8;
   await withTimeout(Promise.resolve(book.locations.generate(1600)),60000,t('阅读进度','Reading locations'));
+  phase('locations:ready');
   if(disposed||own!==generation)return;
   locationsReady=true;
   if(relocating||anchorPinActive||pendingReflow||pendingModeRemount||isReaderHidden()){

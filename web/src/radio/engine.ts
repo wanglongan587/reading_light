@@ -16,6 +16,7 @@ import {
   createPointSeedData,
   POINT_CLOUD_FRAG_SHADER,
   POINT_CLOUD_VERT_SHADER,
+  DUST_VERT_SHADER,
   POINT_COMPOSITE_FRAG_SHADER,
   POINT_DEFAULT_COUNT,
   POINT_SEED_TEX_HEIGHT,
@@ -84,6 +85,11 @@ export interface RadioRendererOptions {
 export interface RadioRenderer {
   readonly kind: RadioRendererKind;
   setState(state: RadioBridgeState, stateRev: number): void;
+  /**
+   * Compile and link the GPU programs for the current scene while the stage is still parked,
+   * so the first visible frame does not pay the driver link cost.
+   */
+  warmUp(): void;
   setTelemetry(packet: ArrayLike<number>): void;
   setActive(active: boolean): void;
   setFrozen(frozen: boolean): void;
@@ -340,6 +346,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private pointTex: WebGLTexture | null = null;
 
   // Point cloud preset morph (the same cloud re-forms into the next shape)
+  private dustOnly = false;
+  private firstPaintPending = true;
+  private parked = false;
   private pointPreset = 0;
   private pointPrevPreset = 0;
   private pointMorph = 0;
@@ -389,15 +398,10 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.canvas.addEventListener('webglcontextlost', this.handleContextLost, false);
     this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
 
-    this.logicalWidth = Math.max(1, Math.round(canvas.clientWidth || 1280));
-    this.logicalHeight = Math.max(1, Math.round(canvas.clientHeight || 720));
-    this.dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
-
     this.detectSoftwareGl();
     this.initGpuResources();
-    this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
-    this.renderFrame(0);
-    this.syncLoopState();
+    // The host supplies the viewport immediately after construction. A parked
+    // WebView can have zero area and must not allocate a desktop-sized stage.
   }
 
   private detectSoftwareGl(): void {
@@ -450,6 +454,22 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.state?.visual.scene ?? 'auto',
       this.state?.station_id ?? 'lofi-rain'
     );
+  }
+
+  private warmed = false;
+
+  warmUp(): void {
+    // Only when the host really parked the stage off-screen. A visible stage must keep its
+    // first-frame budget for the user, never for speculative GPU work.
+    if (this.warmed || this.destroyed || this.contextLost || this.fallback) return;
+    if (!this.isPageHidden()) return;
+    this.warmed = true;
+    try {
+      this.ensurePrograms(this.getResolvedScene());
+    } catch {
+      // A failed warm-up must never break the stage: renderFrame retries lazily.
+      this.warmed = false;
+    }
   }
 
   private getTimeScale(): number {
@@ -505,12 +525,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
     this.syncLoopState();
     this.syncVideoPlayback();
-    if (this.isReducedMotion() || this.frozen || this.isPausedIdle() || !this.active) {
-      this.lastStepTimeDelta = 0;
-      if (!this.isPageHidden()) {
-        this.renderFrame(0);
-      }
-    }
   }
 
   setTelemetry(packet: ArrayLike<number>): void {
@@ -562,10 +576,16 @@ class WebGL2RadioRenderer implements RadioRenderer {
       return;
     }
     this.active = active;
+    this.parked = !active;
     if (!active) {
+      // Parked: link the current scene's programs now so the next activation only paints.
+      this.warmUp();
       this.lastStepTimeDelta = 0;
+      if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    } else {
+      this.syncLoopState();
     }
-    this.syncLoopState();
     this.syncVideoPlayback();
   }
 
@@ -590,9 +610,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     const density = Math.max(0.05, Math.min(1.5, scale));
     this.pointCount = Math.max(1, Math.round(POINT_DEFAULT_COUNT * density));
     this.hearthEmberCount = Math.max(1, Math.round(HEARTH_DEFAULT_COUNT * density));
-    if (this.isReducedMotion() || this.frozen) {
-      this.renderFrame(0);
-    }
+    if (this.isReducedMotion() || this.frozen) this.syncLoopState();
   }
 
   setTextRect(rect: RadioTextRect): void {
@@ -606,9 +624,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       w: Number.isFinite(rect.w) ? rect.w : 0,
       h: Number.isFinite(rect.h) ? rect.h : 0,
     };
-    if (this.isReducedMotion() || this.frozen) {
-      this.renderFrame(0);
-    }
+    if (this.isReducedMotion() || this.frozen) this.syncLoopState();
   }
 
   setPointer(px: number, py: number, down: boolean, speed: number): void {
@@ -670,7 +686,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.hasBackdropTex = false;
       this.backdropKind = this.proceduralBackdrop() ?? 'none';
       this.uploadFallbackImagePixel();
-      this.renderFrame(0);
       this.syncLoopState();
       return;
     }
@@ -705,7 +720,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
       if (!this.contextLost && !this.fallback) {
         this.uploadBitmapToTexture(bmp);
-        this.renderFrame(0);
       }
       this.syncLoopState();
     } catch (err) {
@@ -723,7 +737,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.backdropKind = 'none';
       this.uploadFallbackImagePixel();
       this.options.onBackdropError?.(err instanceof Error ? err.message : String(err));
-      this.renderFrame(0);
       this.syncLoopState();
     }
   }
@@ -752,7 +765,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.videoCommittedReadyState = 0;
       this.videoErrorCode = 0;
       this.uploadFallbackImagePixel();
-      this.renderFrame(0);
       this.syncLoopState();
       return;
     }
@@ -801,7 +813,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.videoLoadMs = Math.round(performance.now() - this.videoLoadStartedAt);
       this.uploadFallbackImagePixel();
       this.options.onBackdropError?.(reason);
-      this.renderFrame(0);
       this.syncLoopState();
     };
 
@@ -845,7 +856,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.videoLastTime = video.currentTime;
       this.videoHasNewFrame = false;
       this.recordVideoEvent(`ready:${eventName}:${vw}x${vh}:${this.videoLoadMs}ms`);
-      this.renderFrame(0);
       this.syncLoopState();
       this.syncVideoPlayback();
     };
@@ -1005,6 +1015,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.fallback.resize(width, height, dpr);
       return;
     }
+    if (width <= 0 || height <= 0) return;
     const nextW = Math.max(1, Math.round(width));
     const nextH = Math.max(1, Math.round(height));
     const nextDpr = Math.max(1, Math.min(2, dpr || 1));
@@ -1012,7 +1023,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     if (!this.fbosInitialized || !this.hasExplicitResize) {
       this.hasExplicitResize = true;
       this.applyImmediateResize(nextW, nextH, nextDpr);
-      this.renderFrame(0);
+      this.syncLoopState();
       return;
     }
 
@@ -1030,7 +1041,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.resizeDebounceId = null;
       if (!this.destroyed && !this.contextLost && !this.fallback) {
         this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
-        this.renderFrame(0);
+        this.syncLoopState();
       }
     }, 100);
   }
@@ -1168,7 +1179,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
     } else if (this.currentBitmap) {
       this.uploadBitmapToTexture(this.currentBitmap);
     }
-    this.renderFrame(0);
     this.syncLoopState();
   };
 
@@ -1281,6 +1291,44 @@ class WebGL2RadioRenderer implements RadioRenderer {
     return { program, uniforms };
   }
 
+  // Link only the passes used by the current scene. Keep them until context loss.
+  private ensurePrograms(scene: RadioSceneKind): void {
+    this.progBackdrop ??= this.buildProgram(
+      FULLSCREEN_VERT_SHADER,
+      BACKDROP_FRAG_SHADER,
+      ['uImageTex'],
+      'backdrop'
+    );
+    if (scene === 'rain_glass') {
+      this.progRainMask ??= this.buildProgram(FULLSCREEN_VERT_SHADER, RAIN_MASK_FRAG_SHADER,
+        ['uPrevMaskTex', 'uPrevPointer'], 'rainMask');
+      this.progRainGlass ??= this.buildProgram(FULLSCREEN_VERT_SHADER, RAIN_GLASS_FRAG_SHADER,
+        ['uBackdropTex', 'uMaskTex'], 'rainGlass');
+    } else if (scene === 'hearth_ember') {
+      this.progHearthEmber ??= this.buildProgram(HEARTH_EMBER_VERT_SHADER, HEARTH_EMBER_FRAG_SHADER,
+        ['uParticleSeedTex', 'uSeedTexWidth'], 'hearthEmber');
+      this.progHearthComposite ??= this.buildProgram(FULLSCREEN_VERT_SHADER, HEARTH_COMPOSITE_FRAG_SHADER,
+        ['uBackdropTex', 'uParticleTex'], 'hearthComposite');
+    } else if (scene === 'moonlit_caustics') {
+      this.progMoonlitCaustics ??= this.buildProgram(FULLSCREEN_VERT_SHADER, MOONLIT_CAUSTICS_FRAG_SHADER,
+        ['uBackdropTex', 'uRipples[0]', 'uRipples', 'uBreathe478'], 'moonlitCaustics');
+    } else {
+      if (scene !== 'pure_glass') {
+        const dust = scene === 'dust_particles' && this.pointPreset === 0 && this.pointMorph === 0;
+        if (!this.progPointCloud || (this.dustOnly && !dust)) {
+          if (this.progPointCloud) this.gl.deleteProgram(this.progPointCloud.program);
+          this.dustOnly = dust;
+          this.progPointCloud = this.buildProgram(dust ? DUST_VERT_SHADER : POINT_CLOUD_VERT_SHADER,
+            POINT_CLOUD_FRAG_SHADER,
+            ['uParticleSeedTex', 'uBackdropTex', 'uSeedTexWidth', 'uStride', 'uPreset', 'uPrevPreset', 'uMorph'],
+            'pointCloud');
+        }
+      }
+      this.progPointComposite ??= this.buildProgram(FULLSCREEN_VERT_SHADER, POINT_COMPOSITE_FRAG_SHADER,
+        ['uBackdropTex', 'uPointTex', 'uPointParams'], 'pointComposite');
+    }
+  }
+
   private initGpuResources(): void {
     const gl = this.gl;
     this.compileOk = true;
@@ -1298,56 +1346,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
     gl.bufferData(gl.UNIFORM_BUFFER, UBO_BYTE_LENGTH, gl.DYNAMIC_DRAW);
     gl.bindBufferBase(gl.UNIFORM_BUFFER, UBO_BINDING_POINT, this.ubo);
     gl.bindBuffer(gl.UNIFORM_BUFFER, null);
-
-    // Programs for all 4 scenes
-    this.progBackdrop = this.buildProgram(
-      FULLSCREEN_VERT_SHADER,
-      BACKDROP_FRAG_SHADER,
-      ['uImageTex'],
-      'backdrop'
-    );
-    this.progRainMask = this.buildProgram(
-      FULLSCREEN_VERT_SHADER,
-      RAIN_MASK_FRAG_SHADER,
-      ['uPrevMaskTex', 'uPrevPointer'],
-      'rainMask'
-    );
-    this.progRainGlass = this.buildProgram(
-      FULLSCREEN_VERT_SHADER,
-      RAIN_GLASS_FRAG_SHADER,
-      ['uBackdropTex', 'uMaskTex'],
-      'rainGlass'
-    );
-    this.progPointCloud = this.buildProgram(
-      POINT_CLOUD_VERT_SHADER,
-      POINT_CLOUD_FRAG_SHADER,
-      ['uParticleSeedTex', 'uBackdropTex', 'uSeedTexWidth', 'uStride', 'uPreset', 'uPrevPreset', 'uMorph'],
-      'pointCloud'
-    );
-    this.progPointComposite = this.buildProgram(
-      FULLSCREEN_VERT_SHADER,
-      POINT_COMPOSITE_FRAG_SHADER,
-      ['uBackdropTex', 'uPointTex', 'uPointParams'],
-      'pointComposite'
-    );
-    this.progHearthEmber = this.buildProgram(
-      HEARTH_EMBER_VERT_SHADER,
-      HEARTH_EMBER_FRAG_SHADER,
-      ['uParticleSeedTex', 'uSeedTexWidth'],
-      'hearthEmber'
-    );
-    this.progHearthComposite = this.buildProgram(
-      FULLSCREEN_VERT_SHADER,
-      HEARTH_COMPOSITE_FRAG_SHADER,
-      ['uBackdropTex', 'uParticleTex'],
-      'hearthComposite'
-    );
-    this.progMoonlitCaustics = this.buildProgram(
-      FULLSCREEN_VERT_SHADER,
-      MOONLIT_CAUSTICS_FRAG_SHADER,
-      ['uBackdropTex', 'uRipples[0]', 'uRipples', 'uBreathe478'],
-      'moonlitCaustics'
-    );
 
     // Source image/video texture (with 1x1 warm walnut fallback pixel)
     this.imageTex = gl.createTexture();
@@ -1644,25 +1642,14 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
   private syncLoopState(): void {
     if (this.destroyed || this.contextLost || this.fallback) return;
-    const videoStarvationGuard = this.softwareGl && this.videoLoading;
-    const shouldAnimate =
-      this.active &&
-      !this.isPageHidden() &&
-      !this.frozen &&
-      !this.isReducedMotion() &&
-      !this.isPausedIdle() &&
-      !videoStarvationGuard;
-    if (!shouldAnimate) {
+    if (!this.state || !this.fbosInitialized || this.parked || this.isPageHidden() || (this.softwareGl && this.videoLoading)) {
       this.lastStepTimeDelta = 0;
-      if (this.rafId !== null) {
-        cancelAnimationFrame(this.rafId);
-        this.rafId = null;
-      }
-      if (!this.isPageHidden() && !videoStarvationGuard) {
-        this.renderFrame(0);
-      }
+      if (this.rafId !== null) cancelAnimationFrame(this.rafId);
+      this.rafId = null;
       return;
     }
+    // State, layout and media callbacks can all invalidate the same frame.
+    // Even a paused stage needs just one composite of the latest inputs.
     if (this.rafId === null) {
       this.lastRafAt = performance.now();
       this.rafId = requestAnimationFrame(this.onRaf);
@@ -1673,15 +1660,17 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.rafId = null;
     if (this.destroyed || this.contextLost || this.fallback) return;
     const videoStarvationGuard = this.softwareGl && this.videoLoading;
-    if (
-      !this.active ||
-      this.isPageHidden() ||
-      this.frozen ||
-      this.isReducedMotion() ||
-      this.isPausedIdle() ||
-      videoStarvationGuard
-    ) {
+    if (this.parked || this.isPageHidden() || videoStarvationGuard) return;
+    if (this.firstPaintPending) {
+      // Allow the station text and controls to paint before the GPU driver
+      // links the first scene. Some Windows drivers block the JS thread here.
+      this.firstPaintPending = false;
+      this.rafId = requestAnimationFrame(this.onRaf);
+      return;
+    }
+    if (!this.active || this.frozen || this.isReducedMotion() || this.isPausedIdle()) {
       this.lastStepTimeDelta = 0;
+      this.renderFrame(0);
       return;
     }
 
@@ -1964,6 +1953,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
     // Point cloud preset morph: the same cloud re-forms into the next shape (~0.9s)
     const scene = this.getResolvedScene();
+    this.ensurePrograms(scene);
+    if (!this.compileOk || !this.linkOk) return;
     if (scene !== 'rain_glass' && scene !== 'hearth_ember' && scene !== 'moonlit_caustics') {
       const target = scene === 'pure_glass' ? this.pointPreset : pointPresetIndex(scene);
       if (target !== this.pointPreset) {

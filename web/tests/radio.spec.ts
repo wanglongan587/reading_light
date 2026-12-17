@@ -166,6 +166,37 @@ async function sampleCanvasGrid(page: Page) {
 }
 
 test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
+  test('launch skips placeholder GPU passes and coalesces paused state updates', async ({ page, baseURL }) => {
+    await installHarness(page);
+    await page.addInitScript(() => {
+      const proto = WebGL2RenderingContext.prototype;
+      const draw = proto.drawArrays;
+      (window as any).passes = 0;
+      proto.drawArrays = function (...args) {
+        (window as any).passes++;
+        return draw.apply(this, args);
+      };
+    });
+    const passes = () => page.evaluate(() => (window as any).passes as number);
+    await page.goto(`/radio.html?session=${SESSION}`);
+    await page.waitForFunction(() => window.__glowRadioDebug?.().renderer === 'webgl2');
+    expect(await passes()).toBe(0);
+    await sendCommand(page, 1, { kind: 'sync_stations', stations: makeStations(baseURL!) });
+    const state = makeState({ playing: false, paused: true });
+    await sendCommand(page, 2, { kind: 'sync_state', state_rev: 1, state });
+    await sendCommand(page, 3, { kind: 'set_active', active: true });
+    await page.waitForFunction(() => window.__glowRadioDebug?.().backdropKind === 'station_image');
+    expect((await sampleCanvasGrid(page)).nonBlackCount).toBeGreaterThan(0);
+    const first = await passes();
+    await page.evaluate(({ state, session }) => {
+      for (let i = 4; i <= 7; i++) {
+        window.glowRadioReceive!({ version: 1, session, request_id: i, kind: 'sync_state', state_rev: i, state: { ...state, dim_factor: i / 10 } });
+      }
+    }, { state, session: SESSION });
+    await sampleCanvasGrid(page);
+    // One rain frame has a backdrop, a wetness mask and a glass composite.
+    expect((await passes()) - first).toBe(3);
+  });
   test('renders all 4 WebGL2 M2 scenes, loads CORS-clean image & MP4 backdrops, supports 3 preset slots & D6 ritual, obeys CSP & watchdog', async ({
     page,
     baseURL,
