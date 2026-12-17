@@ -34,6 +34,12 @@ import {
 } from './shaders/hearthEmber';
 import { MOONLIT_CAUSTICS_FRAG_SHADER } from './shaders/moonlitCaustics';
 import { RAIN_GLASS_FRAG_SHADER, RAIN_MASK_FRAG_SHADER } from './shaders/rainGlass';
+import { fullscreenScene } from './scenes';
+
+/** Paused audio: the window keeps breathing at this fraction of the normal time scale. */
+const AMBIENT_IDLE_TIME_SCALE = 0.45;
+/** Paused audio: repaint at most this often (20 fps) so a paused radio stays cheap. */
+const AMBIENT_IDLE_MIN_INTERVAL_MS = 50;
 
 export type RadioRendererKind = 'webgl2' | 'canvas2d';
 
@@ -328,6 +334,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private progHearthEmber: CompiledProgram | null = null;
   private progHearthComposite: CompiledProgram | null = null;
   private progMoonlitCaustics: CompiledProgram | null = null;
+  /** Single-pass healing scenes (see scenes.ts), linked on first use and kept until context loss. */
+  private progScene = new Map<string, CompiledProgram>();
 
   private imageTex: WebGLTexture | null = null;
   private backdropFbo: WebGLFramebuffer | null = null;
@@ -442,12 +450,15 @@ class WebGL2RadioRenderer implements RadioRenderer {
     return Boolean(this.state?.reduced_motion || this.osReducedMotionQuery?.matches);
   }
 
-  private isPausedIdle(): boolean {
+  /**
+   * True when the audio is not playing. The stage does NOT freeze any more: a paused radio
+   * keeps breathing at AMBIENT_IDLE_TIME_SCALE so the window never turns into a dead still.
+   * Reduced motion, the freeze toggle, a parked stage and a hidden page still stop everything.
+   */
+  private isAmbientIdle(): boolean {
     if (!this.state) return true;
     const playing = Boolean(this.state.playing && !this.state.paused);
-    const breathe478 = this.state.lamp_mode === 'breathe_478';
-    const morphing = this.pointMorph > 0.001 || this.scatterAmount > 0.001;
-    return !playing && !breathe478 && !morphing;
+    return !playing && this.state.lamp_mode !== 'breathe_478';
   }
 
   private isPageHidden(): boolean {
@@ -485,13 +496,12 @@ class WebGL2RadioRenderer implements RadioRenderer {
   }
 
   private getTimeScale(): number {
-    if (this.isReducedMotion() || this.frozen || !this.active || this.isPausedIdle() || this.isPageHidden()) {
+    if (this.isReducedMotion() || this.frozen || !this.active || this.isPageHidden() || !this.state) {
       return 0;
     }
-    const preset = this.state?.visual.mood_preset ?? 'balanced';
-    if (preset === 'calm') return 0.55;
-    if (preset === 'expressive') return 1.35;
-    return 1.0;
+    const preset = this.state.visual.mood_preset ?? 'balanced';
+    const base = preset === 'calm' ? 0.55 : preset === 'expressive' ? 1.35 : 1.0;
+    return this.isAmbientIdle() ? base * AMBIENT_IDLE_TIME_SCALE : base;
   }
 
   private pushRipple(cx: number, cy: number, strength: number): void {
@@ -965,7 +975,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       !this.isPageHidden() &&
       !this.frozen &&
       !this.isReducedMotion() &&
-      !this.isPausedIdle()
+      !this.isAmbientIdle()
     );
   }
 
@@ -1073,7 +1083,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.isReducedMotion() ||
       this.frozen ||
       !this.active ||
-      this.isPausedIdle() ||
       this.isPageHidden();
     return {
       renderer: 'webgl2',
@@ -1134,6 +1143,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
   private resetGpuHandles(): void {
     this.fbosInitialized = false;
+    this.progScene.clear();
+    this.gpuFence = null;
     this.maskWidth = 0;
     this.maskHeight = 0;
     this.particleWidth = 0;
@@ -1312,6 +1323,23 @@ class WebGL2RadioRenderer implements RadioRenderer {
       ['uImageTex'],
       'backdrop'
     );
+    const fullscreen = fullscreenScene(scene);
+    if (fullscreen) {
+      if (!this.progScene.has(scene)) {
+        const built = this.buildProgram(
+          FULLSCREEN_VERT_SHADER,
+          fullscreen.frag,
+          [...fullscreen.uniforms],
+          `scene:${scene}`
+        );
+        if (built) this.progScene.set(scene, built);
+      }
+      if (fullscreen.usesMask) {
+        this.progRainMask ??= this.buildProgram(FULLSCREEN_VERT_SHADER, RAIN_MASK_FRAG_SHADER,
+          ['uPrevMaskTex', 'uPrevPointer'], 'rainMask');
+      }
+      return;
+    }
     if (scene === 'rain_glass') {
       this.progRainMask ??= this.buildProgram(FULLSCREEN_VERT_SHADER, RAIN_MASK_FRAG_SHADER,
         ['uPrevMaskTex', 'uPrevPointer'], 'rainMask');
@@ -1342,6 +1370,33 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.progPointComposite ??= this.buildProgram(FULLSCREEN_VERT_SHADER, POINT_COMPOSITE_FRAG_SHADER,
         ['uBackdropTex', 'uPointTex', 'uPointParams'], 'pointComposite');
     }
+  }
+
+  /** Half-res RG8 ping-pong persistent wipe/wetness mask (shared by the rain and snow panes). */
+  private renderWipeMaskPass(): void {
+    const gl = this.gl;
+    const readIdx = this.rainMaskPing;
+    const writeIdx = 1 - readIdx;
+    const readTex = this.rainMaskTexs[readIdx];
+    const writeFbo = this.rainMaskFbos[writeIdx];
+    if (!this.progRainMask || !readTex || !writeFbo) return;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo);
+    gl.viewport(0, 0, this.maskWidth, this.maskHeight);
+    gl.useProgram(this.progRainMask.program);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, readTex);
+    gl.uniform1i(this.progRainMask.uniforms.uPrevMaskTex, 0);
+    gl.uniform4f(
+      this.progRainMask.uniforms.uPrevPointer,
+      this.prevPointer.px,
+      this.prevPointer.py,
+      this.prevPointer.hasPrev ? 1.0 : 0.0,
+      0.0
+    );
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    this.rainMaskPing = writeIdx;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
   private initGpuResources(): void {
@@ -1595,6 +1650,10 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
   private disposeGpuResources(): void {
     const gl = this.gl;
+    if (this.gpuFence) {
+      gl.deleteSync(this.gpuFence);
+      this.gpuFence = null;
+    }
     if (this.ubo) gl.deleteBuffer(this.ubo);
     if (this.emptyVao) gl.deleteVertexArray(this.emptyVao);
     for (const p of [
@@ -1608,6 +1667,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.progHearthEmber,
       this.progHearthComposite,
       this.progMoonlitCaustics,
+      ...this.progScene.values(),
     ]) {
       if (p?.program) gl.deleteProgram(p.program);
     }
@@ -1633,6 +1693,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       if (fbo) gl.deleteFramebuffer(fbo);
     }
     this.ubo = null;
+    this.progScene.clear();
     this.emptyVao = null;
     this.progBackdrop = null;
     this.progRainMask = null;
@@ -1657,6 +1718,29 @@ class WebGL2RadioRenderer implements RadioRenderer {
   }
 
   // --- Animation Loop & Governor ---
+
+  /** Fence of the frame currently in the GPU pipeline (null when the pipeline is idle). */
+  private gpuFence: WebGLSync | null = null;
+  /** Wall clock of the last frame rendered while the audio was paused (ambient throttle). */
+  private lastAmbientFrameAt = 0;
+
+  private gpuBusy(): boolean {
+    if (!this.gpuFence) return false;
+    const gl = this.gl;
+    const status = gl.clientWaitSync(this.gpuFence, 0, 0);
+    if (status === gl.TIMEOUT_EXPIRED) return true;
+    gl.deleteSync(this.gpuFence);
+    this.gpuFence = null;
+    return false;
+  }
+
+  private markGpuFrame(): void {
+    if (this.contextLost || this.fallback) return;
+    const gl = this.gl;
+    if (this.gpuFence) gl.deleteSync(this.gpuFence);
+    this.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+  }
 
   private syncLoopState(): void {
     if (this.destroyed || this.contextLost || this.fallback) return;
@@ -1686,9 +1770,24 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.rafId = requestAnimationFrame(this.onRaf);
       return;
     }
-    if (!this.active || this.frozen || this.isReducedMotion() || this.isPausedIdle()) {
+    // GPU back-pressure: never queue a new frame while the previous one is still rendering.
+    // Without this a slow (or software) rasteriser accumulates an unbounded command backlog and
+    // the whole WebView stops presenting.
+    if (this.gpuBusy()) {
+      this.rafId = requestAnimationFrame(this.onRaf);
+      return;
+    }
+    // Paused audio: keep the window breathing, but at ~20 fps. lastRafAt is deliberately not
+    // touched here, so the next rendered frame integrates the whole elapsed interval.
+    if (this.isAmbientIdle() && now - this.lastAmbientFrameAt < AMBIENT_IDLE_MIN_INTERVAL_MS) {
+      this.rafId = requestAnimationFrame(this.onRaf);
+      return;
+    }
+    this.lastAmbientFrameAt = now;
+    if (!this.active || this.frozen || this.isReducedMotion()) {
       this.lastStepTimeDelta = 0;
       this.renderFrame(0);
+      this.markGpuFrame();
       return;
     }
 
@@ -1710,6 +1809,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
     const t0 = performance.now();
     this.renderFrame(dt);
+    this.markGpuFrame();
     const frameCpuMs = performance.now() - t0;
     this.stepPerformanceGovernor(frameCpuMs);
 
@@ -1719,7 +1819,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
       !this.isPageHidden() &&
       !this.frozen &&
       !this.isReducedMotion() &&
-      !this.isPausedIdle() &&
       !(this.softwareGl && this.videoLoading)
     ) {
       this.rafId = requestAnimationFrame(this.onRaf);
@@ -1934,7 +2033,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     d[48] = lamp.fluidA[0];
     d[49] = lamp.fluidA[1];
     d[50] = lamp.fluidA[2];
-    d[51] = 0.0;
+    d[51] = this.softwareGl ? 1.0 : 0.0;
     d[52] = lamp.fluidB[0];
     d[53] = lamp.fluidB[1];
     d[54] = lamp.fluidB[2];
@@ -1971,9 +2070,10 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
     // Point cloud preset morph: the same cloud re-forms into the next shape (~0.9s)
     const scene = this.getResolvedScene();
+    const fullscreen = fullscreenScene(scene);
     this.ensurePrograms(scene);
     if (!this.compileOk || !this.linkOk) return;
-    if (scene !== 'rain_glass' && scene !== 'hearth_ember' && scene !== 'moonlit_caustics') {
+    if (!fullscreen && scene !== 'rain_glass' && scene !== 'hearth_ember' && scene !== 'moonlit_caustics') {
       const target = scene === 'pure_glass' ? this.pointPreset : pointPresetIndex(scene);
       if (target !== this.pointPreset) {
         this.pointPrevPreset = this.pointPreset;
@@ -2008,31 +2108,34 @@ class WebGL2RadioRenderer implements RadioRenderer {
       gl.bindTexture(gl.TEXTURE_2D, null);
     }
 
-    if (scene === 'rain_glass') {
-      // Pass 1b: Half-res RG8 ping-pong persistent rain wipe/wetness mask
-      const readIdx = this.rainMaskPing;
-      const writeIdx = 1 - readIdx;
-      const readTex = this.rainMaskTexs[readIdx];
-      const writeFbo = this.rainMaskFbos[writeIdx];
-      if (this.progRainMask && readTex && writeFbo) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, writeFbo);
-        gl.viewport(0, 0, this.maskWidth, this.maskHeight);
-        gl.useProgram(this.progRainMask.program);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, readTex);
-        gl.uniform1i(this.progRainMask.uniforms.uPrevMaskTex, 0);
-        gl.uniform4f(
-          this.progRainMask.uniforms.uPrevPointer,
-          this.prevPointer.px,
-          this.prevPointer.py,
-          this.prevPointer.hasPrev ? 1.0 : 0.0,
-          0.0
-        );
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        this.rainMaskPing = writeIdx;
+    if (fullscreen) {
+      // Single-pass healing scene: optional shared wipe mask, then one full-screen draw.
+      if (fullscreen.usesMask) this.renderWipeMaskPass();
+      const prog = this.progScene.get(scene);
+      if (prog && this.backdropTex) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, this.backingWidth, this.backingHeight);
+        gl.useProgram(prog.program);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.backdropTex);
+        gl.uniform1i(prog.uniforms.uBackdropTex, 0);
+        if (fullscreen.usesMask) {
+          const maskTex = this.rainMaskTexs[this.rainMaskPing];
+          if (maskTex) {
+            gl.activeTexture(gl.TEXTURE1);
+            gl.bindTexture(gl.TEXTURE_2D, maskTex);
+            gl.uniform1i(prog.uniforms.uMaskTex, 1);
+          }
+        }
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, null);
       }
+    } else if (scene === 'rain_glass') {
+      // Pass 1b: Half-res RG8 ping-pong persistent rain wipe/wetness mask
+      this.renderWipeMaskPass();
 
       // Pass 3: Rainy night glass composite
       const activeMaskTex = this.rainMaskTexs[this.rainMaskPing];

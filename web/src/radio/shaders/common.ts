@@ -22,7 +22,7 @@ layout(std140) uniform RadioUniforms {
   vec4 uStageBg;      // r, g, b, uBackdropMode (0=station, 1=fluid, 2=custom)
   vec4 uTextRect;     // x, y, w, h (bottom-left UV [0..1], vec4(0) in pure glow)
   vec4 uPointer;      // px, py, pDown, pSpeed (bottom-left UV [0..1])
-  vec4 uFluidA;       // r, g, b, unused (deep tone of the dual-colour gradient fluid)
+  vec4 uFluidA;       // r, g, b, uSoftGl (1.0 on a software rasteriser: scenes take their cheap path)
   vec4 uFluidB;       // r, g, b, unused (glow tone of the dual-colour gradient fluid)
   vec4 uBands[6];     // b0..b23 packed into 6 vec4s
 };
@@ -44,6 +44,12 @@ float mediaStage() {
   bool hasTex = uBreathDim.z > 0.5;
   bool mediaMode = uStageBg.w < 0.5 || abs(uStageBg.w - 2.0) < 0.5;
   return (hasTex && mediaMode) ? 1.0 : 0.0;
+}
+
+// 1.0 on a software rasteriser (SwiftShader / llvmpipe) or once the governor stepped the
+// backing resolution down: scenes take their cheap path.
+float lowSpecStage() {
+  return max(step(uViewport.w, 0.74), step(0.5, uFluidA.w));
 }
 `;
 

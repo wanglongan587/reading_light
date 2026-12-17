@@ -4,6 +4,20 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 
 ## [Unreleased]
 
+### Added & Improved (2026-12-17, healing radio + UI revamp)
+
+- **Eight new WebGL2 healing scenes** (`web/src/radio/shaders/healing.ts`, `web/src/radio/scenes.ts`): `aurora_veil` 极光帷幕 · `firefly_glade` 萤火林间 · `mist_shafts` 晨雾光束 · `snowfall_hush` 落雪无声 (re-uses the rain pane's persistent wipe mask, so a finger wipes the frost) · `sakura_drift` 樱落 · `ink_wash_hills` 水墨远山 · `tide_lull` 潮汐 · `jellyfish_drift` 深海水母. Every scene is a single full-screen fragment program over the mipmapped backdrop (no new texture, framebuffer or uniform block), with a cheap path for software rasterisers (`lowSpecStage()`), a Canvas2D stand-in, reduced-motion stills that look complete on their own, and a 24 px feather around the lyric card so the text always wins.
+- **The effect is the hero again**: the "media-first" doctrine that thinned every scene to a veil over a station picture is reversed. A real picture now yields (dimmed, slightly desaturated, softened by the `mist` slider) while rain drops, embers, fluted glass, point clouds and the new healing scenes render at full strength. This restores the look the rain pane had before the performance work and is the single biggest change in this release.
+- **A paused radio keeps breathing**: pausing the audio no longer freezes the stage into a still. The window animates at 45 % time scale and repaints at ~20 fps (audio reactivity is off, the video backdrop stays paused); reduced motion, the freeze toggle, a parked stage and a hidden page still stop everything.
+- **GPU back-pressure**: the renderer fences every frame (`fenceSync` + `clientWaitSync`) and never queues a new frame while the previous one is still in the pipeline, so a slow or software rasteriser can no longer accumulate a command backlog that stalls the WebView.
+- **Console**: the scene list is grouped (治愈窗景 / 粒子与光) and scrolls on its own, so the sliders stay reachable with 24 presets.
+- **Reader ambient light**: a slow window light drifts over the paper edges (`#ambient-light`); the reading column stays untouched and the animation is disabled under reduced motion.
+
+### Fixed
+
+- **Flat radio stage**: station artwork no longer suppresses the scene (see above); the rain pane carries its full drop field, fog and water relief again, `hearth_ember` keeps its plume and hearth wash, `moonlit_caustics` keeps its fluted glass, and the point cloud keeps 72 % of its points.
+- **Scene ids** are registered in every place that matters (`RadioSceneKind`, `resolveRadioScene`, `valid_radio_scene`, the console, i18n and the Canvas2D fallback), and the renderer's point-cloud guard now routes any registered single-pass scene away from the dust preset.
+
 ### Added & Improved
 - **Pure Glass Stage + Glass Chrome (Mineradio-inspired design language)**: The Radio stage is now pure by default — new `pure` backdrop (near-black pane, one soft lamp glow, slow diagonal glass sheen, sub-pixel grain) and the whole chrome (lyric card, right toolbar, FM ribbon, top pills, console, hint) shares one glass recipe with a per-surface inline SVG displacement filter that produces real RGB chromatic dispersion at the bevel (`web/src/radio/glass.ts`). Design/interaction analysis and the licence note live in `docs/MINERADIO_VISUAL_ANALYSIS.md`; no Mineradio code or assets were copied.
 - **Point Cloud Stage with 11 Built-In Presets** (`web/src/radio/shaders/pointCloud.ts`, 36,864 instanced additive quads): `dust_particles` 星尘 (sparse field + one slow dust current) · `cover_mosaic` 封面粒子 (the backdrop rebuilt from points on a dimmed stage) · `star_river` 星河 (five crisp ribbons) · `eclipse_halo` 月蚀圣环 · `neon_drizzle` 雨幕霓虹 · `prism_flock` 折光蝶群 · `abyssal_bloom` 深海绽放 · `sonic_topography` 音域回响 · `vinyl_orbit` 唱片 · `tunnel_drum` 滚筒 · `planet` 星球, plus `pure_glass` 虚空. Switching presets morphs the same cloud (~0.9 s, wall-clock based), pointer movement adds parallax and a repulsion ripple, and everything is driven by the audio telemetry. The vinyl and planet presets park themselves left of the lyric card so their focal part is never hidden behind it.

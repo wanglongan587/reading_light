@@ -22,7 +22,15 @@ export type RadioSceneKind =
   | 'planet'
   | 'pure_glass'
   | 'hearth_ember'
-  | 'moonlit_caustics';
+  | 'moonlit_caustics'
+  | 'aurora_veil'
+  | 'firefly_glade'
+  | 'mist_shafts'
+  | 'snowfall_hush'
+  | 'ink_wash_hills'
+  | 'tide_lull'
+  | 'jellyfish_drift'
+  | 'sakura_drift';
 
 /** Scenes rendered by the shared point cloud (see shaders/pointCloud.ts). */
 export const POINT_CLOUD_SCENES: readonly RadioSceneKind[] = [
@@ -37,6 +45,18 @@ export const POINT_CLOUD_SCENES: readonly RadioSceneKind[] = [
   'vinyl_orbit',
   'tunnel_drum',
   'planet',
+];
+
+/** Single-pass healing scenes (see scenes.ts and shaders/healing.ts). */
+export const HEALING_SCENE_KINDS: readonly RadioSceneKind[] = [
+  'aurora_veil',
+  'firefly_glade',
+  'mist_shafts',
+  'snowfall_hush',
+  'ink_wash_hills',
+  'tide_lull',
+  'jellyfish_drift',
+  'sakura_drift',
 ];
 
 interface LampPalette2D {
@@ -152,7 +172,15 @@ export function resolveRadioScene(scene: string, stationId: string): RadioSceneK
     scene === 'planet' ||
     scene === 'pure_glass' ||
     scene === 'hearth_ember' ||
-    scene === 'moonlit_caustics'
+    scene === 'moonlit_caustics' ||
+    scene === 'aurora_veil' ||
+    scene === 'firefly_glade' ||
+    scene === 'mist_shafts' ||
+    scene === 'snowfall_hush' ||
+    scene === 'ink_wash_hills' ||
+    scene === 'tide_lull' ||
+    scene === 'jellyfish_drift' ||
+    scene === 'sakura_drift'
   ) {
     return scene;
   }
@@ -1231,6 +1259,202 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     }
   }
 
+  // Canvas2D stand-ins for the single-pass healing scenes (WebGL2 is the real renderer).
+  private drawHealingScene(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    scene: RadioSceneKind,
+    palette: LampPalette2D,
+    intensity: number
+  ): void {
+    const t = this.animTime;
+    const [cr, cg, cb] = palette.coreRgb;
+    const hash = (n: number) => {
+      const x = Math.sin(n * 12.9898) * 43758.5453;
+      return x - Math.floor(x);
+    };
+    const minDim = Math.min(w, h);
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+
+    if (scene === 'aurora_veil') {
+      for (let i = 0; i < 4; i++) {
+        const cx = w * (0.2 + 0.2 * i + 0.05 * Math.sin(t * 0.05 + i));
+        const top = h * (0.08 + 0.05 * Math.sin(t * 0.05 + i * 2));
+        const bandW = w * 0.36;
+        const a = (0.10 + 0.08 * intensity) * (1 - 0.2 * i);
+        const grad = ctx.createLinearGradient(0, top, 0, top + h * 0.55);
+        grad.addColorStop(0, `rgba(60, 190, 160, ${a.toFixed(3)})`);
+        grad.addColorStop(0.55, `rgba(112, 96, 190, ${(a * 0.6).toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(60, 190, 160, 0)');
+        ctx.fillStyle = grad;
+        ctx.fillRect(cx - bandW / 2, top, bandW, h * 0.55);
+        for (let j = 0; j < 18; j++) {
+          const rx = cx - bandW / 2 + (j / 18) * bandW;
+          ctx.fillStyle = `rgba(150, 230, 210, ${Math.max(0.01, 0.03 + 0.04 * Math.sin(t * 0.12 + j + i)).toFixed(3)})`;
+          ctx.fillRect(rx, top, Math.max(1.5, w * 0.003), h * 0.34);
+        }
+      }
+    } else if (scene === 'firefly_glade') {
+      for (let i = 0; i < 48; i++) {
+        const u = hash(i * 1.13 + 0.1);
+        const v = hash(i * 2.71 + 1.7);
+        const r = hash(i * 3.97 + 4.1);
+        const x = (u + 0.05 * Math.sin(t * 0.11 + i)) * w;
+        const y = h * (0.35 + 0.6 * v);
+        const breathe = Math.max(0.05, Math.pow(0.5 + 0.5 * Math.sin(t * (0.35 + 0.25 * r) + i), 2));
+        const rad = (3 + 6 * r) * this.dpr;
+        const g = ctx.createRadialGradient(x, y, 0, x, y, rad);
+        g.addColorStop(0, `rgba(190, 225, 120, ${(0.55 * breathe).toFixed(3)})`);
+        g.addColorStop(1, 'rgba(190, 225, 120, 0)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(x, y, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (scene === 'mist_shafts') {
+      for (let i = 0; i < 6; i++) {
+        const ang = 0.15 + i * 0.11 + 0.03 * Math.sin(t * 0.02 + i);
+        const a = (0.07 + 0.05 * intensity) * (0.6 + 0.4 * Math.sin(t * 0.05 + i * 1.7));
+        const grad = ctx.createLinearGradient(0, 0, w * 0.9, h * 0.9);
+        grad.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, ${a.toFixed(3)})`);
+        grad.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(Math.cos(ang) * w * 1.4, Math.sin(ang) * w * 1.4);
+        ctx.lineTo(Math.cos(ang + 0.07) * w * 1.4, Math.sin(ang + 0.07) * w * 1.4);
+        ctx.closePath();
+        ctx.fill();
+      }
+      for (let i = 0; i < 2; i++) {
+        const gx = w * (0.35 + 0.3 * i + 0.05 * Math.sin(t * 0.012 + i));
+        const gy = h * (0.42 + 0.18 * i);
+        const g = ctx.createRadialGradient(gx, gy, 0, gx, gy, minDim * 0.55);
+        g.addColorStop(0, 'rgba(205, 220, 235, 0.06)');
+        g.addColorStop(1, 'rgba(205, 220, 235, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }
+    } else if (scene === 'snowfall_hush') {
+      for (let i = 0; i < 90; i++) {
+        const u = hash(i * 1.13 + 0.1);
+        const v = hash(i * 2.71 + 1.7);
+        const d = hash(i * 3.97 + 4.1);
+        const speed = 0.035 + 0.05 * d;
+        const y = ((v + t * speed) % 1) * h;
+        const x = (u + 0.02 * Math.sin(t * 0.5 + i)) * w;
+        const rad = (1.5 + 3.5 * (1 - d)) * this.dpr;
+        ctx.fillStyle = `rgba(225, 235, 255, ${(0.20 + 0.45 * (1 - d)).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(x, y, rad, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      for (const [cx, cy] of [[0, 0], [w, 0], [0, h], [w, h]] as const) {
+        const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, minDim * 0.6);
+        g.addColorStop(0, 'rgba(200, 220, 255, 0.09)');
+        g.addColorStop(1, 'rgba(200, 220, 255, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }
+    } else if (scene === 'ink_wash_hills') {
+      for (let layer = 0; layer < 4; layer++) {
+        const near = layer / 3;
+        const base = h * (0.34 + 0.5 * near);
+        const amp = h * (0.04 + 0.09 * near);
+        const f1 = 0.006 - 0.003 * near;
+        const grad = ctx.createLinearGradient(0, base - amp, 0, base + h * 0.22);
+        const a = 0.16 + 0.36 * near;
+        grad.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, ${a.toFixed(3)})`);
+        grad.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.moveTo(0, h);
+        for (let x = 0; x <= w; x += Math.max(4, w / 120)) {
+          const s = layer * 2.3;
+          const y = base + amp * (Math.sin(x * f1 + s) + 0.5 * Math.sin(x * f1 * 2.3 + 2 * s) + 0.25 * Math.sin(x * f1 * 4.7 + 3 * s));
+          ctx.lineTo(x, y);
+        }
+        ctx.lineTo(w, h);
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (scene === 'tide_lull') {
+      const sea = ctx.createLinearGradient(0, h * 0.52, 0, h);
+      sea.addColorStop(0, 'rgba(8, 12, 20, 0.32)');
+      sea.addColorStop(1, 'rgba(8, 12, 20, 0.16)');
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.fillStyle = sea;
+      ctx.fillRect(0, h * 0.52, w, h * 0.48);
+      ctx.globalCompositeOperation = 'lighter';
+      for (let i = 0; i < 3; i++) {
+        const ph = (t * 0.07 + i * 0.37) % 1;
+        const eased = ph * ph * (3 - 2 * ph);
+        const y = h * (0.92 - 0.30 * eased);
+        const amp = 0.35 + 0.65 * Math.sin(ph * Math.PI);
+        ctx.strokeStyle = `rgba(215, 230, 245, ${(0.08 + 0.14 * amp).toFixed(3)})`;
+        ctx.lineWidth = 2 * this.dpr;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.quadraticCurveTo(w * 0.5, y + 6 * this.dpr * Math.sin(t * 0.3 + i), w, y);
+        ctx.stroke();
+      }
+    } else if (scene === 'jellyfish_drift') {
+      for (let i = 0; i < 3; i++) {
+        const u = hash(i * 7.13 + 0.5);
+        const v = hash(i * 3.31 + 1.9);
+        const pulse = 0.5 + 0.5 * Math.sin(t * (1.05 + 0.15 * u) + i * 1.9);
+        const r = minDim * (0.06 + 0.09 * v);
+        const x = w * (0.2 + 0.6 * u) + 0.03 * w * Math.sin(t * 0.07 + i);
+        const y = ((v + t * (0.012 + 0.008 * u)) % 1) * h;
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.scale(1 + 0.18 * pulse, 1);
+        const g = ctx.createRadialGradient(0, 0, r * 0.2, 0, 0, r);
+        g.addColorStop(0, 'rgba(150, 220, 235, 0.08)');
+        g.addColorStop(1, 'rgba(150, 220, 235, 0.34)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, r, Math.PI, 0);
+        ctx.quadraticCurveTo(0, r * 0.35, -r, 0);
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(150, 220, 235, 0.22)';
+        ctx.lineWidth = 1.2 * this.dpr;
+        for (let k = 0; k < 4; k++) {
+          const kx = (k - 1.5) * r * 0.32;
+          ctx.beginPath();
+          ctx.moveTo(kx, r * 0.1);
+          ctx.quadraticCurveTo(kx + r * 0.2 * Math.sin(t * 0.8 + k + i), r * 0.9, kx + r * 0.1, r * 1.6);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    } else if (scene === 'sakura_drift') {
+      for (let i = 0; i < 60; i++) {
+        const u = hash(i * 1.13 + 0.1);
+        const v = hash(i * 2.71 + 1.7);
+        const r = hash(i * 3.97 + 4.1);
+        const fall = 0.03 + 0.04 * r;
+        const x = (((u - t * 0.008 + 0.03 * Math.sin(t * 0.2 + i)) % 1) + 1) % 1 * w;
+        const y = ((v + t * fall) % 1) * h;
+        const ang = t * (0.25 + 0.35 * r) + r * 6.2831;
+        const flip = 0.35 + 0.65 * Math.abs(Math.sin(t * (0.3 + 0.25 * r) + u * 20));
+        const rad = (3 + 5 * (1 - r)) * this.dpr;
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(ang);
+        ctx.scale(1, flip);
+        ctx.fillStyle = `rgba(250, 214, 222, ${(0.22 + 0.3 * (1 - r)).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rad, rad * 0.62, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
   private drawFrame(dt: number): void {
     const ctx = this.ctx;
     if (!ctx) return;
@@ -1248,6 +1472,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     const backdropMode = this.state?.visual.backdrop_mode ?? 'pure';
     const isPointCloud = (POINT_CLOUD_SCENES as readonly string[]).includes(scene);
     const isMosaic = scene === 'cover_mosaic';
+    const isHealing = HEALING_SCENE_KINDS.includes(scene);
 
     // 1. Backdrop: pure glass (default), dual-tone fluid, or cover-fitted media
     if (backdropMode === 'pure' || (!hasMedia && backdropMode !== 'fluid')) {
@@ -1255,9 +1480,11 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     } else if (backdropMode === 'fluid' || !hasMedia) {
       this.drawFluid(ctx, w, h, palette);
     } else {
-      // Rain fogs the pane; the mosaic hides the photo and rebuilds it from points
+      // Rain fogs the pane; the mosaic hides the photo and rebuilds it from points; the healing
+      // scenes dim the artwork so the effect stays the hero (same rule as the WebGL2 stage).
       const blurPx = isRain ? mist * 9 * this.dpr : 0;
-      const alpha = isMosaic ? 0.07 * this.dimFactor : Math.max(0.08, Math.min(1, this.dimFactor));
+      const mediaAlpha = Math.max(0.08, Math.min(1, this.dimFactor));
+      const alpha = isMosaic ? 0.07 * this.dimFactor : isHealing ? mediaAlpha * 0.62 : mediaAlpha;
       if (this.videoEl && this.videoReady && this.videoEl.readyState >= 2) {
         try {
           this.drawCoverMedia(
@@ -1361,6 +1588,8 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       }
     } else if (isRain) {
       this.drawRain(ctx, w, h, intensity, palette);
+    } else if (isHealing) {
+      this.drawHealingScene(ctx, w, h, scene, palette, intensity);
     } else if (isPointCloud) {
       this.drawPointCloud(ctx, w, h, scene, palette, intensity);
     } else {

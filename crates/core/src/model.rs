@@ -551,6 +551,14 @@ pub fn valid_radio_scene(value: &str) -> bool {
             | "pure_glass"
             | "hearth_ember"
             | "moonlit_caustics"
+            | "aurora_veil"
+            | "firefly_glade"
+            | "mist_shafts"
+            | "snowfall_hush"
+            | "ink_wash_hills"
+            | "tide_lull"
+            | "jellyfish_drift"
+            | "sakura_drift"
     )
 }
 

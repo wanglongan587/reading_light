@@ -821,6 +821,22 @@ export class RadioUiController {
         return copy.sceneHearthEmber;
       case 'moonlit_caustics':
         return copy.sceneMoonlitCaustics;
+      case 'aurora_veil':
+        return copy.sceneAuroraVeil;
+      case 'firefly_glade':
+        return copy.sceneFireflyGlade;
+      case 'mist_shafts':
+        return copy.sceneMistShafts;
+      case 'snowfall_hush':
+        return copy.sceneSnowfallHush;
+      case 'ink_wash_hills':
+        return copy.sceneInkWashHills;
+      case 'tide_lull':
+        return copy.sceneTideLull;
+      case 'jellyfish_drift':
+        return copy.sceneJellyfishDrift;
+      case 'sakura_drift':
+        return copy.sceneSakuraDrift;
       default:
         return copy.sceneAuto;
     }

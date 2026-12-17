@@ -187,15 +187,26 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     await sendCommand(page, 3, { kind: 'set_active', active: true });
     await page.waitForFunction(() => window.__glowRadioDebug?.().backdropKind === 'station_image');
     expect((await sampleCanvasGrid(page)).nonBlackCount).toBeGreaterThan(0);
+    // Paused audio now keeps the window breathing, so the coalescing check freezes the stage
+    // (reduced motion) first: four rapid state updates must still collapse into one frame.
+    const frozen = { ...state, reduced_motion: true };
+    await sendCommand(page, 4, { kind: 'sync_state', state_rev: 2, state: frozen });
+    await page.waitForFunction(() => window.__glowRadioDebug?.().timeDelta === 0);
+    await page.waitForTimeout(300);
     const first = await passes();
     await page.evaluate(({ state, session }) => {
-      for (let i = 4; i <= 7; i++) {
+      for (let i = 5; i <= 8; i++) {
         window.glowRadioReceive!({ version: 1, session, request_id: i, kind: 'sync_state', state_rev: i, state: { ...state, dim_factor: i / 10 } });
       }
-    }, { state, session: SESSION });
+    }, { state: frozen, session: SESSION });
     await sampleCanvasGrid(page);
-    // One rain frame has a backdrop, a wetness mask and a glass composite.
-    expect((await passes()) - first).toBe(3);
+    // One rain frame has a backdrop, a wetness mask and a glass composite. Four state updates
+    // must never produce four frames: at most two repaints (the second one comes from the UI
+    // re-measuring the lyric card), each exactly three passes.
+    const delta = (await passes()) - first;
+    expect(delta % 3).toBe(0);
+    expect(delta).toBeGreaterThan(0);
+    expect(delta).toBeLessThanOrEqual(6);
   });
   test('renders all 4 WebGL2 M2 scenes, loads CORS-clean image & MP4 backdrops, supports 3 preset slots & D6 ritual, obeys CSP & watchdog', async ({
     page,
@@ -649,7 +660,8 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     });
     await sendCommand(page, 3, { kind: 'set_active', active: true });
 
-    // The console lists auto + every built-in preset (11 point clouds, rain, hearth, caustics, void)
+    // The console lists auto + every built-in preset (rain, 8 healing scenes, 11 point clouds,
+    // hearth, caustics, void)
     const scenes = await page.evaluate(() =>
       Array.from(document.querySelectorAll<HTMLElement>('#scene-group [data-scene]')).map(
         (btn) => btn.dataset.scene ?? '',
@@ -658,6 +670,14 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     expect(scenes).toEqual([
       'auto',
       'rain_glass',
+      'aurora_veil',
+      'firefly_glade',
+      'mist_shafts',
+      'snowfall_hush',
+      'sakura_drift',
+      'ink_wash_hills',
+      'tide_lull',
+      'jellyfish_drift',
       'dust_particles',
       'cover_mosaic',
       'star_river',
@@ -1074,7 +1094,9 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     expect(rmB.timeDelta).toBe(0);
     expect(rmB.rafCount).toBe(rmA.rafCount);
 
-    // Paused (playing: false, paused: true, lamp_mode: audio) -> 0 continuous RAF
+    // Paused audio (playing: false, paused: true, lamp_mode: audio): the window keeps
+    // breathing at the ambient time scale instead of freezing into a still, while the video
+    // backdrop itself stays paused.
     await sendCommand(page, req++, {
       kind: 'sync_state',
       state_rev: rev++,
@@ -1102,8 +1124,8 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     const pauseA = await page.evaluate(() => window.__glowRadioDebug!());
     await page.waitForTimeout(450);
     const pauseB = await page.evaluate(() => window.__glowRadioDebug!());
-    expect(pauseB.timeDelta).toBe(0);
-    expect(pauseB.rafCount).toBe(pauseA.rafCount);
+    expect(pauseB.timeDelta).toBeGreaterThan(0);
+    expect(pauseB.rafCount).toBeGreaterThan(pauseA.rafCount);
 
     // Step 7: Exit (set_active: false) stops all frames, then re-enter (set_active: true) resumes cleanly
     await sendCommand(page, req++, { kind: 'set_active', active: false });

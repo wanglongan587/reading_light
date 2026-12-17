@@ -52,6 +52,8 @@ export interface RadioCopy {
   defaultLyricLine: string;
   fxTitle: string;
   sceneLabel: string;
+  sceneGroupHealing: string;
+  sceneGroupLight: string;
   sceneAuto: string;
   sceneAutoDesc: string;
   sceneRainGlass: string;
@@ -84,6 +86,22 @@ export interface RadioCopy {
   sceneHearthEmberDesc: string;
   sceneMoonlitCaustics: string;
   sceneMoonlitCausticsDesc: string;
+  sceneAuroraVeil: string;
+  sceneAuroraVeilDesc: string;
+  sceneFireflyGlade: string;
+  sceneFireflyGladeDesc: string;
+  sceneMistShafts: string;
+  sceneMistShaftsDesc: string;
+  sceneSnowfallHush: string;
+  sceneSnowfallHushDesc: string;
+  sceneInkWashHills: string;
+  sceneInkWashHillsDesc: string;
+  sceneTideLull: string;
+  sceneTideLullDesc: string;
+  sceneJellyfishDrift: string;
+  sceneJellyfishDriftDesc: string;
+  sceneSakuraDrift: string;
+  sceneSakuraDriftDesc: string;
   moodLabel: string;
   moodCalm: string;
   moodBalanced: string;
@@ -192,6 +210,8 @@ const ZH_COPY: RadioCopy = {
   defaultLyricLine: '窗外夜色正浓，桌灯留一盏给你。',
   fxTitle: '窗景光影调节',
   sceneLabel: '意境窗景',
+  sceneGroupHealing: '治愈窗景',
+  sceneGroupLight: '粒子与光',
   sceneAuto: '随台自动',
   sceneAutoDesc: '跟随电台切换意境',
   sceneRainGlass: '雨夜玻璃窗',
@@ -224,6 +244,22 @@ const ZH_COPY: RadioCopy = {
   sceneHearthEmberDesc: '暖炉火星 · 热浪微漾',
   sceneMoonlitCaustics: '月光焦散',
   sceneMoonlitCausticsDesc: '长虹玻璃 · 涟漪干涉',
+  sceneAuroraVeil: '极光帷幕',
+  sceneAuroraVeilDesc: '极光垂幕 · 缓慢流转',
+  sceneFireflyGlade: '萤火林间',
+  sceneFireflyGladeDesc: '萤火明灭 · 林间慢行',
+  sceneMistShafts: '晨雾光束',
+  sceneMistShaftsDesc: '晨雾漫窗 · 光束斜落',
+  sceneSnowfallHush: '落雪无声',
+  sceneSnowfallHushDesc: '雪落无声 · 窗角结霜',
+  sceneInkWashHills: '水墨远山',
+  sceneInkWashHillsDesc: '远山淡墨 · 留白呼吸',
+  sceneTideLull: '潮汐',
+  sceneTideLullDesc: '潮来潮往 · 浪线轻呼吸',
+  sceneJellyfishDrift: '深海水母',
+  sceneJellyfishDriftDesc: '水母缓游 · 微光呼吸',
+  sceneSakuraDrift: '樱落',
+  sceneSakuraDriftDesc: '花瓣缓落 · 随风轻旋',
   moodLabel: '时间张力',
   moodCalm: '微澜',
   moodBalanced: '匀息',
@@ -332,6 +368,8 @@ const EN_COPY: RadioCopy = {
   defaultLyricLine: 'Night settles outside the pane while one warm lamp stays lit.',
   fxTitle: 'Window Atmosphere',
   sceneLabel: 'Scene',
+  sceneGroupHealing: 'Healing windows',
+  sceneGroupLight: 'Particles and light',
   sceneAuto: 'Auto by station',
   sceneAutoDesc: 'Follows the tuned station',
   sceneRainGlass: 'Rain Glass',
@@ -364,6 +402,22 @@ const EN_COPY: RadioCopy = {
   sceneHearthEmberDesc: 'Warm sparks, gentle heat',
   sceneMoonlitCaustics: 'Moonlit Caustics',
   sceneMoonlitCausticsDesc: 'Fluted glass, ripple interference',
+  sceneAuroraVeil: 'Aurora Veil',
+  sceneAuroraVeilDesc: 'Slow curtains of polar light',
+  sceneFireflyGlade: 'Firefly Glade',
+  sceneFireflyGladeDesc: 'Fireflies breathing in dark grass',
+  sceneMistShafts: 'Morning Mist Shafts',
+  sceneMistShaftsDesc: 'Morning mist, slanting light',
+  sceneSnowfallHush: 'Snowfall Hush',
+  sceneSnowfallHushDesc: 'Slow snow, frost at the corners',
+  sceneInkWashHills: 'Ink Wash Hills',
+  sceneInkWashHillsDesc: 'Ink-wash ridges on quiet paper',
+  sceneTideLull: 'Tide Lull',
+  sceneTideLullDesc: 'Slow tide breathing in and out',
+  sceneJellyfishDrift: 'Jellyfish Drift',
+  sceneJellyfishDriftDesc: 'Jellyfish pulsing in deep water',
+  sceneSakuraDrift: 'Sakura Drift',
+  sceneSakuraDriftDesc: 'Petals falling, slowly turning',
   moodLabel: 'Motion cadence',
   moodCalm: 'Calm',
   moodBalanced: 'Balanced',

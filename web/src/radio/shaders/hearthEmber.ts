@@ -84,10 +84,10 @@ void main() {
   else corner = vec2(-1.0, 1.0);
   vQuadUv = corner;
 
-  // Media-first: over a real picture only a sparse, low plume of embers survives, so the
-  // artwork (and its sky) stays clean instead of being peppered with sparks.
+  // Effect-forward: the ember plume is the hero. Over a real picture the stage dims (see the
+  // composite) instead of the plume thinning into a few sparks.
   float media = mediaStage();
-  if (media > 0.5 && fract(rnd * 71.3 + homeX * 13.7) > 0.30) {
+  if (media > 0.5 && fract(rnd * 71.3 + homeX * 13.7) > 0.78) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     vColor = vec4(0.0);
     vSoftness = 0.20;
@@ -145,8 +145,8 @@ void main() {
   vSoftness = 0.20;
 
   // Life envelope: embers ignite gently near the hearth bottom and cool/fade toward top
-  float topFade = mix(0.58, 0.30, media);
-  float topEnd = mix(0.98, 0.60, media);
+  float topFade = mix(0.58, 0.48, media);
+  float topEnd = mix(0.98, 0.88, media);
   float lifeFade = smoothstep(0.0, 0.12, yPos) * (1.0 - smoothstep(topFade, topEnd, yPos));
   float shimmer = 0.72 + 0.28 * sin(t * 2.1 + rnd * 43.0);
   float crackleSpark = clamp(crackle * 1.2 + onset * 0.5, 0.0, 1.0) * reactivity * step(0.58, rnd);
@@ -164,7 +164,7 @@ void main() {
   alpha *= mix(0.50, 1.05, intensity);
   alpha *= mix(1.0, 0.22, textRetreat);
   alpha *= (1.0 - scatter * 0.45);
-  alpha *= mix(1.0, 0.58, media);
+  alpha *= mix(1.0, 0.92, media);
   alpha *= clamp(uBreathDim.y, 0.08, 1.0);
   alpha = clamp(alpha + crackleSpark * 0.20 * lifeFade, 0.0, 1.0);
 
@@ -238,13 +238,15 @@ void main() {
   float h1 = fbm3(heatCoord);
   float h2 = fbm3(heatCoord * 1.7 + vec2(3.1, -t * 0.42));
   vec2 heatGrad = vec2(h1 - 0.5, (h2 - 0.5) * 0.7);
-  // A real picture is refracted only faintly: heavy shimmer smears the artwork
-  float shimmerAmp = (0.004 + 0.016 * refraction) * heatZone * (0.75 + 0.45 * pulse) * mix(1.0, 0.30, media);
+  // Effect-forward: the shimmer belongs to the hearth, so it stays readable over a picture too.
+  float shimmerAmp = (0.004 + 0.016 * refraction) * heatZone * (0.75 + 0.45 * pulse) * mix(1.0, 0.75, media);
   vec2 heatUv = clamp(vUv + heatGrad * shimmerAmp, vec2(0.002), vec2(0.998));
 
   // Refracted exterior backdrop via WebGL2 native mipmaps (shown as authored, no tint veil)
   float bgLod = mix(0.0, 2.2, mist);
   vec3 bg = textureLod(uBackdropTex, heatUv, bgLod).rgb;
+  // The artwork yields to the hearth: a calmer, darker exterior lets the embers read.
+  bg *= mix(1.0, 0.66, media);
   vec3 hearthWash = mix(uLampPrimary.rgb, vec3(0.84, 0.46, 0.25), 0.42);
 
   // "Same Window, Same Lamp" — lower hearth ember glow + interior desk lamp rim
@@ -259,9 +261,9 @@ void main() {
 
   float breathHearth = 0.88 + 0.12 * breath;
   vec3 hearthCore = mix(uLampCore.rgb, vec3(0.96, 0.68, 0.38), 0.42);
-  // The hearth wash belongs to the procedural stage only: on a real picture it is a brown
-  // haze that makes the artwork look dirty.
-  float wash = 1.0 - media;
+  // The hearth wash stays lighter on a real picture (a full brown haze would look dirty),
+  // but it is no longer switched off: the hearth must still read as a hearth.
+  float wash = 1.0 - 0.35 * media;
   bg += hearthWash * hearthGlow * (0.22 + 0.14 * intensity) * breathHearth * localBoost * wash;
   bg += hearthCore * hearthGlow * hearthGlow * 0.12 * localBoost * wash;
 

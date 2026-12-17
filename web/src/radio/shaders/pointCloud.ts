@@ -607,14 +607,14 @@ void main() {
   else corner = vec2(-1.0, 1.0);
   vQuadUv = corner;
 
-  // Media-first doctrine: when a real picture / video is the backdrop, the cloud thins into
-  // a sparse veil (the artwork stays the hero) instead of painting a second dense picture.
-  // The mosaic preset is exempt: rebuilding the artwork from points is its whole purpose.
+  // Effect-forward doctrine: when a real picture / video is the backdrop, the stage dims (see
+  // the composite) so the cloud reads as the hero. Only the mosaic preset rebuilds the
+  // artwork from points, and it is exempt from the thinning below.
   float media = mediaStage();
   bool mosaicMorph = (uPreset == 1) || (uMorph > 0.001 && uPrevPreset == 1);
   if (media > 0.5 && !mosaicMorph) {
     float keep = fract(seed.w * 57.31 + seed.x * 19.73);
-    if (keep > 0.24) {
+    if (keep > 0.72) {
       gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
       vColor = vec4(0.0);
       return;
@@ -682,10 +682,10 @@ void main() {
   sizePx *= mix(0.72, 1.0, persp) * (uViewport.y / 900.0);
   // Mist widens and softens the points (kept tight on a real picture: wide soft points read
   // as dirt on the artwork)
-  float mistK = gStage.mist * mix(0.9, 0.22, media);
+  float mistK = gStage.mist * mix(0.9, 0.60, media);
   sizePx *= 1.0 + mistK;
   alpha /= (1.0 + mistK) * (1.0 + mistK) * 0.65 + 0.35;
-  alpha *= mix(1.0, 0.78, media);
+  alpha *= mix(1.0, 0.92, media);
 
   vec2 center = vec2(screen.x / aspect, screen.y) * 2.0;
   // Never smaller than a 1.6px quad: the core must land on at least one full pixel
@@ -736,6 +736,8 @@ out vec4 fragColor;
 
 void main() {
   vec3 stage = textureLod(uBackdropTex, vUv, 0.0).rgb * uPointParams.x;
+  // Effect-forward: a real picture yields to the cloud (the mosaic keeps its own dim).
+  stage *= mix(1.0, 0.62, mediaStage() * step(0.5, uPointParams.x));
 
   // Chromatic split of the point layer (glass refraction slider)
   vec2 offs = vec2(uPointParams.z, 0.0) / max(uViewport.xy, vec2(1.0));

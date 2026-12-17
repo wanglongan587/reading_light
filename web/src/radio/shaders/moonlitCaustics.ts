@@ -109,7 +109,9 @@ void main() {
   float hasMedia = step(0.5, uBreathDim.z);
   float fluteCount = mix(24.0, 44.0, mist);
   float flutePhase = fract(vUv.x * fluteCount) - 0.5;
-  float fluteWeight = smoothstep(0.03, 0.95, mist) * (0.40 + 0.60 * refraction) * hasMedia * mix(1.0, 0.07, media);
+  // Effect-forward: the fluted glass is the hero, so a real picture yields (dims) instead of
+  // the flutes thinning to a whisper.
+  float fluteWeight = smoothstep(0.03, 0.95, mist) * (0.40 + 0.60 * refraction) * hasMedia * mix(1.0, 0.55, media);
   float fluteNormalX = -sin(flutePhase * 3.14159265) * fluteWeight;
   float fluteEdge = pow(clamp(abs(flutePhase) * 2.0, 0.0, 1.0), 2.8) * fluteWeight;
 
@@ -122,6 +124,7 @@ void main() {
   float bgLod = mix(1.4, 3.2, mist * 0.85);
   bgLod = mix(bgLod, mix(0.4, 1.5, mist * 0.6), media);
   vec3 exterior = textureLod(uBackdropTex, sampleUv, bgLod).rgb;
+  exterior *= mix(1.0, 0.70, media);
 
   // Backdrop shown as authored; only a whisper of cool tint from the moonlit lamp
   vec3 moonTint = mix(vec3(0.42, 0.58, 0.76), uLampCore.rgb, 0.26);
@@ -132,10 +135,10 @@ void main() {
   float caustics = causticNetwork(causticPos, t * (0.75 + 0.45 * intensity));
   float audioCaustic = 1.0 + (bass * 0.18 + mid * 0.14) * reactivity;
   vec3 causticCol = mix(vec3(0.46, 0.65, 0.84), uLampCore.rgb, 0.28);
-  bg += causticCol * pow(caustics, 2.4) * (0.10 + 0.12 * intensity) * audioCaustic * mix(1.0, 0.35, media);
+  bg += causticCol * pow(caustics, 2.4) * (0.10 + 0.12 * intensity) * audioCaustic * mix(1.0, 0.85, media);
 
   // Thin highlight along ripple crests & a whisper on the fluted glass ridges
-  bg += mix(causticCol, uLampCore.rgb, 0.35) * pow(rippleCrest, 1.5) * (0.14 + 0.12 * reactivity) * mix(1.0, 0.55, media);
+  bg += mix(causticCol, uLampCore.rgb, 0.35) * pow(rippleCrest, 1.5) * (0.14 + 0.12 * reactivity) * mix(1.0, 0.85, media);
   bg += mix(moonTint, uLampPrimary.rgb, 0.38) * fluteEdge * 0.016;
 
   // Calm 4-7-8 tidal ring illumination
@@ -153,7 +156,7 @@ void main() {
   // A single soft lamp glint (no diagonal haze band, no frame bars)
   vec2 lampPos = vec2(0.22 * aspect, 0.68);
   float lampGlint = exp(-dot(p - lampPos, p - lampPos) * 7.0);
-  bg += (uLampPrimary.rgb * 0.10 + uLampCore.rgb * 0.05) * lampGlint * (0.88 + 0.12 * breath) * localBoost * mix(1.0, 0.45, media);
+  bg += (uLampPrimary.rgb * 0.10 + uLampCore.rgb * 0.05) * lampGlint * (0.88 + 0.12 * breath) * localBoost * mix(1.0, 0.80, media);
   bg *= dimFactor;
   bg += (hash12(gl_FragCoord.xy) - 0.5) * 0.004;
 

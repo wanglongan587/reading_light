@@ -216,9 +216,9 @@ void main() {
   // Rain amount: slider first, audio only nudges it (WCAG 2.3.1: no flashing)
   float media = mediaStage();
   float rainAmount = clamp(intensity + (bass * 0.05 + onset * 0.04) * reactivity, 0.0, 1.0);
-  // Media-first: a real picture keeps its clarity, so the pane carries fewer drops and
-  // almost no steam (dense drops + fog turn the artwork into a muddy slab).
-  rainAmount *= mix(1.0, 0.40, media);
+  // Effect-forward: the pane is the hero. A real picture yields (dims + fogs) instead of the
+  // rain thinning out, which is what made the stage read as a flat photo with a few specks.
+  rainAmount *= mix(1.0, 0.92, media);
   float l0 = HFS(-0.5, 1.0, rainAmount) * 2.0;
   float l1 = HFS(0.25, 0.75, rainAmount);
   float l2 = HFS(0.0, 0.5, rainAmount);
@@ -246,7 +246,7 @@ void main() {
   vec2 uvR = clamp(vUv + offs, vec2(0.002), vec2(0.998));
 
   // --- Fog: mip-LOD blur of the exterior, cut clean by drops, trails and wipes ---
-  float fogBase = clamp(mist * (1.0 - 0.16 * breath), 0.0, 1.0) * mix(1.0, 0.30, media);
+  float fogBase = clamp(mist * (1.0 - 0.16 * breath), 0.0, 1.0) * mix(1.0, 0.80, media);
   float trailClear = trail * trail * 0.72;
   float clear = clamp(max(max(h, trailClear), wipe), 0.0, 1.0);
   float fog = fogBase * (1.0 - clear);
@@ -257,10 +257,12 @@ void main() {
   float inDrop = HFS(0.0, 0.06, h);
   float lod = mix(fog * 5.6, 0.7 + 2.3 * band, inDrop);
   vec3 col = fogSample(uvR, lod);
+  // The artwork yields to the pane: the water relief needs a calmer, darker exterior to read.
+  col *= mix(1.0, 0.74, media);
 
   // Condensation scatters a little of the exterior light; wiping the pane removes it.
   // Quadratic in the fog amount so the default pane stays clean and heavy steam reads clearly.
-  col = mix(col, col * 1.10 + 0.022, fog * fog * mix(1.0, 0.35, media));
+  col = mix(col, col * 1.10 + 0.022, fog * fog * mix(1.0, 0.80, media));
 
   // --- Water-drop relief: thin dark meniscus, caustic crescent, pinpoint lamp glint ---
   // Low-amplitude film (faint trail beads) gets almost no relief, so the pane stays clean
@@ -268,7 +270,7 @@ void main() {
   float rim = HFS(0.0, 0.32, h) * HFS(0.78, 0.32, h) * strength;
   vec2 gdir = g / max(length(g), 1e-5);
   float towardLight = -dot(gdir, vec2(-0.55, 0.835));
-  col *= 1.0 - rim * (0.22 + 0.16 * max(towardLight, 0.0)) * mix(1.0, 0.45, media);
+  col *= 1.0 - rim * (0.22 + 0.16 * max(towardLight, 0.0)) * mix(1.0, 0.85, media);
   col *= 1.0 + 0.06 * h;
   vec3 glint = mix(uLampCore.rgb, vec3(1.0), 0.30);
   col += glint * rim * pow(max(-towardLight, 0.0), 2.0) * 0.15;
