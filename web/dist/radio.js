@@ -1700,7 +1700,7 @@ void main() {
   vec3 auroraCol = mix(vec3(0.14, 0.62, 0.50), vec3(0.44, 0.36, 0.74), clamp(tint / max(a, 1e-3), 0.0, 1.0));
   auroraCol = mix(auroraCol, uLampPrimary.rgb, 0.16 + 0.10 * mid * reactivity);
 
-  vec3 light = auroraCol * a * (0.26 + 0.20 * intensity);
+  vec3 light = auroraCol * a * (0.22 + 0.17 * intensity);
   light += auroraCol * exp(-pow((p.y + 0.38) / 0.18, 2.0)) * 0.040 * intensity * card;
   light *= clamp(uBreathDim.y, 0.08, 1.0) * wcagGlobalMod(uLampCore.w);
 
