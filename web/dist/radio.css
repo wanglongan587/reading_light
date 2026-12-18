@@ -446,7 +446,8 @@ html[data-pure-glow="true"] #fm-ribbon {
 
 #fm-dial {
   position: relative;
-  block-size: 28px;
+  /* DESIGN §2.3: the dial is the only frequency entry (§6.4), so its hit area is 32px tall. */
+  block-size: 32px;
   border-radius: 999px;
   background: transparent;
   border: 0;
@@ -1510,7 +1511,9 @@ html[data-reduced-motion="true"] .glass-popover {
   --glass-bg: rgba(16, 12, 10, 0.38);
   --glass-bg-dense: rgba(8, 8, 11, 0.62);
   --glass-filter-fallback: blur(12px) saturate(1.5) brightness(1.04);
-  --glass-rim: inset 0 0 2px 1px rgba(255, 255, 255, 0.34), inset 0 0 10px 4px rgba(255, 255, 255, 0.14);
+  /* The white inner glow is the brightest layer on a dark stage: keep the rim at 20% / 8% so the
+     glass still reads as glass without a bright outline around every pill. */
+  --glass-rim: inset 0 0 2px 1px rgba(255, 255, 255, 0.20), inset 0 0 8px 3px rgba(255, 255, 255, 0.08);
   --glass-shadow: 0 4px 16px rgba(17, 17, 26, 0.05), 0 8px 24px rgba(17, 17, 26, 0.05), 0 16px 56px rgba(17, 17, 26, 0.05),
     inset 0 4px 16px rgba(17, 17, 26, 0.05), inset 0 8px 24px rgba(17, 17, 26, 0.05), inset 0 16px 56px rgba(17, 17, 26, 0.05);
 }
