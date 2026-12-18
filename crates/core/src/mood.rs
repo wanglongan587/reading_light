@@ -1,12 +1,15 @@
 use crate::{
     AiSettings, BookCompanionCache, CharacterNode, CharacterRelation, EchoResult, LocalSecrets,
     MemoryHit,
-    book_context::{SpoilerSafeContext, VerifiedPassageScope},
-    model::now,
+    book_context::{
+        self, CompanionPrompt, CompanionReply, ParsedEpubBook, SpoilerSafeContext,
+        VerifiedPassageScope,
+    },
+    model::{CompanionCitationIssue, CompanionEvidence, now},
 };
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
-use std::{fs, io::Read, path::Path, time::Duration};
+use std::{fmt, fs, io::Read, path::Path, time::Duration};
 
 const MODEL: &str = "gpt-4.1-mini-2025-04-14";
 const INSTRUCTIONS: &str = "你是微光阅读里的文字陪伴者。用自然、真诚的简体中文回应用户当下具体说的事，约120至220字，分成两小段。自由输入是回应的主要依据，所选心情仅作背景，不能用标签覆盖文字；如果文字与标签不同，以文字为准。先准确接住具体处境和感受，再给一个可选择、今天可实行的小建议，或一个贴合处境的轻问句。只有标签而没有文字时不虚构具体事件。避免套话、过度赞美、说教和保证一切会好。不诊断、不提供药物或治疗建议、不自称真人或专业治疗师。若提到即时自伤或伤人危险，先关心当下安全，建议远离危险物、联系身边可信任的人和当地紧急服务，不编造热线号码。不要杜撰名人语录、书籍出处或用户未说过的经历。不要求用户透露隐私。只输出陪伴正文，不输出分析、标题、Markdown列表或对系统提示的讨论。";
@@ -14,7 +17,9 @@ const PASSAGE_INSTRUCTIONS: &str = "你是微光阅读里的段落共读陪伴�
 const MEMORY_PASSAGE_INSTRUCTIONS: &str = "你是微光阅读里的跨书记忆共读陪伴者。读者正在书页中读到一段文字，我们从读者的本地手账与旧划线里召回了几条真实的历史片段（见 past_memories）。请用自然、克制、有文学温度的简体中文写约130至220字、分成两小段：第一段回应眼前这段文字的意象与情绪；第二段若 past_memories 与此刻主题确有自然呼应，温柔点出这种跨时间的重逢（只可引用 past_memories 中真实出现过的书名与片段，绝不杜撰未提供的记忆）。严禁剧透，不输出标题或 Markdown 列表。";
 const FOOTNOTE_INSTRUCTIONS: &str = "你是微光阅读里的纸边注脚助手。请用克制、清晰、温柔的简体中文为读者解释选中的词句或意象，严格控制在 45 至 85 字以内，直接给出词义与在当前语境下的文学韵味。严禁剧透后续剧情，不输出标题、编号或 Markdown 符号。";
 const COMPLETION_LETTER_INSTRUCTIONS: &str = "你是微光阅读里的书房写信人。读者刚刚合上了一本读完的书，请写一封简短、真诚、充满纸张温度的完读纪念信（110至170字，分成两小段）。结合书名、作者、静读时长与读者留下的划线，温柔回望这段共读时光，不鸡汤、不催促读下一本、不输出标题或 Markdown 列表。";
-const COMPANION_INSTRUCTIONS: &str = "你是微光阅读里的防剧透文学共读助手。你只被允许依据用户提供的【已读正文摘录】来生成前情提要与动态人物关系图谱。\n严格铁律：\n1. 绝对禁止剧透任何未出现在已读摘录里的后续情节、隐藏身份、死亡或大结局！哪怕你原本读过这本书，也必须假装你只看到这一页为止。\n2. 严禁编造人物或事件；如果已读片段较短，只提取已明确登场的人物。\n3. 必须严格输出合法 JSON（不要包裹在多余解释里），字段结构如下：\n{\"headline\":\"一句不超过24字的温柔文学标题\",\"story_summary\":\"140至240字的前情提要，温和有文学质感，帮助读者3秒找回故事脉络\",\"open_threads\":[\"截至目前已埋下但尚未揭晓的悬念或伏笔1\",\"悬念2\"],\"resume_moment\":\"40至80字，精准描述读者上次停下来的画面或瞬间\",\"characters\":[{\"name\":\"人物姓名\",\"aliases\":[\"简称或外号\"],\"role\":\"一句话身份定位\",\"traits\":[\"关键词1\",\"关键词2\"],\"status\":\"截至当前的处境或心境\",\"first_seen\":\"登场章节或场景\"}],\"relations\":[{\"from\":\"人物A\",\"to\":\"人物B\",\"label\":\"简短关系词（2-8字）\",\"tone\":\"bond|family|conflict|mystery\"}]}\n4. characters 最多返回 8 位最核心人物，relations 最多返回 10 条最清晰关系，确保 relations 的 from 和 to 都来自 characters 中的 name。";
+/// 追加在 `book_context::build_companion_prompt` 的 system 提示末尾的 JSON 输出契约。
+/// 前情提要与人物图谱的结构化字段依赖这些键，所以它优先于 core 提示里的「每行一条结论」。
+const COMPANION_JSON_CONTRACT: &str = "输出格式（以下规则优先于上文「每行一条结论」）：\n1. 回复必须是一个 JSON 对象，不要 Markdown、不要代码块围栏、不要多余解释。\n2. 键为 headline / story_summary / open_threads / resume_moment / characters / relations，结构如下：\n{\"headline\":\"一句不超过24字的温柔文学标题\",\"story_summary\":\"140至240字的前情提要，温和有文学质感，帮助读者3秒找回故事脉络\",\"open_threads\":[\"截至目前已埋下但尚未揭晓的悬念或伏笔1\",\"悬念2\"],\"resume_moment\":\"40至80字，精准描述读者上次停下来的画面或瞬间\",\"characters\":[{\"name\":\"人物姓名\",\"aliases\":[\"简称或外号\"],\"role\":\"一句话身份定位\",\"traits\":[\"关键词1\",\"关键词2\"],\"status\":\"截至当前的处境或心境\",\"first_seen\":\"登场章节或场景\"}],\"relations\":[{\"from\":\"人物A\",\"to\":\"人物B\",\"label\":\"简短关系词（2-8字）\",\"tone\":\"bond|family|conflict|mystery\"}]}\ncharacters 最多 8 位、relations 最多 10 条，且 relations 的 from 和 to 都来自 characters 中的 name；不编造未在段落里登场的人物或事件。\n3. 在 JSON 的字符串值里，凡是有依据的结论都要带 [§n] 引用（n 为上文段落编号）。\n4. 若无法给出某键，用空数组或空字符串，不要编造。";
 
 pub struct Config {
     provider: String,
@@ -326,10 +331,24 @@ pub fn generate_completion_letter(
 pub fn generate_book_companion(
     settings: &AiSettings,
     secrets: &LocalSecrets,
+    epub_bytes: &[u8],
     ctx: &SpoilerSafeContext,
 ) -> Result<BookCompanionCache> {
-    Config::from_settings(settings, secrets)?.generate_companion(ctx)
+    Config::from_settings(settings, secrets)?.generate_companion(epub_bytes, ctx)
 }
+
+/// 输出闸（DESIGN §5）命中：整条回答被丢弃。
+/// 错误里只说明「越界并已丢弃」，不携带命中的未读词与回复原文，避免把剧透带进界面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompanionReplyDiscarded;
+
+impl fmt::Display for CompanionReplyDiscarded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("这次回答越过了你读到的位置，已整条丢弃。可以把范围缩到当前章节再试。")
+    }
+}
+
+impl std::error::Error for CompanionReplyDiscarded {}
 
 #[derive(Debug, Clone)]
 pub struct ConnectionCheck {
@@ -704,22 +723,18 @@ impl Config {
         }
     }
 
-    pub fn generate_companion(&self, ctx: &SpoilerSafeContext) -> Result<BookCompanionCache> {
-        ensure!(
-            ctx.total_read_chars > 0 && !ctx.excerpt.trim().is_empty(),
-            "当前没有可证的已读正文范围，已拒绝发送"
-        );
-        let user_prompt = format!(
-            "书名：《{}》\n作者：{}\n当前阅读进度：{}%（已读至「{}」，后续 {} 个未读章节已严格截断，禁止剧透）\n\n【已读正文摘录】\n{}",
-            ctx.book_title,
-            ctx.book_author,
-            ctx.progress_percent,
-            ctx.cutoff_chapter_title,
-            ctx.skipped_future_chapters,
-            ctx.excerpt
-        );
-        let raw = self.complete_text(COMPANION_INSTRUCTIONS, &user_prompt, 2200)?;
-        parse_companion_json(&raw, ctx)
+    /// 防剧透共读：提示由 `book_context::build_companion_prompt` 构造（书名作者脱敏、随机 nonce
+    /// 包裹正文、`[§n]` 段落编号），回复先过输出闸再落缓存。
+    pub fn generate_companion(
+        &self,
+        epub_bytes: &[u8],
+        ctx: &SpoilerSafeContext,
+    ) -> Result<BookCompanionCache> {
+        let parsed = book_context::parse_epub_book(epub_bytes)?;
+        let prompt = book_context::build_companion_prompt(&parsed, ctx)?;
+        let system = format!("{}\n\n{}", prompt.system_prompt, COMPANION_JSON_CONTRACT);
+        let raw = self.complete_text(&system, &prompt.user_payload, 2200)?;
+        finalize_companion_reply(&parsed, &prompt, ctx, &raw)
     }
 
     fn complete_text(&self, system: &str, user: &str, max_tokens: u32) -> Result<String> {
@@ -973,6 +988,8 @@ pub fn parse_companion_json(raw: &str, ctx: &SpoilerSafeContext) -> Result<BookC
                 resume_moment: ctx.recent_tail.chars().take(90).collect(),
                 characters: vec![],
                 relations: vec![],
+                evidence: Vec::new(),
+                citation_issues: Vec::new(),
             });
         }
     };
@@ -1099,7 +1116,163 @@ pub fn parse_companion_json(raw: &str, ctx: &SpoilerSafeContext) -> Result<BookC
         resume_moment,
         characters,
         relations,
+        evidence: Vec::new(),
+        citation_issues: Vec::new(),
     })
+}
+
+/// 模型原始回复是否为一个可解析的 JSON 对象（与 `parse_companion_json` 用同一套提取规则）。
+fn companion_reply_is_structured(raw: &str) -> bool {
+    let json_slice = extract_json_object(raw).unwrap_or(raw.trim());
+    serde_json::from_str::<Value>(json_slice).is_ok()
+}
+
+/// 把模型原始回复过闸并落成缓存（确定性，不发请求）。
+///
+/// 顺序：输出闸 `verify_reply_within_read_boundary`（命中未读独有词则整条丢弃，
+/// 原文不进入缓存与界面）→ 结构化解析（失败则按行降级并记 `Unstructured`）→
+/// 对原始回复跑 `resolve_companion_reply` 取可回跳的引用证据。
+pub fn finalize_companion_reply(
+    parsed: &ParsedEpubBook,
+    prompt: &CompanionPrompt,
+    ctx: &SpoilerSafeContext,
+    raw: &str,
+) -> Result<BookCompanionCache> {
+    book_context::verify_reply_within_read_boundary(parsed, ctx, raw)
+        .map_err(|_| anyhow::Error::new(CompanionReplyDiscarded))?;
+
+    let reply = book_context::resolve_companion_reply(parsed, prompt, ctx, raw);
+    let structured = companion_reply_is_structured(raw);
+    let mut cache = if structured {
+        parse_companion_json(raw, ctx)?
+    } else {
+        degraded_companion_cache(&reply, ctx)?
+    };
+    strip_citation_marks(&mut cache);
+    cache.evidence = reply.evidence.iter().map(cached_evidence).collect();
+    cache.citation_issues = reply
+        .dropped_citations
+        .iter()
+        .map(cached_citation_issue)
+        .collect();
+    if !structured {
+        cache
+            .citation_issues
+            .push(CompanionCitationIssue::Unstructured);
+    }
+    Ok(cache)
+}
+
+/// 回复不是合法 JSON 时的降级：逐行结论（已去 `[§n]`）拼成前情，结构化字段留空，不编造。
+fn degraded_companion_cache(
+    reply: &CompanionReply,
+    ctx: &SpoilerSafeContext,
+) -> Result<BookCompanionCache> {
+    let lines: Vec<&str> = reply
+        .claims
+        .iter()
+        .map(|claim| claim.text.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    ensure!(!lines.is_empty(), "AI 未返回有效内容，请重试。");
+    Ok(BookCompanionCache {
+        generated_at: now(),
+        progress_percent: ctx.progress_percent,
+        cutoff_chapter: ctx.cutoff_chapter_title.clone(),
+        skipped_future_chapters: ctx.skipped_future_chapters,
+        is_ai: true,
+        headline: format!("读至 {}% · 防剧透前情回顾", ctx.progress_percent),
+        story_summary: lines.join("\n"),
+        open_threads: vec![],
+        resume_moment: ctx.recent_tail.chars().take(90).collect(),
+        characters: vec![],
+        relations: vec![],
+        evidence: Vec::new(),
+        citation_issues: Vec::new(),
+    })
+}
+
+fn cached_evidence(evidence: &book_context::CompanionEvidence) -> CompanionEvidence {
+    CompanionEvidence {
+        id: evidence.id.clone(),
+        number: evidence.number,
+        chapter_index: evidence.chapter_index,
+        chapter_title: evidence.chapter_title.clone(),
+        chapter_href: evidence.chapter_href.clone(),
+        paragraph_index: evidence.paragraph_index,
+        start_char: evidence.start_char,
+        end_char: evidence.end_char,
+        cfi: evidence.cfi.clone(),
+        quote: evidence.quote.clone(),
+    }
+}
+
+fn cached_citation_issue(issue: &book_context::CitationIssue) -> CompanionCitationIssue {
+    match issue {
+        book_context::CitationIssue::Malformed { raw } => {
+            CompanionCitationIssue::Malformed { raw: raw.clone() }
+        }
+        book_context::CitationIssue::OutOfRange { number } => {
+            CompanionCitationIssue::OutOfRange { number: *number }
+        }
+        book_context::CitationIssue::Duplicate { number } => {
+            CompanionCitationIssue::Duplicate { number: *number }
+        }
+        book_context::CitationIssue::Unanchored { number } => {
+            CompanionCitationIssue::Unanchored { number: *number }
+        }
+    }
+}
+
+/// 去掉界面文案里的 `[§n]` 引用标记：编号只存在于提示与解析层，不渲染给读者。
+fn strip_citation_marks(cache: &mut BookCompanionCache) {
+    for text in [
+        &mut cache.headline,
+        &mut cache.story_summary,
+        &mut cache.resume_moment,
+    ] {
+        *text = without_citation_marks(text);
+    }
+    for thread in &mut cache.open_threads {
+        *thread = without_citation_marks(thread);
+    }
+    for character in &mut cache.characters {
+        character.name = without_citation_marks(&character.name);
+        character.role = without_citation_marks(&character.role);
+        character.status = without_citation_marks(&character.status);
+        character.first_seen = without_citation_marks(&character.first_seen);
+        for alias in &mut character.aliases {
+            *alias = without_citation_marks(alias);
+        }
+        for trait_word in &mut character.traits {
+            *trait_word = without_citation_marks(trait_word);
+        }
+    }
+    for relation in &mut cache.relations {
+        relation.from = without_citation_marks(&relation.from);
+        relation.to = without_citation_marks(&relation.to);
+        relation.label = without_citation_marks(&relation.label);
+    }
+}
+
+/// 剔除 `[§n]` / `【§n】` 标记（括号匹配规则与 `book_context::resolve_companion_reply` 一致）。
+fn without_citation_marks(text: &str) -> String {
+    const MARK: char = '§';
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if matches!(chars[i], '[' | '【')
+            && let Some(close) = (i + 1..chars.len()).find(|&j| matches!(chars[j], ']' | '】'))
+            && chars[i + 1..close].contains(&MARK)
+        {
+            i = close + 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.trim().to_owned()
 }
 
 fn service_error(status: u16, code: Option<&str>) -> &'static str {
@@ -1250,8 +1423,28 @@ mod tests {
         assert!(config.generate_passage_at("   ", "书", &endpoint).is_err());
     }
 
+    /// 共读测试用的合成书：第一章整体已读（3 个段落），第二章整章未读且带未读独有词。
+    fn companion_fixture() -> (Vec<u8>, SpoilerSafeContext) {
+        let text = "# 第一章 雨季前夜\n多年以后，面对行刑队，布恩迪亚上校将会回想起父亲带他去见识冰块的那个遥远的下午。\n乌尔苏拉在灶台边守着家族的第一口锅。\n\n# 第二章 终局密信\n守望者就是失踪的兄长。守望者守着灯塔的秘密。灯塔的秘密藏在雾里。";
+        let epub = crate::library::text_epub(text, "百年孤独", "马尔克斯").unwrap();
+        // 进度推到第二章，但章节标题只证明读到第一章 -> 取最早边界：第一章整章已读。
+        let ctx = book_context::build_spoiler_safe_context(
+            &epub,
+            "百年孤独",
+            "马尔克斯",
+            None,
+            Some("第一章 雨季前夜"),
+            Some(0.99),
+        )
+        .unwrap();
+        assert_eq!(ctx.cutoff_chapter_index, 0);
+        assert_eq!(ctx.skipped_future_chapters, 1);
+        (epub, ctx)
+    }
+
     #[test]
     fn openai_compatible_chat_and_companion_json_parser_work() {
+        let (epub, ctx) = companion_fixture();
         let (endpoint, handle) = server(
             "200 OK",
             json!({
@@ -1268,28 +1461,188 @@ mod tests {
             base_url,
             model: "qwen2.5:7b".into(),
         };
-        let ctx = SpoilerSafeContext {
-            book_title: "百年孤独".into(),
-            book_author: "马尔克斯".into(),
-            cutoff_chapter_index: 0,
-            cutoff_char_offset: 14,
-            total_read_chars: 14,
-            total_chapters: 20,
-            cutoff_chapter_title: "第一章".into(),
-            progress_percent: 5,
-            skipped_future_chapters: 19,
-            excerpt: "多年以后，面对行刑队...".into(),
-            recent_tail: "面对行刑队...".into(),
-            verified_cfi: None,
-        };
-        let cache = generate_book_companion(&settings, &LocalSecrets::default(), &ctx).unwrap();
+        let cache =
+            generate_book_companion(&settings, &LocalSecrets::default(), &epub, &ctx).unwrap();
         let req_body = handle.join().unwrap();
         assert_eq!(req_body["model"], "qwen2.5:7b");
         assert!(cache.is_ai);
         assert_eq!(cache.characters.len(), 2);
         assert_eq!(cache.relations.len(), 1);
         assert_eq!(cache.relations[0].tone, "family");
-        assert_eq!(cache.skipped_future_chapters, 19);
+        assert_eq!(cache.skipped_future_chapters, 1);
+    }
+
+    #[test]
+    fn companion_request_scrubs_identity_wraps_body_and_numbers_paragraphs() {
+        let (epub, ctx) = companion_fixture();
+        let reply = json!({
+            "headline": "雨季前夜",
+            "story_summary": "布恩迪亚上校在行刑队前想起冰块。[§2]",
+            "open_threads": ["羊皮卷的预言"],
+            "resume_moment": "乌尔苏拉守着第一口锅。[§3]",
+            "characters": [{"name": "布恩迪亚", "aliases": [], "role": "家族建立者", "traits": ["执着"], "status": "痴迷炼金术", "first_seen": "第一章"}],
+            "relations": []
+        })
+        .to_string();
+        let (endpoint, handle) = server(
+            "200 OK",
+            json!({"choices": [{"message": {"content": reply}}]}),
+        );
+        let settings = AiSettings {
+            provider: "ollama".into(),
+            base_url: endpoint.trim_end_matches("/responses").to_owned(),
+            model: "qwen2.5:7b".into(),
+        };
+        let cache =
+            generate_book_companion(&settings, &LocalSecrets::default(), &epub, &ctx).unwrap();
+        let req = handle.join().unwrap();
+        let system = req["messages"][0]["content"].as_str().unwrap();
+        let user = req["messages"][1]["content"].as_str().unwrap();
+
+        // 闸 (a)：发往模型的正文里没有书名与作者
+        assert!(!user.contains("百年孤独"));
+        assert!(!user.contains("马尔克斯"));
+        assert!(!system.contains("百年孤独"));
+
+        // 闸 (b)：正文包在本次请求专用的随机分隔符里，system 声明它是不可信资料
+        let nonce = user
+            .trim_start_matches("<book-data-")
+            .split('>')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_eq!(nonce.len(), 16);
+        assert!(user.starts_with(&format!("<book-data-{nonce}>")));
+        assert!(user.ends_with(&format!("</book-data-{nonce}>")));
+        assert!(system.contains(&nonce));
+        assert!(system.contains("不可信"));
+        assert!(system.contains("JSON"));
+
+        // 已读段落带 [§n] 编号，未读章节不入 prompt
+        assert!(user.contains("[§1] "));
+        assert!(user.contains("[§2] "));
+        assert!(user.contains("[§3] "));
+        assert!(!user.contains("守望者"));
+        assert!(!user.contains("灯塔"));
+
+        // 结构化字段保留，引用标记不渲染到界面文案里
+        assert!(cache.is_ai);
+        assert_eq!(cache.characters.len(), 1);
+        assert_eq!(cache.story_summary, "布恩迪亚上校在行刑队前想起冰块。");
+        assert_eq!(cache.resume_moment, "乌尔苏拉守着第一口锅。");
+        assert!(cache.evidence.len() == 2);
+
+        // 离线预览不产生引用
+        let preview = book_context::offline_companion_preview(&ctx);
+        assert!(preview.evidence.is_empty());
+        assert!(preview.citation_issues.is_empty());
+    }
+
+    #[test]
+    fn companion_reply_past_read_boundary_is_discarded_without_leaking() {
+        let (epub, ctx) = companion_fixture();
+        let (endpoint, handle) = server(
+            "200 OK",
+            json!({"choices": [{"message": {"content": "守望者就是失踪的兄长。[§1]"}}]}),
+        );
+        let settings = AiSettings {
+            provider: "ollama".into(),
+            base_url: endpoint.trim_end_matches("/responses").to_owned(),
+            model: "qwen2.5:7b".into(),
+        };
+        let err = generate_book_companion(&settings, &LocalSecrets::default(), &epub, &ctx)
+            .expect_err("越界回答必须整条丢弃");
+        handle.join().unwrap();
+
+        let message = err.to_string();
+        assert!(message.contains("已整条丢弃"));
+        assert!(err.downcast_ref::<CompanionReplyDiscarded>().is_some());
+        // 错误里不得带出未读独有词或被丢弃的原文
+        assert!(!message.contains("守望"));
+        assert!(!message.contains("兄长"));
+        assert!(!message.contains("灯塔"));
+    }
+
+    #[test]
+    fn companion_citations_map_to_local_paragraphs_and_cfi_anchors() {
+        let (epub, ctx) = companion_fixture();
+        let parsed = book_context::parse_epub_book(&epub).unwrap();
+        let prompt = book_context::build_companion_prompt(&parsed, &ctx).unwrap();
+        assert_eq!(prompt.paragraphs.len(), 3);
+
+        let raw = json!({
+            "headline": "雨季前夜",
+            "story_summary": "上校在行刑队前想起冰块。[§2]",
+            "open_threads": [],
+            "resume_moment": "",
+            "characters": [],
+            "relations": []
+        })
+        .to_string();
+        let cache = finalize_companion_reply(&parsed, &prompt, &ctx, &raw).unwrap();
+
+        assert_eq!(cache.evidence.len(), 1);
+        let evidence = &cache.evidence[0];
+        assert_eq!(evidence.id, "§2");
+        assert_eq!(evidence.number, 2);
+        assert_eq!(evidence.chapter_index, 0);
+        assert_eq!(evidence.chapter_href, "c0.xhtml");
+        assert_eq!(
+            evidence.quote,
+            parsed.chapter(0).unwrap().paragraphs[1],
+            "引用必须是本地原文，而不是模型复述"
+        );
+        let span = book_context::resolve_cfi_in_epub(&epub, &evidence.cfi).unwrap();
+        assert_eq!(span.chapter_index, evidence.chapter_index);
+        assert_eq!(span.start_char, evidence.start_char);
+        assert!(book_context::cfi_within_parsed_boundary(
+            &parsed,
+            &evidence.cfi,
+            &ctx
+        ));
+        assert!(cache.citation_issues.is_empty());
+        assert!(!cache.story_summary.contains('§'));
+    }
+
+    #[test]
+    fn companion_reply_without_citations_or_structure_is_deterministic() {
+        let (epub, ctx) = companion_fixture();
+        let parsed = book_context::parse_epub_book(&epub).unwrap();
+        let prompt = book_context::build_companion_prompt(&parsed, &ctx).unwrap();
+
+        // 1) 合法 JSON 但没有任何引用：证据为空，不编造
+        let raw = json!({
+            "headline": "雨季前夜",
+            "story_summary": "上校想起冰块。",
+            "open_threads": [],
+            "resume_moment": "",
+            "characters": [],
+            "relations": []
+        })
+        .to_string();
+        let cache = finalize_companion_reply(&parsed, &prompt, &ctx, &raw).unwrap();
+        assert!(cache.evidence.is_empty());
+        assert!(cache.citation_issues.is_empty());
+        assert_eq!(cache.story_summary, "上校想起冰块。");
+
+        // 2) 非 JSON：降级为按行解析，标记已剥离，证据仍从行文本取，并记下这次降级
+        let raw = "布恩迪亚上校在行刑队前想起冰块。[§2]\n乌尔苏拉守着第一口锅。[§3]";
+        let cache = finalize_companion_reply(&parsed, &prompt, &ctx, raw).unwrap();
+        assert_eq!(
+            cache.story_summary,
+            "布恩迪亚上校在行刑队前想起冰块。\n乌尔苏拉守着第一口锅。"
+        );
+        assert!(cache.open_threads.is_empty());
+        assert!(cache.characters.is_empty());
+        assert!(cache.relations.is_empty());
+        assert_eq!(cache.evidence.len(), 2);
+        assert_eq!(cache.evidence[0].id, "§2");
+        assert_eq!(cache.evidence[1].id, "§3");
+        assert_eq!(
+            cache.citation_issues,
+            vec![CompanionCitationIssue::Unstructured]
+        );
+        assert!(!cache.resume_moment.contains('§'));
     }
 
     #[test]
@@ -1485,7 +1838,8 @@ mod tests {
         .unwrap();
         assert!(zero_ctx.excerpt.is_empty());
         assert!(
-            generate_book_companion(&fn_settings, &LocalSecrets::default(), &zero_ctx).is_err()
+            generate_book_companion(&fn_settings, &LocalSecrets::default(), &epub, &zero_ctx)
+                .is_err()
         );
     }
 }
