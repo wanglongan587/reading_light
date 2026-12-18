@@ -441,6 +441,29 @@ impl Default for TtsSettings {
     }
 }
 
+/// 会话来源：本机阅读 / 同步合并 / 外部导入。
+pub const SESSION_SOURCES: [&str; 3] = ["local", "sync", "import"];
+/// 会话形态：读 / 听 / 静读计时。三者分开计，互不折算。
+pub const SESSION_KINDS: [&str; 3] = ["read", "listen", "focus"];
+
+pub fn valid_session_source(value: &str) -> bool {
+    SESSION_SOURCES.contains(&value)
+}
+
+pub fn valid_session_kind(value: &str) -> bool {
+    SESSION_KINDS.contains(&value)
+}
+
+fn default_session_source() -> String {
+    "local".into()
+}
+
+fn default_session_kind() -> String {
+    "read".into()
+}
+
+/// 阅读会话（R02 #1）：时间之外，记录字数、速度、起止位置与来源。
+/// 新增字段全部带默认值，旧 `state.json` / 同步快照 / 旧库行可无损读入。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReadingSession {
     pub id: String,
@@ -452,6 +475,229 @@ pub struct ReadingSession {
     pub recorded_at: String,
     #[serde(default)]
     pub theme_id: Option<String>,
+    /// 本次可证已读字数（中文按字、英文按词折算）；旧行为 0，不估算。
+    #[serde(default)]
+    pub words: u32,
+    /// 本次平均速度（字/分钟）；旧行或 0 分钟会话为 0。
+    #[serde(default)]
+    pub wpm: u32,
+    /// 会话起止位置（CFI 快路径）；旧行为 `None`。
+    #[serde(default)]
+    pub start_cfi: Option<String>,
+    #[serde(default)]
+    pub end_cfi: Option<String>,
+    /// 会话起止章节标题；旧行为 `None`。
+    #[serde(default)]
+    pub start_chapter: Option<String>,
+    #[serde(default)]
+    pub end_chapter: Option<String>,
+    /// "local" | "sync" | "import"
+    #[serde(default = "default_session_source")]
+    pub source: String,
+    /// "read" | "listen" | "focus"
+    #[serde(default = "default_session_kind")]
+    pub session_kind: String,
+}
+
+/// 尚未分配 ID 与记录时间的会话草稿（写入前）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionDraft {
+    pub book_id: Option<String>,
+    pub date: String,
+    pub minutes: u32,
+    pub words: u32,
+    pub start_cfi: Option<String>,
+    pub end_cfi: Option<String>,
+    pub start_chapter: Option<String>,
+    pub end_chapter: Option<String>,
+    pub source: String,
+    pub session_kind: String,
+    pub theme_id: Option<String>,
+}
+
+impl Default for SessionDraft {
+    fn default() -> Self {
+        Self {
+            book_id: None,
+            date: String::new(),
+            minutes: 0,
+            words: 0,
+            start_cfi: None,
+            end_cfi: None,
+            start_chapter: None,
+            end_chapter: None,
+            source: default_session_source(),
+            session_kind: default_session_kind(),
+            theme_id: None,
+        }
+    }
+}
+
+/// 平均速度（字/分钟），向下取整；0 分钟不产生速度，避免除零。
+pub fn words_per_minute(words: u64, minutes: u64) -> u32 {
+    if minutes == 0 {
+        return 0;
+    }
+    u32::try_from(words / minutes).unwrap_or(u32::MAX)
+}
+
+impl ReadingSession {
+    /// 由草稿生成会话：速度按字数与时长计算，字段随后归一化。
+    pub fn from_draft(draft: SessionDraft) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            book_id: draft.book_id,
+            date: draft.date,
+            minutes: draft.minutes,
+            recorded_at: now(),
+            theme_id: draft.theme_id,
+            words: draft.words,
+            wpm: words_per_minute(u64::from(draft.words), u64::from(draft.minutes)),
+            start_cfi: draft.start_cfi,
+            end_cfi: draft.end_cfi,
+            start_chapter: draft.start_chapter,
+            end_chapter: draft.end_chapter,
+            source: draft.source,
+            session_kind: draft.session_kind,
+        }
+        .normalized()
+    }
+
+    /// 归一化：未知来源/形态回落默认值，非法 CFI 丢弃，超长章节截断。
+    /// 已有 `words` / `wpm` / `date` 原样保留（同步与导入的数据不因归一化而丢失）。
+    pub fn normalized(&self) -> Self {
+        let clean_cfi = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|cfi| valid_cfi(cfi))
+                .map(str::to_owned)
+        };
+        let clean_chapter = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|chapter| !chapter.is_empty())
+                .map(truncate_chapter)
+        };
+        Self {
+            id: self.id.clone(),
+            book_id: self.book_id.clone(),
+            date: self.date.clone(),
+            minutes: self.minutes,
+            recorded_at: self.recorded_at.clone(),
+            theme_id: self.theme_id.clone(),
+            words: self.words,
+            wpm: self.wpm,
+            start_cfi: clean_cfi(&self.start_cfi),
+            end_cfi: clean_cfi(&self.end_cfi),
+            start_chapter: clean_chapter(&self.start_chapter),
+            end_chapter: clean_chapter(&self.end_chapter),
+            source: if valid_session_source(&self.source) {
+                self.source.clone()
+            } else {
+                default_session_source()
+            },
+            session_kind: if valid_session_kind(&self.session_kind) {
+                self.session_kind.clone()
+            } else {
+                default_session_kind()
+            },
+        }
+    }
+}
+
+/// 聚合查询返回的单次会话（起止章节、时长、字数、速度）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEntry {
+    pub id: String,
+    pub book_id: Option<String>,
+    pub date: String,
+    pub recorded_at: String,
+    pub minutes: u32,
+    pub words: u32,
+    pub wpm: u32,
+    pub start_cfi: Option<String>,
+    pub end_cfi: Option<String>,
+    pub start_chapter: Option<String>,
+    pub end_chapter: Option<String>,
+    pub source: String,
+    pub session_kind: String,
+    pub theme_id: Option<String>,
+}
+
+impl From<&ReadingSession> for SessionEntry {
+    fn from(session: &ReadingSession) -> Self {
+        Self {
+            id: session.id.clone(),
+            book_id: session.book_id.clone(),
+            date: session.date.clone(),
+            recorded_at: session.recorded_at.clone(),
+            minutes: session.minutes,
+            words: session.words,
+            wpm: session.wpm,
+            start_cfi: session.start_cfi.clone(),
+            end_cfi: session.end_cfi.clone(),
+            start_chapter: session.start_chapter.clone(),
+            end_chapter: session.end_chapter.clone(),
+            source: session.source.clone(),
+            session_kind: session.session_kind.clone(),
+            theme_id: session.theme_id.clone(),
+        }
+    }
+}
+
+/// 日/周汇总桶。`key` 为该桶起始日（周桶为周一）；`average_wpm` 为字数÷时长，不做算术平均。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionBucket {
+    pub key: String,
+    pub sessions: usize,
+    pub minutes: u64,
+    pub words: u64,
+    pub average_wpm: u32,
+}
+
+/// 闭区间 `[from, to]` 内的会话聚合：逐次会话 + 日/周汇总。
+/// 只做可回望的汇总，不产出连续天数、目标或排名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionWindow {
+    pub from: String,
+    pub to: String,
+    pub sessions: Vec<SessionEntry>,
+    pub daily: Vec<SessionBucket>,
+    pub weekly: Vec<SessionBucket>,
+    pub total_minutes: u64,
+    pub total_words: u64,
+    pub average_wpm: u32,
+}
+
+/// 解析 `YYYY-MM-DD`；格式或日历非法时返回 `None`。
+pub fn parse_ymd(value: &str) -> Option<time::Date> {
+    let mut parts = value.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u8 = parts.next()?.parse().ok()?;
+    let day: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let month = time::Month::try_from(month).ok()?;
+    time::Date::from_calendar_date(year, month, day).ok()
+}
+
+pub fn format_ymd(date: time::Date) -> String {
+    format!(
+        "{:04}-{:02}-{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    )
+}
+
+/// 该日期所在 ISO 周的周一。
+pub fn week_start(date: time::Date) -> time::Date {
+    let offset = i64::from(date.weekday().number_days_from_monday());
+    date.checked_sub(time::Duration::days(offset))
+        .unwrap_or(date)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
