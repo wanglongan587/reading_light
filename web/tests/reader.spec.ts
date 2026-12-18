@@ -1694,9 +1694,10 @@ test('stage05 P2-03: unindexed footnote explanation is discoverable by keyboard/
    return performance.now()-t0;
   });
   expect(pillMs,`[${variant.id}] release->pill latency must be <=140ms`).toBeLessThanOrEqual(140);
-  // Pill strictly retains 3 groups (4 dots + footnote + echo)
+  // Pill strictly retains 3 groups (4 dots + footnote + echo/excerpt action group, one separator)
   await expect(page.locator('#selection-pill .hl-dot')).toHaveCount(4);
-  await expect(page.locator('#selection-pill .pill-action')).toHaveCount(2);
+  await expect(page.locator('#selection-pill .pill-sep')).toHaveCount(1);
+  await expect(page.locator('#selection-pill .pill-action')).toHaveCount(3);
   await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-disabled','true');
   await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-describedby','footnote-miss-desc');
   expect((await page.locator('#footnote-miss-desc').textContent())?.trim().length).toBeGreaterThan(8);
@@ -1863,4 +1864,235 @@ test('a jump offers a temporary way back to the line the reader left',async({pag
  await expect(page.locator('#jump-back')).toBeVisible();
  await command(page,{version:1,session:'test',request_id:4,kind:'next'});
  await expect(page.locator('#jump-back')).toBeHidden();
+});
+
+test('book style indents and justifies body paragraphs, keeps headings, centred, quoted, listed and opening paragraphs flush, and hot-switches',async({page})=>{
+ const readStyle=async()=>{
+  const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+  return frame.evaluate(()=>{
+   const fontSize=parseFloat(getComputedStyle(document.body).fontSize);
+   const read=(id:string)=>{
+    const s=getComputedStyle(document.getElementById(id)!);
+    return {indent:parseFloat(s.textIndent)||0,align:s.textAlign,justify:s.textJustify,marginBottom:parseFloat(s.marginBottom)||0};
+   };
+   return {
+    fontSize,
+    bookStyle:document.documentElement.dataset.bookStyle,
+    first:read('p-first'),
+    second:read('p-second'),
+    inlineCenter:read('p-inline-center'),
+    classCenter:read('p-class-center'),
+    quote:read('p-quote'),
+    li:read('p-li'),
+    heading:read('h-title'),
+    last:read('p-last'),
+   };
+  });
+ };
+ // Default (absent book_style) keeps the modern 0.95em paragraph gap with no first-line indent
+ await open(page,'scrolled','/style-sample.epub');
+ const modern=await readStyle();
+ expect(modern.bookStyle).toBe('no');
+ expect(modern.second.indent).toBe(0);
+ expect(modern.second.marginBottom).toBeGreaterThan(0);
+ expect(modern.second.align).not.toBe('justify');
+
+ // Hot switch on: 2em indent, justified, zero paragraph gap
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,book_style:true},mode:'scrolled'});
+ await expect.poll(async()=>(await readStyle()).bookStyle).toBe('yes');
+ const book=await readStyle();
+ expect(book.second.indent).toBeCloseTo(book.fontSize*2,1);
+ expect(book.second.align).toBe('justify');
+ expect(book.second.justify).toBe('inter-character');
+ expect(book.second.marginBottom).toBe(0);
+ expect(book.last.indent).toBeCloseTo(book.fontSize*2,1);
+ for(const key of ['first','inlineCenter','classCenter','quote','li','heading'] as const){
+  expect(book[key].indent,`${key} must stay flush`).toBe(0);
+ }
+ expect(book.inlineCenter.align).toBe('center');
+ expect(book.classCenter.align).toBe('center');
+
+ // Hot switch off again restores the modern body style in place
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,book_style:false},mode:'scrolled'});
+ await expect.poll(async()=>(await readStyle()).bookStyle).toBe('no');
+ const back=await readStyle();
+ expect(back.second.indent).toBe(0);
+ expect(back.second.marginBottom).toBeGreaterThan(0);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('a locate pulse marks the target line once, fades out, and leaves no DOM or highlight-registry residue',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,reduced_motion:false});
+ const entries=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+ const target=entries.at(-1)!;
+ const findPulse=async()=>{
+  for(const frame of page.frames().filter(f=>f.parentFrame()!==null)){
+   const probe=await frame.evaluate(()=>{
+    const registry=(window as any).CSS?.highlights;
+    const highlight=registry?.get?.('glow-locate-pulse');
+    const range=highlight?Array.from(highlight as any)[0] as Range|undefined:undefined;
+    return {
+     registered:Boolean(highlight),
+     text:range?range.toString():'',
+     attr:document.documentElement.getAttribute('data-glow-pulse'),
+     alpha:Number(getComputedStyle(document.documentElement).getPropertyValue('--glow-pulse-alpha')),
+     pulseNodes:document.body.querySelectorAll('[data-glow-pulse],.glow-locate-pulse').length,
+     bodyChildren:document.body.children.length,
+    };
+   }).catch(()=>null);
+   if(probe?.registered)return probe;
+  }
+  return null;
+ };
+
+ // Case-insensitive pulse text that spans whitespace inside the chapter
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:target.href,pulse:'希望像 一粒种子'});
+ await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
+ const detectedAt=Date.now();
+ const live=(await findPulse())!;
+ expect(live.text.replace(/\s+/g,'')).toContain('希望像一粒种子');
+ expect(live.attr).toBe('fade');
+ expect(live.alpha).toBe(1);
+ expect(live.pulseNodes).toBe(0);
+
+ // Fully removed again inside the 1.6s budget
+ await expect.poll(async()=>Boolean(await findPulse()),{timeout:2000,intervals:[40]}).toBe(false);
+ expect(Date.now()-detectedAt).toBeLessThanOrEqual(1600);
+ for(const frame of page.frames().filter(f=>f.parentFrame()!==null)){
+  const after=await frame.evaluate(()=>({
+   registered:Boolean((window as any).CSS?.highlights?.get?.('glow-locate-pulse')),
+   attr:document.documentElement.getAttribute('data-glow-pulse'),
+   pulseNodes:document.body.querySelectorAll('[data-glow-pulse],.glow-locate-pulse').length,
+  }));
+  expect(after.registered).toBe(false);
+  expect(after.attr).toBeNull();
+  expect(after.pulseNodes).toBe(0);
+ }
+
+ // Unknown pulse text degrades to the whole paragraph instead of failing silently
+ await command(page,{version:1,session:'test',request_id:3,kind:'locate',href:target.href,pulse:'这段文字并不存在于书中'});
+ await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
+ const fallback=(await findPulse())!;
+ expect(fallback.text).toContain('希望像一粒种子');
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('a locate pulse under reduced motion stays static and is removed after two seconds',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,reduced_motion:true});
+ const entries=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+ const findPulse=async()=>{
+  for(const frame of page.frames().filter(f=>f.parentFrame()!==null)){
+   const probe=await frame.evaluate(()=>{
+    const registry=(window as any).CSS?.highlights;
+    const highlight=registry?.get?.('glow-locate-pulse');
+    return {
+     registered:Boolean(highlight),
+     attr:document.documentElement.getAttribute('data-glow-pulse'),
+     alpha:Number(getComputedStyle(document.documentElement).getPropertyValue('--glow-pulse-alpha')),
+     animation:getComputedStyle(document.documentElement).animationName,
+    };
+   }).catch(()=>null);
+   if(probe?.registered)return probe;
+  }
+  return null;
+ };
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:entries.at(-1)!.href,pulse:'希望像一粒种子'});
+ await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
+ const detectedAt=Date.now();
+ const live=(await findPulse())!;
+ expect(live.attr).toBe('static');
+ expect(live.alpha).toBe(1);
+ expect(live.animation).toBe('none');
+ await expect.poll(async()=>Boolean(await findPulse()),{timeout:3000,intervals:[40]}).toBe(false);
+ const elapsed=Date.now()-detectedAt;
+ expect(elapsed).toBeGreaterThan(1600);
+ expect(elapsed).toBeLessThanOrEqual(2300);
+});
+
+test('selection excerpt action returns a formatted quote through the existing copy event',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,book_title:'测试样书'});
+ const selectFirstParagraph=async()=>{
+  const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+  await frame.evaluate(()=>{
+   const p=document.querySelector('p')!;
+   const range=document.createRange();range.selectNodeContents(p);
+   const selection=getSelection()!;selection.removeAllRanges();selection.addRange(range);
+   p.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+  });
+  await expect(page.locator('#selection-pill')).toBeVisible();
+ };
+ const latestCopy=()=>page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='copy').at(-1)??null);
+
+ await selectFirstParagraph();
+ // Three groups stay intact: ink dots | footnote | echo + excerpt (one separator, no fourth group)
+ expect(await page.locator('#selection-pill .pill-sep').count()).toBe(1);
+ expect(await page.evaluate(()=>document.querySelector('#excerpt-btn')!.previousElementSibling?.id)).toBe('echo');
+ const btn=page.locator('#excerpt-btn');
+ await expect(btn).toBeVisible();
+ await expect(btn).toHaveAttribute('aria-label','摘录这句为引文');
+ const box=(await btn.boundingBox())!;
+ expect(box.width).toBeGreaterThanOrEqual(32);
+ expect(box.height).toBeGreaterThanOrEqual(32);
+ await btn.focus();
+ await expect(btn).toBeFocused();
+ await page.keyboard.press('Enter');
+ const zh=await latestCopy();
+ expect(zh?.text).toBe('「今天有些疲惫。让文字陪你坐一会儿。」—— 《测试样书》');
+ expect(zh?.cfi).toMatch(/^epubcfi\(/);
+ await expect(page.locator('#selection-pill')).toBeHidden();
+
+ // No book title: the source is simply omitted
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme},mode:'scrolled'});
+ await selectFirstParagraph();
+ await page.locator('#excerpt-btn').click();
+ expect((await latestCopy())?.text).toBe('「今天有些疲惫。让文字陪你坐一会儿。」');
+
+ // English locale uses curly quotes and a bare title
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,locale:'en-US',book_title:'Test Book'},mode:'scrolled'});
+ await selectFirstParagraph();
+ await expect(page.locator('#excerpt-btn')).toHaveAttribute('aria-label','Copy this passage as a quote');
+ await page.locator('#excerpt-btn').click();
+ expect((await latestCopy())?.text).toBe('“今天有些疲惫。让文字陪你坐一会儿。” — Test Book');
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('focus mode bottom bar estimates the remaining chapter time and hides it outside focus mode',async({page})=>{
+ await open(page,'scrolled','/style-sample.epub',{...theme,focus_mode:true,locale:'zh-CN'});
+ const readout=page.locator('#zen-remaining');
+ await expect(readout).toBeVisible();
+ await expect(readout).toHaveText('不到 1 分钟');
+ expect(await readout.evaluate(el=>getComputedStyle(el).fontVariantNumeric)).toContain('tabular-nums');
+ expect(await readout.evaluate(el=>getComputedStyle(el).pointerEvents)).toBe('none');
+
+ const entries=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:entries.at(-1)!.href});
+ await expect(readout).toHaveText('本章约 3 分钟');
+
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,focus_mode:false,locale:'zh-CN'},mode:'scrolled'});
+ await expect(readout).toBeHidden();
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('the scrollable EPUB region is keyboard focusable, named, and still pages with arrow keys',async({page})=>{
+ await open(page,'paginated','/book.epub',{...theme,focus_mode:true,locale:'zh-CN'});
+ const container=page.locator('.epub-container');
+ await expect(container).toHaveAttribute('tabindex','0');
+ await expect(container).toHaveAttribute('role','region');
+ await expect(container).toHaveAttribute('aria-label','电子书正文');
+
+ // Focusing the region must not steal the existing keyboard contract: arrows still page.
+ const before=(await latestLocation(page))?.cfi;
+ await container.focus();
+ await expect(container).toBeFocused();
+ await page.keyboard.press('ArrowRight');
+ await expect.poll(async()=>(await latestLocation(page))?.cfi).not.toBe(before);
+ await page.keyboard.press('Control+f');
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events.some((e:any)=>e.kind==='zen_action'&&e.action==='search'))).toBe(true);
+ await page.keyboard.press('F6');
+ await expect.poll(()=>page.evaluate(()=>(document.activeElement as HTMLElement)?.dataset.zenAction)).toBe('toc');
+
+ // Locale switch keeps the accessible name bilingual
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,focus_mode:true,locale:'en-US'},mode:'paginated'});
+ await expect(container).toHaveAttribute('aria-label','Book content');
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
 });

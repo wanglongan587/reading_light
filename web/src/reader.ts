@@ -117,6 +117,14 @@ let lastEdge:'top'|'bottom'|'none'='none';
 let lastSentEdge:'top'|'bottom'|'none'='none';
 let locationSeq=0;
 let markerSyncRaf=0;
+// One-shot "this is the line" ink after a host-driven locate. It lives in the iframe highlight
+// registry (no DOM node is created) and is always removed again.
+const PULSE_HIGHLIGHT='glow-locate-pulse';
+const PULSE_FADE_MS=1500;
+const PULSE_REMOVE_MS=1560;
+const PULSE_STATIC_MS=2000;
+let pulseTimer:ReturnType<typeof setTimeout>|undefined;
+let pulseDoc:Document|null=null;
 
 type AnchorSnapshot={
  sectionIndex:number;
@@ -152,6 +160,7 @@ const footnoteMissDesc=document.querySelector<HTMLElement>('#footnote-miss-desc'
 const pill=document.querySelector<HTMLElement>('#selection-pill')!;
 const hlPalette=document.querySelector<HTMLElement>('.hl-palette');
 const echo=document.querySelector<HTMLButtonElement>('#echo')!;
+const excerptBtn=document.querySelector<HTMLButtonElement>('#excerpt-btn')!;
 const footnoteBtn=document.querySelector<HTMLButtonElement>('#footnote-btn')!;
 const footnoteCard=document.querySelector<HTMLElement>('#footnote-card')!;
 const fnHeadword=document.querySelector<HTMLElement>('#fn-headword')!;
@@ -165,6 +174,7 @@ const zenBottomBar=document.querySelector<HTMLElement>('#zen-bottom-bar')!;
 const zenTitle=document.querySelector<HTMLElement>('#zen-title');
 const zenChapter=document.querySelector<HTMLElement>('#zen-chapter');
 const zenPct=document.querySelector<HTMLElement>('#zen-pct');
+const zenRemaining=document.querySelector<HTMLElement>('#zen-remaining');
 const zenBtns=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-zen-action]'));
 const jumpBackBar=document.querySelector<HTMLElement>('#jump-back')!;
 const jumpBackGo=document.querySelector<HTMLButtonElement>('#jump-back-go')!;
@@ -936,6 +946,57 @@ function updateProgressBar(progress?:number){
  readingProgress.setAttribute('aria-valuetext',pct);
  if(zenPct)zenPct.textContent=pct;
 }
+const CJK_CHARS_PER_MINUTE=300;
+const LATIN_WORDS_PER_MINUTE=220;
+function estimateReadingMinutes(text:string){
+ const cjkRe=/[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF\u3000-\u303F]/g;
+ const wordRe=/[A-Za-z0-9\u00C0-\u024F]+(?:['\u2019-][A-Za-z0-9\u00C0-\u024F]+)*/g;
+ const cjk=(text.match(cjkRe)||[]).length;
+ const words=(text.replace(cjkRe,' ').match(wordRe)||[]).length;
+ return cjk/CJK_CHARS_PER_MINUTE+words/LATIN_WORDS_PER_MINUTE;
+}
+function remainingChapterText():string{
+ if(!rendition||!currentCfi)return '';
+ const sectionIdx=book?.spine?.get?.(currentCfi)?.index;
+ const contents:any[]=rendition.getContents?.()||[];
+ const ordered=typeof sectionIdx==='number'
+  ?[...contents.filter(item=>item?.sectionIndex===sectionIdx),...contents]
+  :contents;
+ for(const content of ordered){
+  const doc:Document|undefined=content?.document;
+  if(!doc?.body)continue;
+  const {text}=textNodes(doc);
+  if(!text)continue;
+  let consumed=0;
+  try{
+   const pos=content.range(currentCfi);
+   if(pos){
+    const head=doc.createRange();
+    head.selectNodeContents(doc.body);
+    head.setEnd(pos.startContainer,pos.startOffset);
+    consumed=Math.max(0,Math.min(text.length,head.toString().length));
+   }
+  }catch{}
+  return text.slice(consumed);
+ }
+ return '';
+}
+// Chapter remaining time is an on-demand readout inside the edge-invoked focus bottom bar;
+// outside focus mode it is emptied and hidden so the reading surface gains no resident item.
+function updateChapterRemaining(){
+ if(!zenRemaining)return;
+ const text=theme?.focus_mode&&rendition&&!isReaderHidden()?remainingChapterText():'';
+ if(!text){
+  zenRemaining.textContent='';
+  zenRemaining.hidden=true;
+  return;
+ }
+ const minutes=estimateReadingMinutes(text);
+ zenRemaining.textContent=minutes<1
+  ?t('不到 1 分钟','Under 1 min left')
+  :t(`本章约 ${Math.round(minutes)} 分钟`,`About ${Math.round(minutes)} min left`);
+ zenRemaining.hidden=false;
+}
 function sendLocation(){
  if(!currentCfi)return;
  locationSeq++;
@@ -943,6 +1004,7 @@ function sendLocation(){
  const chapter=chapterForHref(currentHref);
  updateProgressBar(progress);
  if(zenChapter)zenChapter.textContent=chapter;
+ updateChapterRemaining();
  if(rendition){
   for(const content of rendition.getContents())syncFrameTitle(content);
  }
@@ -964,6 +1026,7 @@ function syncIframeCssVars(doc:Document){
  root.style.setProperty('--glow-line-height',`${theme.line_height}`);
  root.style.setProperty('--glow-width',`${theme.width}px`);
  root.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
+ root.dataset.bookStyle=theme.book_style?'yes':'no';
 }
 function styles(){
  const value:Record<string,Record<string,string>>={
@@ -979,6 +1042,15 @@ function styles(){
   'blockquote':{'color':'var(--glow-ink) !important'},
   '::selection':{'background':'color-mix(in oklab, var(--glow-accent) 28%, transparent)'},
   'html[data-reduced-motion="yes"] *':{'animation':'none !important','transition':'none !important'},
+  // Book body style (DESIGN §2.3 / clreq): 2em first-line indent, justified, zero paragraph gap.
+  // Headings, centred paragraphs, block quotes, list items and the opening paragraph stay flush.
+  'html[data-book-style="yes"] p':{'margin':'0 !important','text-indent':'2em','text-align':'justify','text-justify':'inter-character'},
+  'html[data-book-style="yes"] :is(h1,h2,h3,h4,h5,h6,li,dt,dd,blockquote,figcaption,td,th,caption,pre)':{'text-indent':'0'},
+  'html[data-book-style="yes"] :is(blockquote,li,dd,td,th) p':{'text-indent':'0'},
+  'html[data-book-style="yes"] p[data-glow-align="center"]':{'text-indent':'0','text-align':'center'},
+  'html[data-book-style="yes"] p[data-glow-align="end"]':{'text-indent':'0','text-align':'end'},
+  'html[data-book-style="yes"] :is(p:first-of-type,p:first-child)':{'text-indent':'0'},
+  'html[data-book-style="yes"] :is(h1,h2,h3,h4,h5,h6)+p':{'text-indent':'0'},
  };
  return value;
 }
@@ -988,6 +1060,13 @@ function styleText(){
   `@supports not (scrollbar-color:auto){html{scrollbar-width:auto}::-webkit-scrollbar{width:10px;height:10px;background:var(--glow-paper) !important}::-webkit-scrollbar-thumb{background:var(--glow-sb-thumb) !important;border-radius:999px;border:2px solid var(--glow-paper)}}`,
   `@media (prefers-contrast:more){html{scrollbar-width:auto;scrollbar-color:auto}}`,
   `@media (forced-colors:active){html,body{background:Canvas !important;color:CanvasText !important;scrollbar-width:auto;scrollbar-color:auto}body *:not(pre):not(code):not(blockquote){color:CanvasText !important;background-color:transparent !important}a{color:LinkText !important}}`,
+  // Locate pulse: a one-shot ink mark painted through the CSS Custom Highlight API. The alpha is
+  // driven by a registered custom property so the mark can fade without touching text or layout.
+  `@property --glow-pulse-alpha{syntax:'<number>';inherits:true;initial-value:0}`,
+  `@keyframes glow-locate-pulse{0%,87%{--glow-pulse-alpha:1}100%{--glow-pulse-alpha:0}}`,
+  `html[data-glow-pulse="fade"]{animation:glow-locate-pulse ${PULSE_FADE_MS}ms linear forwards}`,
+  `html[data-glow-pulse="static"]{--glow-pulse-alpha:1}`,
+  `::highlight(${PULSE_HIGHLIGHT}){background-color:color-mix(in oklab,var(--glow-accent) calc(var(--glow-pulse-alpha)*32%),transparent)}`,
  ].join('\n');
  return `${base}\n${extra}`;
 }
@@ -1015,6 +1094,18 @@ document.addEventListener('mousemove',e=>reportEdge(e.clientY),{passive:true});
 document.addEventListener('mouseleave',()=>{
  resetZenEdge();
 });
+function readerRegionLabel(){return t('电子书正文','Book content');}
+// epub.js' scroll container is neither focusable nor named, so keyboard users could not scroll
+// the body text (WCAG 2.1.1 scrollable-region-focusable). The region keeps a stable localized
+// name; the per-chapter title stays on the iframe via syncFrameTitle.
+function syncReaderContainerA11y(){
+ const container=rendition?.manager?.container as HTMLElement|undefined;
+ if(!container)return;
+ if(container.getAttribute('role')!=='region')container.setAttribute('role','region');
+ if(container.getAttribute('tabindex')!=='0')container.setAttribute('tabindex','0');
+ const label=readerRegionLabel();
+ if(container.getAttribute('aria-label')!==label)container.setAttribute('aria-label',label);
+}
 function syncFrameTitle(content:any){
  const frameEl=content?.window?.frameElement as HTMLElement|null;
  if(!frameEl)return;
@@ -1120,6 +1211,10 @@ function applyLocale(){
  zenBar.setAttribute('aria-label',en?'Focus mode toolbar':'专注模式工具栏');
  zenBottomBar.setAttribute('aria-label',en?'Focus navigation bar':'专注翻页栏');
  pill.setAttribute('aria-label',en?'Selection ink toolbar':'选区微墨条');
+ jumpBackBar.setAttribute('aria-label',en?'Jump back':'跳转回退');
+ jumpBackClose.setAttribute('aria-label',en?'Close jump back bar':'关闭回退条');
+ jumpBackClose.title=en?'Close jump back bar':'关闭回退条';
+ syncReaderContainerA11y();
  hlPalette?.setAttribute('aria-label',en?'Highlight ink colors':'选择划线墨色');
  footnoteCard.setAttribute('aria-label',en?'Offline paper-margin footnote':'离线纸边注脚');
  fnClose.setAttribute('aria-label',en?'Close footnote':'收起注脚');
@@ -1145,6 +1240,7 @@ function applyLocale(){
  };
  setLabel(footnoteBtn,'注脚','Footnote','离线纸边注脚','Offline footnote');
  setLabel(echo,'回响','Echo','打开页边回响纸条','Open margin echo slip');
+ setLabel(excerptBtn,'摘录','Excerpt','摘录这句为引文','Copy this passage as a quote');
  updateFootnoteButtonState();
  const zenLabels:Record<ZenAction,[string,string]>={
   toc:['目录','TOC'],
@@ -1195,6 +1291,7 @@ async function applyTheme(inPlaceOnly=false){
   }
  }
  if(zenTitle&&theme.book_title)zenTitle.textContent=theme.book_title;
+ updateChapterRemaining();
  const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
  const mutedInk=mutedInkColor(theme.paper,theme.text);
  document.documentElement.style.setProperty('--paper',theme.paper);
@@ -1217,6 +1314,17 @@ async function applyTheme(inPlaceOnly=false){
    }
   }
   applyHighlights(bookHighlights);
+ }
+}
+function markBookStyleAlignment(doc:Document){
+ const view=doc?.defaultView;
+ if(!doc?.body||!view)return;
+ for(const el of Array.from(doc.body.querySelectorAll('p'))){
+  let align='';
+  try{align=view.getComputedStyle(el).textAlign;}catch{}
+  const next=align==='center'?'center':(align==='right'||align==='end'?'end':'');
+  if(next)el.setAttribute('data-glow-align',next);
+  else el.removeAttribute('data-glow-align');
  }
 }
 async function syncIframeFont(doc:Document){
@@ -1251,6 +1359,9 @@ async function prepareContent(content:any){
  syncFrameTitle(content);
  // Inject CSS-variable stylesheet once per iframe document; subsequent theme/typography updates mutate CSS vars in-place.
  if(doc.documentElement.dataset.glowStyled!=='yes'){
+  // Read the publisher's own alignment before our stylesheet exists, so book style can keep
+  // centred / right-aligned paragraphs flush instead of forcing them into justified body text.
+  markBookStyleAlignment(doc);
   content.addStylesheetCss(styleText(),'glow-theme');
   doc.documentElement.dataset.glowStyled='yes';
  }
@@ -1370,6 +1481,23 @@ function clearIframeSelections(){
  }
 }
 function requestEcho(){if(selectedText&&selectedCfi){send({kind:'echo',text:selectedText,cfi:selectedCfi});hideEcho();}}
+// Formatted quotation for the host's existing `copy` event. Chinese uses 「」 plus 《书名》,
+// English uses curly quotes plus a bare title; an unknown book title simply drops the source.
+function formatExcerpt(text:string){
+ const body=text.trim();
+ if(!body)return '';
+ const title=theme?.book_title?.trim();
+ if(isEnglish())return title?`\u201C${body}\u201D \u2014 ${title}`:`\u201C${body}\u201D`;
+ return title?`\u300C${body}\u300D\u2014\u2014 \u300A${title}\u300B`:`\u300C${body}\u300D`;
+}
+function requestExcerpt(){
+ const quote=formatExcerpt(selectedText);
+ if(!quote)return;
+ send({kind:'copy',text:quote,...(selectedCfi?{cfi:selectedCfi}:{})});
+ announceLive(t('已摘录这句','Excerpt copied'));
+ clearIframeSelections();
+ hideEcho();
+}
 function requestHighlight(color:string|null,openNote:boolean){
  if(!selectedText||!selectedCfi)return;
  const existingIdx=bookHighlights.findIndex(h=>h.cfi===selectedCfi);
@@ -1423,6 +1551,7 @@ initToolbarRoving(zenBottomBar);
 pill.addEventListener('mousedown',e=>e.preventDefault());
 footnoteCard.addEventListener('mousedown',e=>e.preventDefault());
 echo.addEventListener('click',requestEcho);
+excerptBtn.addEventListener('click',requestExcerpt);
 footnoteBtn.addEventListener('click',()=>{
  if(isManualPopoverOpen(footnoteCard)){
   closeFootnoteCard();
@@ -2235,6 +2364,7 @@ function mountRendition(){
     window.removeEventListener('resize',rendition.manager.stage.resizeFunc,false);
    }
   }
+  syncReaderContainerA11y();
  });
  rendition.on('relocated',(location:any)=>{if(relocating||anchorPinActive||pendingReflow||pendingModeRemount||isReaderHidden())return;if(recordLocationMeta(location)){updateStableAnchor(currentCfi);sendLocation();}});
  rendition.on('rendered',()=>{
@@ -2261,6 +2391,7 @@ function mountRendition(){
    },{passive:true});
   }
   scheduleMarginMarkersSync();
+  syncReaderContainerA11y();
  });
  rendition.started.then(()=>{
   if(rendition?.manager)patchViewManager(rendition.manager);
@@ -2605,6 +2736,7 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
     document.documentElement.dataset.focus=focus?'yes':'no';
     zenBar.hidden=!focus;zenBar.inert=!focus;zenBottomBar.hidden=!focus;zenBottomBar.inert=!focus;
     if(zenTitle&&theme.book_title)zenTitle.textContent=theme.book_title;
+    updateChapterRemaining();
     const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
     const mutedInk=mutedInkColor(theme.paper,theme.text);
     document.documentElement.style.setProperty('--paper',theme.paper);
@@ -2778,6 +2910,80 @@ async function highlightTtsSentence(sentence:string){
   }catch{}
  }
 }
+// The DOM lib types HighlightRegistry with forEach only; the reader needs set/delete/has.
+type PulseWindow=Window&{
+ CSS?:{highlights?:{set:(name:string,value:unknown)=>void;delete:(name:string)=>boolean;has?:(name:string)=>boolean}};
+ Highlight?:new(...ranges:AbstractRange[])=>unknown;
+};
+function clearLocatePulse(){
+ if(pulseTimer!==undefined){clearTimeout(pulseTimer);pulseTimer=undefined;}
+ const doc=pulseDoc;
+ pulseDoc=null;
+ if(!doc)return;
+ try{
+  const view=doc.defaultView as unknown as PulseWindow|null;
+  view?.CSS?.highlights?.delete(PULSE_HIGHLIGHT);
+ }catch{}
+ try{doc.documentElement?.removeAttribute('data-glow-pulse');}catch{}
+}
+function findPulseRange(doc:Document,needleRaw:string):Range|null{
+ const clean=needleRaw.replace(/\s+/g,' ').trim();
+ if(!clean)return null;
+ const {nodes,text}=textNodes(doc);
+ if(!nodes.length||!text)return null;
+ const needle=clean.toLocaleLowerCase();
+ const direct=text.toLocaleLowerCase().indexOf(needle);
+ if(direct!==-1)return rangeAtOffsets(doc,nodes,direct,direct+needle.length)||null;
+ // Case-insensitive match that may span arbitrary whitespace inside the chapter text.
+ const pattern=Array.from(needle).map(ch=>ch.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('\\s*');
+ let match:RegExpExecArray|null=null;
+ try{match=new RegExp(pattern,'i').exec(text);}catch{return null;}
+ if(!match)return null;
+ return rangeAtOffsets(doc,nodes,match.index,match.index+match[0].length)||null;
+}
+function pulseFallbackRange(doc:Document,content:any,cfi?:string):Range|null{
+ let el:Element|null=null;
+ if(cfi){
+  try{
+   const range=content.range(cfi);
+   const node=range?.startContainer;
+   const origin=node?(node.nodeType===Node.ELEMENT_NODE?(node as Element):node.parentElement):null;
+   el=origin?.closest('p,li,dd,dt,blockquote,h1,h2,h3,h4,h5,h6,div')||null;
+  }catch{}
+ }
+ if(!el)el=doc.body.querySelector('p')||doc.body.querySelector('li,blockquote,div,h1,h2,h3,h4,h5,h6');
+ if(!el)return null;
+ try{
+  const range=doc.createRange();
+  range.selectNodeContents(el);
+  return range;
+ }catch{return null;}
+}
+function applyLocatePulse(text:string,cfi?:string){
+ clearLocatePulse();
+ if(!rendition||!text.trim())return;
+ // Only look inside the chapter the locate command just opened; sibling views from the previous
+ // chapter may still be mounted and would otherwise swallow the pulse.
+ const sectionIdx=book?.spine?.get?.(currentCfi)?.index;
+ const contents:any[]=rendition.getContents?.()||[];
+ const scoped=typeof sectionIdx==='number'?contents.filter(item=>item?.sectionIndex===sectionIdx):contents;
+ for(const content of scoped.length?scoped:contents){
+  const doc:Document|undefined=content?.document;
+  if(!doc?.body)continue;
+  const view=doc.defaultView as unknown as PulseWindow|null;
+  if(!view?.CSS?.highlights||typeof view.Highlight!=='function')return;
+  const range=findPulseRange(doc,text)||pulseFallbackRange(doc,content,cfi);
+  if(!range)continue;
+  try{
+   view.CSS.highlights.set(PULSE_HIGHLIGHT,new view.Highlight(range));
+  }catch{continue;}
+  pulseDoc=doc;
+  const reduced=Boolean(theme?.reduced_motion);
+  doc.documentElement.setAttribute('data-glow-pulse',reduced?'static':'fade');
+  pulseTimer=setTimeout(clearLocatePulse,reduced?PULSE_STATIC_MS:PULSE_REMOVE_MS);
+  return;
+ }
+}
 window.glowReceive=(cmd)=>{
  if(cmd.version!==1||cmd.session!==session||!Number.isSafeInteger(cmd.request_id)||cmd.request_id<=lastCommand)return;
  lastCommand=cmd.request_id;
@@ -2803,13 +3009,14 @@ window.glowReceive=(cmd)=>{
   if(disposed)return;
   failureContext=`cmd=${cmd.kind}#`+cmd.request_id;
   switch(cmd.kind){
-   case 'open':clearTtsHighlight();hideJumpBack();await open(cmd);break;
+   case 'open':clearTtsHighlight();clearLocatePulse();hideJumpBack();await open(cmd);break;
    case 'configure':await reflow(cmd);break;
    case 'locate':{
     const originCfi=currentCfi;
     const originChapter=chapterForHref(currentHref);
     hideEcho();
     clearIframeSelections();
+    clearLocatePulse();
     userScrollSeq++;
     lastStableAnchor=null;
     if(rendition){
@@ -2824,6 +3031,7 @@ window.glowReceive=(cmd)=>{
      await captureLocation();
      recoverNavigation();
      if(originCfi&&originCfi!==currentCfi)showJumpBack({cfi:originCfi,chapter:originChapter});
+     if(cmd.pulse)applyLocatePulse(cmd.pulse,cmd.cfi);
     }
     break;
    }
