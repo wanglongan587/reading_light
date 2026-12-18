@@ -10,6 +10,89 @@ use std::{
 const WIDTH: usize = 960;
 const HEIGHT: usize = 1240;
 
+// ── 版式纪律（DESIGN.md §2.3 版心与行长；clreq 行首行尾禁则与中西文间距）──
+
+/// 光学安全边距：任何文字墨迹都不得越过这条线（@960 宽）。
+const SAFE_MARGIN_X: i32 = 72;
+const SAFE_MARGIN_Y: i32 = 72;
+
+/// 中文正文与标题的最大行长（clreq 横排上限 48 字；书摘卡取更克制的 26 字）。
+const MAX_CJK_CHARS_PER_LINE: usize = 26;
+
+/// 中西文之间插入的 1/4 字宽间隙（clreq；对应 CSS `text-autospace: normal`）。
+const CJK_LATIN_GAP_EM: f32 = 0.25;
+
+/// 多行正文行高（中文正文落在 clreq 1.5–2.0 区间内）。
+const MULTILINE_HEIGHT_RATIO: f32 = 1.6;
+/// 单行标签行高。
+const SINGLE_LINE_HEIGHT_RATIO: f32 = 1.18;
+
+/// 统一省略号：截断与原文省略一律写作 `……`。
+const ELLIPSIS: &str = "……";
+
+/// 行首禁则：这些标点不得出现在一行的开头。
+const LINE_START_FORBIDDEN: &[char] = &[
+    '。', '，', '、', '；', '：', '？', '！', '）', '」', '』', '”', '’', '》', '〉', '】', '｝',
+    '…', '—', '·', ',', '.', ';', ':', '?', '!', ')', ']', '}',
+];
+
+/// 行尾禁则：这些标点不得出现在一行的末尾。
+const LINE_END_FORBIDDEN: &[char] = &['「', '『', '“', '‘', '《', '〈', '【', '｛', '(', '[', '{'];
+
+/// 对比度门槛（DESIGN.md §2.2）：正文 AAA，辅助信息 AA。
+const BODY_CONTRAST_MIN: f32 = 7.0;
+const AUX_CONTRAST_MIN: f32 = 4.5;
+
+/// 汉字、假名与全角标点：与西文/数字相邻时需要 1/4 字宽间隙。
+fn is_cjk_wide(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+    )
+}
+
+/// 西文字母与数字：两侧与汉字相邻时需要 1/4 字宽间隙。
+fn is_latin_or_digit(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c as u32, 0x00C0..=0x024F)
+}
+
+/// 同一词内的字符：不允许在两者之间断行（避免把西文单词劈成两半）。
+fn is_word_char(c: char) -> bool {
+    !is_cjk_wide(c)
+        && (c.is_alphanumeric() || matches!(c, '\'' | '-' | '.' | '_' | '/' | '@' | '&'))
+}
+
+fn needs_cjk_latin_gap(a: char, b: char) -> bool {
+    (is_cjk_wide(a) && is_latin_or_digit(b)) || (is_latin_or_digit(a) && is_cjk_wide(b))
+}
+
+/// 断行合法性：遵守行首/行尾禁则，且不拆开西文单词与 `……`。
+fn can_break_between(a: char, b: char) -> bool {
+    if LINE_START_FORBIDDEN.contains(&b) || LINE_END_FORBIDDEN.contains(&a) {
+        return false;
+    }
+    if a == '…' && b == '…' {
+        return false;
+    }
+    if a.is_whitespace() && b.is_whitespace() {
+        return false;
+    }
+    if is_word_char(a) && is_word_char(b) {
+        return false;
+    }
+    true
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuoteCardStyle {
     /// Inherit the active reading space (including custom light/dark themes).
@@ -261,19 +344,6 @@ struct TextStyle<'a> {
     single_line: bool,
 }
 
-impl<'a> TextStyle<'a> {
-    const fn fixed(font_family: &'a str, font_px: i32, weight: i32, color: [u8; 3]) -> Self {
-        Self {
-            font_family,
-            max_font_px: font_px,
-            min_font_px: font_px,
-            weight,
-            color,
-            single_line: false,
-        }
-    }
-}
-
 struct Canvas {
     w: usize,
     h: usize,
@@ -463,11 +533,26 @@ fn shared_font_system() -> &'static Mutex<FontSystem> {
     FONT_SYSTEM.get_or_init(|| Mutex::new(FontSystem::new()))
 }
 
+/// 一段真实光栅化过的文字：供回归测试核对版式纪律（安全区、禁则、行长）。
+#[derive(Clone, Debug)]
+pub struct TracedText {
+    pub role: &'static str,
+    pub lines: Vec<String>,
+    pub font_px: i32,
+    pub box_x: i32,
+    pub box_y: i32,
+    pub box_w: i32,
+    pub box_h: i32,
+    /// 真实墨迹包围盒（画布坐标，闭区间 x0,y0,x1,y1）。
+    pub ink: Option<(i32, i32, i32, i32)>,
+}
+
 struct TextCtx<'a> {
     font_system: &'a mut FontSystem,
     cache: SwashCache,
     requested_chars: usize,
     drawn_pixels: usize,
+    trace: Vec<TracedText>,
 }
 
 impl<'a> TextCtx<'a> {
@@ -477,8 +562,624 @@ impl<'a> TextCtx<'a> {
             cache: SwashCache::new(),
             requested_chars: 0,
             drawn_pixels: 0,
+            trace: Vec::new(),
         }
     }
+}
+
+/// 墨迹包围盒累加器（只统计真正写入画布的文字像素）。
+#[derive(Clone, Copy)]
+struct InkBox {
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+}
+
+impl InkBox {
+    fn new() -> Self {
+        Self {
+            min_x: i32::MAX,
+            min_y: i32::MAX,
+            max_x: i32::MIN,
+            max_y: i32::MIN,
+        }
+    }
+
+    fn add(&mut self, x: i32, y: i32) {
+        self.min_x = self.min_x.min(x);
+        self.max_x = self.max_x.max(x);
+        self.min_y = self.min_y.min(y);
+        self.max_y = self.max_y.max(y);
+    }
+
+    fn finish(self) -> Option<(i32, i32, i32, i32)> {
+        if self.min_x <= self.max_x && self.min_y <= self.max_y {
+            Some((self.min_x, self.min_y, self.max_x, self.max_y))
+        } else {
+            None
+        }
+    }
+}
+
+// ── 对比度（DESIGN.md §2.2）──
+
+/// 一张卡上实际使用的墨色（已按实际合成表面回退到门槛之上）。
+struct Inks {
+    body: u32,
+    muted: u32,
+    accent_text: u32,
+    on_accent: u32,
+}
+
+fn worst_contrast(fg: u32, surfaces: &[u32]) -> f32 {
+    surfaces
+        .iter()
+        .map(|s| glow_core::theme::contrast_u32(fg, *s))
+        .fold(f32::MAX, f32::min)
+}
+
+/// 逐级把前景色推离表面，直到在所有合成表面上都达到 `min`。
+fn contrast_safe(fg: u32, surfaces: &[u32], min: f32) -> u32 {
+    if worst_contrast(fg, surfaces) >= min {
+        return fg;
+    }
+    let darkest = surfaces
+        .iter()
+        .map(|s| glow_core::theme::relative_luminance(*s))
+        .fold(f32::MAX, f32::min);
+    let pole = if darkest < 0.179 { 0xFFFFFF } else { 0x000000 };
+    for step in 1..=100 {
+        let cand = glow_core::theme::blend_over(pole, step as f32 / 100.0, fg);
+        if worst_contrast(cand, surfaces) >= min {
+            return cand;
+        }
+    }
+    pole
+}
+
+/// 纸卡半透明地盖在渐变背景上，按最不利的合成表面推导墨色。
+fn card_surfaces(
+    palette: &QuoteCardPalette,
+    card_alpha: f32,
+    bg_top: u32,
+    bg_bot: u32,
+) -> [u32; 3] {
+    [
+        glow_core::theme::blend_over(palette.paper_hex, card_alpha, palette.bg_hex),
+        glow_core::theme::blend_over(palette.paper_hex, card_alpha, bg_top),
+        glow_core::theme::blend_over(palette.paper_hex, card_alpha, bg_bot),
+    ]
+}
+
+/// 书摘卡背景渐变的顶/底色（供合成表面计算与实际绘制共用）。
+fn quote_card_bg_stops(palette: &QuoteCardPalette) -> (u32, u32) {
+    (
+        glow_core::theme::blend_over(
+            palette.accent_hex,
+            if palette.is_dark { 0.08 } else { 0.14 },
+            palette.bg_hex,
+        ),
+        glow_core::theme::blend_over(
+            palette.paper_hex,
+            if palette.is_dark { 0.18 } else { 0.35 },
+            palette.bg_hex,
+        ),
+    )
+}
+
+/// 完读票根背景渐变的顶/底色。
+fn ticket_bg_stops(palette: &QuoteCardPalette) -> (u32, u32) {
+    (
+        glow_core::theme::blend_over(
+            palette.accent_hex,
+            if palette.is_dark { 0.08 } else { 0.14 },
+            palette.bg_hex,
+        ),
+        glow_core::theme::blend_over(
+            palette.paper_hex,
+            if palette.is_dark { 0.16 } else { 0.30 },
+            palette.bg_hex,
+        ),
+    )
+}
+
+fn resolve_inks(palette: &QuoteCardPalette, card_alpha: f32, bg_top: u32, bg_bot: u32) -> Inks {
+    let card_surfaces = card_surfaces(palette, card_alpha, bg_top, bg_bot);
+    let note_surface = glow_core::theme::blend_over(palette.note_bg_hex, 0.92, card_surfaces[0]);
+    let pill_surface = glow_core::theme::blend_over(palette.accent_hex, 0.14, card_surfaces[0]);
+    let seal_surface = glow_core::theme::blend_over(palette.accent_hex, 0.92, card_surfaces[0]);
+
+    let mut body_surfaces = card_surfaces.to_vec();
+    body_surfaces.push(note_surface);
+    let mut accent_surfaces = body_surfaces.clone();
+    accent_surfaces.push(pill_surface);
+
+    Inks {
+        body: contrast_safe(palette.text_hex, &body_surfaces, BODY_CONTRAST_MIN),
+        muted: contrast_safe(palette.muted_hex, &card_surfaces, AUX_CONTRAST_MIN),
+        accent_text: contrast_safe(palette.accent_hex, &accent_surfaces, AUX_CONTRAST_MIN),
+        on_accent: contrast_safe(palette.paper_hex, &[seal_surface], AUX_CONTRAST_MIN),
+    }
+}
+
+// ── 排版引擎：自建断行 + 分段成形（cosmic-text 只负责字形）──
+
+struct Segment<'a> {
+    text: &'a str,
+    gap_before: bool,
+}
+
+/// 按「汉字 ↔ 西文/数字」边界切段，段间补 1/4 字宽间隙。
+fn split_segments(text: &str) -> Vec<Segment<'_>> {
+    let mut out: Vec<Segment<'_>> = Vec::new();
+    let mut start = 0usize;
+    let mut prev: Option<char> = None;
+    let mut gap = false;
+    for (idx, ch) in text.char_indices() {
+        if let Some(p) = prev
+            && needs_cjk_latin_gap(p, ch)
+        {
+            out.push(Segment {
+                text: &text[start..idx],
+                gap_before: gap,
+            });
+            start = idx;
+            gap = true;
+        }
+        prev = Some(ch);
+    }
+    if start < text.len() {
+        out.push(Segment {
+            text: &text[start..],
+            gap_before: gap,
+        });
+    }
+    out
+}
+
+fn line_height_for(px: i32, single_line: bool) -> f32 {
+    let ratio = if single_line {
+        SINGLE_LINE_HEIGHT_RATIO
+    } else {
+        MULTILINE_HEIGHT_RATIO
+    };
+    (px as f32 * ratio).ceil().max(px as f32 + 2.0)
+}
+
+fn attrs_for<'a>(font_system: &FontSystem, style: &TextStyle<'a>) -> Attrs<'a> {
+    let family = resolve_font_family(font_system.db(), style.font_family);
+    Attrs::new()
+        .family(family)
+        .weight(Weight(style.weight.clamp(100, 900) as u16))
+}
+
+fn layout_single_line(
+    font_system: &mut FontSystem,
+    text: &str,
+    font_px: i32,
+    line_height_px: f32,
+    attrs: &Attrs<'_>,
+) -> Buffer {
+    let mut buffer = Buffer::new(font_system, Metrics::new(font_px as f32, line_height_px));
+    buffer.set_wrap(Wrap::None);
+    buffer.set_size(None, None);
+    buffer.set_text(text, attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(font_system, false);
+    buffer
+}
+
+fn measure_single_line_width(buffer: &Buffer) -> f32 {
+    buffer
+        .layout_runs()
+        .map(|run| run.line_w)
+        .fold(0.0f32, f32::max)
+}
+
+/// 一段文字的排版宽度：各分段宽度之和，加上段间 1/4 字宽间隙。
+fn measure_text_width(
+    font_system: &mut FontSystem,
+    text: &str,
+    font_px: i32,
+    attrs: &Attrs<'_>,
+) -> f32 {
+    let lh = line_height_for(font_px, true);
+    let mut total = 0.0f32;
+    for seg in split_segments(text) {
+        if seg.gap_before {
+            total += font_px as f32 * CJK_LATIN_GAP_EM;
+        }
+        if seg.text.is_empty() {
+            continue;
+        }
+        let buf = layout_single_line(font_system, seg.text, font_px, lh, attrs);
+        total += measure_single_line_width(&buf);
+    }
+    total
+}
+
+fn measure_span(
+    font_system: &mut FontSystem,
+    chars: &[char],
+    font_px: i32,
+    attrs: &Attrs<'_>,
+) -> f32 {
+    let s: String = chars.iter().collect();
+    measure_text_width(font_system, &s, font_px, attrs)
+}
+
+/// 贪心断行：只允许在 `can_break_between` 成立处换行，因此行首行尾禁则天然成立；
+/// 同时硬性保证一行不超过 `MAX_CJK_CHARS_PER_LINE` 个全角字（不依赖字体实际字宽）。
+fn wrap_paragraph(
+    font_system: &mut FontSystem,
+    para: &str,
+    max_w: f32,
+    font_px: i32,
+    attrs: &Attrs<'_>,
+) -> Vec<String> {
+    let chars: Vec<char> = para.chars().collect();
+    let n = chars.len();
+    let mut breaks: Vec<usize> = Vec::with_capacity(n + 1);
+    for i in 1..n {
+        if can_break_between(chars[i - 1], chars[i]) {
+            breaks.push(i);
+        }
+    }
+    breaks.push(n);
+
+    let fits = |font_system: &mut FontSystem, span: &[char]| -> bool {
+        span.iter().filter(|c| is_cjk_wide(**c)).count() <= MAX_CJK_CHARS_PER_LINE
+            && measure_span(font_system, span, font_px, attrs) <= max_w
+    };
+
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        while start < n && chars[start].is_whitespace() {
+            start += 1;
+        }
+        if start >= n {
+            break;
+        }
+        let lo = breaks.partition_point(|&b| b <= start);
+        let (mut lo_i, mut hi_i) = (lo, breaks.len());
+        let mut best: Option<usize> = None;
+        while lo_i < hi_i {
+            let mid = (lo_i + hi_i) / 2;
+            let cand = breaks[mid];
+            if fits(font_system, &chars[start..cand]) {
+                best = Some(cand);
+                lo_i = mid + 1;
+            } else {
+                hi_i = mid;
+            }
+        }
+        let end = match best {
+            Some(e) => e,
+            None => {
+                // 第一个合法断点就超宽（超长不可断词）：退化为逐字断行，仍守禁则与行长上限。
+                let mut e = start + 1;
+                let mut last_ok = start + 1;
+                while e < n {
+                    if !can_break_between(chars[e - 1], chars[e]) {
+                        e += 1;
+                        continue;
+                    }
+                    if fits(font_system, &chars[start..e]) {
+                        last_ok = e;
+                        e += 1;
+                    } else {
+                        break;
+                    }
+                }
+                last_ok.min(n)
+            }
+        };
+        let line: String = chars[start..end]
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        out.push(line);
+        start = end;
+    }
+    out
+}
+
+struct FittedLine {
+    text: String,
+    height: f32,
+}
+
+struct Fitted {
+    px: i32,
+    lines: Vec<FittedLine>,
+    height: i32,
+}
+
+fn wrap_text(
+    font_system: &mut FontSystem,
+    text: &str,
+    max_w: f32,
+    font_px: i32,
+    attrs: &Attrs<'_>,
+    lh: f32,
+) -> Vec<FittedLine> {
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        if para.trim().is_empty() {
+            out.push(FittedLine {
+                text: String::new(),
+                height: lh * 0.5,
+            });
+            continue;
+        }
+        for line in wrap_paragraph(font_system, para, max_w, font_px, attrs) {
+            out.push(FittedLine {
+                text: line,
+                height: lh,
+            });
+        }
+    }
+    out
+}
+
+fn fitted_height(lines: &[FittedLine]) -> i32 {
+    lines.iter().map(|l| l.height).sum::<f32>().ceil() as i32
+}
+
+fn truncated_candidate(chars: &[char], take: usize) -> String {
+    let mut cand: String = chars[..take].iter().collect();
+    cand = cand.trim_end().to_owned();
+    while cand.ends_with('…') {
+        cand.pop();
+        cand = cand.trim_end().to_owned();
+    }
+    cand.push_str(ELLIPSIS);
+    cand
+}
+
+/// 在给定盒子里求字号与断行；装不下时先按比例缩字号，再截断并保留 `……`。
+fn fit_block(
+    font_system: &mut FontSystem,
+    text: &str,
+    box_w: i32,
+    box_h: i32,
+    style: &TextStyle<'_>,
+) -> Fitted {
+    let attrs = attrs_for(font_system, style);
+    let min_px = style.min_font_px.min(style.max_font_px).max(12);
+    let max_px = style.max_font_px.max(min_px);
+
+    if style.single_line {
+        let px = max_px;
+        let lh = line_height_for(px, true);
+        let mut chosen = text.to_owned();
+        if measure_text_width(font_system, text, px, &attrs) > box_w as f32 {
+            let chars: Vec<char> = text.chars().collect();
+            let (mut lo, mut hi) = (1usize, chars.len());
+            let mut best = String::from(ELLIPSIS);
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                let cand = truncated_candidate(&chars, mid);
+                if measure_text_width(font_system, &cand, px, &attrs) <= box_w as f32 {
+                    best = cand;
+                    lo = mid + 1;
+                } else {
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
+                }
+            }
+            chosen = best;
+        }
+        return Fitted {
+            px,
+            lines: vec![FittedLine {
+                text: chosen,
+                height: lh,
+            }],
+            height: lh.ceil() as i32,
+        };
+    }
+
+    let mut px = max_px;
+    let mut lines;
+    let mut height;
+    loop {
+        let lh = line_height_for(px, false);
+        let wrap_w = (box_w as f32).min(MAX_CJK_CHARS_PER_LINE as f32 * px as f32);
+        lines = wrap_text(font_system, text, wrap_w, px, &attrs, lh);
+        height = fitted_height(&lines);
+        if height <= box_h || px <= min_px {
+            break;
+        }
+        px = (px - 2).max(min_px);
+    }
+
+    if height > box_h {
+        let chars: Vec<char> = text.chars().collect();
+        let lh = line_height_for(px, false);
+        let wrap_w = (box_w as f32).min(MAX_CJK_CHARS_PER_LINE as f32 * px as f32);
+        let (mut lo, mut hi) = (1usize, chars.len());
+        let mut best_lines = wrap_text(font_system, ELLIPSIS, wrap_w, px, &attrs, lh);
+        let mut best_h = fitted_height(&best_lines);
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let cand = truncated_candidate(&chars, mid);
+            let cl = wrap_text(font_system, &cand, wrap_w, px, &attrs, lh);
+            let ch = fitted_height(&cl);
+            if ch <= box_h {
+                best_lines = cl;
+                best_h = ch;
+                lo = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+        lines = best_lines;
+        height = best_h;
+    }
+
+    Fitted { px, lines, height }
+}
+
+fn fit_text(ctx: &mut TextCtx<'_>, text: &str, rect: BoxRect, style: &TextStyle<'_>) -> Fitted {
+    ctx.requested_chars += text.chars().filter(|c| !c.is_whitespace()).count();
+    fit_block(&mut *ctx.font_system, text, rect.w, rect.h, style)
+}
+
+/// 逐行逐段绘制，段间补 1/4 字宽间隙，并记录真实墨迹包围盒。
+fn paint_line(
+    canvas: &mut Canvas,
+    ctx: &mut TextCtx<'_>,
+    text: &str,
+    x: f32,
+    y: i32,
+    font_px: i32,
+    attrs: &Attrs<'_>,
+    color: [u8; 3],
+    ink: &mut InkBox,
+) {
+    let lh = line_height_for(font_px, false);
+    let mut cursor = x;
+    let mut drawn = 0usize;
+    let white = Color::rgb(255, 255, 255);
+    for seg in split_segments(text) {
+        if seg.gap_before {
+            cursor += font_px as f32 * CJK_LATIN_GAP_EM;
+        }
+        if seg.text.is_empty() {
+            continue;
+        }
+        let mut buf = layout_single_line(ctx.font_system, seg.text, font_px, lh, attrs);
+        let seg_w = measure_single_line_width(&buf);
+        let ox = cursor.round() as i32;
+        buf.draw(
+            &mut *ctx.font_system,
+            &mut ctx.cache,
+            white,
+            |gx, gy, gw, gh, px_color| {
+                let cov = px_color.a() as f32 / 255.0;
+                if cov <= 0.005 {
+                    return;
+                }
+                for dy in 0..(gh as i32) {
+                    let ay = y + gy + dy;
+                    if ay < 0 || ay >= canvas.h as i32 {
+                        continue;
+                    }
+                    for dx in 0..(gw as i32) {
+                        let ax = ox + gx + dx;
+                        if ax < 0 || ax >= canvas.w as i32 {
+                            continue;
+                        }
+                        canvas.blend_px(ax, ay, color, cov);
+                        if cov > 0.02 {
+                            ink.add(ax, ay);
+                            drawn += 1;
+                        }
+                    }
+                }
+            },
+        );
+        cursor += seg_w;
+    }
+    ctx.drawn_pixels += drawn;
+}
+
+fn paint_fitted(
+    canvas: &mut Canvas,
+    ctx: &mut TextCtx<'_>,
+    fitted: &Fitted,
+    rect: BoxRect,
+    style: &TextStyle<'_>,
+    role: &'static str,
+) -> i32 {
+    let attrs = attrs_for(ctx.font_system, style);
+    let mut ink = InkBox::new();
+    let mut cursor_y = rect.y as f32;
+    let mut lines = Vec::with_capacity(fitted.lines.len());
+    for line in &fitted.lines {
+        if !line.text.is_empty() {
+            paint_line(
+                canvas,
+                ctx,
+                &line.text,
+                rect.x as f32,
+                cursor_y.round() as i32,
+                fitted.px,
+                &attrs,
+                style.color,
+                &mut ink,
+            );
+        }
+        lines.push(line.text.clone());
+        cursor_y += line.height;
+    }
+    ctx.trace.push(TracedText {
+        role,
+        lines,
+        font_px: fitted.px,
+        box_x: rect.x,
+        box_y: rect.y,
+        box_w: rect.w,
+        // 记录实际占用的高度而不是可用高度，安全区闸门才能反映真实版心
+        box_h: fitted.height,
+        ink: ink.finish(),
+    });
+    fitted.height
+}
+
+/// 排版 + 绘制一步完成（单行标签与短文本用）。
+fn draw_text_block(
+    canvas: &mut Canvas,
+    ctx: &mut TextCtx<'_>,
+    text: &str,
+    rect: BoxRect,
+    style: TextStyle<'_>,
+    role: &'static str,
+) -> i32 {
+    let fitted = fit_text(ctx, text, rect, &style);
+    paint_fitted(canvas, ctx, &fitted, rect, &style, role)
+}
+
+/// 导出前的版式闸门：字号不低于 12px、每段文字都在光学安全区内且确实落下了墨迹。
+fn ensure_safe_area(trace: &[TracedText], label: &str) -> Result<()> {
+    for t in trace {
+        ensure!(
+            t.font_px >= 12,
+            "{label} 的 {} 字号 {}px 低于 12px 下限",
+            t.role,
+            t.font_px
+        );
+        ensure!(
+            t.box_x >= SAFE_MARGIN_X
+                && t.box_x + t.box_w <= WIDTH as i32 - SAFE_MARGIN_X
+                && t.box_y >= SAFE_MARGIN_Y
+                && t.box_y + t.box_h <= HEIGHT as i32 - SAFE_MARGIN_Y,
+            "{label} 的 {} 排版盒越出光学安全区",
+            t.role
+        );
+        if t.lines.iter().any(|l| !l.is_empty()) {
+            let (x0, y0, x1, y1) = t
+                .ink
+                .with_context(|| format!("{label} 的 {} 未能落下任何文字像素", t.role))?;
+            ensure!(
+                x0 >= SAFE_MARGIN_X
+                    && x1 <= WIDTH as i32 - SAFE_MARGIN_X
+                    && y0 >= SAFE_MARGIN_Y
+                    && y1 <= HEIGHT as i32 - SAFE_MARGIN_Y,
+                "{label} 的 {} 墨迹越出光学安全区",
+                t.role
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
@@ -498,10 +1199,23 @@ fn draw_quote_accent(canvas: &mut Canvas, x: i32, y: i32, color: [u8; 3]) {
     }
 }
 
+/// 引号装饰的占位高度与它到正文的间距（统一的垂直节奏）。
+const QUOTE_ACCENT_H: i32 = 50;
+const QUOTE_ACCENT_GAP: i32 = 24;
+const NOTE_GAP: i32 = 32;
+
 fn render_png_with_font_system(
     draft: &QuoteCardDraft,
     font_system: &mut FontSystem,
 ) -> Result<Vec<u8>> {
+    let (png, _) = render_quote_traced(draft, font_system)?;
+    Ok(png)
+}
+
+fn render_quote_traced(
+    draft: &QuoteCardDraft,
+    font_system: &mut FontSystem,
+) -> Result<(Vec<u8>, Vec<TracedText>)> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染书摘卡文字，已中止导出以免生成空白图片。"
@@ -509,23 +1223,21 @@ fn render_png_with_font_system(
     let mut text_ctx = TextCtx::new(font_system);
     let mut canvas = Canvas::new(WIDTH, HEIGHT);
     let palette = draft.resolved_palette();
-    let ink = QuoteCardPalette::rgb_bytes(palette.text_hex);
-    let muted = QuoteCardPalette::rgb_bytes(palette.muted_hex);
-    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
     let card_bg = QuoteCardPalette::rgb_bytes(palette.paper_hex);
     let bg_rgb = QuoteCardPalette::rgb_bytes(palette.bg_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
     let card_border = QuoteCardPalette::rgb_bytes(palette.border_hex);
     let note_bg = QuoteCardPalette::rgb_bytes(palette.note_bg_hex);
-    let bg_top = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
-        palette.accent_hex,
-        if palette.is_dark { 0.08 } else { 0.14 },
-        palette.bg_hex,
-    ));
-    let bg_bot = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
-        palette.paper_hex,
-        if palette.is_dark { 0.18 } else { 0.35 },
-        palette.bg_hex,
-    ));
+    let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
+    let bg_top = QuoteCardPalette::rgb_bytes(bg_top_hex);
+    let bg_bot = QuoteCardPalette::rgb_bytes(bg_bot_hex);
+    let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
+    let inks = resolve_inks(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let ink = QuoteCardPalette::rgb_bytes(inks.body);
+    let muted = QuoteCardPalette::rgb_bytes(inks.muted);
+    let accent_text = QuoteCardPalette::rgb_bytes(inks.accent_text);
+    let on_accent = QuoteCardPalette::rgb_bytes(inks.on_accent);
+
     canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_rgb), (1.0, bg_bot)]);
     let glow_a = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
         palette.paper_hex,
@@ -546,7 +1258,6 @@ fn render_png_with_font_system(
         accent,
         if palette.is_dark { 0.14 } else { 0.12 },
     );
-    let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
 
     // Soft outer shadow beneath inner stationery card (derived from theme ink/bg, zero pure black)
     let shadow_col = QuoteCardPalette::rgb_bytes(if palette.is_dark {
@@ -602,15 +1313,28 @@ fn render_png_with_font_system(
     canvas.fill_rounded_rect(BoxRect::new(pad_x + 16, cy + 70, 8, 8), 4.0, accent, 0.92);
 
     let header_tag = palette.header_tag(draft.english);
-    draw_text(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         &header_tag,
         BoxRect::new(pad_x + 34, cy + 61, 258, 28),
-        TextStyle::fixed("Microsoft YaHei UI", 19, 600, accent),
+        TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: 19,
+            min_font_px: 19,
+            weight: 600,
+            color: accent_text,
+            single_line: true,
+        },
+        "header_tag",
     );
 
-    // Main quote passage (auto-sized & fitted cleanly for both short and long multi-line text)
+    // 垂直节奏：正文组在页眉与出处之间居中，短摘录不顶部堆叠
+    let footer_div_y = cy + ch - 138;
+    let attr_y = footer_div_y - 46;
+    let region_top = cy + 150;
+    let region_bottom = attr_y - 40;
+
     let quote_clean = normalize_card_text(&draft.text, 360);
     let char_count = quote_clean.chars().count();
     let max_font_px = if char_count <= 48 {
@@ -622,98 +1346,87 @@ fn render_png_with_font_system(
     } else {
         26
     };
-    let has_note = draft.note.as_deref().is_some_and(|n| !n.trim().is_empty());
+
     let note_text = draft
         .note
         .as_deref()
         .map(str::trim)
         .filter(|n| !n.is_empty())
         .map(|n| normalize_card_text(n, 180));
-    let quote_y_top = cy + 198;
-    let footer_div_y = cy + ch - 138;
-    let attr_y = footer_div_y - 46;
-    let region_bottom = attr_y - 30;
+    let note_style = TextStyle {
+        font_family: "Microsoft YaHei UI",
+        max_font_px: 21,
+        min_font_px: 17,
+        weight: 400,
+        color: ink,
+        single_line: false,
+    };
+    let note_fitted = note_text.as_ref().map(|n| {
+        fit_text(
+            &mut text_ctx,
+            n,
+            BoxRect::new(pad_x + 24, 0, content_w - 48, 120),
+            &note_style,
+        )
+    });
+    let note_box_h = note_fitted
+        .as_ref()
+        .map(|f| (f.height + 64).clamp(108, 184))
+        .unwrap_or(0);
+    let note_block_h = if note_fitted.is_some() {
+        NOTE_GAP + note_box_h
+    } else {
+        0
+    };
 
-    let (quote_px, quote_h) = measure_multiline_fitted(
+    let max_body_h =
+        (region_bottom - region_top - QUOTE_ACCENT_H - QUOTE_ACCENT_GAP - note_block_h).max(120);
+    let body_style = TextStyle {
+        font_family: "KaiTi",
+        max_font_px,
+        min_font_px: 20,
+        weight: 400,
+        color: ink,
+        single_line: false,
+    };
+    let body_fitted = fit_text(
         &mut text_ctx,
         &quote_clean,
-        content_w,
-        (region_bottom - quote_y_top - if has_note { 180 } else { 0 }).max(160),
-        TextStyle {
-            font_family: "KaiTi",
-            max_font_px,
-            min_font_px: 20,
-            weight: 400,
-            color: ink,
-            single_line: false,
-        },
+        BoxRect::new(pad_x, 0, content_w, max_body_h),
+        &body_style,
     );
-    let note_layout = note_text.as_ref().map(|note_clean| {
-        let (_px, text_h) = measure_multiline_fitted(
-            &mut text_ctx,
-            note_clean,
-            content_w - 44,
-            120,
-            TextStyle {
-                font_family: "Microsoft YaHei UI",
-                max_font_px: 21,
-                min_font_px: 17,
-                weight: 400,
-                color: ink,
-                single_line: false,
-            },
-        );
-        let box_h = (text_h + 64).clamp(108, 184);
-        (note_clean.clone(), box_h)
-    });
-    let block_h = quote_h
-        + note_layout
-            .as_ref()
-            .map(|(_, box_h)| box_h + 28)
-            .unwrap_or(0);
-    let spare = (region_bottom - quote_y_top - block_h).max(0);
-    let quote_y = quote_y_top + (spare / 2).min(188);
-    draw_quote_accent(&mut canvas, pad_x, quote_y - 62, accent);
 
-    let max_quote_h = (region_bottom
-        - quote_y
-        - note_layout
-            .as_ref()
-            .map(|(_, box_h)| box_h + 28)
-            .unwrap_or(0))
-    .max(80);
-    let _used_h = draw_text_fitted(
+    let group_h = QUOTE_ACCENT_H + QUOTE_ACCENT_GAP + body_fitted.height + note_block_h;
+    let region_h = region_bottom - region_top;
+    let group_y = region_top + ((region_h - group_h).max(0)) / 2;
+
+    draw_quote_accent(&mut canvas, pad_x, group_y, accent);
+    let body_y = group_y + QUOTE_ACCENT_H + QUOTE_ACCENT_GAP;
+    paint_fitted(
         &mut canvas,
         &mut text_ctx,
-        &quote_clean,
-        BoxRect::new(pad_x, quote_y, content_w, max_quote_h),
-        TextStyle {
-            font_family: "KaiTi",
-            max_font_px: quote_px,
-            min_font_px: 20,
-            weight: 400,
-            color: ink,
-            single_line: false,
-        },
+        &body_fitted,
+        BoxRect::new(pad_x, body_y, content_w, max_body_h),
+        &body_style,
+        "quote_body",
     );
 
     // Optional personal note callout box with guaranteed breathing room above attribution
-    if let Some((note_clean, note_box_h)) = note_layout.as_ref() {
-        let quote_bottom = quote_y + quote_h;
-        let box_y = (quote_bottom + 28).min(region_bottom - *note_box_h);
+    if let Some(fitted) = note_fitted.as_ref() {
+        let box_y = body_y + body_fitted.height + NOTE_GAP;
         canvas.fill_rounded_rect(
-            BoxRect::new(pad_x, box_y, content_w, *note_box_h),
+            BoxRect::new(pad_x, box_y, content_w, note_box_h),
             18.0,
             note_bg,
             0.92,
         );
         canvas.fill_rounded_rect(
-            BoxRect::new(pad_x, box_y + 14, 5, *note_box_h - 28),
+            BoxRect::new(pad_x, box_y + 14, 5, note_box_h - 28),
             2.5,
             accent,
             0.90,
         );
-        draw_text(
+        draw_text_block(
             &mut canvas,
             &mut text_ctx,
             if draft.english {
@@ -721,27 +1434,24 @@ fn render_png_with_font_system(
             } else {
                 "读时批注"
             },
-            BoxRect::new(pad_x + 24, box_y + 16, content_w - 40, 26),
-            TextStyle::fixed("Microsoft YaHei UI", 17, 600, accent),
-        );
-        draw_text_fitted(
-            &mut canvas,
-            &mut text_ctx,
-            note_clean,
-            BoxRect::new(
-                pad_x + 24,
-                box_y + 48,
-                content_w - 44,
-                (*note_box_h - 62).max(30),
-            ),
+            BoxRect::new(pad_x + 24, box_y + 16, content_w - 48, 26),
             TextStyle {
                 font_family: "Microsoft YaHei UI",
-                max_font_px: 21,
+                max_font_px: 17,
                 min_font_px: 17,
-                weight: 400,
-                color: ink,
-                single_line: false,
+                weight: 600,
+                color: accent_text,
+                single_line: true,
             },
+            "note_label",
+        );
+        paint_fitted(
+            &mut canvas,
+            &mut text_ctx,
+            fitted,
+            BoxRect::new(pad_x + 24, box_y + 48, content_w - 48, note_box_h - 62),
+            &note_style,
+            "note_body",
         );
     }
 
@@ -752,7 +1462,7 @@ fn render_png_with_font_system(
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    draw_text_fitted(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         &attr_single,
@@ -765,6 +1475,7 @@ fn render_png_with_font_system(
             color: muted,
             single_line: true,
         },
+        "attribution",
     );
 
     // Hairline divider
@@ -778,7 +1489,7 @@ fn render_png_with_font_system(
     // Footer emblem + tagline
     let seal_y = footer_div_y + 30;
     canvas.fill_rounded_rect(BoxRect::new(pad_x, seal_y, 50, 50), 14.0, accent, 0.92);
-    draw_text(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         if draft.english { "G" } else { "微" },
@@ -788,11 +1499,12 @@ fn render_png_with_font_system(
             max_font_px: 27,
             min_font_px: 22,
             weight: 600,
-            color: card_bg,
+            color: on_accent,
             single_line: true,
         },
+        "seal_glyph",
     );
-    draw_text(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         if draft.english {
@@ -801,9 +1513,17 @@ fn render_png_with_font_system(
             "微光阅读"
         },
         BoxRect::new(pad_x + 68, seal_y + 4, 420, 28),
-        TextStyle::fixed("Microsoft YaHei UI", 20, 600, ink),
+        TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: 20,
+            min_font_px: 20,
+            weight: 600,
+            color: ink,
+            single_line: true,
+        },
+        "brand",
     );
-    draw_text(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         if draft.english {
@@ -812,26 +1532,60 @@ fn render_png_with_font_system(
             "一盏灯，一本书 · 把触动留给时间"
         },
         BoxRect::new(pad_x + 68, seal_y + 30, 460, 24),
-        TextStyle::fixed("Microsoft YaHei UI", 17, 400, muted),
+        TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: 17,
+            min_font_px: 17,
+            weight: 400,
+            color: muted,
+            single_line: true,
+        },
+        "tagline",
     );
 
     ensure!(
         text_ctx.requested_chars == 0 || text_ctx.drawn_pixels > 0,
         "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白书摘卡。"
     );
+    ensure_safe_area(&text_ctx.trace, "书摘卡")?;
 
-    Ok(encode_png_rgb(WIDTH as u32, HEIGHT as u32, &canvas.rgb))
+    Ok((
+        encode_png_rgb(WIDTH as u32, HEIGHT as u32, &canvas.rgb),
+        text_ctx.trace,
+    ))
 }
 
 fn normalize_card_text(raw: &str, max_chars: usize) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::new();
     let mut newline_run = 0u8;
-    for ch in normalized.trim().chars() {
+    let mut chars = normalized.trim().chars().peekable();
+    while let Some(ch) = chars.next() {
         if ch == '\n' {
             newline_run = newline_run.saturating_add(1);
             if newline_run <= 2 {
                 out.push('\n');
+            }
+        } else if ch == '…' || ch == '.' || ch == '．' {
+            // 省略号统一为 `……`：任意个 `…`、三个及以上句点都折叠成一次。
+            let mut run = 1usize;
+            while let Some(&next) = chars.peek() {
+                if next == '…' || next == '.' || next == '．' {
+                    run += 1;
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            newline_run = 0;
+            if ch == '…' || run >= 3 {
+                if !out.ends_with(ELLIPSIS) {
+                    out.push_str(ELLIPSIS);
+                }
+            } else {
+                for _ in 0..run {
+                    out.push('.');
+                }
             }
         } else {
             newline_run = 0;
@@ -839,10 +1593,9 @@ fn normalize_card_text(raw: &str, max_chars: usize) -> String {
         }
     }
     if out.chars().count() > max_chars {
-        let mut truncated: String = out.chars().take(max_chars.saturating_sub(1)).collect();
-        truncated = truncated.trim_end().to_owned();
-        truncated.push('…');
-        truncated
+        let keep = max_chars.saturating_sub(ELLIPSIS.chars().count());
+        let chars: Vec<char> = out.chars().collect();
+        truncated_candidate(&chars, keep)
     } else {
         out
     }
@@ -865,6 +1618,14 @@ fn render_ticket_png_with_font_system(
     draft: &CompletionTicketDraft,
     font_system: &mut FontSystem,
 ) -> Result<Vec<u8>> {
+    let (png, _) = render_ticket_traced(draft, font_system)?;
+    Ok(png)
+}
+
+fn render_ticket_traced(
+    draft: &CompletionTicketDraft,
+    font_system: &mut FontSystem,
+) -> Result<(Vec<u8>, Vec<TracedText>)> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染完读票根文字，已中止导出以免生成空白图片。"
@@ -872,23 +1633,24 @@ fn render_ticket_png_with_font_system(
     let mut text_ctx = TextCtx::new(font_system);
     let mut canvas = Canvas::new(WIDTH, HEIGHT);
     let palette = draft.resolved_palette();
-    let ink = QuoteCardPalette::rgb_bytes(palette.text_hex);
-    let muted = QuoteCardPalette::rgb_bytes(palette.muted_hex);
-    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
     let card_bg = QuoteCardPalette::rgb_bytes(palette.paper_hex);
     let card_border = QuoteCardPalette::rgb_bytes(palette.border_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
     let bg_mid = QuoteCardPalette::rgb_bytes(palette.bg_hex);
-    let bg_top = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
-        palette.accent_hex,
-        if palette.is_dark { 0.08 } else { 0.14 },
-        palette.bg_hex,
-    ));
-    let bg_bot = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
-        palette.paper_hex,
-        if palette.is_dark { 0.16 } else { 0.30 },
-        palette.bg_hex,
-    ));
+    let (bg_top_hex, bg_bot_hex) = ticket_bg_stops(&palette);
+    let bg_top = QuoteCardPalette::rgb_bytes(bg_top_hex);
+    let bg_bot = QuoteCardPalette::rgb_bytes(bg_bot_hex);
+    let card_alpha = 0.96;
+    let inks = resolve_inks(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let ink = QuoteCardPalette::rgb_bytes(inks.body);
+    let muted = QuoteCardPalette::rgb_bytes(inks.muted);
+    let accent_text = QuoteCardPalette::rgb_bytes(inks.accent_text);
+
     let seal_bg = QuoteCardPalette::rgb_bytes(0xb43d2c);
+    let seal_surface = glow_core::theme::blend_over(0xb43d2c, 0.92, palette.paper_hex);
+    let seal_text =
+        QuoteCardPalette::rgb_bytes(contrast_safe(0xfff8f2, &[seal_surface], AUX_CONTRAST_MIN));
+
     canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.52, bg_mid), (1.0, bg_bot)]);
     let glow_tint = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
         palette.paper_hex,
@@ -915,7 +1677,7 @@ fn render_ticket_png_with_font_system(
             (0.055 - layer as f32 * 0.009).max(0.006),
         );
     }
-    canvas.fill_rounded_rect(BoxRect::new(cx, cy, cw, ch), 26.0, card_bg, 0.96);
+    canvas.fill_rounded_rect(BoxRect::new(cx, cy, cw, ch), 26.0, card_bg, card_alpha);
     canvas.stroke_rounded_rect(BoxRect::new(cx, cy, cw, ch), 26.0, 2.2, card_border, 0.65);
     canvas.stroke_rounded_rect(
         BoxRect::new(cx + 16, cy + 16, cw - 32, ch - 32),
@@ -941,7 +1703,7 @@ fn render_ticket_png_with_font_system(
 
     // Header badge + quiet completion date (zero serial number, zero streak or rank)
     canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 52, 216, 36), 18.0, accent, 0.14);
-    draw_text(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         if draft.english {
@@ -950,11 +1712,19 @@ fn render_ticket_png_with_font_system(
             "完读纪念票根"
         },
         BoxRect::new(pad_x + 22, cy + 58, 176, 26),
-        TextStyle::fixed("Microsoft YaHei UI", 18, 600, accent),
+        TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: 18,
+            min_font_px: 18,
+            weight: 600,
+            color: accent_text,
+            single_line: true,
+        },
+        "ticket_header",
     );
     let header_date = draft.finished_date.trim();
     if !header_date.is_empty() {
-        draw_text_fitted(
+        draw_text_block(
             &mut canvas,
             &mut text_ctx,
             header_date,
@@ -967,6 +1737,7 @@ fn render_ticket_png_with_font_system(
                 color: muted,
                 single_line: true,
             },
+            "ticket_date",
         );
     }
 
@@ -977,7 +1748,7 @@ fn render_ticket_png_with_font_system(
         format!("《{}》", draft.title.trim())
     };
     let title_clean = normalize_card_text(&title_formatted, 46);
-    draw_text_fitted(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         &title_clean,
@@ -990,6 +1761,7 @@ fn render_ticket_png_with_font_system(
             color: ink,
             single_line: false,
         },
+        "ticket_title",
     );
     let meta = if draft.english {
         format!(
@@ -1004,7 +1776,7 @@ fn render_ticket_png_with_font_system(
             draft.finished_date.trim()
         )
     };
-    draw_text_fitted(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         &meta,
@@ -1017,6 +1789,7 @@ fn render_ticket_png_with_font_system(
             color: muted,
             single_line: true,
         },
+        "ticket_meta",
     );
 
     // Optional highlight block
@@ -1035,7 +1808,7 @@ fn render_ticket_png_with_font_system(
             accent,
             0.85,
         );
-        draw_text_fitted(
+        draw_text_block(
             &mut canvas,
             &mut text_ctx,
             &format!("「{}」", normalize_card_text(hl, 96)),
@@ -1048,13 +1821,14 @@ fn render_ticket_png_with_font_system(
                 color: ink,
                 single_line: false,
             },
+            "ticket_highlight",
         );
         letter_y += 152;
     }
 
     // Completion letter
     let max_letter_h = (tear_y - letter_y - 26).max(160);
-    draw_text_fitted(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         &normalize_card_text(&draft.letter, 240),
@@ -1067,11 +1841,12 @@ fn render_ticket_png_with_font_system(
             color: ink,
             single_line: false,
         },
+        "ticket_letter",
     );
 
     // Stub footer + collector seal
     let stub_y = tear_y + 42;
-    draw_text(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         if draft.english {
@@ -1080,9 +1855,17 @@ fn render_ticket_png_with_font_system(
             "微光阅读"
         },
         BoxRect::new(pad_x, stub_y + 12, 420, 30),
-        TextStyle::fixed("Microsoft YaHei UI", 22, 700, ink),
+        TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: 22,
+            min_font_px: 22,
+            weight: 700,
+            color: ink,
+            single_line: true,
+        },
+        "ticket_brand",
     );
-    draw_text(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         if draft.english {
@@ -1091,7 +1874,15 @@ fn render_ticket_png_with_font_system(
             "合上书页，让余温慢下来 · 离线私密珍藏"
         },
         BoxRect::new(pad_x, stub_y + 52, 480, 28),
-        TextStyle::fixed("Microsoft YaHei UI", 18, 400, muted),
+        TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: 18,
+            min_font_px: 18,
+            weight: 400,
+            color: muted,
+            single_line: true,
+        },
+        "ticket_tagline",
     );
     let seal_x = cx + cw - 166;
     let seal_y = stub_y + 6;
@@ -1103,7 +1894,7 @@ fn render_ticket_png_with_font_system(
         [255, 244, 236],
         0.75,
     );
-    draw_text(
+    draw_text_block(
         &mut canvas,
         &mut text_ctx,
         if draft.english { "FIN" } else { "完读" },
@@ -1113,32 +1904,27 @@ fn render_ticket_png_with_font_system(
             max_font_px: if draft.english { 28 } else { 34 },
             min_font_px: if draft.english { 24 } else { 28 },
             weight: 600,
-            color: [255, 248, 242],
+            color: seal_text,
             single_line: true,
         },
+        "ticket_seal",
     );
 
     ensure!(
         text_ctx.requested_chars == 0 || text_ctx.drawn_pixels > 0,
         "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白票根。"
     );
+    ensure_safe_area(&text_ctx.trace, "完读票根")?;
 
-    Ok(encode_png_rgb(WIDTH as u32, HEIGHT as u32, &canvas.rgb))
+    Ok((
+        encode_png_rgb(WIDTH as u32, HEIGHT as u32, &canvas.rgb),
+        text_ctx.trace,
+    ))
 }
 
 pub fn save_ticket_png(draft: &CompletionTicketDraft, path: &Path) -> Result<()> {
     let bytes = render_ticket_png(draft)?;
     glow_core::store::atomic_write(path, &bytes).context("无法保存完读纪念票根 PNG")
-}
-
-fn draw_text(
-    canvas: &mut Canvas,
-    text_ctx: &mut TextCtx<'_>,
-    text: &str,
-    rect: BoxRect,
-    style: TextStyle<'_>,
-) -> i32 {
-    draw_text_fitted(canvas, text_ctx, text, rect, style)
 }
 
 fn resolve_font_family<'a>(db: &fontdb::Database, requested: &'a str) -> Family<'a> {
@@ -1198,280 +1984,6 @@ fn resolve_font_family<'a>(db: &fontdb::Database, requested: &'a str) -> Family<
         "Consolas" => Family::Monospace,
         _ => Family::SansSerif,
     }
-}
-
-fn layout_buffer(
-    font_system: &mut FontSystem,
-    text: &str,
-    font_px: i32,
-    line_height_px: f32,
-    max_width: Option<f32>,
-    attrs: &Attrs<'_>,
-) -> Buffer {
-    let mut buffer = Buffer::new(font_system, Metrics::new(font_px as f32, line_height_px));
-    buffer.set_wrap(Wrap::WordOrGlyph);
-    buffer.set_size(max_width, None);
-    buffer.set_text(text, attrs, Shaping::Advanced, None);
-    buffer.shape_until_scroll(font_system, false);
-    buffer
-}
-
-fn measure_buffer_height(buffer: &Buffer, line_height_px: f32) -> i32 {
-    let lines = buffer.layout_runs().count();
-    if lines == 0 {
-        0
-    } else {
-        (lines as f32 * line_height_px).ceil() as i32
-    }
-}
-
-fn measure_single_line_width(buffer: &Buffer) -> f32 {
-    buffer
-        .layout_runs()
-        .map(|run| run.line_w)
-        .fold(0.0f32, f32::max)
-}
-
-/// Predict the font size and rendered height used by `draw_text_fitted` for a
-/// wrapped text block, so callers can balance a card's vertical composition
-/// before drawing a single pixel.
-fn measure_multiline_fitted(
-    text_ctx: &mut TextCtx<'_>,
-    text: &str,
-    max_width: i32,
-    max_height: i32,
-    style: TextStyle<'_>,
-) -> (i32, i32) {
-    let TextStyle {
-        font_family,
-        max_font_px,
-        min_font_px,
-        weight,
-        single_line: _,
-        color: _,
-    } = style;
-    let family = resolve_font_family(text_ctx.font_system.db(), font_family);
-    let font_weight = Weight(weight.clamp(100, 900) as u16);
-    let attrs = Attrs::new().family(family).weight(font_weight);
-    let min_px = min_font_px.min(max_font_px).max(12);
-    let mut px_try = max_font_px.max(min_px);
-    let line_height_for = |px: i32| -> f32 { (px as f32 * 1.32).ceil().max(px as f32 + 4.0) };
-    let (chosen_px, chosen_lh, mut chosen_h) = loop {
-        let lh = line_height_for(px_try);
-        let buf = layout_buffer(
-            text_ctx.font_system,
-            text,
-            px_try,
-            lh,
-            Some(max_width as f32),
-            &attrs,
-        );
-        let mh = measure_buffer_height(&buf, lh);
-        if mh <= max_height || px_try <= min_px {
-            break (px_try, lh, mh);
-        }
-        px_try = (px_try - 2).max(min_px);
-    };
-    if chosen_h > max_height {
-        let chars: Vec<char> = text.chars().collect();
-        let mut lo = 1usize;
-        let mut hi = chars.len();
-        let mut best_h = max_height;
-        while lo <= hi {
-            let mid = (lo + hi) / 2;
-            let mut candidate: String = chars[..mid].iter().collect();
-            candidate = candidate.trim_end().to_owned();
-            candidate.push('…');
-            let b = layout_buffer(
-                text_ctx.font_system,
-                &candidate,
-                chosen_px,
-                chosen_lh,
-                Some(max_width as f32),
-                &attrs,
-            );
-            let mh = measure_buffer_height(&b, chosen_lh);
-            if mh <= max_height {
-                best_h = mh;
-                lo = mid + 1;
-            } else {
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            }
-        }
-        chosen_h = best_h;
-    }
-    (chosen_px, chosen_h)
-}
-
-/// Unified cross-platform (Windows / macOS / Linux) text layout & rasterization via `cosmic-text`.
-fn draw_text_fitted(
-    canvas: &mut Canvas,
-    text_ctx: &mut TextCtx<'_>,
-    text: &str,
-    rect: BoxRect,
-    style: TextStyle<'_>,
-) -> i32 {
-    let BoxRect { x, y, w, h } = rect;
-    let TextStyle {
-        font_family,
-        max_font_px,
-        min_font_px,
-        weight,
-        color,
-        single_line,
-    } = style;
-
-    if text.is_empty() || w <= 2 || h <= 2 {
-        return 0;
-    }
-
-    let non_ws = text.chars().filter(|c| !c.is_whitespace()).count();
-    text_ctx.requested_chars += non_ws;
-
-    let family = resolve_font_family(text_ctx.font_system.db(), font_family);
-    let font_weight = Weight(weight.clamp(100, 900) as u16);
-    let attrs = Attrs::new().family(family).weight(font_weight);
-
-    let min_px = min_font_px.min(max_font_px).max(12);
-    let mut px_try = max_font_px.max(min_px);
-    let line_height_for = |px: i32| -> f32 {
-        if single_line {
-            (px as f32 * 1.18).ceil().max(px as f32 + 2.0)
-        } else {
-            (px as f32 * 1.32).ceil().max(px as f32 + 4.0)
-        }
-    };
-
-    let (chosen_px, chosen_lh, mut buffer, mut chosen_h) = if single_line {
-        let lh = line_height_for(px_try);
-        let full_buf = layout_buffer(text_ctx.font_system, text, px_try, lh, None, &attrs);
-        let full_w = measure_single_line_width(&full_buf);
-        if full_w <= w as f32 {
-            let mh = measure_buffer_height(&full_buf, lh);
-            (px_try, lh, full_buf, mh)
-        } else {
-            let chars: Vec<char> = text.chars().collect();
-            let mut lo = 1usize;
-            let mut hi = chars.len();
-            let mut best = String::from("…");
-            while lo <= hi {
-                let mid = (lo + hi) / 2;
-                let mut candidate: String = chars[..mid].iter().collect();
-                candidate = candidate.trim_end().to_owned();
-                candidate.push('…');
-                let b = layout_buffer(text_ctx.font_system, &candidate, px_try, lh, None, &attrs);
-                if measure_single_line_width(&b) <= w as f32 {
-                    best = candidate;
-                    lo = mid + 1;
-                } else {
-                    if mid == 0 {
-                        break;
-                    }
-                    hi = mid - 1;
-                }
-            }
-            let buf = layout_buffer(text_ctx.font_system, &best, px_try, lh, None, &attrs);
-            let mh = measure_buffer_height(&buf, lh);
-            (px_try, lh, buf, mh)
-        }
-    } else {
-        loop {
-            let lh = line_height_for(px_try);
-            let buf = layout_buffer(
-                text_ctx.font_system,
-                text,
-                px_try,
-                lh,
-                Some(w as f32),
-                &attrs,
-            );
-            let mh = measure_buffer_height(&buf, lh);
-            if mh <= h || px_try <= min_px {
-                break (px_try, lh, buf, mh);
-            }
-            px_try = (px_try - 2).max(min_px);
-        }
-    };
-
-    // If multi-line text still exceeds max height at min_font_px, binary-search a clean
-    // character-boundary truncation with "…" so glyphs are never sliced mid-line.
-    if !single_line && chosen_h > h {
-        let chars: Vec<char> = text.chars().collect();
-        let mut lo = 1usize;
-        let mut hi = chars.len();
-        let mut best = String::from("…");
-        let mut best_h = h;
-        while lo <= hi {
-            let mid = (lo + hi) / 2;
-            let mut candidate: String = chars[..mid].iter().collect();
-            candidate = candidate.trim_end().to_owned();
-            candidate.push('…');
-            let b = layout_buffer(
-                text_ctx.font_system,
-                &candidate,
-                chosen_px,
-                chosen_lh,
-                Some(w as f32),
-                &attrs,
-            );
-            let mh = measure_buffer_height(&b, chosen_lh);
-            if mh <= h {
-                best = candidate;
-                best_h = mh;
-                lo = mid + 1;
-            } else {
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            }
-        }
-        buffer = layout_buffer(
-            text_ctx.font_system,
-            &best,
-            chosen_px,
-            chosen_lh,
-            Some(w as f32),
-            &attrs,
-        );
-        chosen_h = best_h;
-    }
-
-    let white = Color::rgb(255, 255, 255);
-    let mut drawn = 0usize;
-    buffer.draw(
-        text_ctx.font_system,
-        &mut text_ctx.cache,
-        white,
-        |gx, gy, gw, gh, px_color| {
-            let cov = (px_color.a() as f32) / 255.0;
-            if cov <= 0.005 {
-                return;
-            }
-            for dy in 0..(gh as i32) {
-                let ly = gy + dy;
-                if ly < 0 || ly >= h {
-                    continue;
-                }
-                for dx in 0..(gw as i32) {
-                    let lx = gx + dx;
-                    if lx < 0 || lx >= w {
-                        continue;
-                    }
-                    canvas.blend_px(x + lx, y + ly, color, cov);
-                    if cov > 0.02 {
-                        drawn += 1;
-                    }
-                }
-            }
-        },
-    );
-    text_ctx.drawn_pixels += drawn;
-
-    chosen_h.min(h)
 }
 
 /// Pure-Rust RFC 2083 + RFC 1950/1951 PNG encoder (RGB8, PNG Sub filter + Fixed-Huffman RLE deflate).
@@ -1696,6 +2208,94 @@ fn zlib_compress_fixed_rle(data: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// 字形侧边/下伸部允许越过排版盒的像素（cosmic-text 以字形前进宽度排版）。
+    const INK_BOX_TOLERANCE: i32 = 6;
+
+    fn font_system() -> std::sync::MutexGuard<'static, FontSystem> {
+        shared_font_system()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn quote_render(draft: &QuoteCardDraft) -> (Vec<u8>, Vec<TracedText>) {
+        let mut fs = font_system();
+        render_quote_traced(draft, &mut fs).expect("render quote card png")
+    }
+
+    fn ticket_render(draft: &CompletionTicketDraft) -> (Vec<u8>, Vec<TracedText>) {
+        let mut fs = font_system();
+        render_ticket_traced(draft, &mut fs).expect("render ticket png")
+    }
+
+    fn role<'a>(trace: &'a [TracedText], role: &str) -> &'a TracedText {
+        trace
+            .iter()
+            .find(|t| t.role == role)
+            .unwrap_or_else(|| panic!("missing traced role {role}"))
+    }
+
+    /// 真实光栅化后的墨迹必须落在光学安全区内，且不溢出排版盒。
+    fn assert_inside_safe_area(trace: &[TracedText], label: &str) {
+        for t in trace {
+            assert!(
+                t.box_x >= SAFE_MARGIN_X
+                    && t.box_x + t.box_w <= WIDTH as i32 - SAFE_MARGIN_X
+                    && t.box_y >= SAFE_MARGIN_Y
+                    && t.box_y + t.box_h <= HEIGHT as i32 - SAFE_MARGIN_Y,
+                "{label}/{}: 排版盒 {:?} 越出安全区",
+                t.role,
+                (t.box_x, t.box_y, t.box_w, t.box_h)
+            );
+            if let Some((x0, y0, x1, y1)) = t.ink {
+                assert!(
+                    x0 >= SAFE_MARGIN_X
+                        && x1 <= WIDTH as i32 - SAFE_MARGIN_X
+                        && y0 >= SAFE_MARGIN_Y
+                        && y1 <= HEIGHT as i32 - SAFE_MARGIN_Y,
+                    "{label}/{}: 墨迹 {:?} 越出安全区",
+                    t.role,
+                    (x0, y0, x1, y1)
+                );
+                assert!(
+                    x0 >= t.box_x - INK_BOX_TOLERANCE
+                        && x1 < t.box_x + t.box_w + INK_BOX_TOLERANCE
+                        && y0 >= t.box_y - INK_BOX_TOLERANCE
+                        && y1 < t.box_y + t.box_h + INK_BOX_TOLERANCE,
+                    "{label}/{}: 墨迹 {:?} 溢出排版盒 {:?}",
+                    t.role,
+                    (x0, y0, x1, y1),
+                    (t.box_x, t.box_y, t.box_w, t.box_h)
+                );
+            }
+        }
+    }
+
+    /// 行首行尾禁则 + 中文行长上限。
+    fn assert_kinsoku_and_line_length(trace: &[TracedText], roles: &[&str], label: &str) {
+        for name in roles {
+            let t = role(trace, name);
+            for line in &t.lines {
+                let chars: Vec<char> = line.chars().collect();
+                if chars.is_empty() {
+                    continue;
+                }
+                assert!(
+                    !LINE_START_FORBIDDEN.contains(&chars[0]),
+                    "{label}/{name}: 行首出现禁则标点 {line:?}"
+                );
+                assert!(
+                    !LINE_END_FORBIDDEN.contains(&chars[chars.len() - 1]),
+                    "{label}/{name}: 行尾出现禁则标点 {line:?}"
+                );
+                let wide = chars.iter().filter(|c| is_cjk_wide(**c)).count();
+                assert!(
+                    wide <= MAX_CJK_CHARS_PER_LINE,
+                    "{label}/{name}: 一行 {wide} 个全角字，超过上限 {MAX_CJK_CHARS_PER_LINE}：{line:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn renders_valid_png_for_all_styles_and_maps_glow_space_themes() {
         assert_eq!(QuoteCardStyle::ALL.len(), 9);
@@ -1882,6 +2482,29 @@ mod tests {
         }
     }
 
+    /// 独立于绘制路径、直接从解码后的 PNG 反推墨迹包围盒（与纸面合成色比较）。
+    fn png_ink_bbox(
+        w: u32,
+        rgb: &[u8],
+        rect: BoxRect,
+        bg: [u8; 3],
+    ) -> Option<(i32, i32, i32, i32)> {
+        let w = w as usize;
+        let mut box_ = InkBox::new();
+        for py in rect.y.max(0)..(rect.y + rect.h).min(HEIGHT as i32) {
+            for px in rect.x.max(0)..(rect.x + rect.w).min(WIDTH as i32) {
+                let idx = (py as usize * w + px as usize) * 3;
+                let dist = (rgb[idx] as i32 - bg[0] as i32).abs()
+                    + (rgb[idx + 1] as i32 - bg[1] as i32).abs()
+                    + (rgb[idx + 2] as i32 - bg[2] as i32).abs();
+                if dist > 40 {
+                    box_.add(px, py);
+                }
+            }
+        }
+        box_.finish()
+    }
+
     #[test]
     fn quotecard_has_no_noop_non_windows_text_stub() {
         let src = include_str!("quotecard.rs");
@@ -1965,12 +2588,17 @@ mod tests {
             inherited_palette: None,
             english: false,
         };
-        let bytes = render_png(&draft).unwrap();
+        let (bytes, trace) = quote_render(&draft);
         let (w, _, rgb) = decode_rgb(&bytes);
+        let palette = draft.resolved_palette();
+        let (bg_top, bg_bot) = quote_card_bg_stops(&palette);
+        let surfaces = card_surfaces(&palette, 0.95, bg_top, bg_bot);
+        let paper = QuoteCardPalette::rgb_bytes(surfaces[0]);
+
         // Header badge text, quote body, and attribution regions must have non-zero glyph bboxes
         for (name, rect) in [
             ("quote_header", BoxRect::new(150, 125, 250, 42)),
-            ("quote_body", BoxRect::new(124, 260, 710, 320)),
+            ("quote_body", BoxRect::new(124, 240, 710, 620)),
             ("quote_attribution", BoxRect::new(124, 960, 710, 80)),
         ] {
             let bbox = region_ink_bbox(w, &rgb, rect)
@@ -1980,6 +2608,26 @@ mod tests {
                 "glyph bbox too small in {name}: {bbox:?}"
             );
         }
+
+        // 绘制期记录的墨迹包围盒必须与解码后的 PNG 一致（真实光栅化，非版式估算）
+        for t in &trace {
+            let rect = BoxRect::new(t.box_x, t.box_y, t.box_w, t.box_h);
+            let from_png = png_ink_bbox(w, &rgb, rect, paper);
+            assert_eq!(
+                from_png.is_some(),
+                t.ink.is_some(),
+                "role {} 的墨迹在 PNG 中与绘制记录不一致",
+                t.role
+            );
+        }
+        let body = role(&trace, "quote_body");
+        let body_ink = body.ink.expect("quote body must paint ink");
+        assert!(
+            body_ink.0 >= SAFE_MARGIN_X && body_ink.2 <= WIDTH as i32 - SAFE_MARGIN_X,
+            "正文墨迹 {:?} 越出左右安全边距",
+            body_ink
+        );
+        assert_inside_safe_area(&trace, "quote_card");
 
         let ticket = CompletionTicketDraft {
             ticket_no: 8,
@@ -1993,13 +2641,13 @@ mod tests {
             palette: None,
             english: false,
         };
-        let t_bytes = render_ticket_png(&ticket).unwrap();
+        let (t_bytes, t_trace) = ticket_render(&ticket);
         let (tw, _, trgb) = decode_rgb(&t_bytes);
         for (name, rect) in [
             ("ticket_header_and_no", BoxRect::new(120, 120, 720, 60)),
             ("ticket_title", BoxRect::new(120, 210, 720, 140)),
-            ("ticket_date_meta", BoxRect::new(120, 360, 720, 70)),
-            ("ticket_seal", BoxRect::new(720, 1000, 140, 140)),
+            ("ticket_date_meta", BoxRect::new(120, 320, 720, 70)),
+            ("ticket_seal", BoxRect::new(700, 890, 120, 120)),
         ] {
             let bbox = region_ink_bbox(tw, &trgb, rect)
                 .unwrap_or_else(|| panic!("expected rendered glyph bbox in {name}"));
@@ -2008,6 +2656,7 @@ mod tests {
                 "glyph bbox too small in {name}: {bbox:?}"
             );
         }
+        assert_inside_safe_area(&t_trace, "ticket");
     }
 
     #[test]
@@ -2092,5 +2741,236 @@ mod tests {
             !prod_src.contains("共静读"),
             "completion ticket PNG must not render reading-minute stats"
         );
+    }
+
+    #[test]
+    fn ticket_png_carries_zero_performance_markers() {
+        let draft = CompletionTicketDraft {
+            ticket_no: 4242,
+            title: "赤壁夜游集".into(),
+            author: "苏轼".into(),
+            finished_date: "2026-11-28".into(),
+            reading_minutes: 987,
+            highlight: Some("惟江上之清风，与山间之明月。".into()),
+            letter: "合上最后一页，晚风正好。".into(),
+            style: QuoteCardStyle::Sky,
+            palette: None,
+            english: false,
+        };
+        let (_, trace) = ticket_render(&draft);
+        assert!(!trace.is_empty());
+        for t in &trace {
+            for line in &t.lines {
+                for banned in [
+                    "4242", "987", "NO.", "No.", "#", "打卡", "连续", "排行", "分钟", "小时", "第",
+                ] {
+                    assert!(
+                        !line.contains(banned),
+                        "票根出现绩效信息 {banned:?}（role {}）：{line:?}",
+                        t.role
+                    );
+                }
+            }
+        }
+        // 印章不得压在正文上：印章框与任何文字墨迹都不相交
+        let seal = role(&trace, "ticket_seal");
+        let seal_rect = (
+            seal.box_x - INK_BOX_TOLERANCE,
+            seal.box_y - INK_BOX_TOLERANCE,
+            seal.box_x + seal.box_w + INK_BOX_TOLERANCE,
+            seal.box_y + seal.box_h + INK_BOX_TOLERANCE,
+        );
+        for t in &trace {
+            if t.role == "ticket_seal" {
+                continue;
+            }
+            if let Some((x0, y0, x1, y1)) = t.ink {
+                let overlap = x0 <= seal_rect.2
+                    && x1 >= seal_rect.0
+                    && y0 <= seal_rect.3
+                    && y1 >= seal_rect.1;
+                assert!(!overlap, "印章压住了 {} 的正文墨迹", t.role);
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsis_is_normalized_to_chinese_double_ellipsis() {
+        assert_eq!(normalize_card_text("等等…", 100), "等等……");
+        assert_eq!(normalize_card_text("wait...", 100), "wait……");
+        assert_eq!(normalize_card_text("wait……", 100), "wait……");
+        assert_eq!(normalize_card_text("等等…………", 100), "等等……");
+        // 两个句点不是省略号，保持原样
+        assert_eq!(normalize_card_text("a..b", 100), "a..b");
+        let truncated = normalize_card_text(&"字".repeat(50), 20);
+        assert!(truncated.ends_with(ELLIPSIS), "{truncated}");
+        assert_eq!(truncated.chars().count(), 20);
+        assert!(!truncated.contains('…') || truncated.ends_with(ELLIPSIS));
+    }
+
+    #[test]
+    fn cjk_latin_boundaries_get_quarter_em_gaps() {
+        let mut fs = font_system();
+        let style = TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: 40,
+            min_font_px: 40,
+            weight: 400,
+            color: [0, 0, 0],
+            single_line: true,
+        };
+        let attrs = attrs_for(&fs, &style);
+        let gap = 40.0 * CJK_LATIN_GAP_EM;
+
+        let w_wide = measure_text_width(&mut fs, "春", 40, &attrs);
+        let w_latin = measure_text_width(&mut fs, "abc", 40, &attrs);
+        let w_mixed = measure_text_width(&mut fs, "春abc", 40, &attrs);
+        assert!(
+            (w_mixed - (w_wide + w_latin + gap)).abs() < 0.5,
+            "汉字后接西文应补 1/4 字宽：{w_mixed} vs {}",
+            w_wide + w_latin + gap
+        );
+
+        let w_digits = measure_text_width(&mut fs, "2026", 40, &attrs);
+        let w_mixed_digits = measure_text_width(&mut fs, "2026春", 40, &attrs);
+        assert!(
+            (w_mixed_digits - (w_digits + w_wide + gap)).abs() < 0.5,
+            "数字后接汉字应补 1/4 字宽"
+        );
+
+        // 已有空格时不再叠加间隙
+        let w_spaced = measure_text_width(&mut fs, "春 abc", 40, &attrs);
+        let w_parts = w_wide + measure_text_width(&mut fs, " abc", 40, &attrs);
+        assert!((w_spaced - w_parts).abs() < 0.5, "空格处不应重复补间隙");
+
+        // 分段只在汉字与西文/数字直接相邻处产生（空格不触发）
+        let segs = split_segments("春abc");
+        assert_eq!(segs.len(), 2);
+        assert!(!segs[0].gap_before);
+        assert!(segs[1].gap_before);
+        assert_eq!(split_segments("春 abc").len(), 1);
+        assert_eq!(split_segments("2026年").len(), 2);
+    }
+
+    #[test]
+    fn short_excerpt_is_vertically_centered_and_long_excerpt_truncates() {
+        let short = QuoteCardDraft {
+            text: "只可自怡悦，不堪持赠君。".into(),
+            attribution: "《诏问山中何所有赋诗以答》 · 陶弘景".into(),
+            note: None,
+            style: QuoteCardStyle::Paper,
+            inherited_palette: None,
+            english: false,
+        };
+        let (_, short_trace) = quote_render(&short);
+        let short_body = role(&short_trace, "quote_body");
+        assert!(
+            !short_body
+                .lines
+                .last()
+                .is_some_and(|l| l.ends_with(ELLIPSIS)),
+            "短摘录不得被截断"
+        );
+        assert!(
+            short_body.box_y > 400,
+            "短摘录应垂直居中而不是顶部堆叠，实际 box_y={}",
+            short_body.box_y
+        );
+        assert_inside_safe_area(&short_trace, "short_quote");
+        assert_kinsoku_and_line_length(&short_trace, &["quote_body"], "short_quote");
+
+        let long = QuoteCardDraft {
+            text: "云层在蓝天之上缓慢堆叠，像一座安静漂浮的岛屿；窗外的树影摇曳，\
+                手边的书页翻过一章又一章，那些被轻轻划下来的句子，会在往后许多个平常的午后重新与你相逢。"
+                .repeat(8),
+            attribution: "《一座漂浮在蓝天白云之间的超长书名测试示例合集》 · 微光空间原创典藏版"
+                .into(),
+            note: Some("读到这一段突然想停下来泡一杯茶。".repeat(4)),
+            style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
+        };
+        let (_, long_trace) = quote_render(&long);
+        let long_body = role(&long_trace, "quote_body");
+        let last = long_body.lines.last().expect("body has lines");
+        assert!(
+            last.ends_with(ELLIPSIS),
+            "超长摘录必须截断并保留 ……：{last:?}"
+        );
+        assert_inside_safe_area(&long_trace, "long_quote");
+        assert_kinsoku_and_line_length(&long_trace, &["quote_body", "note_body"], "long_quote");
+    }
+
+    #[test]
+    fn body_and_auxiliary_text_meet_contrast_thresholds_in_light_and_dark() {
+        let mut saw_dark = false;
+        for style in QuoteCardStyle::ALL {
+            let palette = QuoteCardPalette::from_style(style);
+            let alpha = if palette.is_dark { 0.96 } else { 0.95 };
+            let (bg_top, bg_bot) = quote_card_bg_stops(&palette);
+            let surfaces = card_surfaces(&palette, alpha, bg_top, bg_bot);
+            let note_surface = glow_core::theme::blend_over(palette.note_bg_hex, 0.92, surfaces[0]);
+            let inks = resolve_inks(&palette, alpha, bg_top, bg_bot);
+
+            let mut body_surfaces = surfaces.to_vec();
+            body_surfaces.push(note_surface);
+            assert!(
+                worst_contrast(inks.body, &body_surfaces) >= BODY_CONTRAST_MIN,
+                "{style:?}: 正文对纸面/批注底对比度不足"
+            );
+            assert!(
+                worst_contrast(inks.muted, &surfaces) >= AUX_CONTRAST_MIN,
+                "{style:?}: 辅助信息对比度不足"
+            );
+            let pill_surface = glow_core::theme::blend_over(palette.accent_hex, 0.14, surfaces[0]);
+            let mut accent_surfaces = body_surfaces.clone();
+            accent_surfaces.push(pill_surface);
+            assert!(
+                worst_contrast(inks.accent_text, &accent_surfaces) >= AUX_CONTRAST_MIN,
+                "{style:?}: 强调字对比度不足"
+            );
+            if palette.is_dark {
+                saw_dark = true;
+            }
+        }
+        assert!(saw_dark, "回归必须覆盖深色主题");
+    }
+
+    #[test]
+    fn quote_card_lines_never_start_or_end_with_forbidden_punctuation() {
+        let draft = QuoteCardDraft {
+            text: "「山中何所有，岭上多白云。」只可自怡悦，不堪持赠君。\n\n\
+                他说：“慢慢来，比较快。”——于是我把 2026 年的第一本书读完了，\
+                读完的那一刻，窗外正好下起了小雨……"
+                .into(),
+            attribution: "《诏问山中何所有赋诗以答》 · 陶弘景".into(),
+            note: Some("「批注」里也有引号，与正文一样要守禁则。".into()),
+            style: QuoteCardStyle::Paper,
+            inherited_palette: None,
+            english: false,
+        };
+        let (_, trace) = quote_render(&draft);
+        assert_kinsoku_and_line_length(&trace, &["quote_body", "note_body"], "kinsoku_quote");
+        assert_inside_safe_area(&trace, "kinsoku_quote");
+
+        let ticket = CompletionTicketDraft {
+            ticket_no: 3,
+            title: "赤壁赋".into(),
+            author: "苏轼".into(),
+            finished_date: "2026-12-07".into(),
+            reading_minutes: 45,
+            highlight: Some("惟江上之清风，与山间之明月；耳得之而为声，目遇之而成色。".into()),
+            letter: "合上最后一页，晚风正好；愿这盏灯继续陪着你。".into(),
+            style: QuoteCardStyle::Lantern,
+            palette: None,
+            english: false,
+        };
+        let (_, t_trace) = ticket_render(&ticket);
+        assert_kinsoku_and_line_length(
+            &t_trace,
+            &["ticket_title", "ticket_highlight", "ticket_letter"],
+            "kinsoku_ticket",
+        );
+        assert_inside_safe_area(&t_trace, "kinsoku_ticket");
     }
 }
