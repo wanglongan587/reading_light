@@ -328,6 +328,37 @@ const animationBook = await (async () => {
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', mimeType: 'application/epub+zip' });
 })();
 
+// Book-style + chapter-remaining-time fixture. Chapter 1 covers every paragraph shape the book
+// body style must keep flush (heading, opening paragraph, centred paragraphs, block quote, list);
+// chapter 2 carries a deterministic CJK volume for the remaining-time estimate.
+const styleSampleBook = await (async () => {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip.file(
+    'META-INF/container.xml',
+    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+  );
+  zip.file(
+    'OEBPS/content.opf',
+    '<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">glow-style-sample</dc:identifier><dc:title>体例样本</dc:title><dc:language>zh-CN</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ch1" href="text/chapter1.xhtml" media-type="application/xhtml+xml"/><item id="ch2" href="text/chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/><itemref idref="ch2"/></spine></package>',
+  );
+  zip.file(
+    'OEBPS/nav.xhtml',
+    '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>目录</title></head><body><nav epub:type="toc"><ol><li><a href="text/chapter1.xhtml">第一章 体例样本</a></li><li><a href="text/chapter2.xhtml">第二章 长夜</a></li></ol></nav></body></html>',
+  );
+  zip.file(
+    'OEBPS/text/chapter1.xhtml',
+    '<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>第一章 体例样本</title><style>p.centered{text-align:center}</style></head><body><h1 id="h-title">第一章 体例样本</h1><p id="p-first">首段不缩进：窗外的细雨落在青石阶上。</p><p id="p-second">第二段应当缩进两个字，并且两端对齐。</p><p id="p-inline-center" style="text-align:center">行内居中段落不缩进。</p><p id="p-class-center" class="centered">样式表居中段落不缩进。</p><blockquote id="bq"><p id="p-quote">块引用里的段落不缩进。</p></blockquote><ul id="list"><li id="li-item"><p id="p-li">列表项里的段落不缩进。</p></li></ul><p id="p-last">末段保持缩进与两端对齐。</p></body></html>',
+  );
+  const longPara = '窗外的细雨落在青石阶上，台灯照着慢慢展开的书页，微光让人安心。';
+  const longParas = Array.from({ length: 30 }, (_, i) => `<p id="lp${i}">${longPara}</p>`).join('');
+  zip.file(
+    'OEBPS/text/chapter2.xhtml',
+    `<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>第二章 长夜</title></head><body><h1 id="h-long">第二章 长夜</h1>${longParas}</body></html>`,
+  );
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', mimeType: 'application/epub+zip' });
+})();
+
 const brokenChapterZip = await JSZip.loadAsync(frontmatterBook);
 brokenChapterZip.remove('OEBPS/text/chapter1.xhtml');
 const brokenChapterBook = await brokenChapterZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
@@ -911,6 +942,11 @@ http
     if (pathname === '/doctype-subset.epub') {
       res.writeHead(200, { 'Content-Type': 'application/epub+zip' });
       res.end(doctypeSubsetBook);
+      return;
+    }
+    if (pathname === '/style-sample.epub') {
+      res.writeHead(200, { 'Content-Type': 'application/epub+zip' });
+      res.end(styleSampleBook);
       return;
     }
     if (pathname === '/sample-short.epub') {

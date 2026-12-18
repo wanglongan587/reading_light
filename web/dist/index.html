@@ -24,6 +24,7 @@
  <button class="zen-btn" type="button" data-zen-action="prev">上一页</button>
  <span id="zen-pct">0%</span>
  <button class="zen-btn" type="button" data-zen-action="next">下一页</button>
+ <span id="zen-remaining" hidden></span>
 </footer>
 <div id="jump-back" role="group" aria-label="跳转回退" hidden>
  <button id="jump-back-go" type="button">回到原处</button>
@@ -48,6 +49,10 @@
  <button id="echo" class="pill-action" type="button" hidden aria-label="打开页边回响纸条">
   <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h11a3 3 0 0 1 3 3v13l-5-3-5 3V7a3 3 0 0 0-3-3z"/><path d="M18 8h2v12"/></svg>
   <span>回响</span>
+ </button>
+ <button id="excerpt-btn" class="pill-action" type="button" aria-label="摘录这句为引文">
+  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 7H7a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h3v1a3 3 0 0 1-3 3"/><path d="M19 7h-3a2 2 0 0 0-2 2v2a2 2 0 0 0 2 2h3v1a3 3 0 0 1-3 3"/></svg>
+  <span>摘录</span>
  </button>
 </div>
 <aside id="footnote-card" popover="manual" role="dialog" aria-label="离线纸边注脚">
