@@ -1004,9 +1004,9 @@ impl ReadingApp {
                 self.tr("已完读", "Finished").to_owned()
             } else if status == "paused" {
                 self.tr("已搁置", "Paused").to_owned()
-            } else if let Some(progress) = b.progress {
-                format!("{:.0}% · {status_text}", progress.clamp(0.0, 1.0) * 100.0)
-            } else if let Some(chapter) = b.chapter.as_deref().filter(|c| !c.trim().is_empty()) {
+            } else if b.progress.is_none()
+                && let Some(chapter) = b.chapter.as_deref().filter(|c| !c.trim().is_empty())
+            {
                 chapter.to_owned()
             } else {
                 status_text.to_owned()
@@ -1067,11 +1067,54 @@ impl ReadingApp {
                     .into_any_element()
             };
 
+            // 进度可视化只用「书脊色标 + 封面下方一行文字」（DESIGN §3.1 封面无覆盖物；R12 #3）。
+            // 未记录进度时如实显示 0%，不伪造最小进度。
             let progress_val = b
                 .progress
                 .map(|p| p.clamp(0.0, 1.0))
-                .unwrap_or(if b.location.is_some() { 0.04 } else { 0.0 });
-            let show_progress_bar = progress_val > 0.0 && status != "finished";
+                .unwrap_or(if status == "finished" { 1.0 } else { 0.0 });
+            let progress_text = format!("{:.0}%", progress_val * 100.0);
+            let cover_column = v_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .child(
+                    h_flex()
+                        .items_start()
+                        .child(
+                            // 书脊色标：装订侧 4px 竖条，自下而上按真实进度填充。
+                            // 它是封面**旁边**的独立竖条，不叠在封面上（DESIGN §3.1 封面无覆盖物）。
+                            div()
+                                .id(SharedString::from(format!("book-spine-progress-{i}")))
+                                .debug_selector(move || format!("book-spine-progress-{i}"))
+                                .relative()
+                                .w(px(4.))
+                                .h(px(52.))
+                                .rounded(px(2.))
+                                .bg(rgb(hex(&t.text)).opacity(0.12))
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .bottom_0()
+                                        .w_full()
+                                        .h(relative(progress_val))
+                                        .bg(rgb(hex(&t.accent))),
+                                ),
+                        )
+                        .child(cover),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("book-progress-text-{i}")))
+                        .debug_selector(move || format!("book-progress-text-{i}"))
+                        .min_w(px(38.))
+                        .text_center()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(progress_text),
+                );
             let open_book_id = b.id.clone();
             let menu_book_id = b.id.clone();
             let right_click_book_id = b.id.clone();
@@ -1166,7 +1209,7 @@ impl ReadingApp {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.act(Action::Open(open_book_id.clone()), window, cx);
                         }))
-                        .child(div().flex_shrink_0().child(cover))
+                        .child(cover_column)
                         .child(
                             v_flex()
                                 .flex_1()
@@ -1204,34 +1247,12 @@ impl ReadingApp {
                                 }),
                         )
                         .child(
-                            h_flex()
+                            div()
                                 .flex_shrink_0()
-                                .gap_2p5()
-                                .items_center()
-                                .when(show_progress_bar && !narrow_viewport, |el| {
-                                    el.child(
-                                        div()
-                                            .w(px(56.))
-                                            .h(px(3.))
-                                            .rounded_full()
-                                            .overflow_hidden()
-                                            .bg(rgb(hex(&t.text)).opacity(0.10))
-                                            .child(
-                                                div()
-                                                    .w(relative(progress_val))
-                                                    .h_full()
-                                                    .rounded_full()
-                                                    .bg(rgb(hex(&t.accent))),
-                                            ),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(TEXT_SM))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.muted)))
-                                        .child(status_summary),
-                                ),
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(status_summary),
                         ),
                 )
                 .child(

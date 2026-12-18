@@ -543,7 +543,9 @@ fn search_results_and_progress_update_native_reader_state(cx: &mut TestAppContex
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("收起").is_some());
-    assert!(cx.debug_bounds("风从窗边吹过，书页停在这一行。").is_some());
+    // 结果条目改为按章节分组的可点击行（BUG-21），选择器从摘录文本换成稳定 id。
+    assert!(cx.debug_bounds("search-result-count").is_some());
+    assert!(cx.debug_bounds("search-hit-0").is_some());
     app.update_in(cx, |app, _, cx| {
         app.page = Page::Shelf;
         cx.notify();
@@ -11485,4 +11487,307 @@ fn online_dark_theme_and_reduced_motion_surfaces_render_without_panic(cx: &mut T
             assert!(!app.online_source_sheet_open && !app.online_detail_open);
         });
     }
+}
+
+#[gpui::test]
+fn book_style_toggle_persists_and_reaches_bridge_theme(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data.clone()).unwrap();
+    store.state.privacy_seen = true;
+    // 默认关闭：旧状态没有该字段时也必须回落 false。
+    assert!(!store.state.reader_book_style);
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        assert_eq!(app.bridge_theme().book_style, Some(false));
+        app.act(Action::ToggleBookStyle, window, cx);
+        assert!(app.store.state.reader_book_style);
+        assert_eq!(app.bridge_theme().book_style, Some(true));
+        // 切换必须立刻下发 Configure，让正文 WebView 原地换排印。
+        let configured = app.sent_commands.iter().rev().find_map(|cmd| match cmd {
+            BridgeCommand::Configure { theme, .. } => theme.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            configured.and_then(|theme| theme.book_style),
+            Some(true),
+            "toggle must push book_style through BridgeTheme"
+        );
+    });
+
+    // 偏好设置 → 阅读空间里的开关行可点，点了再切回去。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenSettingsTab(SettingsTab::Spaces), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("settings-reading-card").is_some());
+    let switch = cx
+        .debug_bounds("toggle-book-style")
+        .expect("book style switch laid out in preferences");
+    assert!(f32::from(switch.size.height) >= 32.0);
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleBookStyle, window, cx);
+        assert!(!app.store.state.reader_book_style);
+        assert_eq!(app.bridge_theme().book_style, Some(false));
+    });
+
+    // 持久化 + 旧状态兼容（缺字段的 JSON 回落 false）。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleBookStyle, window, cx);
+        assert!(app.store.state.reader_book_style);
+    });
+    let reopened = Store::open(data.clone()).unwrap();
+    assert!(reopened.state.reader_book_style);
+    let persisted = fs::read_to_string(data.join("state.json")).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+    value
+        .as_object_mut()
+        .expect("state.json object")
+        .remove("reader_book_style");
+    let legacy: glow_core::State = serde_json::from_value(value).unwrap();
+    assert!(
+        !legacy.reader_book_style,
+        "state.json without reader_book_style must fall back to false"
+    );
+}
+
+#[gpui::test]
+fn search_results_group_by_chapter_highlight_hits_and_count(cx: &mut TestAppContext) {
+    // 纯函数：分组保持首次出现顺序；高亮切段；长摘录以命中为中心开窗。
+    let hits = vec![
+        SearchHit {
+            cfi: "epubcfi(/6/2!/4/2)".into(),
+            excerpt: "灯下的微光落在纸上".into(),
+            chapter: "第一章".into(),
+        },
+        SearchHit {
+            cfi: "epubcfi(/6/4!/4/2)".into(),
+            excerpt: "远处的微光又亮了一次".into(),
+            chapter: "第二章".into(),
+        },
+        SearchHit {
+            cfi: "epubcfi(/6/2!/4/6)".into(),
+            excerpt: "没有章节名的微光".into(),
+            chapter: String::new(),
+        },
+    ];
+    let groups = super::reader::group_search_hits_by_chapter(&hits);
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].0, "第一章");
+    assert_eq!(groups[0].1, vec![0]);
+    assert_eq!(groups[1].0, "第二章");
+    assert_eq!(groups[2].0, "");
+    assert_eq!(groups[2].1, vec![2]);
+
+    assert_eq!(
+        super::reader::split_excerpt_by_query("灯下的微光落在纸上", "微光"),
+        vec![
+            ("灯下的".to_owned(), false),
+            ("微光".to_owned(), true),
+            ("落在纸上".to_owned(), false),
+        ]
+    );
+    assert_eq!(
+        super::reader::split_excerpt_by_query("灯下的微光", "不存在"),
+        vec![("灯下的微光".to_owned(), false)]
+    );
+
+    let long = format!("{}微光{}", "前".repeat(120), "后".repeat(120));
+    let windowed = super::reader::search_result_excerpt(&long, "微光");
+    assert!(windowed.chars().count() <= 98);
+    assert!(
+        windowed.contains("微光"),
+        "excerpt window must keep the matched term: {windowed}"
+    );
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.act(Action::Page(Page::Reader), window, cx);
+        app.drawer = "search".into();
+        let search_id = app.active_search_id;
+        app.event(
+            BridgeEvent::Search {
+                text: Some("微光".into()),
+                results: hits.clone(),
+                search_id: Some(search_id),
+                cancelled: false,
+            },
+            cx,
+        );
+        assert_eq!(app.search_results.len(), 3);
+        assert_eq!(app.search_query, "微光");
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("search-result-count").is_some(),
+        "顶部计数必须渲染"
+    );
+    assert!(cx.debug_bounds("search-group-0").is_some());
+    assert!(cx.debug_bounds("search-group-1").is_some());
+    assert!(cx.debug_bounds("search-group-2").is_some());
+    let first_hit = cx
+        .debug_bounds("search-hit-0")
+        .expect("first search hit laid out");
+    assert!(f32::from(first_hit.size.height) >= 32.0);
+
+    // 点击条目 → locate(cfi) 并收起抽屉。
+    app.update_in(cx, |app, _, _| app.sent_commands.clear());
+    cx.simulate_click(first_hit.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        let located = app.sent_commands.iter().rev().find_map(|cmd| match cmd {
+            BridgeCommand::Locate { cfi, .. } => cfi.clone(),
+            _ => None,
+        });
+        assert_eq!(located.as_deref(), Some("epubcfi(/6/2!/4/2)"));
+        assert!(app.drawer.is_empty());
+    });
+}
+
+#[gpui::test]
+fn bookmark_entries_show_chapter_and_percentage(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data.clone()).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    store.state.books[0].location = Some(Location {
+        book_id: book_id.clone(),
+        cfi: "epubcfi(/6/4!/4/2,/1:0,/1:12)".into(),
+    });
+    store.state.books[0].chapter = Some("第二章".into());
+    store.state.books[0].progress = Some(0.4);
+    store.save().unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.act(Action::Page(Page::Reader), window, cx);
+        app.act(Action::Bookmark, window, cx);
+        app.act(Action::Bookmarks, window, cx);
+        assert_eq!(app.store.state.books[0].bookmarks.len(), 1);
+        assert_eq!(app.store.state.books[0].bookmarks[0].label, "第二章 · 40%");
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("bookmark-delete-0").is_some(),
+        "书签条目必须可渲染"
+    );
+
+    // 没有章节名时退化为纯百分比，不留「书签 1」这种系统编号。
+    app.update_in(cx, |app, window, cx| {
+        app.store.state.books[0].chapter = None;
+        app.store.state.books[0].location = Some(Location {
+            book_id: book_id.clone(),
+            cfi: "epubcfi(/6/6!/4/2,/1:0,/1:12)".into(),
+        });
+        app.act(Action::Bookmark, window, cx);
+        assert_eq!(app.store.state.books[0].bookmarks.len(), 2);
+        assert_eq!(app.store.state.books[0].bookmarks[1].label, "40%");
+    });
+
+    let reopened = Store::open(data).unwrap();
+    let marks = &reopened
+        .state
+        .books
+        .iter()
+        .find(|b| b.id == book_id)
+        .unwrap()
+        .bookmarks;
+    assert_eq!(marks[0].label, "第二章 · 40%");
+    assert_eq!(marks[1].label, "40%");
+}
+
+#[gpui::test]
+fn companion_evidence_skeleton_stays_empty_until_core_fields_exist(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // core 侧没有 evidence 字段时，引用区必须整段不出现（宁可不显示也不伪造引文）。
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.act(Action::Page(Page::Reader), window, cx);
+        app.drawer = "companion".into();
+        assert!(app.companion_evidence_rows().is_empty());
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("companion-evidence-section").is_none());
+
+    // 引用条目的点击动作固定为回到原文。
+    let row = super::features::CompanionEvidenceRow {
+        id: "E3".into(),
+        quote: "灯下的微光落在纸上".into(),
+        cfi: "epubcfi(/6/2!/4/2)".into(),
+    };
+    let action = ReadingApp::companion_evidence_action(&row);
+    assert!(
+        matches!(&action, Action::Locate(cfi) if cfi == "epubcfi(/6/2!/4/2)"),
+        "evidence click must locate the quoted passage"
+    );
+}
+
+#[gpui::test]
+fn shelf_rows_use_spine_marker_and_text_progress_without_cover_overlay(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let mut store = Store::open(data).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 两本未开始的书：没有续读切片，书列直接从第 0 行开始。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.store.install_catalog_book("taohuayuan").unwrap();
+        app.store.install_catalog_book("chibi-sushi").unwrap();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("book-open-0").is_some(),
+        "book row rendered"
+    );
+
+    let text = cx
+        .debug_bounds("book-progress-text-0")
+        .expect("progress text under the cover laid out");
+    let spine = cx
+        .debug_bounds("book-spine-progress-0")
+        .expect("spine progress marker laid out");
+    // 书脊色标只在装订侧占 4px，不在封面上叠进度条。
+    assert!(f32::from(spine.size.width) <= 4.0 + 0.5);
+    assert!(f32::from(spine.size.height) >= 40.0);
+    // 文字进度在封面下方一行。
+    assert!(text.origin.y >= spine.origin.y + spine.size.height - px(1.));
+    assert!(f32::from(text.size.height) >= 12.0);
 }

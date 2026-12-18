@@ -587,7 +587,7 @@ impl ReadingApp {
                 }
             }
             BridgeEvent::Search {
-                text: _,
+                text,
                 results,
                 search_id,
                 cancelled,
@@ -598,6 +598,7 @@ impl ReadingApp {
                 self.searching = false;
                 if !cancelled {
                     self.search_results = results;
+                    self.search_query = text.unwrap_or_default();
                 }
             }
             BridgeEvent::Escape {} => {
@@ -1250,6 +1251,7 @@ impl ReadingApp {
                     )
                 );
                 self.search_results.clear();
+                self.search_query.clear();
                 self.searching = true;
                 self.active_search_id = self.active_search_id.wrapping_add(1);
                 let search_id = self.active_search_id;

@@ -447,6 +447,8 @@ enum Action {
     CloseCompletionModal,
     ToggleJournalLock,
     ToggleDaylightAuto,
+    /// 书籍体例（首行缩进 + 两端对齐）：写入 `State::reader_book_style` 并经 `BridgeTheme.book_style` 下发。
+    ToggleBookStyle,
     // Polish: Theme package inspection, custom theme editing/export/deletion, TTS engine config & cache, catalog filter
     InspectThemePackage(PathBuf),
     ConfirmImportThemePackage,
@@ -1073,6 +1075,8 @@ pub struct ReadingApp {
     zen_revealed_at: Option<Instant>,
     search_input: Entity<InputState>,
     search_results: Vec<SearchHit>,
+    /// 产生当前 `search_results` 的查询原文（由 `BridgeEvent::Search.text` 回填），用于命中词高亮。
+    search_query: String,
     searching: bool,
     active_search_id: u64,
     echo: Option<EchoResult>,
@@ -1826,6 +1830,7 @@ impl ReadingApp {
             zen_revealed_at: None,
             search_input,
             search_results: vec![],
+            search_query: String::new(),
             searching: false,
             active_search_id: 0,
             echo: None,
@@ -2695,7 +2700,7 @@ impl ReadingApp {
             locale: Some(self.locale().code().into()),
             focus_mode: Some(self.focus_mode),
             book_title,
-            book_style: None,
+            book_style: Some(self.store.state.reader_book_style),
         }
     }
     /// Begin counting ordinary reading time once the book is actually visible.
@@ -4280,6 +4285,7 @@ impl ReadingApp {
         self.reader_sidebar_open = false;
         self.drawer.clear();
         self.search_results.clear();
+        self.search_query.clear();
         self.searching = false;
         self.echo = None;
         self.echo_input.clear();
