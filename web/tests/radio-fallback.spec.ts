@@ -276,4 +276,219 @@ test.describe('Living Sanctuary Radio Canvas2D Fallback', () => {
     );
     expect(violations).toEqual([]);
   });
+
+  test('sleep ending hint, dial first-focus cheat-sheet and aria state stay consistent', async ({
+    page,
+    baseURL,
+  }) => {
+    const resolvedBase = baseURL || 'http://127.0.0.1:4178';
+    await installHarness(page);
+    await page.goto(`/radio.html?session=${SESSION}`);
+
+    let requestId = 1;
+    let stateRev = 1;
+    const syncStations = async (stations: RadioStationSummary[]) => {
+      await page.evaluate(
+        ({ session, requestId, stations }) => {
+          window.glowRadioReceive?.({ version: 1, session, request_id: requestId, kind: 'sync_stations', stations });
+        },
+        { session: SESSION, requestId: requestId++, stations },
+      );
+    };
+    const syncState = async (overrides: Partial<RadioBridgeState> = {}) => {
+      await page.evaluate(
+        ({ session, requestId, stateRev, state }) => {
+          window.glowRadioReceive?.({
+            version: 1,
+            session,
+            request_id: requestId,
+            kind: 'sync_state',
+            state_rev: stateRev,
+            state,
+          });
+        },
+        { session: SESSION, requestId: requestId++, stateRev: stateRev++, state: makeState(overrides) },
+      );
+    };
+
+    await syncStations(makeStations(resolvedBase));
+    await syncState({ sleep_remaining_secs: 180 });
+
+    // ---- 1. Sleep-timer ending hint -------------------------------------------------
+    const sleepHint = page.locator('#sleep-hint');
+    await expect(sleepHint).toHaveAttribute('role', 'status');
+    await expect(sleepHint).toHaveAttribute('aria-live', 'polite');
+    // Far from the deadline: nothing on the stage, and the live region stays silent.
+    await expect(sleepHint).toHaveAttribute('data-visible', 'false');
+    expect(await sleepHint.textContent()).toBe('');
+
+    await syncState({ sleep_remaining_secs: 45 });
+    await expect(sleepHint).toHaveAttribute('data-visible', 'true');
+    await expect(sleepHint).toContainText('还有一分钟就要安静了');
+    // No dialog, no focus stealing, no overlap with the lyric card.
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+    const overlapsLyricCard = await page.evaluate(() => {
+      const hint = document.getElementById('sleep-hint')!.getBoundingClientRect();
+      const card = document.getElementById('lyric-card')!.getBoundingClientRect();
+      return !(hint.right <= card.left || hint.left >= card.right || hint.bottom <= card.top || hint.top >= card.bottom);
+    });
+    expect(overlapsLyricCard).toBe(false);
+    await expect(page.locator('#btn-sleep-timer')).toHaveAttribute('aria-pressed', 'true');
+
+    // Pause and resume must not touch the timer: no sleep event is emitted and the countdown
+    // keeps running (the host keeps sending a shrinking sleep_remaining_secs).
+    await page.evaluate(() => {
+      if (window.__glowRadioEvents) window.__glowRadioEvents.length = 0;
+    });
+    await page.locator('#btn-play-pause').click();
+    await syncState({ playing: false, paused: true, sleep_remaining_secs: 32 });
+    await expect(sleepHint).toHaveAttribute('data-visible', 'true');
+    await page.locator('#btn-play-pause').click();
+    await syncState({ playing: true, paused: false, sleep_remaining_secs: 18 });
+    await expect(sleepHint).toHaveAttribute('data-visible', 'true');
+    expect(
+      await page.evaluate(() =>
+        (window.__glowRadioEvents ?? []).filter((e) => e.kind === 'action' && e.action === 'cycle_sleep_timer').length,
+      ),
+    ).toBe(0);
+
+    // Timer finished / switched off: the hint leaves the stage and the live region empties.
+    await syncState({ sleep_remaining_secs: undefined });
+    await expect(sleepHint).toHaveAttribute('data-visible', 'false');
+    expect(await sleepHint.textContent()).toBe('');
+    await expect(page.locator('#btn-sleep-timer')).toHaveAttribute('aria-pressed', 'false');
+
+    // ---- 2. Dial first-focus cheat-sheet --------------------------------------------
+    const dialHint = page.locator('#fm-dial-hint');
+    await expect(dialHint).toBeHidden();
+
+    // reduced motion: the hint appears in place, without a transition
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await syncState({ reduced_motion: true });
+    await page.locator('#fm-dial').focus();
+    await expect(dialHint).toBeVisible();
+    await expect(dialHint).toHaveAttribute('data-visible', 'true');
+    expect(
+      await page.evaluate(() => getComputedStyle(document.getElementById('fm-dial-hint')!).transitionDuration),
+    ).toBe('0s');
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await expect(dialHint).toBeHidden();
+
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await syncState({ reduced_motion: false });
+    await expect(dialHint).toBeHidden();
+    await page.locator('#fm-dial').focus();
+    await expect(dialHint).toBeVisible();
+    await expect(dialHint).toContainText('0.1 MHz');
+    await expect(dialHint).toContainText('PageUp/PageDown');
+    await expect(dialHint).toContainText('Home/End');
+    // Blur fades it out again
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await expect(dialHint).toBeHidden();
+    // Still there on the next keyboard focus, until the first real operation
+    await page.locator('#fm-dial').focus();
+    await expect(dialHint).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    await expect(dialHint).toBeHidden();
+    await page.locator('#fm-dial').focus();
+    await expect(dialHint).toBeHidden();
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+
+    // ---- 3. Accessibility state consistency -----------------------------------------
+    // Volume speaks the same percentage the readout shows
+    await expect(page.locator('#volume-slider')).toHaveAttribute('aria-valuetext', '65%');
+    // aria-prohibited-attr: a <label> is not nameable, the slider carries its own aria-label
+    expect(
+      await page.evaluate(() => document.querySelectorAll('label[aria-label]').length),
+    ).toBe(0);
+    await expect(page.locator('#volume-slider')).toHaveAttribute('aria-label', '电台音量');
+    // Scene group carries the visible label as its accessible name
+    await expect(page.locator('#scene-group')).toHaveAttribute('aria-labelledby', 'scene-group-label');
+    await expect(page.locator('#scene-group-label')).toHaveText('意境窗景');
+
+    // Favorite button follows the real station state (label + title + pressed)
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('aria-label', '收藏电台');
+    const favStations = makeStations(resolvedBase);
+    favStations[0] = { ...favStations[0], is_favorite: true };
+    await syncStations(favStations);
+    await syncState();
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('aria-label', '取消收藏');
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('title', '取消收藏');
+
+    // Freeze frame keeps label, title and pressed state in step
+    await expect(page.locator('#btn-freeze')).toHaveAttribute('aria-pressed', 'false');
+    await page.locator('#btn-freeze').click();
+    await expect(page.locator('#btn-freeze')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#btn-freeze')).toHaveAttribute('title', '恢复动态');
+    await expect(page.locator('#btn-freeze .btn-text')).toHaveText('恢复动态');
+    await page.locator('#btn-freeze').click();
+    await expect(page.locator('#btn-freeze')).toHaveAttribute('aria-pressed', 'false');
+
+    // Lyric line: polite live region, debounced so a burst of syncs speaks one line
+    await expect(page.locator('#lyric-line')).toHaveAttribute('aria-live', 'polite');
+    await page.evaluate(() => {
+      const w = window as unknown as { __mutations?: Record<string, number> };
+      w.__mutations = { lyric: 0, sr: 0 };
+      const observe = (id: string, key: string) =>
+        new MutationObserver((records) => {
+          w.__mutations![key] += records.length;
+        }).observe(document.getElementById(id)!, { childList: true, characterData: true, subtree: true });
+      observe('lyric-line', 'lyric');
+      observe('sr-live', 'sr');
+    });
+    const burst = ['第一句', '第二句', '第三句'].map((current_line) => makeState({ current_line }));
+    await page.evaluate(
+      ({ session, startId, states }) => {
+        states.forEach((state, idx) => {
+          window.glowRadioReceive?.({
+            version: 1,
+            session,
+            request_id: startId + idx,
+            kind: 'sync_state',
+            state_rev: startId + idx,
+            state,
+          });
+        });
+      },
+      { session: SESSION, startId: requestId, states: burst },
+    );
+    requestId += burst.length;
+    stateRev += burst.length;
+    await expect(page.locator('#lyric-line')).toHaveText('第三句');
+    expect(await page.evaluate(() => (window as unknown as { __mutations: Record<string, number> }).__mutations.lyric)).toBe(1);
+
+    // #sr-live never repeats the same sentence: applying the same preset twice speaks once
+    await page.locator('#btn-fx-console').click();
+    await expect(page.locator('#fx-popover')).toBeVisible();
+    await page.locator('[data-slot-save="0"]').click();
+    await expect(page.locator('[data-slot-apply="0"]')).toBeEnabled();
+    await page.evaluate(() => {
+      (window as unknown as { __mutations: Record<string, number> }).__mutations.sr = 0;
+    });
+    await page.locator('[data-slot-apply="0"]').click();
+    await page.locator('[data-slot-apply="0"]').click();
+    await expect
+      .poll(async () => page.evaluate(() => (window as unknown as { __mutations: Record<string, number> }).__mutations.sr))
+      .toBe(1);
+    await expect(page.locator('#sr-live')).toContainText('应用配方');
+    await page.locator('#btn-close-fx').click();
+
+    // Pure glow hides the chrome: it must also leave the focus order and the AX tree
+    await page.locator('#btn-pure-glow').click();
+    await expect(page.locator('#btn-pure-glow')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#top-bar')).toHaveAttribute('inert', '');
+    await expect(page.locator('#right-toolbar')).toHaveAttribute('inert', '');
+    await expect(page.locator('#fm-ribbon')).toHaveAttribute('inert', '');
+    await page.locator('#btn-exit-pure-glow').click();
+    await expect(page.locator('#btn-pure-glow')).toHaveAttribute('aria-pressed', 'false');
+    expect(await page.evaluate(() => document.getElementById('top-bar')!.hasAttribute('inert'))).toBe(false);
+
+    // Zero CSP violations
+    const violations = await page.evaluate(
+      () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+    );
+    expect(violations).toEqual([]);
+  });
 });

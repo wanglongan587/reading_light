@@ -17,6 +17,10 @@ export interface RadioCopy {
   sleepTimer: string;
   sleepRemaining: (mins: number) => string;
   sleepOff: string;
+  /** Shown on the stage during the final minute of the sleep timer (never steals focus). */
+  sleepEndingHint: string;
+  /** Keyboard cheat-sheet shown above the FM tick band the first time the dial takes focus. */
+  dialHint: string;
   freezeFrame: string;
   unfreezeFrame: string;
   pureGlowEnter: string;
@@ -177,6 +181,8 @@ const ZH_COPY: RadioCopy = {
   sleepTimer: '睡眠定时',
   sleepRemaining: (mins: number) => `${mins} 分钟后静默`,
   sleepOff: '定时关闭',
+  sleepEndingHint: '还有一分钟就要安静了 · 定时关闭后不会自动续播',
+  dialHint: '←/→ 调频 ±0.1 MHz · PageUp/PageDown 跳台 · Home/End 到频段两端',
   freezeFrame: '静帧护眼',
   unfreezeFrame: '恢复动态',
   pureGlowEnter: '纯享微光',
@@ -337,6 +343,8 @@ const EN_COPY: RadioCopy = {
   sleepTimer: 'Sleep timer',
   sleepRemaining: (mins: number) => `${mins} min left`,
   sleepOff: 'Timer off',
+  sleepEndingHint: 'One minute until the radio goes quiet · it will not resume on its own',
+  dialHint: '←/→ tune ±0.1 MHz · PageUp/PageDown jump stations · Home/End band ends',
   freezeFrame: 'Freeze frame',
   unfreezeFrame: 'Resume motion',
   pureGlowEnter: 'Pure glow',

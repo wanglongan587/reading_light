@@ -42,6 +42,13 @@ const MOOD_CURVES: Record<'calm' | 'balanced' | 'expressive', { reactivity: numb
 const FM_MIN = 88.0;
 const FM_MAX = 108.0;
 
+/** Final-minute window for the sleep-timer ending hint (host refreshes the state every second here). */
+const SLEEP_HINT_WINDOW_SECS = 60;
+/** Coalesces bursts of lyric updates so the polite live region speaks one line, not every tick. */
+const LYRIC_DEBOUNCE_MS = 200;
+/** Matches the CSS fade of the dial cheat-sheet before it leaves the accessibility tree. */
+const DIAL_HINT_FADE_MS = 200;
+
 type GlassMode = 'dispersion' | 'soft';
 type DensityMode = 'fine' | 'balanced' | 'eco';
 
@@ -119,6 +126,15 @@ export class RadioUiController {
   private previewMhz = 98.6;
   private lastDialKeyChanged = false;
   private clockTimer: number | undefined;
+  private sleepHintShown = false;
+  private sleepHintText = '';
+  private lyricTimer: number | undefined;
+  private pendingLyricText: string | null = null;
+  private lastLyricText = '';
+  private lastAnnounced = '';
+  private dialHintDismissed = false;
+  private dialHintWanted = false;
+  private dialHintTimer: number | undefined;
 
   // DOM refs
   private readonly root = document.documentElement;
@@ -146,6 +162,9 @@ export class RadioUiController {
   private readonly volumeReadout = document.getElementById('volume-readout')!;
   private readonly toastRegion = document.getElementById('toast-region')!;
   private readonly srLive = document.getElementById('sr-live')!;
+  private readonly sleepHint = document.getElementById('sleep-hint')!;
+  private readonly fmRibbon = document.getElementById('fm-ribbon')!;
+  private readonly fmDialHint = document.getElementById('fm-dial-hint')!;
 
   private readonly btnBackShelf = document.getElementById('btn-back-shelf') as HTMLButtonElement;
   private readonly btnBackReader = document.getElementById('btn-back-reader') as HTMLButtonElement;
@@ -199,6 +218,7 @@ export class RadioUiController {
     this.bindPopovers();
     this.bindSliders();
     this.bindFmDial();
+    this.bindDialHint();
     this.bindTopIdle();
     this.bindTextRectObserver();
     this.bindGlobalShortcuts();
@@ -314,6 +334,7 @@ export class RadioUiController {
     const prevStationId = prevState?.station_id;
     this.state = state;
     this.localPureGlow = state.pure_glow;
+    this.syncPureGlowChrome();
     this.visual = { ...state.visual };
     this.visualSlots = (state.visual_slots ?? []).slice(0, 3);
     this.lampColor = state.lamp_color || 'amber';
@@ -360,7 +381,7 @@ export class RadioUiController {
 
     this.stationFreq.textContent = `${state.frequency_mhz.toFixed(1)} MHz`;
     this.stationName.textContent = state.station_name || copy.noStationSelected;
-    this.lyricLine.textContent = state.current_line || copy.defaultLyricLine;
+    this.syncLyricLine(state.current_line || copy.defaultLyricLine);
     this.nowPlayingTitle.textContent = state.now_playing_title || '';
     this.sourceHint.textContent = state.source_hint || '';
     this.streamMeta.textContent = state.stream_meta || '';
@@ -378,6 +399,8 @@ export class RadioUiController {
     const vol = clamp(state.volume, 0.05, 1.0);
     this.volumeSlider.value = vol.toFixed(2);
     this.volumeReadout.textContent = `${Math.round(vol * 100)}%`;
+    this.syncVolumeValueText(vol);
+    this.syncSleepHint(state);
 
     this.syncVisualControls(state.visual, this.lampColor, this.lampMode, Boolean(state.custom_bg_url));
     this.syncParamLabels();
@@ -421,6 +444,10 @@ export class RadioUiController {
     if (this.topIdleTimer !== undefined) clearTimeout(this.topIdleTimer);
     if (this.visualThrottleTimer !== undefined) clearTimeout(this.visualThrottleTimer);
     if (this.clockTimer !== undefined) clearInterval(this.clockTimer);
+    if (this.lyricTimer !== undefined) clearTimeout(this.lyricTimer);
+    if (this.dialHintTimer !== undefined) clearTimeout(this.dialHintTimer);
+    this.lyricTimer = undefined;
+    this.dialHintTimer = undefined;
     for (const id of this.entryRitualTimers) clearTimeout(id);
     this.entryRitualTimers = [];
     this.glass?.destroy();
@@ -485,6 +512,7 @@ export class RadioUiController {
     this.updateFreezeButtonLabel();
     this.syncParamLabels();
     this.renderVisualSlots();
+    if (this.state) this.syncSleepHint(this.state);
   }
 
   private resolvedScene(): string {
@@ -590,6 +618,56 @@ export class RadioUiController {
     }
   }
 
+  /**
+   * Lyric updates stay immediate for the eye but are coalesced for assistive technology: a burst
+   * of state syncs writes the DOM once, so the polite live region speaks one line instead of
+   * interrupting itself with every intermediate value.
+   */
+  private syncLyricLine(text: string): void {
+    if (text === this.lastLyricText) return;
+    this.lastLyricText = text;
+    this.pendingLyricText = text;
+    if (this.lyricTimer !== undefined) return;
+    this.lyricTimer = window.setTimeout(() => {
+      this.lyricTimer = undefined;
+      const next = this.pendingLyricText;
+      this.pendingLyricText = null;
+      if (next !== null) this.lyricLine.textContent = next;
+    }, LYRIC_DEBOUNCE_MS);
+  }
+
+  /**
+   * Sleep-timer ending hint: a status line on the stage during the final minute. It never opens a
+   * dialog, never takes focus and never covers the lyric card. The node stays in the accessibility
+   * tree with empty text while idle, so only a real change is announced.
+   */
+  private syncSleepHint(state: RadioBridgeState): void {
+    const remaining = typeof state.sleep_remaining_secs === 'number' ? state.sleep_remaining_secs : 0;
+    const show = remaining > 0 && remaining <= SLEEP_HINT_WINDOW_SECS;
+    const text = show ? getCopy(this.locale).sleepEndingHint : '';
+    if (text !== this.sleepHintText) {
+      this.sleepHintText = text;
+      this.sleepHint.textContent = text;
+    }
+    if (show !== this.sleepHintShown) {
+      this.sleepHintShown = show;
+      this.sleepHint.dataset.visible = show ? 'true' : 'false';
+    }
+  }
+
+  /** The volume readout is a percentage, so the slider must speak a percentage too. */
+  private syncVolumeValueText(vol: number): void {
+    this.volumeSlider.setAttribute('aria-valuetext', `${Math.round(vol * 100)}%`);
+  }
+
+  /** Pure glow hides the chrome with opacity alone; inert keeps it out of the focus order and the AX tree. */
+  private syncPureGlowChrome(): void {
+    const inert = this.localPureGlow;
+    this.topBar.toggleAttribute('inert', inert);
+    this.rightToolbar.toggleAttribute('inert', inert);
+    this.fmRibbon.toggleAttribute('inert', inert);
+  }
+
   private emitAction(action: RadioUiAction): void {
     this.callbacks.onEmit({ kind: 'action', action });
   }
@@ -618,6 +696,7 @@ export class RadioUiController {
       this.root.dataset.pureGlow = this.localPureGlow ? 'true' : 'false';
       this.pureGlowPill.hidden = !this.localPureGlow;
       this.btnPureGlow.setAttribute('aria-pressed', String(this.localPureGlow));
+      this.syncPureGlowChrome();
       this.reportTextRect();
       this.emitAction('toggle_pure_glow');
       const copy = getCopy(this.locale);
@@ -1042,6 +1121,7 @@ export class RadioUiController {
     this.volumeSlider.addEventListener('input', () => {
       const vol = clamp(Number(this.volumeSlider.value), 0.05, 1.0);
       this.volumeReadout.textContent = `${Math.round(vol * 100)}%`;
+      this.syncVolumeValueText(vol);
       this.syncRangeVisuals();
     });
     this.volumeSlider.addEventListener('change', () => {
@@ -1261,6 +1341,7 @@ export class RadioUiController {
   private bindFmDial(): void {
     this.fmDial.addEventListener('pointerdown', (event) => {
       if (event.button !== 0) return;
+      this.dismissDialHint();
       this.activeDialPointerId = event.pointerId;
       this.dialDragging = true;
       this.fmDial.setPointerCapture(event.pointerId);
@@ -1328,6 +1409,7 @@ export class RadioUiController {
       this.previewMhz = target !== null ? target : roundMhz(this.previewMhz + delta);
       this.renderFmDial(this.previewMhz);
       this.lastDialKeyChanged = true;
+      this.dismissDialHint();
     });
 
     this.fmDial.addEventListener('keyup', () => {
@@ -1344,9 +1426,50 @@ export class RadioUiController {
         this.previewMhz = roundMhz(this.previewMhz + dir);
         this.renderFmDial(this.previewMhz);
         this.callbacks.onEmit({ kind: 'tune_mhz', mhz: this.previewMhz });
+        this.dismissDialHint();
       },
       { passive: false },
     );
+  }
+
+  /**
+   * First-focus cheat-sheet: the dial shows its keyboard map when focus did not come from a
+   * pointer, fades out on blur, and the first real operation retires it for the session.
+   */
+  private bindDialHint(): void {
+    this.fmDial.addEventListener('focus', () => {
+      if (this.dialHintDismissed) return;
+      this.showDialHint();
+    });
+    this.fmDial.addEventListener('blur', () => this.hideDialHint());
+  }
+
+  private showDialHint(): void {
+    if (this.dialHintTimer !== undefined) {
+      clearTimeout(this.dialHintTimer);
+      this.dialHintTimer = undefined;
+    }
+    this.dialHintWanted = true;
+    this.fmDialHint.hidden = false;
+    requestAnimationFrame(() => {
+      if (this.dialHintWanted) this.fmDialHint.dataset.visible = 'true';
+    });
+  }
+
+  private hideDialHint(): void {
+    this.dialHintWanted = false;
+    if (this.fmDialHint.hidden) return;
+    this.fmDialHint.dataset.visible = 'false';
+    if (this.dialHintTimer !== undefined) clearTimeout(this.dialHintTimer);
+    this.dialHintTimer = window.setTimeout(() => {
+      this.dialHintTimer = undefined;
+      if (!this.dialHintWanted) this.fmDialHint.hidden = true;
+    }, DIAL_HINT_FADE_MS);
+  }
+
+  private dismissDialHint(): void {
+    this.dialHintDismissed = true;
+    this.hideDialHint();
   }
 
   private bindTopIdle(): void {
@@ -1484,8 +1607,10 @@ export class RadioUiController {
   }
 
   private announce(message: string): void {
-    this.srLive.textContent = '';
-    void this.srLive.offsetWidth;
+    // The same sentence twice in a row must not be spoken again (a repeated state sync would
+    // otherwise re-announce an unchanged station, panel or mode).
+    if (message === this.lastAnnounced) return;
+    this.lastAnnounced = message;
     this.srLive.textContent = message;
   }
 }

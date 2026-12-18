@@ -429,6 +429,7 @@ html[data-pure-glow="true"] #fm-ribbon {
 /* Slim bottom FM ribbon: one glass slab with the dial as a bare ruler inside it */
 #fm-ribbon {
   grid-area: ribbon;
+  position: relative;
   display: grid;
   grid-template-columns: 1fr auto auto;
   align-items: center;
@@ -1098,6 +1099,86 @@ input[type="range"]::-moz-range-thumb {
   color: var(--danger);
 }
 
+/* Sleep-timer ending hint: a quiet status line on the stage, never a dialog, never focus. */
+.sleep-hint {
+  position: fixed;
+  inset-block-start: 68px;
+  inset-inline-start: 50%;
+  transform: translateX(-50%) translateY(-4px);
+  z-index: 30;
+  max-inline-size: min(560px, calc(100vw - 48px));
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-popover);
+  color: var(--ink-primary);
+  font-size: 13px;
+  box-shadow: 0 12px 30px var(--shadow-ambient);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-ui) var(--ease-out), transform var(--dur-ui) var(--ease-out);
+}
+
+.sleep-hint[data-visible="true"] {
+  opacity: 1;
+  transform: translateX(-50%);
+}
+
+/* First-focus keyboard cheat-sheet: floats above the FM tick band, out of flow, no pointer. */
+.fm-dial-hint {
+  position: absolute;
+  inset-block-end: calc(100% + 8px);
+  inset-inline-start: 18px;
+  z-index: 30;
+  max-inline-size: min(560px, calc(100vw - 48px));
+  margin: 0;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-popover);
+  color: var(--ink-primary);
+  font-size: 13px;
+  box-shadow: 0 12px 30px var(--shadow-ambient);
+  opacity: 0;
+  transform: translateY(4px);
+  pointer-events: none;
+  transition: opacity var(--dur-ui) var(--ease-out), transform var(--dur-ui) var(--ease-out);
+}
+
+.fm-dial-hint[data-visible="true"] {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Reduced motion: both hints appear in place (no fade, no slide). */
+@media (prefers-reduced-motion: reduce) {
+  .sleep-hint,
+  .fm-dial-hint {
+    transition: none;
+  }
+
+  .sleep-hint {
+    transform: translateX(-50%);
+  }
+
+  .fm-dial-hint {
+    transform: none;
+  }
+}
+
+html[data-reduced-motion="true"] .sleep-hint,
+html[data-reduced-motion="true"] .fm-dial-hint {
+  transition: none !important;
+}
+
+html[data-reduced-motion="true"] .sleep-hint {
+  transform: translateX(-50%);
+}
+
+html[data-reduced-motion="true"] .fm-dial-hint {
+  transform: none;
+}
+
 /* First-entry ritual hint & toolbar stagger */
 #entry-ritual-hint {
   position: fixed;
@@ -1287,6 +1368,8 @@ input[type="range"]:focus-visible,
   #fm-ribbon,
   #pure-glow-pill,
   #entry-ritual-hint,
+  .sleep-hint,
+  .fm-dial-hint,
   .glass-popover,
   .radio-toast {
     background: Canvas;

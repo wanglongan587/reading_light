@@ -1182,4 +1182,96 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     expect(mediaLog.some((m) => m.url.includes('mock.mp4') && (m.status === 200 || m.status === 206) && m.bytes > 0)).toBe(true);
     expect(mediaLog.some((m) => m.url.includes('fail-500.mp4') && m.status === 500)).toBe(true);
   });
+
+  test('sleep ending hint and dial first-focus cheat-sheet behave the same on the WebGL2 stage', async ({
+    page,
+    baseURL,
+  }) => {
+    const resolvedBase = baseURL || 'http://127.0.0.1:4178';
+    await installHarness(page);
+    await page.goto(`/radio.html?session=${SESSION}&particleDensity=0.35`);
+    await page.waitForFunction(() => window.__glowRadioDebug?.().renderer === 'webgl2');
+
+    let req = 1;
+    let rev = 1;
+    await sendCommand(page, req++, { kind: 'sync_stations', stations: makeStations(resolvedBase) });
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({ sleep_remaining_secs: 180 }),
+    });
+    await sendCommand(page, req++, { kind: 'set_active', active: true });
+
+    // Final minute: a status line on the stage, no dialog, no focus stealing
+    const sleepHint = page.locator('#sleep-hint');
+    await expect(sleepHint).toHaveAttribute('data-visible', 'false');
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({ sleep_remaining_secs: 45 }),
+    });
+    await expect(sleepHint).toHaveAttribute('data-visible', 'true');
+    await expect(sleepHint).toContainText('还有一分钟就要安静了');
+    expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+
+    // Pause / resume never touches the timer
+    await page.evaluate(() => {
+      if (window.__glowRadioEvents) window.__glowRadioEvents.length = 0;
+    });
+    await page.locator('#btn-play-pause').click();
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({ playing: false, paused: true, sleep_remaining_secs: 30 }),
+    });
+    await expect(sleepHint).toHaveAttribute('data-visible', 'true');
+    await page.locator('#btn-play-pause').click();
+    await sendCommand(page, req++, {
+      kind: 'sync_state',
+      state_rev: rev++,
+      state: makeState({ playing: true, paused: false, sleep_remaining_secs: 12 }),
+    });
+    await expect(sleepHint).toHaveAttribute('data-visible', 'true');
+    expect(
+      await page.evaluate(() =>
+        (window.__glowRadioEvents ?? []).filter((e) => e.kind === 'action' && e.action === 'cycle_sleep_timer').length,
+      ),
+    ).toBe(0);
+
+    // Timer off: the hint leaves the stage
+    await sendCommand(page, req++, { kind: 'sync_state', state_rev: rev++, state: makeState() });
+    await expect(sleepHint).toHaveAttribute('data-visible', 'false');
+    expect(await sleepHint.textContent()).toBe('');
+
+    // Dial cheat-sheet: first keyboard focus shows it, blur hides it, the first operation retires it
+    const dialHint = page.locator('#fm-dial-hint');
+    await expect(dialHint).toBeHidden();
+    await page.locator('#fm-dial').focus();
+    await expect(dialHint).toBeVisible();
+    await expect(dialHint).toContainText('PageUp/PageDown');
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+    await expect(dialHint).toBeHidden();
+    await page.locator('#fm-dial').focus();
+    await expect(dialHint).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    await expect(dialHint).toBeHidden();
+    await page.locator('#fm-dial').focus();
+    await expect(dialHint).toBeHidden();
+    await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+
+    // Volume speaks the percentage the readout shows
+    await expect(page.locator('#volume-slider')).toHaveAttribute('aria-valuetext', '72%');
+    // aria-prohibited-attr: a <label> is not nameable, the slider carries its own aria-label
+    expect(
+      await page.evaluate(() => document.querySelectorAll('label[aria-label]').length),
+    ).toBe(0);
+    await expect(page.locator('#volume-slider')).toHaveAttribute('aria-label', '电台音量');
+
+    await sendCommand(page, req++, { kind: 'set_active', active: false });
+
+    const violations = await page.evaluate(
+      () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+    );
+    expect(violations).toEqual([]);
+  });
 });
