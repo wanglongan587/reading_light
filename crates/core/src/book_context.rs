@@ -1275,6 +1275,9 @@ pub fn offline_companion_preview(ctx: &SpoilerSafeContext) -> BookCompanionCache
             resume_moment: String::new(),
             characters: vec![],
             relations: vec![],
+            // 离线预览不产生引用：不凭空造证据。
+            evidence: Vec::new(),
+            citation_issues: Vec::new(),
         };
     }
 
@@ -1345,6 +1348,9 @@ pub fn offline_companion_preview(ctx: &SpoilerSafeContext) -> BookCompanionCache
         resume_moment,
         characters,
         relations,
+        // 离线预览不产生引用：不凭空造证据。
+        evidence: Vec::new(),
+        citation_issues: Vec::new(),
     }
 }
 

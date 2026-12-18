@@ -148,6 +148,41 @@ impl Default for CharacterRelation {
     }
 }
 
+/// 一条可点击回原文的共读引用（持久化形态，来源见 `book_context::CompanionEvidence`）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct CompanionEvidence {
+    /// 引用编号，形如 `§3`。
+    pub id: String,
+    pub number: usize,
+    pub chapter_index: usize,
+    pub chapter_title: String,
+    pub chapter_href: String,
+    pub paragraph_index: usize,
+    pub start_char: usize,
+    pub end_char: usize,
+    /// 指向段落起点的 CFI 锚点（已对本书 OPF / DOM 校验通过）。
+    pub cfi: String,
+    /// 取自本地原文的段落文本，绝不使用模型复述。
+    pub quote: String,
+}
+
+/// 被丢弃的引用及降级记录（与 `book_context::CitationIssue` 一一对应）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CompanionCitationIssue {
+    /// 标记里没有可解析的编号。
+    Malformed { raw: String },
+    /// 编号不在本次发送的段落范围内。
+    OutOfRange { number: usize },
+    /// 同一条结论里重复出现的编号（保留首次出现）。
+    Duplicate { number: usize },
+    /// 段落无法生成或校验通过 CFI 锚点。
+    Unanchored { number: usize },
+    /// 模型回复不是合法 JSON，已降级为按行解析。
+    Unstructured,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct BookCompanionCache {
@@ -162,6 +197,12 @@ pub struct BookCompanionCache {
     pub resume_moment: String,
     pub characters: Vec<CharacterNode>,
     pub relations: Vec<CharacterRelation>,
+    /// 本次回答可回跳的引用（章节名 + 原文摘录 + CFI）；离线预览恒为空。
+    #[serde(default)]
+    pub evidence: Vec<CompanionEvidence>,
+    /// 被丢弃的引用与降级记录；为空表示每条引用都映射成功。
+    #[serde(default)]
+    pub citation_issues: Vec<CompanionCitationIssue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

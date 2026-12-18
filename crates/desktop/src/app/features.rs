@@ -1,6 +1,6 @@
 use super::*;
 use crate::soundscape::MIXER_RECIPES;
-use glow_core::book_context;
+use glow_core::{book_context, model::CompanionCitationIssue};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CompletionUiState {
@@ -15,8 +15,21 @@ pub(super) struct CompletionUiState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct CompanionEvidenceRow {
     pub id: String,
+    pub chapter_title: String,
     pub quote: String,
     pub cfi: String,
+}
+
+/// 引用条目只显示一段短摘录，完整段落回到原文再看。
+fn short_evidence_quote(quote: &str) -> String {
+    const MAX_CHARS: usize = 64;
+    let trimmed = quote.trim();
+    if trimmed.chars().count() <= MAX_CHARS {
+        trimmed.to_owned()
+    } else {
+        let head: String = trimmed.chars().take(MAX_CHARS).collect();
+        format!("{head}…")
+    }
 }
 
 impl ReadingApp {
@@ -581,7 +594,7 @@ impl ReadingApp {
                                 cx.notify();
                             }
                             Err(err) => {
-                                self.error = Some(err.to_string());
+                                self.error = Some(self.companion_error_text(&err));
                                 cx.notify();
                             }
                         }
@@ -1526,6 +1539,8 @@ impl ReadingApp {
                 }
                 let ctx = preview.ctx.clone();
                 let boundary = preview.boundary.clone();
+                // 提示构造与输出闸都要在本书的真实 EPUB 上重建已读边界，所以把字节带进工作线程。
+                let epub_bytes = self.read_book_epub_bytes(&book_id)?;
                 let req_gen = self.companion_req_gen.wrapping_add(1);
                 self.companion_req_gen = req_gen;
                 let session = self.session.clone();
@@ -1539,7 +1554,8 @@ impl ReadingApp {
                     ctx.progress_percent
                 ));
                 std::thread::spawn(move || {
-                    let result = mood::generate_book_companion(&ai_settings, &secrets, &ctx);
+                    let result =
+                        mood::generate_book_companion(&ai_settings, &secrets, &epub_bytes, &ctx);
                     let _ = tx.send(CompanionAsyncResult {
                         req_gen,
                         session,
@@ -3566,6 +3582,34 @@ impl ReadingApp {
             || book.progress.is_some_and(|p| p >= 0.999)
     }
 
+    /// 共读请求失败的界面文案：被输出闸整条丢弃的回答给出可解释说明，不带被丢弃的原文。
+    pub(super) fn companion_error_text(&self, err: &anyhow::Error) -> String {
+        if err
+            .downcast_ref::<mood::CompanionReplyDiscarded>()
+            .is_some()
+        {
+            self.tr(
+                "这次回答越过了你读到的位置，已整条丢弃。可以把范围缩到当前章节再试。",
+                "This reply went past where you have read, so the whole answer was discarded. Try narrowing the scope to the current chapter.",
+            )
+            .to_owned()
+        } else {
+            err.to_string()
+        }
+    }
+
+    /// 读取本书 EPUB 字节（提示构造与输出闸都要在真实书本上重建已读边界）。
+    pub(super) fn read_book_epub_bytes(&self, book_id: &str) -> anyhow::Result<Vec<u8>> {
+        fs::read(
+            self.store
+                .root
+                .join("books")
+                .join(book_id)
+                .join("book.epub"),
+        )
+        .context("无法读取书籍文件")
+    }
+
     pub(super) fn build_book_spoiler_context_by_id(
         &self,
         book_id: &str,
@@ -3577,14 +3621,7 @@ impl ReadingApp {
             .iter()
             .find(|b| b.id == book_id)
             .context("请先打开一本书")?;
-        let epub_bytes = fs::read(
-            self.store
-                .root
-                .join("books")
-                .join(&book.id)
-                .join("book.epub"),
-        )
-        .context("无法读取书籍文件")?;
+        let epub_bytes = self.read_book_epub_bytes(book_id)?;
         let ctx = book_context::build_spoiler_safe_context(
             &epub_bytes,
             &book.title,
@@ -3987,17 +4024,20 @@ impl ReadingApp {
 
     // ================= UI: Spoiler-Free AI Companion Drawer =================
     #[inline(never)]
-    /// 当前共读缓存里可回原文的引用条目。
-    // TODO(core-evidence): `glow_core::BookCompanionCache` 目前没有任何证据字段
-    // （见 docs/research/round2/R07-ai-companion.md §D 与差距表 #1），因此这里恒返回空列表，
-    // 共读抽屉不渲染引用区——宁可不显示，也不拿模型复述或模板充当引文。
-    // core 落地后需要的字段与形状（全部 `#[serde(default)]`，不破坏现有同步 / 备份契约）：
-    //   `BookCompanionCache { …, evidence: Vec<CompanionEvidence> }`
-    //   `CompanionEvidence { id: String, chapter_index: usize, start_char: usize, end_char: usize, cfi: String, quote: String }`
-    //   - `quote` 必须是本地取回的原文，不得是模型复述；
-    //   - `cfi` 必须落在已读边界内（`cfi_within_parsed_boundary`）。
-    pub(super) fn companion_evidence_rows(&self) -> Vec<CompanionEvidenceRow> {
-        Vec::new()
+    /// 当前共读缓存里可回原文的引用条目：章节名 + 本地原文短摘录 + CFI。
+    /// 引用全部来自 core（`BookCompanionCache::evidence`，原文与 CFI 锚点已校验），
+    /// 这里只做展示裁剪，不拿模型复述或模板充当引文。
+    pub(super) fn companion_evidence_rows(cache: &BookCompanionCache) -> Vec<CompanionEvidenceRow> {
+        cache
+            .evidence
+            .iter()
+            .map(|evidence| CompanionEvidenceRow {
+                id: evidence.id.clone(),
+                chapter_title: evidence.chapter_title.clone(),
+                quote: short_evidence_quote(&evidence.quote),
+                cfi: evidence.cfi.clone(),
+            })
+            .collect()
     }
 
     /// 引用条目的点击动作：回到原文（`locate(cfi)`）。
@@ -4006,8 +4046,10 @@ impl ReadingApp {
     }
 
     /// 引用区：每条引用一个可点击条目，点击 / Enter / Space 发 `Action::Locate(cfi)`。
+    /// 没有引用时如实说明，不编造；不自动跳转、不抢焦点。
     fn companion_evidence_section(
         &self,
+        cache: &BookCompanionCache,
         rows: &[CompanionEvidenceRow],
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -4028,6 +4070,36 @@ impl ReadingApp {
                         "Evidence in the text · click one to jump back",
                     )),
             );
+        if rows.is_empty() {
+            section = section.child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .line_height(relative(1.6))
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(self.tr(
+                        "本次回答没有可回溯的引用",
+                        "This reply has no citation you can trace back",
+                    )),
+            );
+        }
+        if cache
+            .citation_issues
+            .iter()
+            .any(|issue| matches!(issue, CompanionCitationIssue::Unstructured))
+        {
+            section = section.child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .line_height(relative(1.6))
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(self.tr(
+                        "本次回答未能整理成结构，已按原文逐行呈现。",
+                        "This reply could not be structured, so it is shown line by line.",
+                    )),
+            );
+        }
         for (idx, row) in rows.iter().enumerate() {
             let click_row = row.clone();
             let key_row = row.clone();
@@ -4057,14 +4129,29 @@ impl ReadingApp {
                         }
                     }))
                     .child(
-                        div()
+                        v_flex()
                             .w_full()
                             .min_w_0()
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.display_font())
-                            .line_height(relative(1.6))
-                            .text_color(rgb(hex(&t.text)))
-                            .child(format!("“{}”", row.quote)),
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(row.chapter_title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.display_font())
+                                    .line_height(relative(1.6))
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(format!("“{}”", row.quote)),
+                            ),
                     ),
             );
         }
@@ -4397,10 +4484,10 @@ impl ReadingApp {
                 }
                 panel = panel.child(threads_box);
             }
-            // 引用区：只渲染 core 提供的真实证据条目（当前为空，见 `companion_evidence_rows`）。
-            let evidence_rows = self.companion_evidence_rows();
-            if !evidence_rows.is_empty() {
-                panel = panel.child(self.companion_evidence_section(&evidence_rows, cx));
+            // 引用区：只渲染 core 提供的真实证据条目；本地预览不产生引用，整段不出现。
+            if cache.is_ai {
+                let evidence_rows = Self::companion_evidence_rows(cache);
+                panel = panel.child(self.companion_evidence_section(cache, &evidence_rows, cx));
             }
         } else {
             // ===== Tab 1: Interactive Character Relationship Constellation Graph =====

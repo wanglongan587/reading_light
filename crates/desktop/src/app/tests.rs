@@ -7136,7 +7136,7 @@ fn stage03_p0_04_p0_05_p0_06_full_spoiler_loopback_and_async_timeline(cx: &mut T
                             .to_owned();
                         let payload = if status != "200 OK" {
                             serde_json::json!({"error": {"code": "mock_fail"}}).to_string()
-                        } else if user_content.contains("【已读正文摘录】") {
+                        } else if user_content.contains("<book-data-") {
                             let marker = if user_content.contains("FUTURE_CH_GAMMA_A") {
                                 "COMP_CH2_RESUME_FUTURE_SENTINEL"
                             } else {
@@ -7772,6 +7772,8 @@ fn stage03_p0_04_p0_05_p0_06_full_spoiler_loopback_and_async_timeline(cx: &mut T
                 resume_moment: "STALE_DISK_SAME_CH_SAME_PCT_LEAK".into(),
                 characters: vec![],
                 relations: vec![],
+                evidence: vec![],
+                citation_issues: vec![],
             });
             // Case A: Exactly 72 hours -> MUST NOT auto-show reunion slip!
             b.updated_at = Some(
@@ -11718,7 +11720,7 @@ fn bookmark_entries_show_chapter_and_percentage(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn companion_evidence_skeleton_stays_empty_until_core_fields_exist(cx: &mut TestAppContext) {
+fn companion_evidence_rows_locate_source_and_never_fabricate_citations(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.bind_keys(bindings());
@@ -11728,29 +11730,117 @@ fn companion_evidence_skeleton_stays_empty_until_core_fields_exist(cx: &mut Test
     let mut store = Store::open(data).unwrap();
     store.state.privacy_seen = true;
     let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    if let Some(book) = store.state.books.iter_mut().find(|b| b.id == book_id) {
+        book.progress = Some(0.5);
+    }
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
 
-    // core 侧没有 evidence 字段时，引用区必须整段不出现（宁可不显示也不伪造引文）。
+    // AI 回答但没有任何引用：引用区如实说明，不伪造条目。
     app.update_in(cx, |app, window, cx| {
         app.active_book = Some(book_id.clone());
         app.act(Action::Page(Page::Reader), window, cx);
         app.drawer = "companion".into();
-        assert!(app.companion_evidence_rows().is_empty());
+        app.companion_tab = 0;
+        seed_companion_cache(app, &book_id, vec![]);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(cx.debug_bounds("companion-evidence-section").is_none());
+    assert!(cx.debug_bounds("companion-evidence-section").is_some());
+    assert!(
+        cx.debug_bounds("companion-evidence-0").is_none(),
+        "an answer without citations must not render a fabricated evidence row"
+    );
+
+    // 有引用：条目可点击，点击后发 Locate(cfi) 回到原文。
+    app.update_in(cx, |app, _window, _cx| {
+        seed_companion_cache(
+            app,
+            &book_id,
+            vec![glow_core::CompanionEvidence {
+                id: "§2".into(),
+                number: 2,
+                chapter_index: 0,
+                chapter_title: "第一章".into(),
+                chapter_href: "c0.xhtml".into(),
+                paragraph_index: 1,
+                start_char: 0,
+                end_char: 9,
+                cfi: "epubcfi(/6/2!/4/2/1:0)".into(),
+                quote: "灯下的微光落在纸上".into(),
+            }],
+        );
+        app.sent_commands.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let row = cx
+        .debug_bounds("companion-evidence-0")
+        .expect("evidence row laid out");
+    cx.simulate_click(row.center(), Modifiers::default());
+    app.update_in(cx, |app, _window, _cx| {
+        assert!(
+            app.sent_commands.iter().any(|command| matches!(
+                command,
+                BridgeCommand::Locate {
+                    cfi: Some(cfi),
+                    href: None,
+                    pulse: None,
+                } if cfi == "epubcfi(/6/2!/4/2/1:0)"
+            )),
+            "clicking an evidence row must locate the quoted passage, got {:?}",
+            app.sent_commands
+        );
+    });
 
     // 引用条目的点击动作固定为回到原文。
     let row = super::features::CompanionEvidenceRow {
-        id: "E3".into(),
+        id: "§2".into(),
+        chapter_title: "第一章".into(),
         quote: "灯下的微光落在纸上".into(),
-        cfi: "epubcfi(/6/2!/4/2)".into(),
+        cfi: "epubcfi(/6/2!/4/2/1:0)".into(),
     };
     let action = ReadingApp::companion_evidence_action(&row);
     assert!(
-        matches!(&action, Action::Locate(cfi) if cfi == "epubcfi(/6/2!/4/2)"),
+        matches!(&action, Action::Locate(cfi) if cfi == "epubcfi(/6/2!/4/2/1:0)"),
         "evidence click must locate the quoted passage"
     );
+}
+
+/// 给当前书种一份带运行时候界的 AI 共读缓存，使抽屉能通过边界校验。
+fn seed_companion_cache(
+    app: &mut ReadingApp,
+    book_id: &str,
+    evidence: Vec<glow_core::CompanionEvidence>,
+) {
+    let (_, ctx) = app.build_book_spoiler_context_by_id(book_id).unwrap();
+    let generated_at = glow_core::model::now();
+    let bound = {
+        let book = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .unwrap();
+        ReadPositionKey::from_book_and_ctx(book, &ctx)
+    };
+    if let Some(book) = app.store.state.books.iter_mut().find(|b| b.id == book_id) {
+        book.companion = Some(glow_core::BookCompanionCache {
+            generated_at: generated_at.clone(),
+            progress_percent: ctx.progress_percent,
+            cutoff_chapter: ctx.cutoff_chapter_title.clone(),
+            skipped_future_chapters: ctx.skipped_future_chapters,
+            is_ai: true,
+            headline: "灯下的前情".into(),
+            story_summary: "已读范围内的前情。".into(),
+            open_threads: vec![],
+            resume_moment: String::new(),
+            characters: vec![],
+            relations: vec![],
+            evidence,
+            citation_issues: vec![],
+        });
+    }
+    app.companion_runtime_bounds
+        .insert(book_id.to_owned(), (generated_at, bound));
 }
 
 #[gpui::test]
