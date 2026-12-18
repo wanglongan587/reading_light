@@ -1222,7 +1222,7 @@ impl ReadingApp {
                 en_title: "Journal · Open Breathing Room & Mood",
                 zh_desc: "在手账页写下此刻心绪或进入呼吸引导",
                 en_desc: "Capture a reflection or begin calm breathing in Journal",
-                keywords: "mood journal breathing slow calm",
+                keywords: "mood journal breathing slow calm 4-7-8 478",
                 icon: IconName::MessageCircleHeart,
                 action: Action::OpenBreathingRoom,
             },
