@@ -29,25 +29,11 @@ type Violation = { rule: string; impact: string; help: string; targets: string[]
  * the owning lane and when the entry must be deleted.
  */
 const DISABLED_RULES: { id: string; reason: string }[] = [
-  {
-    // Violation: serious `scrollable-region-focusable` (WCAG 2.1.1) on the epub.js scroll
-    // container `#epubjs-container-<uuid>` (class `.epub-container`) — it is scrollable but
-    // neither focusable nor does it contain focusable content, so keyboard users cannot scroll it.
-    // Fix: give `.epub-container` `tabindex="0"` + `role="region"` + an accessible name.
-    // Owner: reader lane (web/src/reader.ts). TODO(round-3): remove this entry after that merge.
-    id: 'scrollable-region-focusable',
-    reason: 'known reader-lane defect on .epub-container (no keyboard scroll access); fix dispatched, rule re-enabled after merge',
-  },
-  {
-    // Violation: serious `aria-prohibited-attr` on `label.vol-icon-label`
-    // (web/src/radio/index.html:120, `<label for="volume-slider" data-i18n-aria="volumeLabel">`):
-    // ui.ts writes an `aria-label` onto a `<label>`, and naming is prohibited on that element —
-    // the `#volume-slider` input already carries its own `aria-label`.
-    // Fix: drop `data-i18n-aria` from that label.
-    // Owner: radio lane (web/src/radio/index.html + ui.ts). TODO(round-3): remove after merge.
-    id: 'aria-prohibited-attr',
-    reason: 'known radio-lane defect on label.vol-icon-label (aria-label on a label element); fix dispatched, rule re-enabled after merge',
-  },
+  // Both round-3 serious findings are fixed and the rules are enabled again:
+  //  - `scrollable-region-focusable` on `.epub-container` — reader lane added tabindex=0,
+  //    role="region" and a localized accessible name.
+  //  - `aria-prohibited-attr` on `label.vol-icon-label` — radio lane dropped the aria-label
+  //    that ui.ts wrote onto a <label>.
 ];
 
 /**
