@@ -8,7 +8,13 @@ use std::{
 };
 
 const WIDTH: usize = 960;
+/// 画布最大高度（长摘录 / 长完读信）。
 const HEIGHT: usize = 1240;
+/// 短摘录（正文 ≤ `SHORT_EXCERPT_MAX_LINES` 行）的画布高度：固定画布 + 居中在短内容下
+/// 会在页眉→引号、批注→出处各留一段约 215px 的空洞，画布随内容收缩即可消掉。
+const SHORT_HEIGHT: usize = 960;
+/// 判定为短摘录的正文行数上限。
+const SHORT_EXCERPT_MAX_LINES: usize = 3;
 
 // ── 版式纪律（DESIGN.md §2.3 版心与行长；clreq 行首行尾禁则与中西文间距）──
 
@@ -18,6 +24,11 @@ const SAFE_MARGIN_Y: i32 = 72;
 
 /// 中文正文与标题的最大行长（clreq 横排上限 48 字；书摘卡取更克制的 26 字）。
 const MAX_CJK_CHARS_PER_LINE: usize = 26;
+
+/// 拟合/断行的显式迭代上限：二分搜索最多 64 步（覆盖 2^64 个断点），
+/// 缩字号最多 64 步（每次 2px）。触顶即退化为已算出的安全值，绝不无界循环。
+const BREAK_SEARCH_STEPS: usize = 64;
+const FIT_SHRINK_STEPS: usize = 64;
 
 /// 中西文之间插入的 1/4 字宽间隙（clreq；对应 CSS `text-autospace: normal`）。
 const CJK_LATIN_GAP_EM: f32 = 0.25;
@@ -42,6 +53,33 @@ const LINE_END_FORBIDDEN: &[char] = &['「', '『', '“', '‘', '《', '〈', 
 /// 对比度门槛（DESIGN.md §2.2）：正文 AAA，辅助信息 AA。
 const BODY_CONTRAST_MIN: f32 = 7.0;
 const AUX_CONTRAST_MIN: f32 = 4.5;
+/// 必要图形（票根印章）对纸面的对比度门槛（DESIGN.md §2.2「必要图形 ≥ 3:1」）。
+const GRAPHIC_CONTRAST_MIN: f32 = 3.0;
+
+/// 书摘卡正文起始字号：DESIGN.md §2.3 正文 16–32px 区间的上限，
+/// 672px 版心下约 21 个全角字一行（clreq 横排建议 24–48 字，书摘卡取更克制的一档）。
+const BODY_MAX_FONT_PX: i32 = 32;
+const BODY_MIN_FONT_PX: i32 = 20;
+
+/// 页眉胶囊的几何：装饰圆点 + 文字左缩进 34px，文字右侧留白 24px。
+/// 胶囊宽度按实测文字宽度取值，不再是固定 300/216px 的空胶囊。
+const PILL_TEXT_INSET: i32 = 34;
+const PILL_TRAILING_PAD: i32 = 24;
+const PILL_HEIGHT: i32 = 36;
+
+/// 票根撕线与票根下半部分的垂直节奏（撕线 → 印章下沿 150px → 卡片下缘再留 66px）。
+const TICKET_TEAR_GAP: i32 = 48;
+const TICKET_STUB_OFFSET: i32 = 42;
+const TICKET_SEAL_SIZE: i32 = 102;
+const TICKET_BOTTOM_PAD: i32 = 66;
+/// 撕线到印章下沿的高度（票根下半部分：撕线 → 票根区 42px → 印章上沿再让 6px → 印章 102px）。
+const TICKET_STUB_H: i32 = TICKET_STUB_OFFSET + 6 + TICKET_SEAL_SIZE;
+/// 印章填色不透明度（与书摘卡页脚徽标一致）。
+const TICKET_SEAL_ALPHA: f32 = 0.92;
+/// 票根画布的外边距（与顶部 `cy` 对称）。
+const TICKET_OUTER_MARGIN: i32 = 92;
+/// 撕线位置的最小值：保证极短完读信时票根仍有最小高度（600px）。
+const TICKET_MIN_TEAR_OFFSET: i32 = 300;
 
 /// 汉字、假名与全角标点：与西文/数字相邻时需要 1/4 字宽间隙。
 fn is_cjk_wide(c: char) -> bool {
@@ -320,7 +358,7 @@ impl CompletionTicketDraft {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct BoxRect {
     x: i32,
     y: i32,
@@ -533,18 +571,42 @@ fn shared_font_system() -> &'static Mutex<FontSystem> {
     FONT_SYSTEM.get_or_init(|| Mutex::new(FontSystem::new()))
 }
 
-/// 一段真实光栅化过的文字：供回归测试核对版式纪律（安全区、禁则、行长）。
+/// 一段真实光栅化过的文字：供回归测试核对版式纪律（安全区、禁则、行长、字族）。
 #[derive(Clone, Debug)]
 pub struct TracedText {
     pub role: &'static str,
     pub lines: Vec<String>,
     pub font_px: i32,
+    /// 实际用于成形的字族（`resolve_font_family` 解析后的结果，不是请求值）。
+    #[allow(dead_code)]
+    pub font_family: String,
+    /// 实际用于成形的字重。
+    #[allow(dead_code)]
+    pub weight: i32,
     pub box_x: i32,
     pub box_y: i32,
     pub box_w: i32,
     pub box_h: i32,
     /// 真实墨迹包围盒（画布坐标，闭区间 x0,y0,x1,y1）。
     pub ink: Option<(i32, i32, i32, i32)>,
+}
+
+/// 渲染结果里与版式有关的坐标（供回归测试按真实几何取样，而不是写死像素）。
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+struct CardLayout {
+    /// 实际画布高度（短摘录 / 短完读信会随内容收缩）。
+    height: usize,
+    /// 卡片本体。
+    card: BoxRect,
+    /// 出处短横的 y（票根无出处，为 0）。
+    attr_y: i32,
+    /// 页脚分隔线的 y（票根为撕线 y）。
+    footer_div_y: i32,
+    /// 票根撕线的 y（书摘卡无撕线）。
+    tear_y: Option<i32>,
+    /// 票根印章框（书摘卡无印章）。
+    seal: Option<BoxRect>,
 }
 
 struct TextCtx<'a> {
@@ -754,6 +816,24 @@ fn attrs_for<'a>(font_system: &FontSystem, style: &TextStyle<'a>) -> Attrs<'a> {
         .weight(Weight(style.weight.clamp(100, 900) as u16))
 }
 
+/// 实际用于成形的字族名（与 `attrs_for` 走同一条解析路径）。
+fn resolved_family_name(font_system: &FontSystem, requested: &str) -> String {
+    match resolve_font_family(font_system.db(), requested) {
+        Family::Name(name) => name.to_owned(),
+        Family::Serif => "serif".to_owned(),
+        Family::SansSerif => "sans-serif".to_owned(),
+        Family::Monospace => "monospace".to_owned(),
+        Family::Cursive => "cursive".to_owned(),
+        Family::Fantasy => "fantasy".to_owned(),
+    }
+}
+
+/// 一行的排版宽度上限：版心与 `MAX_CJK_CHARS_PER_LINE` 共同约束，取更紧的一个。
+/// 断行与字号回退都只认这个宽度，所以行长上限是真正的断行约束而不只是事后断言。
+fn line_measure_px(box_w: i32, font_px: i32) -> f32 {
+    (MAX_CJK_CHARS_PER_LINE as f32 * font_px as f32).min(box_w as f32)
+}
+
 fn layout_single_line(
     font_system: &mut FontSystem,
     text: &str,
@@ -834,7 +914,11 @@ fn wrap_paragraph(
 
     let mut out: Vec<String> = Vec::new();
     let mut start = 0usize;
-    while start < n {
+    // 显式迭代上限：每行至少前进一个字符，最多 n 行；触顶直接停，绝不无限循环。
+    for _ in 0..n.max(1) {
+        if start >= n {
+            break;
+        }
         while start < n && chars[start].is_whitespace() {
             start += 1;
         }
@@ -844,7 +928,10 @@ fn wrap_paragraph(
         let lo = breaks.partition_point(|&b| b <= start);
         let (mut lo_i, mut hi_i) = (lo, breaks.len());
         let mut best: Option<usize> = None;
-        while lo_i < hi_i {
+        for _ in 0..BREAK_SEARCH_STEPS {
+            if lo_i >= hi_i {
+                break;
+            }
             let mid = (lo_i + hi_i) / 2;
             let cand = breaks[mid];
             if fits(font_system, &chars[start..cand]) {
@@ -860,7 +947,10 @@ fn wrap_paragraph(
                 // 第一个合法断点就超宽（超长不可断词）：退化为逐字断行，仍守禁则与行长上限。
                 let mut e = start + 1;
                 let mut last_ok = start + 1;
-                while e < n {
+                for _ in 0..n {
+                    if e >= n {
+                        break;
+                    }
                     if !can_break_between(chars[e - 1], chars[e]) {
                         e += 1;
                         continue;
@@ -875,6 +965,8 @@ fn wrap_paragraph(
                 last_ok.min(n)
             }
         };
+        // 不前进就强制收尾并截断，避免任何死循环。
+        let end = if end > start { end } else { n };
         let line: String = chars[start..end]
             .iter()
             .collect::<String>()
@@ -959,7 +1051,10 @@ fn fit_block(
             let chars: Vec<char> = text.chars().collect();
             let (mut lo, mut hi) = (1usize, chars.len());
             let mut best = String::from(ELLIPSIS);
-            while lo <= hi {
+            for _ in 0..BREAK_SEARCH_STEPS {
+                if lo > hi {
+                    break;
+                }
                 let mid = (lo + hi) / 2;
                 let cand = truncated_candidate(&chars, mid);
                 if measure_text_width(font_system, &cand, px, &attrs) <= box_w as f32 {
@@ -987,9 +1082,10 @@ fn fit_block(
     let mut px = max_px;
     let mut lines;
     let mut height;
-    loop {
+    // 显式迭代上限：每次把字号降 2px，64 步足够从任何起始字号降到 min_px。
+    for _ in 0..FIT_SHRINK_STEPS {
         let lh = line_height_for(px, false);
-        let wrap_w = (box_w as f32).min(MAX_CJK_CHARS_PER_LINE as f32 * px as f32);
+        let wrap_w = line_measure_px(box_w, px);
         lines = wrap_text(font_system, text, wrap_w, px, &attrs, lh);
         height = fitted_height(&lines);
         if height <= box_h || px <= min_px {
@@ -997,15 +1093,28 @@ fn fit_block(
         }
         px = (px - 2).max(min_px);
     }
+    let lh = line_height_for(px, false);
+    lines = wrap_text(
+        font_system,
+        text,
+        line_measure_px(box_w, px),
+        px,
+        &attrs,
+        lh,
+    );
+    height = fitted_height(&lines);
 
     if height > box_h {
         let chars: Vec<char> = text.chars().collect();
         let lh = line_height_for(px, false);
-        let wrap_w = (box_w as f32).min(MAX_CJK_CHARS_PER_LINE as f32 * px as f32);
+        let wrap_w = line_measure_px(box_w, px);
         let (mut lo, mut hi) = (1usize, chars.len());
         let mut best_lines = wrap_text(font_system, ELLIPSIS, wrap_w, px, &attrs, lh);
         let mut best_h = fitted_height(&best_lines);
-        while lo <= hi {
+        for _ in 0..BREAK_SEARCH_STEPS {
+            if lo > hi {
+                break;
+            }
             let mid = (lo + hi) / 2;
             let cand = truncated_candidate(&chars, mid);
             let cl = wrap_text(font_system, &cand, wrap_w, px, &attrs, lh);
@@ -1126,6 +1235,8 @@ fn paint_fitted(
         role,
         lines,
         font_px: fitted.px,
+        font_family: resolved_family_name(ctx.font_system, style.font_family),
+        weight: style.weight,
         box_x: rect.x,
         box_y: rect.y,
         box_w: rect.w,
@@ -1150,7 +1261,7 @@ fn draw_text_block(
 }
 
 /// 导出前的版式闸门：字号不低于 12px、每段文字都在光学安全区内且确实落下了墨迹。
-fn ensure_safe_area(trace: &[TracedText], label: &str) -> Result<()> {
+fn ensure_safe_area(trace: &[TracedText], label: &str, height: usize) -> Result<()> {
     for t in trace {
         ensure!(
             t.font_px >= 12,
@@ -1162,7 +1273,7 @@ fn ensure_safe_area(trace: &[TracedText], label: &str) -> Result<()> {
             t.box_x >= SAFE_MARGIN_X
                 && t.box_x + t.box_w <= WIDTH as i32 - SAFE_MARGIN_X
                 && t.box_y >= SAFE_MARGIN_Y
-                && t.box_y + t.box_h <= HEIGHT as i32 - SAFE_MARGIN_Y,
+                && t.box_y + t.box_h <= height as i32 - SAFE_MARGIN_Y,
             "{label} 的 {} 排版盒越出光学安全区",
             t.role
         );
@@ -1174,7 +1285,7 @@ fn ensure_safe_area(trace: &[TracedText], label: &str) -> Result<()> {
                 x0 >= SAFE_MARGIN_X
                     && x1 <= WIDTH as i32 - SAFE_MARGIN_X
                     && y0 >= SAFE_MARGIN_Y
-                    && y1 <= HEIGHT as i32 - SAFE_MARGIN_Y,
+                    && y1 <= height as i32 - SAFE_MARGIN_Y,
                 "{label} 的 {} 墨迹越出光学安全区",
                 t.role
             );
@@ -1205,24 +1316,65 @@ const QUOTE_ACCENT_H: i32 = 50;
 const QUOTE_ACCENT_GAP: i32 = 24;
 const NOTE_GAP: i32 = 32;
 
+/// 书摘卡的垂直节奏：全部由画布高度推导，短画布与长画布共用同一套比例。
+struct QuoteGeometry {
+    height: usize,
+    cx: i32,
+    cy: i32,
+    cw: i32,
+    ch: i32,
+    pad_x: i32,
+    content_w: i32,
+    footer_div_y: i32,
+    attr_y: i32,
+    region_top: i32,
+    region_bottom: i32,
+}
+
+fn quote_geometry(height: usize) -> QuoteGeometry {
+    let cx = 76;
+    let cy = 86;
+    let cw = WIDTH as i32 - 152;
+    let ch = height as i32 - 172;
+    let footer_div_y = cy + ch - 138;
+    let attr_y = footer_div_y - 46;
+    QuoteGeometry {
+        height,
+        cx,
+        cy,
+        cw,
+        ch,
+        pad_x: cx + 68,
+        content_w: cw - 136,
+        footer_div_y,
+        attr_y,
+        region_top: cy + 150,
+        region_bottom: attr_y - 40,
+    }
+}
+
+/// 正文可用高度：引号装饰 + 批注框之外的剩余区域。
+fn quote_body_box_h(geo: &QuoteGeometry, note_block_h: i32) -> i32 {
+    (geo.region_bottom - geo.region_top - QUOTE_ACCENT_H - QUOTE_ACCENT_GAP - note_block_h).max(120)
+}
+
 fn render_png_with_font_system(
     draft: &QuoteCardDraft,
     font_system: &mut FontSystem,
 ) -> Result<Vec<u8>> {
-    let (png, _) = render_quote_traced(draft, font_system)?;
+    let (png, _, _) = render_quote_traced(draft, font_system)?;
     Ok(png)
 }
 
 fn render_quote_traced(
     draft: &QuoteCardDraft,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>)> {
+) -> Result<(Vec<u8>, Vec<TracedText>, CardLayout)> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染书摘卡文字，已中止导出以免生成空白图片。"
     );
     let mut text_ctx = TextCtx::new(font_system);
-    let mut canvas = Canvas::new(WIDTH, HEIGHT);
     let palette = draft.resolved_palette();
     let card_bg = QuoteCardPalette::rgb_bytes(palette.paper_hex);
     let bg_rgb = QuoteCardPalette::rgb_bytes(palette.bg_hex);
@@ -1239,6 +1391,76 @@ fn render_quote_traced(
     let accent_text = QuoteCardPalette::rgb_bytes(inks.accent_text);
     let on_accent = QuoteCardPalette::rgb_bytes(inks.on_accent);
 
+    // ── 先求正文与批注的版式，再决定画布高度 ──
+    // 固定画布 + 居中在短内容下会在页眉→引号、批注→出处各留约 215px 空洞，
+    // 所以正文不超过 SHORT_EXCERPT_MAX_LINES 行时改用短画布。
+    let long_geo = quote_geometry(HEIGHT);
+    let short_geo = quote_geometry(SHORT_HEIGHT);
+    let pad_x = long_geo.pad_x;
+    let content_w = long_geo.content_w;
+
+    let quote_clean = normalize_card_text(&draft.text, 360);
+    let note_text = draft
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| normalize_card_text(n, 180));
+    let note_style = TextStyle {
+        font_family: "Microsoft YaHei UI",
+        max_font_px: 21,
+        min_font_px: 17,
+        weight: 400,
+        color: ink,
+        single_line: false,
+    };
+    let note_fitted = note_text.as_ref().map(|n| {
+        fit_text(
+            &mut text_ctx,
+            n,
+            BoxRect::new(pad_x + 24, 0, content_w - 48, 120),
+            &note_style,
+        )
+    });
+    let note_box_h = note_fitted
+        .as_ref()
+        .map(|f| (f.height + 64).clamp(108, 184))
+        .unwrap_or(0);
+    let note_block_h = if note_fitted.is_some() {
+        NOTE_GAP + note_box_h
+    } else {
+        0
+    };
+
+    let body_style = TextStyle {
+        font_family: "KaiTi",
+        max_font_px: BODY_MAX_FONT_PX,
+        min_font_px: BODY_MIN_FONT_PX,
+        weight: 400,
+        color: ink,
+        single_line: false,
+    };
+    let short_probe = fit_block(
+        &mut *text_ctx.font_system,
+        &quote_clean,
+        content_w,
+        quote_body_box_h(&short_geo, note_block_h),
+        &body_style,
+    );
+    let geo = if short_probe.lines.len() <= SHORT_EXCERPT_MAX_LINES {
+        short_geo
+    } else {
+        long_geo
+    };
+    let max_body_h = quote_body_box_h(&geo, note_block_h);
+
+    let mut canvas = Canvas::new(WIDTH, geo.height);
+    let (cx, cy, cw, ch) = (geo.cx, geo.cy, geo.cw, geo.ch);
+    let footer_div_y = geo.footer_div_y;
+    let attr_y = geo.attr_y;
+    let region_top = geo.region_top;
+    let region_bottom = geo.region_bottom;
+
     canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_rgb), (1.0, bg_bot)]);
     let glow_a = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
         palette.paper_hex,
@@ -1254,7 +1476,7 @@ fn render_quote_traced(
     );
     canvas.fill_radial_glow(
         760.0,
-        1040.0,
+        geo.height as f32 - 200.0,
         280.0,
         accent,
         if palette.is_dark { 0.14 } else { 0.12 },
@@ -1266,7 +1488,6 @@ fn render_quote_traced(
     } else {
         palette.text_hex
     });
-    let (cx, cy, cw, ch) = (76, 86, WIDTH as i32 - 152, HEIGHT as i32 - 172);
     for layer in 0..6 {
         let spread = (layer + 1) * 5;
         let shadow_alpha = if palette.is_dark {
@@ -1307,89 +1528,37 @@ fn render_quote_traced(
     canvas.fill_horizontal_gradient_bar(cx + 42, cy + 2, cw - 84, 5, beam_stops, 0.92);
     canvas.fill_horizontal_gradient_bar(cx + 42, cy + ch - 7, cw - 84, 4, beam_stops, 0.68);
 
-    // Top studio pill badge & decorative quotation accent bar
-    let pad_x = cx + 68;
-    let content_w = cw - 136;
-    canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 56, 300, 36), 18.0, accent, 0.14);
-    canvas.fill_rounded_rect(BoxRect::new(pad_x + 16, cy + 70, 8, 8), 4.0, accent, 0.92);
-
+    // 页眉胶囊：宽度取实测文字宽度 + 左缩进 + 右留白，不再是固定 300px 的空胶囊
     let header_tag = palette.header_tag(draft.english);
+    let header_style = TextStyle {
+        font_family: "Microsoft YaHei UI",
+        max_font_px: 19,
+        min_font_px: 19,
+        weight: 600,
+        color: accent_text,
+        single_line: true,
+    };
+    let header_attrs = attrs_for(text_ctx.font_system, &header_style);
+    let header_w = measure_text_width(&mut *text_ctx.font_system, &header_tag, 19, &header_attrs)
+        .ceil() as i32;
+    let pill_w = header_w + PILL_TEXT_INSET + PILL_TRAILING_PAD;
+    canvas.fill_rounded_rect(
+        BoxRect::new(pad_x, cy + 56, pill_w, PILL_HEIGHT),
+        18.0,
+        accent,
+        0.14,
+    );
+    canvas.fill_rounded_rect(BoxRect::new(pad_x + 16, cy + 70, 8, 8), 4.0, accent, 0.92);
     draw_text_block(
         &mut canvas,
         &mut text_ctx,
         &header_tag,
-        BoxRect::new(pad_x + 34, cy + 61, 258, 28),
-        TextStyle {
-            font_family: "Microsoft YaHei UI",
-            max_font_px: 19,
-            min_font_px: 19,
-            weight: 600,
-            color: accent_text,
-            single_line: true,
-        },
+        BoxRect::new(pad_x + PILL_TEXT_INSET, cy + 61, header_w, 28),
+        header_style,
         "header_tag",
     );
 
     // 垂直节奏：正文组在页眉与出处之间居中，短摘录不顶部堆叠
-    let footer_div_y = cy + ch - 138;
-    let attr_y = footer_div_y - 46;
-    let region_top = cy + 150;
-    let region_bottom = attr_y - 40;
-
-    let quote_clean = normalize_card_text(&draft.text, 360);
-    let char_count = quote_clean.chars().count();
-    let max_font_px = if char_count <= 48 {
-        44
-    } else if char_count <= 110 {
-        36
-    } else if char_count <= 200 {
-        30
-    } else {
-        26
-    };
-
-    let note_text = draft
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(|n| normalize_card_text(n, 180));
-    let note_style = TextStyle {
-        font_family: "Microsoft YaHei UI",
-        max_font_px: 21,
-        min_font_px: 17,
-        weight: 400,
-        color: ink,
-        single_line: false,
-    };
-    let note_fitted = note_text.as_ref().map(|n| {
-        fit_text(
-            &mut text_ctx,
-            n,
-            BoxRect::new(pad_x + 24, 0, content_w - 48, 120),
-            &note_style,
-        )
-    });
-    let note_box_h = note_fitted
-        .as_ref()
-        .map(|f| (f.height + 64).clamp(108, 184))
-        .unwrap_or(0);
-    let note_block_h = if note_fitted.is_some() {
-        NOTE_GAP + note_box_h
-    } else {
-        0
-    };
-
-    let max_body_h =
-        (region_bottom - region_top - QUOTE_ACCENT_H - QUOTE_ACCENT_GAP - note_block_h).max(120);
-    let body_style = TextStyle {
-        font_family: "KaiTi",
-        max_font_px,
-        min_font_px: 20,
-        weight: 400,
-        color: ink,
-        single_line: false,
-    };
     let body_fitted = fit_text(
         &mut text_ctx,
         &quote_clean,
@@ -1548,11 +1717,20 @@ fn render_quote_traced(
         text_ctx.requested_chars == 0 || text_ctx.drawn_pixels > 0,
         "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白书摘卡。"
     );
-    ensure_safe_area(&text_ctx.trace, "书摘卡")?;
+    ensure_safe_area(&text_ctx.trace, "书摘卡", geo.height)?;
 
+    let layout = CardLayout {
+        height: geo.height,
+        card: card_rect,
+        attr_y,
+        footer_div_y,
+        tear_y: None,
+        seal: None,
+    };
     Ok((
-        encode_png_rgb(WIDTH as u32, HEIGHT as u32, &canvas.rgb),
+        encode_png_rgb(WIDTH as u32, geo.height as u32, &canvas.rgb),
         text_ctx.trace,
+        layout,
     ))
 }
 
@@ -1619,20 +1797,19 @@ fn render_ticket_png_with_font_system(
     draft: &CompletionTicketDraft,
     font_system: &mut FontSystem,
 ) -> Result<Vec<u8>> {
-    let (png, _) = render_ticket_traced(draft, font_system)?;
+    let (png, _, _) = render_ticket_traced(draft, font_system)?;
     Ok(png)
 }
 
 fn render_ticket_traced(
     draft: &CompletionTicketDraft,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>)> {
+) -> Result<(Vec<u8>, Vec<TracedText>, CardLayout)> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染完读票根文字，已中止导出以免生成空白图片。"
     );
     let mut text_ctx = TextCtx::new(font_system);
-    let mut canvas = Canvas::new(WIDTH, HEIGHT);
     let palette = draft.resolved_palette();
     let card_bg = QuoteCardPalette::rgb_bytes(palette.paper_hex);
     let card_border = QuoteCardPalette::rgb_bytes(palette.border_hex);
@@ -1647,11 +1824,57 @@ fn render_ticket_traced(
     let muted = QuoteCardPalette::rgb_bytes(inks.muted);
     let accent_text = QuoteCardPalette::rgb_bytes(inks.accent_text);
 
-    let seal_bg = QuoteCardPalette::rgb_bytes(0xb43d2c);
-    let seal_surface = glow_core::theme::blend_over(0xb43d2c, 0.92, palette.paper_hex);
-    let seal_text =
-        QuoteCardPalette::rgb_bytes(contrast_safe(0xfff8f2, &[seal_surface], AUX_CONTRAST_MIN));
+    // 印章：与整卡同色系（palette.accent_hex），不新增令牌、不写死色值；
+    // 对当前纸面不足 3:1 时向远离纸面的方向推，而不是换一个写死的红。
+    let surfaces = card_surfaces(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let seal_hex = contrast_safe(palette.accent_hex, &surfaces, GRAPHIC_CONTRAST_MIN);
+    let seal_bg = QuoteCardPalette::rgb_bytes(seal_hex);
+    let seal_surface = glow_core::theme::blend_over(seal_hex, TICKET_SEAL_ALPHA, surfaces[0]);
+    let seal_text = QuoteCardPalette::rgb_bytes(contrast_safe(
+        palette.paper_hex,
+        &[seal_surface],
+        AUX_CONTRAST_MIN,
+    ));
 
+    let cx = 86;
+    let cy = TICKET_OUTER_MARGIN;
+    let cw = WIDTH as i32 - 172;
+    let pad_x = cx + 62;
+    let content_w = cw - 124;
+
+    // ── 先排完读信，再定撕线与票根高度：票根随内容收缩，底部内边距恒为 66px ──
+    let highlight_text = draft
+        .highlight
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("「{}」", normalize_card_text(h, 96)));
+    let letter_y = cy + 298 + if highlight_text.is_some() { 152 } else { 0 };
+    let tear_y_max = HEIGHT as i32 - TICKET_OUTER_MARGIN - TICKET_STUB_H - TICKET_BOTTOM_PAD;
+    let max_letter_h = (tear_y_max - TICKET_TEAR_GAP - letter_y).max(160);
+    let letter_style = TextStyle {
+        font_family: "Microsoft YaHei UI",
+        max_font_px: 23,
+        min_font_px: 18,
+        weight: 400,
+        color: ink,
+        single_line: false,
+    };
+    let letter_fitted = fit_text(
+        &mut text_ctx,
+        &normalize_card_text(&draft.letter, 240),
+        BoxRect::new(pad_x, letter_y, content_w, max_letter_h),
+        &letter_style,
+    );
+    let content_bottom = letter_y + letter_fitted.height;
+    let tear_y = (content_bottom + TICKET_TEAR_GAP)
+        .max(cy + TICKET_MIN_TEAR_OFFSET)
+        .min(tear_y_max);
+    let card_bottom = tear_y + TICKET_STUB_H + TICKET_BOTTOM_PAD;
+    let ch = card_bottom - cy;
+    let height = (card_bottom + TICKET_OUTER_MARGIN) as usize;
+
+    let mut canvas = Canvas::new(WIDTH, height);
     canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.52, bg_mid), (1.0, bg_bot)]);
     let glow_tint = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
         palette.paper_hex,
@@ -1665,10 +1888,9 @@ fn render_ticket_traced(
         glow_tint,
         if palette.is_dark { 0.16 } else { 0.30 },
     );
-    canvas.fill_radial_glow(770.0, 1020.0, 290.0, accent, 0.16);
+    canvas.fill_radial_glow(770.0, height as f32 - 220.0, 290.0, accent, 0.16);
 
     // Ticket body with soft shadow
-    let (cx, cy, cw, ch) = (86, 92, WIDTH as i32 - 172, HEIGHT as i32 - 184);
     for layer in 0..5 {
         let spread = (layer + 1) * 5;
         canvas.fill_rounded_rect(
@@ -1678,8 +1900,9 @@ fn render_ticket_traced(
             (0.055 - layer as f32 * 0.009).max(0.006),
         );
     }
-    canvas.fill_rounded_rect(BoxRect::new(cx, cy, cw, ch), 26.0, card_bg, card_alpha);
-    canvas.stroke_rounded_rect(BoxRect::new(cx, cy, cw, ch), 26.0, 2.2, card_border, 0.65);
+    let card_rect = BoxRect::new(cx, cy, cw, ch);
+    canvas.fill_rounded_rect(card_rect, 26.0, card_bg, card_alpha);
+    canvas.stroke_rounded_rect(card_rect, 26.0, 2.2, card_border, 0.65);
     canvas.stroke_rounded_rect(
         BoxRect::new(cx + 16, cy + 16, cw - 32, ch - 32),
         18.0,
@@ -1689,7 +1912,6 @@ fn render_ticket_traced(
     );
 
     // Vintage ticket perforation tear line & semicircular side notches
-    let tear_y = cy + ch - 300;
     for notch_x in [cx as f32, (cx + cw) as f32] {
         canvas.fill_radial_glow(notch_x, tear_y as f32, 24.0, bg_mid, 1.0);
     }
@@ -1699,30 +1921,40 @@ fn render_ticket_traced(
         dash_x += 28;
     }
 
-    let pad_x = cx + 62;
-    let content_w = cw - 124;
-
-    // Header badge + quiet completion date (zero serial number, zero streak or rank)
-    canvas.fill_rounded_rect(BoxRect::new(pad_x, cy + 52, 216, 36), 18.0, accent, 0.14);
+    // 页眉胶囊：宽度取实测文字宽度 + 左缩进 + 右留白（与书摘卡同款）
+    let header_text = if draft.english {
+        "Completion Ticket"
+    } else {
+        "完读纪念票根"
+    };
+    let header_style = TextStyle {
+        font_family: "Microsoft YaHei UI",
+        max_font_px: 18,
+        min_font_px: 18,
+        weight: 600,
+        color: accent_text,
+        single_line: true,
+    };
+    let header_attrs = attrs_for(text_ctx.font_system, &header_style);
+    let header_w = measure_text_width(&mut *text_ctx.font_system, header_text, 18, &header_attrs)
+        .ceil() as i32;
+    let pill_w = header_w + PILL_TEXT_INSET + PILL_TRAILING_PAD;
+    canvas.fill_rounded_rect(
+        BoxRect::new(pad_x, cy + 52, pill_w, PILL_HEIGHT),
+        18.0,
+        accent,
+        0.14,
+    );
+    canvas.fill_rounded_rect(BoxRect::new(pad_x + 16, cy + 66, 8, 8), 4.0, accent, 0.92);
     draw_text_block(
         &mut canvas,
         &mut text_ctx,
-        if draft.english {
-            "Completion Ticket"
-        } else {
-            "完读纪念票根"
-        },
-        BoxRect::new(pad_x + 22, cy + 58, 176, 26),
-        TextStyle {
-            font_family: "Microsoft YaHei UI",
-            max_font_px: 18,
-            min_font_px: 18,
-            weight: 600,
-            color: accent_text,
-            single_line: true,
-        },
+        header_text,
+        BoxRect::new(pad_x + PILL_TEXT_INSET, cy + 58, header_w, 26),
+        header_style,
         "ticket_header",
     );
+    // 完成日期只出现在右上角这一处（票根上不再重复）
     let header_date = draft.finished_date.trim();
     if !header_date.is_empty() {
         draw_text_block(
@@ -1758,29 +1990,17 @@ fn render_ticket_traced(
             font_family: "KaiTi",
             max_font_px: 48,
             min_font_px: 28,
-            weight: 700,
+            // 400：KaiTi 没有真粗体字面，700 会被回退到通用无衬线（与同卡引文不同字族）
+            weight: 400,
             color: ink,
             single_line: false,
         },
         "ticket_title",
     );
-    let meta = if draft.english {
-        format!(
-            "{}  ·  Finished {}",
-            draft.author.trim(),
-            draft.finished_date.trim()
-        )
-    } else {
-        format!(
-            "{}  ·  完读于 {}",
-            draft.author.trim(),
-            draft.finished_date.trim()
-        )
-    };
     draw_text_block(
         &mut canvas,
         &mut text_ctx,
-        &meta,
+        draft.author.trim(),
         BoxRect::new(pad_x, cy + 236, content_w, 34),
         TextStyle {
             font_family: "Microsoft YaHei UI",
@@ -1794,17 +2014,11 @@ fn render_ticket_traced(
     );
 
     // Optional highlight block
-    let mut letter_y = cy + 298;
-    if let Some(hl) = draft
-        .highlight
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-    {
-        let hl_box = BoxRect::new(pad_x, letter_y, content_w, 128);
+    if let Some(hl) = highlight_text.as_deref() {
+        let hl_box = BoxRect::new(pad_x, cy + 298, content_w, 128);
         canvas.fill_rounded_rect(hl_box, 16.0, accent, 0.08);
         canvas.fill_rounded_rect(
-            BoxRect::new(pad_x, letter_y + 14, 5, 100),
+            BoxRect::new(pad_x, cy + 298 + 14, 5, 100),
             2.5,
             accent,
             0.85,
@@ -1812,8 +2026,8 @@ fn render_ticket_traced(
         draw_text_block(
             &mut canvas,
             &mut text_ctx,
-            &format!("「{}」", normalize_card_text(hl, 96)),
-            BoxRect::new(pad_x + 22, letter_y + 20, content_w - 36, 92),
+            hl,
+            BoxRect::new(pad_x + 22, cy + 298 + 20, content_w - 36, 92),
             TextStyle {
                 font_family: "KaiTi",
                 max_font_px: 24,
@@ -1824,29 +2038,20 @@ fn render_ticket_traced(
             },
             "ticket_highlight",
         );
-        letter_y += 152;
     }
 
-    // Completion letter
-    let max_letter_h = (tear_y - letter_y - 26).max(160);
-    draw_text_block(
+    // Completion letter（版式已在定高度前排好）
+    paint_fitted(
         &mut canvas,
         &mut text_ctx,
-        &normalize_card_text(&draft.letter, 240),
+        &letter_fitted,
         BoxRect::new(pad_x, letter_y, content_w, max_letter_h),
-        TextStyle {
-            font_family: "Microsoft YaHei UI",
-            max_font_px: 23,
-            min_font_px: 18,
-            weight: 400,
-            color: ink,
-            single_line: false,
-        },
+        &letter_style,
         "ticket_letter",
     );
 
     // Stub footer + collector seal
-    let stub_y = tear_y + 42;
+    let stub_y = tear_y + TICKET_STUB_OFFSET;
     draw_text_block(
         &mut canvas,
         &mut text_ctx,
@@ -1885,21 +2090,25 @@ fn render_ticket_traced(
         },
         "ticket_tagline",
     );
-    let seal_x = cx + cw - 166;
-    let seal_y = stub_y + 6;
-    canvas.fill_rounded_rect(BoxRect::new(seal_x, seal_y, 102, 102), 18.0, seal_bg, 0.92);
+    let seal_rect = BoxRect::new(
+        cx + cw - 166,
+        stub_y + 6,
+        TICKET_SEAL_SIZE,
+        TICKET_SEAL_SIZE,
+    );
+    canvas.fill_rounded_rect(seal_rect, 18.0, seal_bg, TICKET_SEAL_ALPHA);
     canvas.stroke_rounded_rect(
-        BoxRect::new(seal_x + 7, seal_y + 7, 88, 88),
+        BoxRect::new(seal_rect.x + 7, seal_rect.y + 7, 88, 88),
         12.0,
         2.0,
-        [255, 244, 236],
+        seal_text,
         0.75,
     );
     draw_text_block(
         &mut canvas,
         &mut text_ctx,
         if draft.english { "FIN" } else { "完读" },
-        BoxRect::new(seal_x + 17, seal_y + 30, 72, 42),
+        BoxRect::new(seal_rect.x + 17, seal_rect.y + 30, 72, 42),
         TextStyle {
             font_family: "Microsoft YaHei UI",
             max_font_px: if draft.english { 28 } else { 34 },
@@ -1915,11 +2124,20 @@ fn render_ticket_traced(
         text_ctx.requested_chars == 0 || text_ctx.drawn_pixels > 0,
         "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白票根。"
     );
-    ensure_safe_area(&text_ctx.trace, "完读票根")?;
+    ensure_safe_area(&text_ctx.trace, "完读票根", height)?;
 
+    let layout = CardLayout {
+        height,
+        card: card_rect,
+        attr_y: 0,
+        footer_div_y: tear_y,
+        tear_y: Some(tear_y),
+        seal: Some(seal_rect),
+    };
     Ok((
-        encode_png_rgb(WIDTH as u32, HEIGHT as u32, &canvas.rgb),
+        encode_png_rgb(WIDTH as u32, height as u32, &canvas.rgb),
         text_ctx.trace,
+        layout,
     ))
 }
 
@@ -2218,12 +2436,12 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn quote_render(draft: &QuoteCardDraft) -> (Vec<u8>, Vec<TracedText>) {
+    fn quote_render(draft: &QuoteCardDraft) -> (Vec<u8>, Vec<TracedText>, CardLayout) {
         let mut fs = font_system();
         render_quote_traced(draft, &mut fs).expect("render quote card png")
     }
 
-    fn ticket_render(draft: &CompletionTicketDraft) -> (Vec<u8>, Vec<TracedText>) {
+    fn ticket_render(draft: &CompletionTicketDraft) -> (Vec<u8>, Vec<TracedText>, CardLayout) {
         let mut fs = font_system();
         render_ticket_traced(draft, &mut fs).expect("render ticket png")
     }
@@ -2236,13 +2454,13 @@ mod tests {
     }
 
     /// 真实光栅化后的墨迹必须落在光学安全区内，且不溢出排版盒。
-    fn assert_inside_safe_area(trace: &[TracedText], label: &str) {
+    fn assert_inside_safe_area(trace: &[TracedText], label: &str, height: usize) {
         for t in trace {
             assert!(
                 t.box_x >= SAFE_MARGIN_X
                     && t.box_x + t.box_w <= WIDTH as i32 - SAFE_MARGIN_X
                     && t.box_y >= SAFE_MARGIN_Y
-                    && t.box_y + t.box_h <= HEIGHT as i32 - SAFE_MARGIN_Y,
+                    && t.box_y + t.box_h <= height as i32 - SAFE_MARGIN_Y,
                 "{label}/{}: 排版盒 {:?} 越出安全区",
                 t.role,
                 (t.box_x, t.box_y, t.box_w, t.box_h)
@@ -2252,7 +2470,7 @@ mod tests {
                     x0 >= SAFE_MARGIN_X
                         && x1 <= WIDTH as i32 - SAFE_MARGIN_X
                         && y0 >= SAFE_MARGIN_Y
-                        && y1 <= HEIGHT as i32 - SAFE_MARGIN_Y,
+                        && y1 <= height as i32 - SAFE_MARGIN_Y,
                     "{label}/{}: 墨迹 {:?} 越出安全区",
                     t.role,
                     (x0, y0, x1, y1)
@@ -2346,7 +2564,11 @@ mod tests {
             assert_eq!(&bytes[12..16], b"IHDR");
             let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
             let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
-            assert_eq!((w, h), (WIDTH as u32, HEIGHT as u32));
+            assert_eq!(w, WIDTH as u32);
+            assert!(
+                h == HEIGHT as u32 || h == SHORT_HEIGHT as u32,
+                "画布高度只能是 {HEIGHT} 或 {SHORT_HEIGHT}，实际 {h}"
+            );
             assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"IEND");
         }
     }
@@ -2538,7 +2760,11 @@ mod tests {
                 let _ = std::fs::write(path, &bytes);
             }
             let (w, h, rgb) = decode_rgb(&bytes);
-            assert_eq!((w, h), (WIDTH as u32, HEIGHT as u32));
+            assert_eq!(w, WIDTH as u32);
+            assert!(
+                h == HEIGHT as u32 || h == SHORT_HEIGHT as u32,
+                "画布高度只能是 {HEIGHT} 或 {SHORT_HEIGHT}，实际 {h}"
+            );
             let (edge_px, distinct_colors) = measure_edge_px_and_colors(w, h, &rgb);
             assert!(
                 edge_px >= 15_000,
@@ -2567,7 +2793,8 @@ mod tests {
             let _ = std::fs::write(path, &t_bytes);
         }
         let (tw, th, trgb) = decode_rgb(&t_bytes);
-        assert_eq!((tw, th), (WIDTH as u32, HEIGHT as u32));
+        assert_eq!(tw, WIDTH as u32);
+        assert!(th <= HEIGHT as u32, "票根画布不得高于 {HEIGHT}，实际 {th}");
         let (t_edge_px, t_colors) = measure_edge_px_and_colors(tw, th, &trgb);
         assert!(
             t_edge_px >= 15_000,
@@ -2589,19 +2816,20 @@ mod tests {
             inherited_palette: None,
             english: false,
         };
-        let (bytes, trace) = quote_render(&draft);
-        let (w, _, rgb) = decode_rgb(&bytes);
+        let (bytes, trace, layout) = quote_render(&draft);
+        let (w, h, rgb) = decode_rgb(&bytes);
+        assert_eq!(h as usize, layout.height);
         let palette = draft.resolved_palette();
         let (bg_top, bg_bot) = quote_card_bg_stops(&palette);
         let surfaces = card_surfaces(&palette, 0.95, bg_top, bg_bot);
         let paper = QuoteCardPalette::rgb_bytes(surfaces[0]);
 
-        // Header badge text, quote body, and attribution regions must have non-zero glyph bboxes
-        for (name, rect) in [
-            ("quote_header", BoxRect::new(150, 125, 250, 42)),
-            ("quote_body", BoxRect::new(124, 240, 710, 620)),
-            ("quote_attribution", BoxRect::new(124, 960, 710, 80)),
-        ] {
+        // 页眉、正文、出处三个区域都必须有非零字形包围盒（区域按真实版式取，不写死像素）
+        let header = role(&trace, "header_tag");
+        let body = role(&trace, "quote_body");
+        let attr = role(&trace, "attribution");
+        for (name, t) in [("quote_header", header), ("quote_body", body)] {
+            let rect = BoxRect::new(t.box_x - 4, t.box_y - 16, t.box_w + 8, t.box_h + 32);
             let bbox = region_ink_bbox(w, &rgb, rect)
                 .unwrap_or_else(|| panic!("expected rendered glyph bbox in {name}"));
             assert!(
@@ -2609,6 +2837,17 @@ mod tests {
                 "glyph bbox too small in {name}: {bbox:?}"
             );
         }
+        let attr_rect = BoxRect::new(
+            attr.box_x - 4,
+            attr.box_y - 16,
+            attr.box_w + 8,
+            attr.box_h + 32,
+        );
+        assert_eq!(attr.box_y, layout.attr_y);
+        assert!(
+            region_ink_bbox(w, &rgb, attr_rect).is_some_and(|bbox| bbox.0 > 12 && bbox.1 > 8),
+            "出处区域必须落下字形"
+        );
 
         // 绘制期记录的墨迹包围盒必须与解码后的 PNG 一致（真实光栅化，非版式估算）
         for t in &trace {
@@ -2628,7 +2867,7 @@ mod tests {
             "正文墨迹 {:?} 越出左右安全边距",
             body_ink
         );
-        assert_inside_safe_area(&trace, "quote_card");
+        assert_inside_safe_area(&trace, "quote_card", layout.height);
 
         let ticket = CompletionTicketDraft {
             ticket_no: 8,
@@ -2642,13 +2881,18 @@ mod tests {
             palette: None,
             english: false,
         };
-        let (t_bytes, t_trace) = ticket_render(&ticket);
-        let (tw, _, trgb) = decode_rgb(&t_bytes);
+        let (t_bytes, t_trace, t_layout) = ticket_render(&ticket);
+        let (tw, th, trgb) = decode_rgb(&t_bytes);
+        assert_eq!(th as usize, t_layout.height);
+        let seal = t_layout.seal.expect("票根必须有印章框");
         for (name, rect) in [
             ("ticket_header_and_no", BoxRect::new(120, 120, 720, 60)),
             ("ticket_title", BoxRect::new(120, 210, 720, 140)),
             ("ticket_date_meta", BoxRect::new(120, 320, 720, 70)),
-            ("ticket_seal", BoxRect::new(700, 890, 120, 120)),
+            (
+                "ticket_seal",
+                BoxRect::new(seal.x - 8, seal.y - 8, seal.w + 16, seal.h + 16),
+            ),
         ] {
             let bbox = region_ink_bbox(tw, &trgb, rect)
                 .unwrap_or_else(|| panic!("expected rendered glyph bbox in {name}"));
@@ -2657,7 +2901,7 @@ mod tests {
                 "glyph bbox too small in {name}: {bbox:?}"
             );
         }
-        assert_inside_safe_area(&t_trace, "ticket");
+        assert_inside_safe_area(&t_trace, "ticket", t_layout.height);
     }
 
     #[test]
@@ -2758,7 +3002,7 @@ mod tests {
             palette: None,
             english: false,
         };
-        let (_, trace) = ticket_render(&draft);
+        let (_, trace, _layout) = ticket_render(&draft);
         assert!(!trace.is_empty());
         for t in &trace {
             for line in &t.lines {
@@ -2863,7 +3107,7 @@ mod tests {
             inherited_palette: None,
             english: false,
         };
-        let (_, short_trace) = quote_render(&short);
+        let (_, short_trace, short_layout) = quote_render(&short);
         let short_body = role(&short_trace, "quote_body");
         assert!(
             !short_body
@@ -2877,7 +3121,7 @@ mod tests {
             "短摘录应垂直居中而不是顶部堆叠，实际 box_y={}",
             short_body.box_y
         );
-        assert_inside_safe_area(&short_trace, "short_quote");
+        assert_inside_safe_area(&short_trace, "short_quote", short_layout.height);
         assert_kinsoku_and_line_length(&short_trace, &["quote_body"], "short_quote");
 
         let long = QuoteCardDraft {
@@ -2891,14 +3135,14 @@ mod tests {
             inherited_palette: None,
             english: false,
         };
-        let (_, long_trace) = quote_render(&long);
+        let (_, long_trace, long_layout) = quote_render(&long);
         let long_body = role(&long_trace, "quote_body");
         let last = long_body.lines.last().expect("body has lines");
         assert!(
             last.ends_with(ELLIPSIS),
             "超长摘录必须截断并保留 ……：{last:?}"
         );
-        assert_inside_safe_area(&long_trace, "long_quote");
+        assert_inside_safe_area(&long_trace, "long_quote", long_layout.height);
         assert_kinsoku_and_line_length(&long_trace, &["quote_body", "note_body"], "long_quote");
     }
 
@@ -2950,9 +3194,9 @@ mod tests {
             inherited_palette: None,
             english: false,
         };
-        let (_, trace) = quote_render(&draft);
+        let (_, trace, layout) = quote_render(&draft);
         assert_kinsoku_and_line_length(&trace, &["quote_body", "note_body"], "kinsoku_quote");
-        assert_inside_safe_area(&trace, "kinsoku_quote");
+        assert_inside_safe_area(&trace, "kinsoku_quote", layout.height);
 
         let ticket = CompletionTicketDraft {
             ticket_no: 3,
@@ -2966,12 +3210,403 @@ mod tests {
             palette: None,
             english: false,
         };
-        let (_, t_trace) = ticket_render(&ticket);
+        let (_, t_trace, t_layout) = ticket_render(&ticket);
         assert_kinsoku_and_line_length(
             &t_trace,
             &["ticket_title", "ticket_highlight", "ticket_letter"],
             "kinsoku_ticket",
         );
-        assert_inside_safe_area(&t_trace, "kinsoku_ticket");
+        assert_inside_safe_area(&t_trace, "kinsoku_ticket", t_layout.height);
+    }
+
+    // ── 视觉评审修复的渲染级回归（M6 / M7 / M8 / M9 / A1 / A2）──
+
+    fn px_at(w: u32, rgb: &[u8], x: i32, y: i32) -> u32 {
+        let idx = (y as usize * w as usize + x as usize) * 3;
+        ((rgb[idx] as u32) << 16) | ((rgb[idx + 1] as u32) << 8) | rgb[idx + 2] as u32
+    }
+
+    /// 在一行上找出与参考底色不同的最右像素（页眉胶囊的右缘）。
+    fn tinted_right_edge(
+        w: u32,
+        rgb: &[u8],
+        y: i32,
+        x_from: i32,
+        x_to: i32,
+        bg: [u8; 3],
+    ) -> Option<i32> {
+        let mut last = None;
+        for px in x_from..x_to {
+            let c = px_at(w, rgb, px, y);
+            let dr = ((c >> 16) & 255) as i32 - bg[0] as i32;
+            let dg = ((c >> 8) & 255) as i32 - bg[1] as i32;
+            let db = (c & 255) as i32 - bg[2] as i32;
+            if dr.abs() + dg.abs() + db.abs() > 24 {
+                last = Some(px);
+            }
+        }
+        last
+    }
+
+    /// M6：页眉胶囊宽度取实测文字宽度 + 左缩进 34 + 右留白 24，不再是固定 300/216px。
+    #[test]
+    fn header_pill_width_follows_measured_text_width() {
+        // 注意：shared_font_system() 的锁不可重入，测量与渲染必须分开加锁，
+        // 否则 quote_render 内部再次加锁会死锁。
+        let mut fs = font_system();
+        let measured_by_en: Vec<f32> = [false, true]
+            .iter()
+            .map(|&en| {
+                let style = TextStyle {
+                    font_family: "Microsoft YaHei UI",
+                    max_font_px: 19,
+                    min_font_px: 19,
+                    weight: 600,
+                    color: [0, 0, 0],
+                    single_line: true,
+                };
+                let attrs = attrs_for(&fs, &style);
+                let tag = QuoteCardPalette::from_style(QuoteCardStyle::Sky).header_tag(en);
+                measure_text_width(&mut fs, &tag, 19, &attrs)
+            })
+            .collect();
+        let t_measured = {
+            let t_style = TextStyle {
+                font_family: "Microsoft YaHei UI",
+                max_font_px: 18,
+                min_font_px: 18,
+                weight: 600,
+                color: [0, 0, 0],
+                single_line: true,
+            };
+            let t_attrs = attrs_for(&fs, &t_style);
+            measure_text_width(&mut fs, "完读纪念票根", 18, &t_attrs)
+        };
+        drop(fs);
+
+        for (idx, english) in [false, true].into_iter().enumerate() {
+            let draft = QuoteCardDraft {
+                text: "只可自怡悦，不堪持赠君。".into(),
+                attribution: "《诏问山中何所有赋诗以答》 · 陶弘景".into(),
+                note: None,
+                style: QuoteCardStyle::Sky,
+                inherited_palette: None,
+                english,
+            };
+            let (bytes, trace, _) = quote_render(&draft);
+            let (w, _, rgb) = decode_rgb(&bytes);
+            let header = role(&trace, "header_tag");
+            let measured = measured_by_en[idx];
+            let pad_x = header.box_x - PILL_TEXT_INSET;
+            let pill_w = measured.ceil() as i32 + PILL_TEXT_INSET + PILL_TRAILING_PAD;
+            // 排版盒宽度就是实测文字宽度（单行不得被截断）
+            assert_eq!(header.box_w, measured.ceil() as i32);
+            assert!(
+                !header.lines[0].ends_with(ELLIPSIS),
+                "页眉标签不得被截断：{:?}",
+                header.lines
+            );
+            // 真实光栅化：胶囊右缘必须落在 pad_x + pill_w，且文字墨迹右侧只剩右留白
+            let bg = {
+                let c = px_at(w, &rgb, pad_x - 8, header.box_y + 12);
+                [(c >> 16) as u8, ((c >> 8) & 255) as u8, (c & 255) as u8]
+            };
+            let edge = tinted_right_edge(w, &rgb, header.box_y + 12, pad_x, pad_x + 420, bg)
+                .expect("页眉胶囊必须在 PNG 上可见");
+            assert!(
+                (edge - (pad_x + pill_w - 1)).abs() <= 2,
+                "胶囊右缘 {edge} 与实测宽度推算的 {} 不一致",
+                pad_x + pill_w - 1
+            );
+            let ink_right = header.ink.expect("页眉必须落墨").2;
+            assert!(
+                ink_right < edge && edge - ink_right <= PILL_TRAILING_PAD + INK_BOX_TOLERANCE,
+                "胶囊内文字右侧空档 {}px 应不超过右留白 {PILL_TRAILING_PAD}px",
+                edge - ink_right
+            );
+        }
+
+        let ticket = CompletionTicketDraft {
+            ticket_no: 1,
+            title: "赤壁赋".into(),
+            author: "苏轼".into(),
+            finished_date: "2026-12-07".into(),
+            reading_minutes: 10,
+            highlight: None,
+            letter: "合上最后一页，晚风正好。".into(),
+            style: QuoteCardStyle::Sky,
+            palette: None,
+            english: false,
+        };
+        let (t_bytes, t_trace, _) = ticket_render(&ticket);
+        let (tw, _, trgb) = decode_rgb(&t_bytes);
+        let t_header = role(&t_trace, "ticket_header");
+        let t_pad_x = t_header.box_x - PILL_TEXT_INSET;
+        let t_pill_w = t_measured.ceil() as i32 + PILL_TEXT_INSET + PILL_TRAILING_PAD;
+        let t_bg = {
+            let c = px_at(tw, &trgb, t_pad_x - 8, t_header.box_y + 12);
+            [(c >> 16) as u8, ((c >> 8) & 255) as u8, (c & 255) as u8]
+        };
+        let t_edge =
+            tinted_right_edge(tw, &trgb, t_header.box_y + 12, t_pad_x, t_pad_x + 420, t_bg)
+                .expect("票根页眉胶囊必须在 PNG 上可见");
+        assert!(
+            (t_edge - (t_pad_x + t_pill_w - 1)).abs() <= 2,
+            "票根胶囊右缘 {t_edge} 与实测宽度推算的 {} 不一致",
+            t_pad_x + t_pill_w - 1
+        );
+        assert!(t_pill_w < 216, "票根胶囊不再固定 216px，实际 {t_pill_w}");
+    }
+
+    /// M7：票根书名标题与同卡引文必须是同一字族，且不得请求 KaiTi 不存在的粗体字面。
+    #[test]
+    fn ticket_title_shares_font_family_with_quote_and_stays_regular_weight() {
+        let ticket = CompletionTicketDraft {
+            ticket_no: 1,
+            title: "赤壁赋".into(),
+            author: "苏轼".into(),
+            finished_date: "2026-12-07".into(),
+            reading_minutes: 10,
+            highlight: Some("惟江上之清风，与山间之明月。".into()),
+            letter: "合上最后一页，晚风正好。".into(),
+            style: QuoteCardStyle::Lantern,
+            palette: None,
+            english: false,
+        };
+        let (_, trace, _) = ticket_render(&ticket);
+        let title = role(&trace, "ticket_title");
+        let quote = role(&trace, "ticket_highlight");
+        assert_eq!(
+            title.font_family, quote.font_family,
+            "书名标题与引文必须同字族（实际 {} vs {}）",
+            title.font_family, quote.font_family
+        );
+        assert_eq!(quote.weight, 400);
+        assert!(
+            title.weight <= 500,
+            "标题字重 {} 会让 KaiTi 回退到通用无衬线粗体",
+            title.weight
+        );
+        assert_eq!(title.font_px, 48, "标题字号保持 48px");
+        assert!(title.ink.is_some(), "标题必须真实落墨");
+    }
+
+    /// M8：印章填色走 palette.accent_hex（不新增令牌、不写死色值），对当前纸面 ≥ 3:1。
+    #[test]
+    fn ticket_seal_fill_derives_from_palette_accent_and_meets_graphical_contrast() {
+        let src = include_str!("quotecard.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod_src.contains("0xb43d2c"),
+            "印章不得再写死 §2.2 的 Danger 令牌色"
+        );
+
+        let mut saw_dark = false;
+        for style in QuoteCardStyle::ALL {
+            let ticket = CompletionTicketDraft {
+                ticket_no: 1,
+                title: "赤壁赋".into(),
+                author: "苏轼".into(),
+                finished_date: "2026-12-07".into(),
+                reading_minutes: 10,
+                highlight: None,
+                letter: "合上最后一页，晚风正好。".into(),
+                style,
+                palette: None,
+                english: false,
+            };
+            let (bytes, _, layout) = ticket_render(&ticket);
+            let (w, _, rgb) = decode_rgb(&bytes);
+            let seal = layout.seal.expect("票根必须有印章");
+            // 印章内框里、印文上方的一点 vs 印章左侧的纸面
+            let seal_px = px_at(w, &rgb, seal.x + 50, seal.y + 18);
+            let paper_px = px_at(w, &rgb, seal.x - 30, seal.y + 18);
+            let contrast = glow_core::theme::contrast_u32(seal_px, paper_px);
+            assert!(
+                contrast >= GRAPHIC_CONTRAST_MIN,
+                "{style:?}: 印章对纸面只有 {contrast:.2}:1，低于 {GRAPHIC_CONTRAST_MIN}:1"
+            );
+
+            // 印章填色必须由 palette.accent_hex 推导（必要时向远离纸面的方向推）
+            let palette = QuoteCardPalette::from_style(style);
+            let (bg_top, bg_bot) = ticket_bg_stops(&palette);
+            let surfaces = card_surfaces(&palette, 0.96, bg_top, bg_bot);
+            let seal_hex = contrast_safe(palette.accent_hex, &surfaces, GRAPHIC_CONTRAST_MIN);
+            let expected = glow_core::theme::blend_over(seal_hex, TICKET_SEAL_ALPHA, surfaces[0]);
+            let dist = ((seal_px >> 16) as i32 - ((expected >> 16) & 255) as i32).abs()
+                + (((seal_px >> 8) & 255) as i32 - ((expected >> 8) & 255) as i32).abs()
+                + ((seal_px & 255) as i32 - (expected & 255) as i32).abs();
+            assert!(
+                dist <= 6,
+                "{style:?}: 印章实拍色 {seal_px:#08x} 与 accent 推导色 {expected:#08x} 不符"
+            );
+            if palette.is_dark {
+                saw_dark = true;
+            }
+        }
+        assert!(saw_dark, "回归必须覆盖深色主题");
+    }
+
+    /// M9：日期只出现一次；撕线紧跟正文，票根随内容收缩，底部内边距回到 66px。
+    #[test]
+    fn ticket_date_appears_once_and_bottom_padding_is_balanced() {
+        for (letter, highlight) in [
+            ("合上最后一页，晚风正好。".to_owned(), None),
+            (
+                "你已经安静地走完这本书的最后一页，愿微光继续陪着你。".to_owned(),
+                Some("我步入丛林，因为我希望生活得有意义。".to_owned()),
+            ),
+        ] {
+            let ticket = CompletionTicketDraft {
+                ticket_no: 1,
+                title: "赤壁赋".into(),
+                author: "苏轼".into(),
+                finished_date: "2026-12-07".into(),
+                reading_minutes: 10,
+                highlight,
+                letter,
+                style: QuoteCardStyle::Sky,
+                palette: None,
+                english: false,
+            };
+            let (_, trace, layout) = ticket_render(&ticket);
+            let hits: Vec<&str> = trace
+                .iter()
+                .flat_map(|t| t.lines.iter())
+                .filter(|l| l.contains("2026-12-07"))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(hits.len(), 1, "完成日期只能出现一次，实际 {hits:?}");
+
+            let letter_t = role(&trace, "ticket_letter");
+            let seal = layout.seal.expect("票根必须有印章");
+            let tear_y = layout.tear_y.expect("票根必须有撕线");
+            assert_eq!(
+                tear_y,
+                (letter_t.box_y + letter_t.box_h + TICKET_TEAR_GAP)
+                    .max(TICKET_OUTER_MARGIN + TICKET_MIN_TEAR_OFFSET),
+                "撕线必须紧跟完读信下沿 {TICKET_TEAR_GAP}px"
+            );
+            let card_bottom = layout.card.y + layout.card.h;
+            assert_eq!(
+                card_bottom - (seal.y + seal.h),
+                TICKET_BOTTOM_PAD,
+                "印章下沿到卡片下缘必须是 {TICKET_BOTTOM_PAD}px"
+            );
+            assert_eq!(
+                layout.height as i32,
+                card_bottom + TICKET_OUTER_MARGIN,
+                "画布高度随票根收缩，外边距与顶部对称"
+            );
+            assert!(layout.height <= HEIGHT);
+        }
+    }
+
+    /// A1：短摘录用 960 画布，页眉→引号与批注→出处两段空洞消失。
+    #[test]
+    fn short_excerpt_shrinks_canvas_and_removes_blank_bands() {
+        let draft = QuoteCardDraft {
+            text: "傍晚的风从树梢滑下来，把白天的喧嚣留在林子外面。".into(),
+            attribution: "《在林间，慢慢来》 · 微光阅读".into(),
+            note: Some("这一句读着很安静，值得留在书摘里。".into()),
+            style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
+        };
+        let (_, trace, layout) = quote_render(&draft);
+        assert_eq!(layout.height, SHORT_HEIGHT, "短摘录必须用短画布");
+        let header = role(&trace, "header_tag");
+        let body = role(&trace, "quote_body");
+        let note = role(&trace, "note_body");
+        let attr = role(&trace, "attribution");
+
+        // 空白带按评审口径量：页眉下沿→引号装饰上沿、批注框下沿→出处上沿
+        let accent_top = body.box_y - QUOTE_ACCENT_H - QUOTE_ACCENT_GAP;
+        let header_gap = accent_top - (header.box_y + header.box_h);
+        let note_box_h = (note.box_h + 64).clamp(108, 184);
+        let attr_gap = attr.box_y - (note.box_y - 48 + note_box_h);
+        assert!(
+            header_gap < 160 && attr_gap < 160,
+            "短摘录的两段空白带必须收窄：页眉→引号 {header_gap}px、批注→出处 {attr_gap}px"
+        );
+        let blank = header_gap + attr_gap;
+        let blank_ratio = blank as f32 / layout.height as f32;
+        assert!(
+            blank_ratio < 0.25,
+            "短摘录空白带合计 {blank}px，占画布 {:.0}%",
+            blank_ratio * 100.0
+        );
+
+        // 长摘录仍用满画布
+        let long = QuoteCardDraft {
+            text: "云层在蓝天之上缓慢堆叠，像一座安静漂浮的岛屿；窗外的树影摇曳，\
+                手边的书页翻过一章又一章，那些被轻轻划下来的句子，会在往后许多个平常的午后重新与你相逢。"
+                .repeat(4),
+            attribution: "《在林间，慢慢来》 · 微光阅读".into(),
+            note: Some("读到这一段突然想停下来泡一杯茶。".repeat(2)),
+            style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
+        };
+        let (_, long_trace, long_layout) = quote_render(&long);
+        assert_eq!(long_layout.height, HEIGHT, "长摘录必须用满画布");
+        assert!(role(&long_trace, "quote_body").lines.len() > SHORT_EXCERPT_MAX_LINES);
+    }
+
+    /// A2：正文降到 32px（版心 672px → 21 字/行），且 MAX_CJK_CHARS_PER_LINE 是真正的断行约束。
+    #[test]
+    fn body_line_length_is_21_chars_and_the_cap_is_a_real_break_constraint() {
+        let draft = QuoteCardDraft {
+            text: "云层在蓝天之上缓慢堆叠，像一座安静漂浮的岛屿；窗外的树影摇曳，\
+                手边的书页翻过一章又一章，那些被轻轻划下来的句子，会在往后许多个平常的午后重新与你相逢。"
+                .into(),
+            attribution: "《在林间，慢慢来》 · 微光阅读".into(),
+            note: None,
+            style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
+        };
+        let (_, trace, _) = quote_render(&draft);
+        let body = role(&trace, "quote_body");
+        assert_eq!(body.font_px, BODY_MAX_FONT_PX, "正文起始字号应为 32px");
+        let widest = body
+            .lines
+            .iter()
+            .map(|l| l.chars().filter(|c| is_cjk_wide(*c)).count())
+            .max()
+            .expect("body has lines");
+        assert!(
+            (21..=22).contains(&widest),
+            "正文每行应为 21–22 个全角字，实际 {widest}：{:?}",
+            body.lines
+        );
+        assert!(widest <= MAX_CJK_CHARS_PER_LINE);
+
+        // 版心比「上限 × 字号」宽时，上限仍然必须真的截断行长
+        let mut fs = font_system();
+        // 本段不再调用任何渲染函数（渲染会再次加锁），锁在作用域结束时释放。
+        let style = TextStyle {
+            font_family: "KaiTi",
+            max_font_px: 40,
+            min_font_px: 40,
+            weight: 400,
+            color: [0, 0, 0],
+            single_line: false,
+        };
+        let attrs = attrs_for(&fs, &style);
+        let para = "字".repeat(80);
+        let lines = wrap_paragraph(&mut fs, &para, 4000.0, 40, &attrs);
+        assert!(lines.len() >= 4, "80 字在 26 字上限下至少 4 行");
+        for line in &lines {
+            assert!(
+                line.chars().count() <= MAX_CJK_CHARS_PER_LINE,
+                "超宽版心下仍不得超过 {MAX_CJK_CHARS_PER_LINE} 字：{line:?}"
+            );
+        }
+        assert_eq!(
+            line_measure_px(4000, 40),
+            MAX_CJK_CHARS_PER_LINE as f32 * 40.0,
+            "排版宽度必须被行长上限截断"
+        );
     }
 }
