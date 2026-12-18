@@ -7,7 +7,7 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 ### Added & Improved (2026-12-19, 第三轮：10 个并行 lane 落地)
 
 - **书籍体例**：偏好设置 → 阅读空间新增开关（`reader_book_style` 持久化，旧状态零回归）；开启后正文首行缩进 2em、两端对齐、段距归零，标题 / 居中段 / 块引用 / 列表 / 首段保持齐头，`configure` 可热切换。契约新增可选字段 `BridgeTheme.book_style?: boolean`。
-- **跳转命中脉冲**：搜索 / 书签等跳转带 `Locate.pulse` 时，在目标章节用 CSS Custom Highlight 做一次性高亮（1.5s 淡出并清注册表；减少动态下静态 2s 后移除），零 DOM 残留。
+- **跳转命中脉冲（能力已就绪，尚未接线）**：正文已能消费 `Locate.pulse`——带脉冲的跳转在目标章节用 CSS Custom Highlight 做一次性高亮（1.5s 淡出并清注册表；减少动态下静态 2s 后移除），零 DOM 残留；但桌面 `crates/desktop/src/app/actions.rs` 三处 `Locate` 仍固定 `pulse: None`，搜索 / 书签跳转暂不产生脉冲。
 - **跳转回退条**补齐：容器与关闭钮 aria-label / title 双语、关闭钮命中区 32×32；翻页 / Esc / 15 秒后消失。
 - **选区「摘录」**：微墨条动作组新增「摘录」（仍是三组结构），通过现有 `copy` 事件回传带书名出处的格式化引文。
 - **专注模式「本章约 N 分钟」**：CJK 300 字/分、西文 220 词/分估算，`tabular-nums`，非专注模式隐藏。
@@ -15,9 +15,9 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 - **电台**：睡眠定时到期前 60 秒温和提示 + **「再听 15 分钟」按钮**（新增 `RadioUiAction::ExtendSleepTimer { minutes }`，在剩余时间上累加、绝不关闭定时）；调频盘首次聚焦键盘提示；歌词行 `aria-live` 去抖；`#sr-live` 去重；纯享模式 chrome `inert`；控制分组补 `aria-labelledby`；`<label>` 违规 aria-label 移除。
 - **呼吸室**：默认 6 次/分（吸 4s / 呼 6s），4-7-8 降为可选并标注「证据较弱」；文案只承诺「帮你把呼吸放慢」，删除疗效宣称，新增头晕安全出口与「要不要把屏幕放下？」结束提示。
 - **手账**：空白态改为「具体问题或例子」式提示（一次一条、可关闭、不引导创伤）+ 机制参数行（不上交 / 一次 15 分钟 / 至少三次）。
-- **AI 共读（core 能力）**：防剧透三道闸（不向模型发送书名与作者、随机 nonce 包裹正文、输出未读独有词二次校验）+ 引用证据（`[§n]` → 段落 / 章节 href / CFI 锚点）。
+- **AI 共读三道闸（已落地，已接线）**：防剧透三道闸（不向模型发送书名与作者、随机 nonce 包裹正文、输出未读独有词二次校验）+ 引用证据（`[§n]` → 段落 / 章节 href / CFI 锚点）已接入真实共读调用链（`crates/core/src/mood.rs::finalize_companion_reply`；桌面 `crates/desktop/src/app/features.rs` 的 `RefreshCompanion` / `companion_error_text` / `companion_evidence_rows`）。
 - **阅读会话**：`words / wpm / start_cfi / end_cfi / start_chapter / end_chapter / source / session_kind` + schema 1→2 幂等迁移 + 7/30 天聚合查询。
-- **听书分句**：`plan_segments(text, max_chars) -> Vec<TtsSegment>` 中英混排分句（引号 / 括号 / 缩写 / 小数 / 省略号安全，过短片段合并，超长句按逗号切），拼接可逐字符还原原文。
+- **听书分句（能力已就绪，尚未接线）**：`crates/core/src/tts.rs` 的 `plan_segments(text, max_chars) -> Vec<TtsSegment>` 中英混排分句（引号 / 括号 / 缩写 / 小数 / 省略号安全，过短片段合并，超长句按逗号切），拼接可逐字符还原原文；目前只有 core 单测调用，听书仍走 `book_context::extract_tts_segments`。
 - **书摘卡与完读票根**：出版级版式（光学边距、垂直节奏、26 全角字/行上限、短摘录垂直居中、长摘录缩字号截断）、中文标点禁则、按合成后真实表面对比度校验（正文 ≥7:1 / 辅助 ≥4.5:1）、零绩效（无编号 / 打卡 / 时长统计）。
 - **书房**：搜索结果按章节分组、命中词高亮、顶部「共 N 条」、条目可点击回原文；书签显示章节与百分比；书架进度改为封面旁书脊色标 + 封面下方文字行（封面零覆盖）。
 - **质量门禁**：新增 `@axe-core/playwright` 无障碍套件（阅读面 + 电台，critical/serious 零违规）、Playwright 视觉回归基线（8 张）、设计令牌真源 `design/tokens/glow.tokens.json`（DTCG）+ `scripts/tokens-build.mjs` + `scripts/check-contrast.mjs`（218 组前景/背景组合 0 不达标）与 Taskfile 的 `check:contrast` / `test:a11y` / `test:visual`。

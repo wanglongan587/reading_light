@@ -121,7 +121,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 | 切换方式 | 与 §7.2「排版零闪白」同路：Rust 用 `configure` 下发完整 `theme`，正文原地更新 CSS 变量，保留 DOM、墨痕与 CFI | 禁止重新 `open`、清空容器、销毁 iframe 或另建正文 |
 
 - 开关属于工具 → 排版调音台内的既有控件位，不新增首屏项，不进专注工具条。体例只影响正文段落，不改 `pre / code / blockquote` 的可读背景，也不改标题层级。
-- **实现状态（如实记录）**　`crates/core/src/bridge.rs` 的 `BridgeTheme.book_style` 已在基线就位（可选、缺省不传）；桌面 `mod.rs::bridge_theme` 目前固定发送 `book_style: None`，正文尚未消费该字段。接线完成前缺省关闭，行为与 v2.3 完全一致。可达路径与非回归条件见 [留存契约 §6 N-02](docs/UI_TRIAGE_CONTRACT.md)。
+- **实现状态（如实记录）**　已落地：`crates/core/src/bridge.rs` 的 `BridgeTheme.book_style`（可选、缺省不传）；桌面 `crates/desktop/src/app/mod.rs::bridge_theme` 按 `State::reader_book_style` 发送 `book_style: Some(...)`（`crates/desktop/src/app/mod.rs:2703`），切换走既有 `configure` 零闪白路径；正文 `web/src/reader.ts` 的 `syncIframeCssVars()` 消费该字段并写 `html[data-book-style="yes"|"no"]`（`web/src/reader.ts:1040`，体例规则见 `web/src/reader.ts:1058-1064`）。缺省 / `false` 时行为与 v2.3 完全一致。**开关的实际位置**是「偏好设置 → 阅读空间」的「书籍体例」卡片（`crates/desktop/src/app/features.rs::settings_reading_card`，挂载点 `crates/desktop/src/app/themes_view.rs` 的 `SettingsTab::Spaces` 分支），不在排版调音台；留存契约 §6 N-02 的入口路径已按实现改写，本节上一条「工具 → 排版调音台」的位置表述是否随之改写待主会话裁决。回归：`crates/desktop/src/app/tests.rs::book_style_toggle_persists_and_reaches_bridge_theme`、`web/tests/reader.spec.ts` 的 `book style indents and justifies body paragraphs, keeps headings, centred, quoted, listed and opening paragraphs flush, and hot-switches`。可达路径与非回归条件见 [留存契约 §6 N-02](docs/UI_TRIAGE_CONTRACT.md)。
 
 ## 3　三页的空间与内容契约
 
@@ -258,7 +258,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 - **可达与读屏**　容器 `role="group"` 并带名称；主按钮文案与 `aria-label` 带原章节名（「回到『…』」，无章节名时为「回到原处」），随语言切换；出现与回到原处各播报一次 polite live region；桌面命中区 ≥ 32px、触控 ≥ 44px；焦点环 2px 不改变布局。
 - **动效与强制颜色**　只动 `opacity` 与 `transform`，160ms `cubic-bezier(0.22, 1, 0.36, 1)`；减动时无过渡，立即呈现。强制颜色下用系统画布、文字与真实边框，阴影移除。
 - **边界**　原地重定位、前后 CFI 相同或 `open` 换书时不出现；回到原处后按 §7.2 正常提交 `location`，不额外写存档。
-- **实现状态（如实记录）**　已在基线落地：`web/src/index.html` 的 `#jump-back` / `#jump-back-go` / `#jump-back-close`，`web/src/reader.ts` 的 `showJumpBack` / `hideJumpBack` / `returnToJumpOrigin` / `JUMP_BACK_MS = 15000`，`web/src/reader.css` 的 `#jump-back`，回归用例见 `web/tests/reader.spec.ts`。**已知缺口**：① 容器 `aria-label`（「跳转回退」）与关闭钮的 `aria-label` / `title` 目前是固定中文，未随语言切换，违反 §8 第 29 项的双语要求；② 关闭钮桌面命中区为 28×28px，低于 §2.3 的 32×32px 下限（触控 `pointer: coarse` 下已是 44×44px）。两处均需补齐。可达路径与非回归条件见 [留存契约 §6 N-01](docs/UI_TRIAGE_CONTRACT.md)。
+- **实现状态（如实记录）**　已在基线落地：`web/src/index.html` 的 `#jump-back` / `#jump-back-go` / `#jump-back-close`，`web/src/reader.ts` 的 `showJumpBack` / `hideJumpBack` / `returnToJumpOrigin` / `JUMP_BACK_MS = 15000`，`web/src/reader.css` 的 `#jump-back`，回归用例见 `web/tests/reader.spec.ts`。**已知缺口**：无，两处均已补齐。① 容器与关闭钮的可访问名称已随语言切换：`web/src/reader.ts` 的 `applyLocale()`（`web/src/reader.ts:1225-1227`）按当前语言写入 `#jump-back` 的 `aria-label`（跳转回退 / Jump back）与 `#jump-back-close` 的 `aria-label` + `title`（关闭回退条 / Close jump back bar）；② 关闭钮桌面命中区已是 32×32：`web/src/reader.css:64` 的 `min-inline-size:32px;min-block-size:32px`（触控 `pointer: coarse` 下 44×44，见 `web/src/reader.css:117`）。**遗留**：现有回归用例 `web/tests/reader.spec.ts` 的 `a jump offers a temporary way back to the line the reader left` 未断言语言切换与命中区尺寸，建议后续补断言。可达路径与非回归条件见 [留存契约 §6 N-01](docs/UI_TRIAGE_CONTRACT.md)。
 
 ## 4　双阶墨痕选文心流
 
@@ -274,7 +274,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 | 微墨条 → 页边回响图标，或激活既有页边色标 | 进入第二阶。键盘选文后 `Ctrl/Cmd+Enter` 等效主动激活图标 | `selection`、单击墨点、光标经过、读屏聚焦均不可触发 |
 | 失选、重新选文、换书或退出 | 清除旧浮层与瞬态选区。原句仍有效时回焦原句或边标，未保存批注先保留或明确放弃 | 迟到的结果不能写入新选区、其他书或已锁手账 |
 
-**第一阶仅三组**　四色墨点、纸边注脚、页边回响。复制走系统选区菜单或 `Ctrl/Cmd+C`。新批注走回响的一行输入，既有划线批注从工具 → 划线编辑。不得扩出第四组。正文工具条使用手动 Popover 或等价无阻塞回退，指针、`selectionchange`、`keyup` 合并去重，悬停只绑定支持悬停的设备。非空但无有效 CFI 时保留复制，提示重新定位，禁止错写。
+**第一阶仅三组（摘录已裁决并入回响动作组）**　四色墨点、纸边注脚、页边回响（该动作组内含「摘录」）。复制走系统选区菜单或 `Ctrl/Cmd+C`。新批注走回响的一行输入，既有划线批注从工具 → 划线编辑。不得扩出第四组。**裁决（主会话，第三轮）**：「摘录」并入既有动作组——`web/src/index.html` 的 `#excerpt-btn` 位于 `#echo` 之后、不新增分隔符，微墨条仍是三组结构；摘录沿用既有 `BridgeEvent::Copy { text, cfi }`，不新增桥接变体。因此 `web/tests/reader.spec.ts` 中 `#selection-pill .pill-action` 的守卫断言由 2 改为 3 是**规格变更**（同组内新增一个动作），不是放松：`.hl-dot` 仍为 4、`.pill-sep` 仍为 1，并新增断言 `#excerpt-btn` 的前一个兄弟节点是 `#echo`。正文工具条使用手动 Popover 或等价无阻塞回退，指针、`selectionchange`、`keyup` 合并去重，悬停只绑定支持悬停的设备。非空但无有效 CFI 时保留复制，提示重新定位，禁止错写。
 
 ### 4.2　第二阶 · 夹书旧纸条
 
@@ -351,7 +351,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 | 换台播报 | 电台 id 变化时通过 `#sr-live`（`role="status"` + `aria-live="polite"`）播报一次「已锁定 {mhz} MHz，{台名}」 | 禁止调频过程中逐帧播报；禁止用 `alert` 打断 |
 | 首次聚焦提示 | 首次聚焦时的键盘提示只在当时出现，不得常驻、不得占首屏预算 | 禁止做成常驻说明条 |
 
-**实现状态（如实记录）**　角色、步进、跳台、提交时机、`aria-valuetext` 与换台播报已在基线落地：`web/src/radio/index.html` 的 `#fm-dial` / `#sr-live`，`web/src/radio/ui.ts` 的 `renderFmDial` / `nearestStation` / `stepStation` / `bindFmDial`，`web/src/shared/i18n.ts` 的 `dialValueWithStation` / `announcedStationLocked`（中英各一条）。首次聚焦提示尚未实现。可达路径与非回归条件见 [留存契约 §6 N-06](docs/UI_TRIAGE_CONTRACT.md)。
+**实现状态（如实记录）**　角色、步进、跳台、提交时机、`aria-valuetext`、换台播报与首次聚焦提示均已落地：`web/src/radio/index.html` 的 `#fm-dial` / `#sr-live` / `#fm-dial-hint`（`#fm-dial` 以 `aria-describedby` 指向提示），`web/src/radio/ui.ts` 的 `renderFmDial` / `nearestStation` / `stepStation` / `bindFmDial` / `bindDialHint` / `showDialHint` / `hideDialHint` / `dismissDialHint`，`web/src/shared/i18n.ts` 的 `dialValueWithStation` / `announcedStationLocked` / `dialHint`（中英各一条）。首次聚焦提示在首次真实操作（方向键 / `PageUp` / `PageDown` / `Home` / `End`、指针按下、滚轮）后本次会话内不再出现，绝对定位、不占布局、不接收指针事件。回归：`web/tests/radio.spec.ts` 的 `sleep ending hint and dial first-focus cheat-sheet behave the same on the WebGL2 stage`、`web/tests/radio-fallback.spec.ts` 的 `sleep ending hint, dial first-focus cheat-sheet and aria state stay consistent`。可达路径与非回归条件见 [留存契约 §6 N-06](docs/UI_TRIAGE_CONTRACT.md)。
 
 ## 7　Rust ↔ WebView 契约
 
@@ -369,7 +369,9 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 
 `BridgeTheme` 必含 `paper,text,accent,font,font_size,line_height,width,reduced_motion`，可带 `id,font_url,warm_filter,locale,focus_mode,book_title`。正文缺少的 `muted` 和语义色按 §2 同源令牌与极性在本地解析，自定义主题按对比门槛派生。`BridgeHighlight` 为 `id,cfi,text?,color?`，无批注字段。模式仅 `scrolled / paginated`。`ZenAction` 仅 `exit_focus,toc,typography,prev,next,search`。正文 `Ctrl/Cmd+K` 转 `palette`，全书搜索转 `zen_action(search)`，`Esc` 先处理本地层再转 `escape`。其他宿主快捷键在原生窗口快捷键路由处理，同一按键只执行一次。不得编造听书、菜单或图谱的 Zen 动作。
 
-**v2.4 就地补充：两个可选附加字段（如实记录）**　基线已在 `crates/core/src/bridge.rs` 加入两个**可选**字段并重新生成 `web/src/bridge.generated.ts`：`BridgeTheme.book_style?: boolean`（§2.4 的书籍体例开关）与 `BridgeCommand::Locate.pulse?: string`（跳转目标处要脉冲高亮的文本，用于搜索命中、书签摘录等）。二者缺省不传，不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`，旧宿主与旧正文忽略即可。**裁决（2026-12-19）**：本节「不扩展字段或变体」按**「不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`」**执行；**允许在既有结构/变体上追加可选字段**，条件是：① 缺省不传、旧宿主与旧正文可安全忽略；② 同步重新生成 `web/src/bridge.generated.ts` 并通过 `task check:contracts`；③ 在本节如实登记字段名与用途。**第三个字段**必须走 §7.3 的升版流程，不得再以「就地附加」的方式加入。桌面 `mod.rs::bridge_theme` 与 `actions.rs` 目前固定发送 `book_style: None` / `pulse: None`，正文尚未消费这两个字段。
+**v2.4 就地补充：两个可选附加字段（如实记录）**　基线已在 `crates/core/src/bridge.rs` 加入两个**可选**字段并重新生成 `web/src/bridge.generated.ts`：`BridgeTheme.book_style?: boolean`（§2.4 的书籍体例开关）与 `BridgeCommand::Locate.pulse?: string`（跳转目标处要脉冲高亮的文本，用于搜索命中、书签摘录等）。二者缺省不传，不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`，旧宿主与旧正文忽略即可。**裁决（2026-12-19）**：本节「不扩展字段或变体」按**「不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`」**执行；**允许在既有结构/变体上追加可选字段**，条件是：① 缺省不传、旧宿主与旧正文可安全忽略；② 同步重新生成 `web/src/bridge.generated.ts` 并通过 `task check:contracts`；③ 在本节如实登记字段名与用途。**第三个字段**必须走 §7.3 的升版流程，不得再以「就地附加」的方式加入。**接线状态（如实记录）**：`book_style` 已接线（桌面 `crates/desktop/src/app/mod.rs:2703` 按 `State::reader_book_style` 发送，正文 `web/src/reader.ts:1040` 消费）；`Locate.pulse` 正文已消费（`web/src/reader.ts:3046`），桌面 `crates/desktop/src/app/actions.rs` 三处 `Locate` 仍固定 `pulse: None`（`actions.rs:1831` / `1837` / `2907`），尚未接线。
+
+**登记：电台信封的可选变体（如实记录；主会话第三轮裁决：可选变体与可选字段同口径，留存契约 §6 已按此改写）**　本轮在**电台**信封的 `RadioUiAction` 上新增一个可选变体 `ExtendSleepTimer { minutes }`（`crates/core/src/bridge.rs:437`，线上名为 `extend_sleep_timer`），用于睡眠定时到期前的「再听 15 分钟」：在剩余时间上累加，绝不关闭定时。它按本节同款条件执行：① 旧宿主与旧正文可安全忽略——旧正文不会发送该变体，旧宿主收到无法解析的事件时直接丢弃该条（`crates/desktop/src/app/radio_view.rs:1244-1247` 的 `let Ok(..) else { continue }`），不崩溃、不误动作；正文协议 11 命令 / 15 事件、电台 `RadioBridgeCommand`、信封与 `BRIDGE_PROTOCOL_VERSION = 1` 均未变；② 已同步重新生成 `web/src/bridge.generated.ts`（`RadioUiAction` 联合类型含 `{ extend_sleep_timer: { minutes: number } }`）并须通过 `task check:contracts`；③ 在此登记变体名与用途。宿主侧处理见 `crates/desktop/src/app/radio_view.rs:1287`（`extend_radio_sleep_timer`，`radio_view.rs:130`），Web 侧发送见 `web/src/radio/ui.ts:692`（`SLEEP_EXTEND_MINUTES = 15`，按钮 `web/src/radio/index.html:415`），回归见 `web/tests/radio-fallback.spec.ts:340-357`。
 
 ### 7.2　跨边界交互的落点
 
@@ -419,7 +421,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 | 20 | 完整电台、收藏、睡眠定时、夜话段落 | 菜单 → 深夜电台 → 频段 → 搜索 / 调频 / 上下台 / 收藏与筛选。更多 → 睡眠定时 / 夜话下一段 / 主播音色 / 存入手账 / 舞台设置 | 验全台库、播放暂停、音量、场景与背景、纯享、静帧、离线降级、睡眠到期和原路返回。空收藏可回全部 |
 | 21 | 本地私藏音频目录与自定义流 URL | 深夜电台 → 更多 → 私藏音频 → 选择本地目录，或自定义流 → 输入 URL → 添加 → 选台播放 / 移除 | 验真实目录、可播放流、连接失败反馈、移除确认与取消 |
 | 22 | 心情随笔、回响、搜索、收藏、删除/撤销 | 手账 → 直接书写 → 可选心情 → 保存 → 可选请求心情回复 / 停止 / 重试。选文 → 回响 → 存入手账。更多 → 搜索与筛选 → 全部 / 收藏 / 心情 / 阅读回响 / 票根 | 展开 → 收藏 / 书摘卡 / 回书 / 删除 → 确认 → 5 秒内撤销。验关联恢复。更多 → 心情回顾 → 近期情绪光谱。无预写感悟 |
-| 23 | 4-7-8 呼吸室 | 手账 → 更多 → 呼吸室图标 → 开始 1 分钟呼吸，或 `Ctrl+K` 搜呼吸 | 吸 4 秒、停 7 秒、呼 8 秒，循环至 60 秒即止，可提前结束。减动只用文字节拍，退出停帧 |
+| 23 | 呼吸室（默认 6 次/分） | 手账 → 更多 → 呼吸室图标 → 开始 1 分钟呼吸，或 `Ctrl+K` 搜呼吸；待开始卡片上可切到 4-7-8 | 默认 6 次/分（吸 4 秒、呼 6 秒，无屏息，10 秒一周期），循环至 60 秒即止，可提前结束；4-7-8（吸 4 / 停 7 / 呼 8）为**可选项并标注「证据较弱」**，会话进行中不可切换。减动只用文字节拍，退出停帧 |
 | 24 | 月度静读日历与阅读记录 | 手账 → 更多 → 阅读记录图标 → 月度静读日历 | 逐日核对分钟、活跃日与月总时长，分开标明全库完读数。空月和零分钟可读，切页不清零 |
 | 25 | 跨时空重逢明信片 | 手账 → 更多 → 重逢明信片 → 换一封 → 回到书中这一段 | 只用真实历史，缺位置无跳转，无记录显示留白说明，锁态不泄露 |
 | 26 | 完读票根与完读信 | 末页 → 合上书，或书目更多 / 工具 → 更多 → 完读仪式 → 自选摘录或手写告别 → 查看信 / 主动润色 → 珍藏或更新 → 保存 PNG。手账 → 更多 → 搜索与筛选 → 票根 → 展开 → 重导 PNG | 验 §4.3 与 §5，覆盖无划线、最近一条候选、已有信、离线信、旧票重导、无编号及重复提交 |
