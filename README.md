@@ -7,6 +7,9 @@
 ### 1. 书房与多格式护眼重排
 - **多格式导入**：原生支持 **EPUB / TXT（UTF-8 & GB18030 自动识别）/ Markdown / HTML / Word (`.docx`) / PDF (`.pdf`)**，通过纯 Rust 重排引擎转为护眼可重排书页（PDF 支持 `FlateDecode`、`ToUnicode` CMap、UTF-16BE 元数据、**学术论文双栏自动识别与自然阅读顺序重排**、跨页重复页眉页脚自动剔除与标题感知分章 TOC）。
 - **10 部内置「微光公版馆」+ OPDS 1.2**：开箱即读的 100% 合法公版与原创作品，支持分类筛选与情绪荐书；同时支持连接 Calibre / Komga / Kavita 等 OPDS 1.2 开放书源。
+- **书海（在线找书，M2）**：书房 → 找书 → 第 5 个标签「书海」；行式结果常显来源 / 许可 / 格式 / 大小，下载只在信笺抽屉内发起，经大小与格式校验后收入书房，仅在点击「立即阅读」时打开；来源笺披露替代源与可重算的 SHA-256 provenance。
+- **书海合规边界**：只接文档化的官方接口与用户自建 OPDS——Project Gutenberg 仅使用公共领域机器可读目录 `pg_catalog.csv` 并一律走外部浏览器取书，Open Library 仅元数据，中文维基文库走官方 MediaWiki API；**不接入 Z-Library 及其镜像**，不抓 HTML、不绕验证、不存 Cookie、不破 DRM。
+- **书海门禁**：网络加固（单文件 ≤ 32MB、解压总量 ≤ 100MB、重定向 ≤ 3 且逐跳重验、仅 HTTPS、连接 ≤ 10s、总 ≤ 45s）与 `DESIGN.md` v2.4 未**同时**完成前，在线搜索与下载在命令层硬禁用并返回中文错误。
 - **慢读箱（Slow-Read Inbox）**：内置网页长文提纯剪藏器（自动剥离广告与侧边栏）、RSS 2.0 / Atom 1.0 慢读订阅、离线原创示范慢读流，以及逐篇勾选合订「微光周末慢读小报」EPUB。
 - **书架管理与定制**：支持阅读状态流转（想读 / 在读 / 已完读 / 搁置）、标签书单、内联书目编辑与自定义更换封面。
 
@@ -27,9 +30,9 @@
 - **本地健康诊断与完整备份中心**：内置 SQLite 完整性校验（`PRAGMA quick_check`）、FTS5 记忆索引重建、`VACUUM` 与冗余目录清理；支持一键导出/无损恢复便携式 `.glowbackup` 完整备份包（有同步密钥时自动全包加密）以及零隐私泄露的脱敏诊断报告 `.json`。
 - **移动端伴侣 C-ABI 内核桥（`crates/mobile-ffi`）**：零额外依赖的 panic-safe C-ABI + JSON 信封动态/静态库（`rlib`/`cdylib`/`staticlib`）与 C 头文件 `include/glow_mobile.h`，直接为 iOS (Swift)、Android (Kotlin/JNI) 与 Flutter (`dart:ffi`) 提供书架进度、通勤听书分段、离线纸边注脚、手账检索、每日重逢明信片小组件与零知识 E2EE 同步合并能力。
 
-## 生产设计基准与桌面架构（`DESIGN.md` v2.3）
+## 生产设计基准与桌面架构（`DESIGN.md` v2.4）
 
-**[`DESIGN.md`](DESIGN.md)（v2.3）是微光阅读唯一的生产视觉与交互规格基准**，配合 [`docs/UI_TRIAGE_CONTRACT.md`](docs/UI_TRIAGE_CONTRACT.md)（34 项功能留存契约）与 `crates/core/src/bridge.rs`（冻结 v1 Rust ↔ WebView 桥接契约）约束全仓生产代码：
+**[`DESIGN.md`](DESIGN.md)（v2.4）是微光阅读唯一的生产视觉与交互规格基准**，配合 [`docs/UI_TRIAGE_CONTRACT.md`](docs/UI_TRIAGE_CONTRACT.md)（34 项功能留存契约）与 `crates/core/src/bridge.rs`（冻结 v1 Rust ↔ WebView 桥接契约）约束全仓生产代码：
 
 - **渲染边界与 0 FPS 静止态**：书房（`shelf.rs`）、手账（`mood_journal.rs`）、184px 精简侧栏（`sidebar.rs`）、偏好设置及所有原生抽屉与纸签全部由纯 Rust GPUI 渲染，静止态严格 0 FPS；正文独占单个 EPUB WebView，原生纸签与抽屉在 WebView 矩形之外分配互不相交的区域；深夜电台（`radio_view.rs` + `web/src/radio/`）独占全屏 `Page::Radio`，离开或遮挡时停帧且仅保留后台音频。
 - **书房 · 纸页续读**：184px 侧栏（进入书页自动收起，`Alt+M` / 左上角边缘按钮随时召回）+ 左下角统一氛围胶囊 + 真实连续原文续读纸页（空库首帧展示内置短篇可读首段），无统计横幅与重复书卡。
@@ -38,7 +41,7 @@
 
 ### 历史交互评审原型（`web/prototype/`）
 
-前期「一窗一页」体验评审原型保留在 `web/prototype/`（纯前端静态演示，不连接真实书库、AI 或账号），仅供历史设计脉络参考；**全部生产视觉与交互验收均以根目录 `DESIGN.md` v2.3 为唯一基准**。
+前期「一窗一页」体验评审原型保留在 `web/prototype/`（纯前端静态演示，不连接真实书库、AI 或账号），仅供历史设计脉络参考；**全部生产视觉与交互验收均以根目录 `DESIGN.md` v2.4 为唯一基准**。
 
 ```bash
 cd web
@@ -46,6 +49,8 @@ npm run prototype
 ```
 
 打开 `http://127.0.0.1:4199/prototype/`（历史设计推演与验证记录见 `docs/GLOW_ONE_WINDOW_DESIGN.md`、`docs/GLOW_EXPERT_REVIEW.md` 与 `docs/GLOW_FEATURE_COVERAGE.md`）。
+
+原型另含「书海（本地演示）」在线找书扩展（找书第 4 标签）：零外联的公版/原创 + 古登堡离线快照浏览、搜索、本机生成 EPUB 下载、会话入库与直接阅读；设计与多 subagent 评审共识见 `docs/ONLINE_BOOKS_DESIGN.md`、`docs/ONLINE_BOOKS_COUNCIL.md`、`docs/ONLINE_BOOKS_RESEARCH.md`、`docs/ONLINE_BOOKS_INTEGRATION.md`，验证 `cd web && npm run prototype:verify:online`（28 项）与快照 `docs/screenshots/online-booksea/`。**不接入 Z-Library**（无公开接口、版权与条款风险，见研究文档）。
 
 ## 直接运行与发布
 
@@ -97,7 +102,7 @@ GitHub Actions CI（`.github/workflows/ci.yml`）按路径过滤拆成 `rust-cra
 
 ## 项目结构与数据目录
 
-- `DESIGN.md` & `docs/UI_TRIAGE_CONTRACT.md`：微光阅读唯一生产视觉与交互规格基准（v2.3）及 34 项功能留存非回归契约。
+- `DESIGN.md` & `docs/UI_TRIAGE_CONTRACT.md`：微光阅读唯一生产视觉与交互规格基准（v2.4）、34 项功能留存非回归契约与书海（M2）非回归项。
 - `crates/core`：多格式重排引擎（EPUB/TXT/MD/HTML/DOCX/PDF，含学术双栏重排）、SQLite + FTS5 持久化、零知识 E2EE 加密、健康诊断与 `.glowbackup` 备份恢复、网页剪藏、RSS 慢读与周末小报、Obsidian/Notion 导出、公版馆、OPDS、112 词条离线词典、主题包与双语词表。
 - `crates/mobile-ffi`：零额外依赖的 C-ABI + JSON 信封移动端伴侣内核（`include/glow_mobile.h`），供 iOS / Android / Flutter 复用 `glow-core` 书库、听书、手账、小组件与 E2EE 同步能力。
 - `crates/desktop`：GPUI 原生界面（模块化 `app/` 子模块）、WebView 桥接、双轨听书、程序化声景与深夜电台、AI 客户端、E2EE 同步客户端与 GPUI UI 回归测试。
@@ -105,6 +110,13 @@ GitHub Actions CI（`.github/workflows/ci.yml`）按路径过滤拆成 `rust-cra
 - `e2e`：`glow-e2e` 集成测试 crate（`publish = false`）：本地回环 HTTP Stub + 真实客户端覆盖 E2EE 同步、防剧透 AI、TTS/OPDS/RSS 以及进程级重启（单实例锁、`state.json` → `glow.db` 迁移、`.glowbackup` 恢复）。
 - `assets`：原创短篇与场景插图、引用语料及来源说明。
 - `docs/ROADMAP.md`：Glow Reading 2.0 产品战略与演进蓝图。
+- `docs/research/`：治愈系阅读软件全网研究总纲与 9 份专题报告（产品、视觉、电台/听书、阅读器工程、AI 隐私、设计工作流、Skills/MCP、无障碍、中文阅读产品）。
+
+### 设计研究、Skills 与 MCP
+
+- 研究总纲：[`docs/research/README.md`](docs/research/README.md)。
+- 已在本机 Pi 环境安装全局设计 Skills：`frontend-design`（Anthropic，Apache-2.0）与 `ui-ux-pro-max` 系列（MIT）；它们位于 `~/.agents/skills/`，新会话自动发现。
+- 已在本机 `~/.pi/agent/mcp-adapter.json` 配置并验证两个本地 MCP 服务器：`playwright`（`@playwright/mcp@0.0.87`，25 tools）与 `chrome-devtools`（`chrome-devtools-mcp@1.16.0`，37 tools，已关闭遥测与 CrUX 上报）。`node "$HOME/.pi/agent/npm/node_modules/pi-mcp-adapter/cli.js" doctor` 显示全部 `ok`；运行中的旧会话需重启或 `/reload` 后出现。
 
 本地数据默认存放于系统应用数据目录的 `GlowReading` 文件夹（可通过 `GLOW_DATA_DIR` 覆盖）：
 - `glow.db`：SQLite（WAL + FTS5）主数据库；首次从旧版升级时自动无损迁移 `state.json` 并留存 `state.json.v1.bak`。

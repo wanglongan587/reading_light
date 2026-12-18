@@ -75,9 +75,15 @@ actions!(
         Search,
         Palette,
         Shortcuts,
-        ToggleSidebar
+        ToggleSidebar,
+        // 书海覆盖层（信笺抽屉 / 来源笺）内的 Tab 焦点陷阱循环。
+        OnlineLayerTab,
+        OnlineLayerTabPrev
     ]
 );
+
+/// 书海覆盖层自己的按键上下文：比根部的 `Root` 更深，Tab / Shift+Tab 在这里被截住。
+pub(super) const ONLINE_LAYER_CONTEXT: &str = "GlowOnlineLayer";
 
 type RediscoveryTarget = (String, String);
 type RediscoveryItem = (String, String, Option<RediscoveryTarget>);
@@ -105,6 +111,26 @@ enum ShelfTab {
     Catalog,
     SlowRead,
     Opds,
+    /// 书海（M2 · DESIGN §3.4）：找书展开后的第 5 个标签，旧 4 项顺序与索引不变。
+    Online,
+}
+
+impl ShelfTab {
+    /// 标签条渲染顺序的唯一来源：书海固定在第 5 位。
+    pub(super) const ALL: [ShelfTab; 5] = [
+        ShelfTab::Library,
+        ShelfTab::Catalog,
+        ShelfTab::SlowRead,
+        ShelfTab::Opds,
+        ShelfTab::Online,
+    ];
+
+    pub(super) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|tab| *tab == self)
+            .expect("ShelfTab::ALL 必须覆盖全部变体")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -394,6 +420,21 @@ enum Action {
     OpdsRemoveFeed(String),
     OpdsFetchFeed(String),
     OpdsImportEntry(usize),
+    OpdsToggleAcknowledge,
+    // 书海（M2 · DESIGN §3.4）
+    OnlineSearchSubmit,
+    OnlineSelectSource(glow_core::online::ProviderId),
+    /// `bool` = `open_now`：仅当用户点「下载后立即阅读」时下载完成才打开阅读器。
+    OnlineImportEntry(usize, bool),
+    OnlineRetry,
+    OnlineClear,
+    OnlineOpenDetail(usize),
+    OnlineCloseDetail,
+    OnlineOpenSourceSheet,
+    OnlineCloseSourceSheet,
+    OnlineCancelDownload,
+    OnlineToggleDock,
+    OnlineRecomputeSnapshotSha,
     DismissReunion,
     OpenFootnote(String),
     AskAiFootnote,
@@ -464,6 +505,191 @@ enum Action {
     CancelJournalEntryAiReply,
     ClearHighlightNote(String),
 }
+
+// ───────────────────────────── 书海（M2 · DESIGN §3.4） ─────────────────────────────
+
+/// 书海结果区状态：空 / 加载 / 错三态原位静态骨架；`Ready` 表示结果列表已就绪。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OnlineNoticeState {
+    Ready,
+    /// 空态：`searched` 区分「尚未检索」与「检索无结果」。
+    Empty {
+        searched: bool,
+    },
+    Loading,
+    Error(String),
+}
+
+/// 信笺抽屉里的详情状态（静态骨架 / 就绪 / 中文错因）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OnlineDetailState {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+/// 收书篓任务状态：下载中 / 失败 / 完成三态；空篓（`None`）隐藏。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OnlineDockState {
+    Downloading {
+        title: String,
+        entry: usize,
+        open_now: bool,
+    },
+    Failed {
+        title: String,
+        message: String,
+        /// 限速与人工验证只提示、不给重试入口。
+        retryable: bool,
+    },
+    Done {
+        title: String,
+        book_id: String,
+    },
+}
+
+/// 信笺内的下载结果（下载中由收书篓状态表示）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OnlineOutcome {
+    Done { book_id: String, title: String },
+    Failed { message: String, retryable: bool },
+    RateLimited { retry_after_secs: u64 },
+    HumanVerification,
+    ExternalBrowser { url: String, reason: String },
+    AuthRequired,
+    Unavailable { reason: String },
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OnlineRetryTarget {
+    Search,
+    Detail(usize),
+    Download(usize),
+}
+
+/// 信笺主操作区当前提供的动作（渲染与焦点陷阱共用同一份判定）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OnlineDetailActions {
+    /// 尚未发起：主「下载到书架」+ 次「下载后立即阅读」。
+    Download,
+    /// 下载中：只有次「先不收了」。
+    Downloading,
+    /// 完成：主「立即阅读」+ 次「再次下载」。
+    Done,
+    /// 失败（可重试）：主「重试」+ 次「关闭」。
+    Retry,
+    /// 外部浏览器：主「在浏览器打开」（显式，不自动）+ 次「关闭」。
+    ExternalBrowser,
+    /// 只提示（限速 / 人工验证 / 不可下载 / 已取消）：主「关闭」。
+    Notice,
+}
+
+/// 一条纸签行（扁平化后的单来源结果）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OnlineResultRow {
+    pub(super) provider: glow_core::online::ProviderId,
+    pub(super) summary: glow_core::online::BookSummary,
+    /// 登记级许可（`summary.license` 为空时兜底）。
+    pub(super) license: String,
+}
+
+/// 已登记书源的展示信息（常显角标 / 来源笺用；不联网）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OnlineSourceInfo {
+    pub(super) id: glow_core::online::ProviderId,
+    pub(super) source_name: String,
+    pub(super) license: String,
+    pub(super) docs_url: String,
+    pub(super) tos_reviewed_at: String,
+    pub(super) allowed_hosts: Vec<String>,
+    pub(super) download: bool,
+    pub(super) formats: Vec<String>,
+}
+
+pub(super) struct OnlineSearchPayload {
+    pub(super) search_id: u64,
+    pub(super) result:
+        Result<Vec<glow_core::online::OnlineSearchOutcome>, glow_core::online::ProviderError>,
+}
+
+pub(super) struct OnlineDetailPayload {
+    pub(super) entry: usize,
+    pub(super) result: Result<glow_core::online::BookDetail, glow_core::online::ProviderError>,
+}
+
+pub(super) enum OnlineDownloadResult {
+    Bytes {
+        bytes: Vec<u8>,
+        provenance: glow_core::online::ProvenanceRecord,
+        url_hash: String,
+    },
+    ExternalBrowser {
+        url: String,
+        reason: String,
+    },
+    AuthRequired,
+    Unavailable {
+        reason: String,
+    },
+}
+
+pub(super) struct OnlineDownloadPayload {
+    pub(super) entry: usize,
+    pub(super) open_now: bool,
+    pub(super) title: String,
+    /// 用户显式确认条款的自建书源（`user-opds`）：用户自己核验过，参与同步与备份。
+    pub(super) user_owned: bool,
+    pub(super) result: Result<OnlineDownloadResult, glow_core::online::ProviderError>,
+}
+
+pub(super) type OnlineSearchFn =
+    fn(
+        &glow_core::online::ProviderRegistry,
+        &glow_core::online::ProviderContext,
+        &glow_core::online::SearchRequest,
+    )
+        -> Result<Vec<glow_core::online::OnlineSearchOutcome>, glow_core::online::ProviderError>;
+
+pub(super) type OnlineDetailFn =
+    fn(
+        &glow_core::online::ProviderRegistry,
+        &glow_core::online::ProviderContext,
+        &glow_core::online::BookId,
+    ) -> Result<glow_core::online::BookDetail, glow_core::online::ProviderError>;
+
+pub(super) type OnlineDownloadFn =
+    fn(
+        &glow_core::online::ProviderRegistry,
+        &glow_core::online::ProviderContext,
+        &glow_core::online::DownloadRequest,
+    ) -> Result<glow_core::online::DownloadResolution, glow_core::online::ProviderError>;
+
+pub(super) type OnlineFetchFn = fn(
+    &glow_core::online::ProviderContext,
+    &glow_core::online::DownloadTicket,
+) -> Result<Vec<u8>, glow_core::online::ProviderError>;
+
+/// 书海各层自己的焦点句柄：roving 标签、纸签行、信笺、来源笺、收书篓。
+#[derive(Clone)]
+pub(super) struct OnlineFocusHandles {
+    pub(super) tabs: Vec<FocusHandle>,
+    pub(super) rows: Vec<FocusHandle>,
+    pub(super) source_chip: FocusHandle,
+    pub(super) detail_title: FocusHandle,
+    pub(super) detail_primary: FocusHandle,
+    pub(super) detail_secondary: FocusHandle,
+    pub(super) detail_close: FocusHandle,
+    pub(super) sheet_title: FocusHandle,
+    pub(super) sheet_sources: Vec<FocusHandle>,
+    pub(super) sheet_copy: FocusHandle,
+    pub(super) sheet_close: FocusHandle,
+    pub(super) dock_primary: FocusHandle,
+    pub(super) dock_secondary: FocusHandle,
+}
+
+/// 来源笺里的替代源按钮数：4 个已登记 provider + 本地导入。
+pub(super) const ONLINE_SOURCE_SHEET_OPTIONS: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum EchoMemoryLookupState {
@@ -902,6 +1128,10 @@ pub struct ReadingApp {
     mood_input: Entity<TextareaState>,
     breathing_started: Option<Instant>,
     focus_timer_started: Option<Instant>,
+    /// Wall-clock start of the current ordinary reading session. Kept timer-free
+    /// so idle reading still schedules zero wakeups; flushed on page/book leave.
+    reader_session_started: Option<Instant>,
+    reader_session_carry_secs: u64,
     focus_timer_total_secs: u32,
     last_focus_timer_sec: Option<u32>,
     focus_timer_input: Entity<InputState>,
@@ -923,6 +1153,41 @@ pub struct ReadingApp {
     opds_entries: Vec<opds::OpdsEntry>,
     opds_fetch_rx: Option<mpsc::Receiver<anyhow::Result<(String, opds::OpdsFeed)>>>,
     opds_import_rx: Option<mpsc::Receiver<anyhow::Result<Vec<u8>>>>,
+    /// 用户已勾选「我已确认该书源允许程序化访问」。
+    opds_acknowledged: bool,
+    // ── 书海（M2 · DESIGN §3.4）──
+    online_query_input: Entity<InputState>,
+    online_results: Vec<OnlineResultRow>,
+    /// 单来源失败（不把整次搜索当失败）：`(来源名, 中文原因)`。
+    online_source_errors: Vec<(String, String)>,
+    online_search_rx: Option<mpsc::Receiver<OnlineSearchPayload>>,
+    online_detail_rx: Option<mpsc::Receiver<OnlineDetailPayload>>,
+    online_download_rx: Option<mpsc::Receiver<OnlineDownloadPayload>>,
+    online_source_id: Option<glow_core::online::ProviderId>,
+    online_selected: Option<usize>,
+    /// 每次提交自增；结果回来时比对，过期的直接丢弃。
+    online_search_id: u64,
+    online_notice_state: OnlineNoticeState,
+    online_detail_state: OnlineDetailState,
+    online_detail: Option<glow_core::online::BookDetail>,
+    online_dock: Option<OnlineDockState>,
+    online_detail_open: bool,
+    online_source_sheet_open: bool,
+    online_outcome: Option<OnlineOutcome>,
+    online_outcome_entry: Option<usize>,
+    online_retry_target: Option<OnlineRetryTarget>,
+    online_dock_collapsed: bool,
+    /// 来源笺里目录快照 SHA-256 的重算比对结果。
+    online_snapshot_note: Option<String>,
+    online_search_worker: OnlineSearchFn,
+    online_detail_worker: OnlineDetailFn,
+    online_download_worker: OnlineDownloadFn,
+    online_fetch_worker: OnlineFetchFn,
+    online_focus: OnlineFocusHandles,
+    #[cfg(all(test, feature = "ui-test"))]
+    online_gate_override: Option<bool>,
+    #[cfg(all(test, feature = "ui-test"))]
+    online_worker_spawns: usize,
     clip_url_input: Entity<InputState>,
     clip_rx: Option<mpsc::Receiver<ClipResult>>,
     rss_name_input: Entity<InputState>,
@@ -1379,6 +1644,60 @@ impl ReadingApp {
                 "OPDS 1.2 URL (https://.../opds)",
             ))
         });
+        let online_query_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(ph(
+                "书名或关键词（如：静夜思 / 红楼梦）",
+                "Title or keyword (e.g. Walden / Hamlet)",
+            ))
+        });
+        // 只认输入框自己发出的 Enter：输入法组合中平台不会投递 keydown，不会误提交。
+        cx.subscribe_in(
+            &online_query_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && this.page == Page::Shelf
+                    && this.shelf_tab == ShelfTab::Online
+                {
+                    this.act(Action::OnlineSearchSubmit, window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.observe(&online_query_input, |_, _, cx| cx.notify())
+            .detach();
+        let online_focus = OnlineFocusHandles {
+            tabs: (0..ShelfTab::ALL.len())
+                .map(|_| cx.focus_handle())
+                .collect(),
+            rows: Vec::new(),
+            source_chip: cx.focus_handle(),
+            detail_title: cx.focus_handle(),
+            detail_primary: cx.focus_handle(),
+            detail_secondary: cx.focus_handle(),
+            detail_close: cx.focus_handle(),
+            sheet_title: cx.focus_handle(),
+            sheet_sources: (0..ONLINE_SOURCE_SHEET_OPTIONS)
+                .map(|_| cx.focus_handle())
+                .collect(),
+            sheet_copy: cx.focus_handle(),
+            sheet_close: cx.focus_handle(),
+            dock_primary: cx.focus_handle(),
+            dock_secondary: cx.focus_handle(),
+        };
+        // 书海覆盖层的 Tab / Shift+Tab：比根部的 Root 上下文更深，命中后停住传播。
+        let online_layer_keys_bound = cx
+            .key_bindings()
+            .borrow()
+            .bindings_for_action(&OnlineLayerTab)
+            .next()
+            .is_some();
+        if !online_layer_keys_bound {
+            cx.bind_keys([
+                KeyBinding::new("tab", OnlineLayerTab, Some(ONLINE_LAYER_CONTEXT)),
+                KeyBinding::new("shift-tab", OnlineLayerTabPrev, Some(ONLINE_LAYER_CONTEXT)),
+            ]);
+        }
         let clip_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(ph(
                 "粘贴长文网页 URL（https://...），自动去噪提纯为微光书页",
@@ -1562,6 +1881,8 @@ impl ReadingApp {
             mood_input,
             breathing_started: None,
             focus_timer_started: None,
+            reader_session_started: None,
+            reader_session_carry_secs: 0,
             focus_timer_total_secs: 25 * 60,
             last_focus_timer_sec: None,
             focus_timer_input,
@@ -1583,6 +1904,36 @@ impl ReadingApp {
             opds_entries: vec![],
             opds_fetch_rx: None,
             opds_import_rx: None,
+            opds_acknowledged: false,
+            online_query_input,
+            online_results: vec![],
+            online_source_errors: vec![],
+            online_search_rx: None,
+            online_detail_rx: None,
+            online_download_rx: None,
+            online_source_id: None,
+            online_selected: None,
+            online_search_id: 0,
+            online_notice_state: OnlineNoticeState::Empty { searched: false },
+            online_detail_state: OnlineDetailState::Loading,
+            online_detail: None,
+            online_dock: None,
+            online_detail_open: false,
+            online_source_sheet_open: false,
+            online_outcome: None,
+            online_outcome_entry: None,
+            online_retry_target: None,
+            online_dock_collapsed: false,
+            online_snapshot_note: None,
+            online_search_worker: glow_core::online::search_all,
+            online_detail_worker: glow_core::online::detail,
+            online_download_worker: glow_core::online::resolve_download,
+            online_fetch_worker: glow_core::online::fetch_ready_ticket,
+            online_focus,
+            #[cfg(all(test, feature = "ui-test"))]
+            online_gate_override: None,
+            #[cfg(all(test, feature = "ui-test"))]
+            online_worker_spawns: 0,
             clip_url_input,
             clip_rx: None,
             rss_name_input,
@@ -2253,6 +2604,16 @@ impl ReadingApp {
                 cx,
             );
         });
+        self.online_query_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "书名或关键词（如：静夜思 / 红楼梦）",
+                    "Title or keyword (e.g. Walden / Hamlet)",
+                ),
+                window,
+                cx,
+            );
+        });
         self.clip_url_input.update(cx, |s, cx| {
             s.set_placeholder(
                 ph(
@@ -2336,6 +2697,45 @@ impl ReadingApp {
             book_title,
         }
     }
+    /// Begin counting ordinary reading time once the book is actually visible.
+    pub(super) fn begin_reader_session(&mut self) {
+        if self.reader_session_started.is_none()
+            && self.page == Page::Reader
+            && self.opened
+            && self.focus_timer_started.is_none()
+            && self.is_window_foreground_visible()
+        {
+            self.reader_session_started = Some(Instant::now());
+        }
+    }
+
+    /// Flush the current reading session into the same `reading_sessions` table
+    /// used by the quiet timer, so the journal calendar reflects everyday reading.
+    pub(super) fn flush_reader_session(&mut self) {
+        let Some(started) = self.reader_session_started.take() else {
+            return;
+        };
+        let secs = started.elapsed().as_secs();
+        self.record_reader_seconds(secs);
+    }
+
+    pub(super) fn record_reader_seconds(&mut self, secs: u64) {
+        // The explicit focus timer logs its own full span; do not double count.
+        if self.focus_timer_started.is_some() || secs == 0 {
+            return;
+        }
+        let total = self.reader_session_carry_secs.saturating_add(secs);
+        let mins = (total / 60) as u32;
+        self.reader_session_carry_secs = total % 60;
+        if mins == 0 {
+            return;
+        }
+        let today = today_ymd();
+        if self.store.add_reading_minutes(mins, &today).is_ok() {
+            self.save();
+        }
+    }
+
     fn active_soundscape_preset(&self) -> SoundscapePreset {
         self.store
             .state
@@ -2395,14 +2795,27 @@ impl ReadingApp {
             return Ok(self.tr("自定义环境音", "Custom Soundscape").into());
         }
         let mix = self.active_soundscape_mix();
-        let label = if self.locale().is_english() {
-            SoundscapePreset::from_id(self.active_soundscape_preset().id())
-                .filter(|_| !mix.is_silent())
-                .map(|p| p.label_for(true).to_owned())
-                .unwrap_or_else(|| mix.summary_label())
-        } else {
-            mix.summary_label()
-        };
+        let en = self.locale().is_english();
+        let recipe_label = mix.recipe.as_deref().and_then(|recipe_id| {
+            crate::soundscape::MIXER_RECIPES
+                .iter()
+                .find(|(id, _, _)| *id == recipe_id)
+                .map(|(id, zh, _)| {
+                    crate::soundscape::mixer_recipe_text(id, zh, "", en)
+                        .0
+                        .to_owned()
+                })
+        });
+        let label = recipe_label.unwrap_or_else(|| {
+            if en {
+                SoundscapePreset::from_id(self.active_soundscape_preset().id())
+                    .filter(|_| !mix.is_silent())
+                    .map(|p| p.label_for(true).to_owned())
+                    .unwrap_or_else(|| mix.summary_label())
+            } else {
+                mix.summary_label()
+            }
+        });
         if let Some((_, sink, Some(handle))) = &self.audio {
             handle.apply_mix(&mix);
             handle.set_ducking(
@@ -2904,6 +3317,219 @@ impl ReadingApp {
         )
     }
 
+    // ───────────────────────────── 书海（M2 · DESIGN §3.4） ─────────────────────────────
+
+    /// 命令层硬禁用：core 门禁（网络加固完成 ∧ DESIGN 首行 v2.4）；ui-test 可显式关掉做负向断言。
+    pub(super) fn online_commands_enabled(&self) -> bool {
+        #[cfg(all(test, feature = "ui-test"))]
+        if let Some(override_gate) = self.online_gate_override {
+            return override_gate;
+        }
+        glow_core::online::online_enabled()
+    }
+
+    /// 硬禁用时**直接**返回 core 的中文文案：不建 rx、不起线程、不发网络。
+    pub(super) fn ensure_online_enabled(&self) -> anyhow::Result<()> {
+        if self.online_commands_enabled() {
+            return Ok(());
+        }
+        anyhow::bail!(glow_core::online::ONLINE_DISABLED_MESSAGE_ZH)
+    }
+
+    pub(super) fn online_now_secs(&self) -> u64 {
+        #[cfg(any(test, feature = "ui-test"))]
+        if let Some(now) = self.test_utc_now {
+            return now.unix_timestamp().max(0) as u64;
+        }
+        time::OffsetDateTime::now_utc().unix_timestamp().max(0) as u64
+    }
+
+    pub(super) fn online_registry(&self) -> glow_core::online::ProviderRegistry {
+        glow_core::online::ProviderRegistry::with_user_opds_feeds(
+            self.store.state.opds_feeds.clone(),
+        )
+    }
+
+    /// 书海上下文：在线 provider 永远走 `Production`；只有用户已确认的自建书源主机被放宽。
+    pub(super) fn online_context(&self) -> glow_core::online::ProviderContext {
+        let hosts = self
+            .store
+            .state
+            .opds_feeds
+            .iter()
+            .filter_map(|feed| glow_core::netguard::parse_remote_url(&feed.url).ok())
+            .map(|url| url.host);
+        glow_core::online::ProviderContext::new(
+            glow_core::online::default_cache_dir(&self.store.root),
+            glow_core::netguard::NetworkPolicy::Production,
+            self.online_now_secs(),
+        )
+        .with_user_feed_hosts(hosts)
+    }
+
+    /// 已登记书源（白名单）展示信息；不联网。
+    pub(super) fn online_sources(&self) -> Vec<OnlineSourceInfo> {
+        let registry = self.online_registry();
+        registry
+            .registrations()
+            .iter()
+            .map(|registration| {
+                let capabilities = registration.provider.capabilities();
+                OnlineSourceInfo {
+                    id: registration.id.clone(),
+                    source_name: registration.source_name.clone(),
+                    license: registration.license.clone(),
+                    docs_url: registration.docs_url.clone(),
+                    tos_reviewed_at: registration.tos_reviewed_at.clone(),
+                    allowed_hosts: registration.allowed_hosts.clone(),
+                    download: capabilities.download,
+                    formats: capabilities.formats,
+                }
+            })
+            .collect()
+    }
+
+    /// 本地目录快照登记的 provenance（只读本地缓存文件，不联网）。
+    pub(super) fn online_snapshot_provenance(&self) -> Option<glow_core::online::ProvenanceRecord> {
+        let path = glow_core::online::default_cache_dir(&self.store.root)
+            .join(glow_core::online::GUTENBERG_PROVENANCE_FILE);
+        let text = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub(super) fn online_snapshot_recorded_sha(&self) -> Option<String> {
+        self.online_snapshot_provenance()
+            .map(|record| record.sha256)
+            .filter(|sha| !sha.is_empty())
+    }
+
+    /// 后台任务：`notifying_channel` + `std::thread::spawn`（与 OPDS / RSS 同一范式）。
+    fn spawn_online_worker<T: Send + 'static>(
+        &mut self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> mpsc::Receiver<T> {
+        let (tx, rx) = self.notifying_channel();
+        #[cfg(all(test, feature = "ui-test"))]
+        {
+            self.online_worker_spawns = self.online_worker_spawns.wrapping_add(1);
+        }
+        std::thread::spawn(move || {
+            let _ = tx.send(job());
+        });
+        rx
+    }
+
+    /// 当前选中行的下载阶段（主 / 次操作集合）。
+    pub(super) fn online_detail_actions(&self) -> OnlineDetailActions {
+        let Some(entry) = self.online_selected else {
+            return OnlineDetailActions::Download;
+        };
+        if matches!(
+            &self.online_dock,
+            Some(OnlineDockState::Downloading { entry: busy, .. }) if *busy == entry
+        ) {
+            return OnlineDetailActions::Downloading;
+        }
+        if self.online_outcome_entry != Some(entry) {
+            return OnlineDetailActions::Download;
+        }
+        match self.online_outcome.as_ref() {
+            Some(OnlineOutcome::Done { .. }) => OnlineDetailActions::Done,
+            Some(OnlineOutcome::Failed {
+                retryable: true, ..
+            }) => OnlineDetailActions::Retry,
+            Some(OnlineOutcome::ExternalBrowser { .. }) => OnlineDetailActions::ExternalBrowser,
+            Some(OnlineOutcome::Failed { .. })
+            | Some(OnlineOutcome::RateLimited { .. })
+            | Some(OnlineOutcome::HumanVerification)
+            | Some(OnlineOutcome::AuthRequired)
+            | Some(OnlineOutcome::Unavailable { .. })
+            | Some(OnlineOutcome::Cancelled) => OnlineDetailActions::Notice,
+            None => OnlineDetailActions::Download,
+        }
+    }
+
+    /// 覆盖层（信笺 / 来源笺）内参与 Tab 循环的焦点句柄，顺序即 Tab 序。
+    pub(super) fn online_layer_focus_targets(&self) -> Vec<FocusHandle> {
+        if self.online_source_sheet_open {
+            // 替代源按钮数 = 已登记书源数 + 本地导入（上限 ONLINE_SOURCE_SHEET_OPTIONS）。
+            let options = (self.online_sources().len() + 1).min(ONLINE_SOURCE_SHEET_OPTIONS);
+            let mut targets = vec![self.online_focus.sheet_title.clone()];
+            targets.extend(
+                self.online_focus
+                    .sheet_sources
+                    .iter()
+                    .take(options)
+                    .cloned(),
+            );
+            targets.push(self.online_focus.sheet_copy.clone());
+            targets.push(self.online_focus.sheet_close.clone());
+            return targets;
+        }
+        if self.online_detail_open {
+            let mut targets = vec![self.online_focus.detail_title.clone()];
+            match self.online_detail_actions() {
+                OnlineDetailActions::Download
+                | OnlineDetailActions::Done
+                | OnlineDetailActions::Retry
+                | OnlineDetailActions::ExternalBrowser => {
+                    targets.push(self.online_focus.detail_primary.clone());
+                    targets.push(self.online_focus.detail_secondary.clone());
+                }
+                OnlineDetailActions::Downloading => {
+                    targets.push(self.online_focus.detail_secondary.clone());
+                }
+                OnlineDetailActions::Notice => {
+                    targets.push(self.online_focus.detail_primary.clone());
+                }
+            }
+            targets.push(self.online_focus.detail_close.clone());
+            return targets;
+        }
+        Vec::new()
+    }
+
+    /// 覆盖层内的 Tab / Shift+Tab 循环：只在当前层的句柄里转，不逃到背景。
+    pub(super) fn cycle_online_layer_focus(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets = self.online_layer_focus_targets();
+        if targets.is_empty() {
+            return;
+        }
+        let current = targets.iter().position(|handle| handle.is_focused(window));
+        let next = match (current, forward) {
+            (Some(idx), true) => (idx + 1) % targets.len(),
+            (Some(idx), false) => (idx + targets.len() - 1) % targets.len(),
+            (None, true) => 0,
+            (None, false) => targets.len() - 1,
+        };
+        window.focus(&targets[next], cx);
+        cx.notify();
+    }
+
+    /// 关闭信笺后把焦点还给原行（Esc / 关闭钮 / 遮罩同一路径）。
+    pub(super) fn focus_online_row(
+        &self,
+        entry: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match entry.and_then(|idx| self.online_focus.rows.get(idx).cloned()) {
+            Some(handle) => window.focus(&handle, cx),
+            None => window.focus(&self.focus, cx),
+        }
+    }
+
+    pub(super) fn online_layer_visible(&self) -> bool {
+        self.page == Page::Shelf
+            && self.shelf_tab == ShelfTab::Online
+            && (self.online_detail_open || self.online_source_sheet_open)
+    }
+
     pub(super) fn is_window_foreground_visible(&self) -> bool {
         self.window_visible && self.window_active
     }
@@ -2988,6 +3614,15 @@ impl ReadingApp {
             }));
         }
         let fg = self.is_window_foreground_visible();
+        // Ordinary reading time only accrues while the reader is foreground-visible.
+        // Minimizing or switching away flushes the span; returning starts a new one.
+        if self.page == Page::Reader {
+            if fg {
+                self.begin_reader_session();
+            } else {
+                self.flush_reader_session();
+            }
+        }
         if self.page == Page::Radio {
             if !fg {
                 self.park_radio_webview(cx);
@@ -3318,6 +3953,23 @@ impl ReadingApp {
         false
     }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 书海层（最顶层优先）：来源笺 → 信笺（还焦原行）→ 清搜索 → 才轮到收找书。
+        if self.page == Page::Shelf && self.shelf_tab == ShelfTab::Online {
+            if self.online_source_sheet_open {
+                self.act(Action::OnlineCloseSourceSheet, window, cx);
+                return;
+            }
+            if self.online_detail_open {
+                self.act(Action::OnlineCloseDetail, window, cx);
+                return;
+            }
+            if !self.online_query_input.read(cx).value().trim().is_empty()
+                || !self.online_results.is_empty()
+            {
+                self.act(Action::OnlineClear, window, cx);
+                return;
+            }
+        }
         if self.is_theme_editor_open() {
             self.act(Action::RequestCloseThemeEditor, window, cx);
         } else if self.active_modal.is_some() {
@@ -3351,7 +4003,11 @@ impl ReadingApp {
             self.journal_search_open = false;
             window.focus(&self.focus, cx);
             cx.notify();
-        } else if self.page == Page::Shelf && (self.shelf_search_open || self.shelf_discover_open) {
+        } else if self.page == Page::Shelf
+            && (self.shelf_search_open
+                || self.shelf_discover_open
+                || self.shelf_tab != ShelfTab::Library)
+        {
             if self.shelf_search_open {
                 self.shelf_search_open = false;
                 self.shelf_filter = ShelfFilter::All;
@@ -3590,6 +4246,8 @@ impl ReadingApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Leaving or switching books ends the previous ordinary reading span.
+        self.flush_reader_session();
         if bump_session {
             self.session_seq = self.session_seq.wrapping_add(1);
             self.session = format!(
@@ -3808,7 +4466,7 @@ impl Render for ReadingApp {
                 self.pending_page_report = target;
             }
         }
-        let main = v_flex().flex_1().h_full().min_w_0().child(
+        let mut main = v_flex().flex_1().h_full().min_w_0().child(
             div()
                 .flex_1()
                 .min_h_0()
@@ -3819,6 +4477,12 @@ impl Render for ReadingApp {
                 })
                 .child(page),
         );
+        // 收书篓：书房页底部状态条，与内容区同列（不遮内容、不压底栏、不夺焦；空篓隐藏）。
+        if self.page == Page::Shelf
+            && let Some(dock) = self.online_dock_bar(cx)
+        {
+            main = main.child(dock);
+        }
         let mut root = h_flex()
             .relative()
             .id("glow-app")
@@ -3924,7 +4588,9 @@ impl Render for ReadingApp {
                     .absolute()
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .opacity(if dark { 0.05 } else { 0.035 }),
+                    // Let the window scene read as a soft watercolour wash rather than
+                    // a nearly invisible tint; paper cards still sit opaque above it.
+                    .opacity(if dark { 0.13 } else { 0.20 }),
             );
         }
         if self.is_sidebar_visible() {
@@ -3962,6 +4628,14 @@ impl Render for ReadingApp {
             };
             root = root.child(modal_el);
         }
+        // 书海覆盖层（信笺抽屉 / 来源笺）：模态，阻断背景点击与焦点；Esc 先关它。
+        if self.online_layer_visible() {
+            root = root.child(if self.online_source_sheet_open {
+                self.online_source_sheet(cx)
+            } else {
+                self.online_detail_drawer(window, cx)
+            });
+        }
         root
     }
 }
@@ -3973,6 +4647,8 @@ impl Drop for ReadingApp {
         if let Some(radio) = self.radio_player.take() {
             radio.stop();
         }
+        // Closing the window must not lose the current ordinary reading span.
+        self.flush_reader_session();
         let _ = self.store.save();
         if !cfg!(test)
             && self.store.state.sync.auto_sync_on_exit

@@ -118,10 +118,12 @@ fn opds_catalog_fetch_downloads_and_imports_epub() {
     let mut store = setup.open_store().unwrap();
     let feed_url = stub.url("/opds/feed.xml");
     store
-        .add_opds_feed("测试 OPDS".into(), feed_url.clone())
+        .add_opds_feed_acknowledged("测试 OPDS".into(), feed_url.clone(), true)
         .unwrap();
 
-    let feed = opds::fetch_feed(&feed_url).unwrap();
+    let feed =
+        opds::fetch_feed_with_policy(&feed_url, glow_core::netguard::NetworkPolicy::DevLoopback)
+            .unwrap();
     assert_eq!(feed.title, "微光测试书源");
     assert_eq!(
         feed.entries.len(),
@@ -131,7 +133,9 @@ fn opds_catalog_fetch_downloads_and_imports_epub() {
     assert_eq!(feed.entries[0].title, "山坡灯火");
 
     let dl_url = feed.entries[0].epub_url.as_deref().unwrap();
-    let downloaded = opds::download_epub(dl_url).unwrap();
+    let downloaded =
+        opds::download_epub_with_policy(dl_url, glow_core::netguard::NetworkPolicy::DevLoopback)
+            .unwrap();
     let book_id = store.import_epub_bytes(downloaded).unwrap();
 
     // Reopen Store and verify book + EPUB file persist
@@ -147,13 +151,25 @@ fn opds_catalog_fetch_downloads_and_imports_epub() {
     );
 
     // Fault / corrupt XML checks
-    assert!(opds::fetch_feed(&stub.url("/opds/missing.xml")).is_err());
+    assert!(
+        opds::fetch_feed_with_policy(
+            &stub.url("/opds/missing.xml"),
+            glow_core::netguard::NetworkPolicy::DevLoopback
+        )
+        .is_err()
+    );
     stub.register_route(
         "/opds/corrupt.xml",
         "application/xml",
         b"<not-valid-xml".to_vec(),
     );
-    assert!(opds::fetch_feed(&stub.url("/opds/corrupt.xml")).is_err());
+    assert!(
+        opds::fetch_feed_with_policy(
+            &stub.url("/opds/corrupt.xml"),
+            glow_core::netguard::NetworkPolicy::DevLoopback
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -277,7 +293,12 @@ fn web_clipper_fetch_sanitizes_and_imports_article_epub() {
     );
 
     let article_url = stub.url("/articles/calm.html");
-    let epub_bytes = clipper::fetch_to_epub(&article_url).unwrap();
+    let article = clipper::fetch_and_extract_with_policy(
+        &article_url,
+        glow_core::netguard::NetworkPolicy::DevLoopback,
+    )
+    .unwrap();
+    let epub_bytes = clipper::article_to_epub(&article).unwrap();
 
     let mut store = setup.open_store().unwrap();
     let book_id = store
@@ -307,5 +328,11 @@ fn web_clipper_fetch_sanitizes_and_imports_article_epub() {
         1,
         FaultAction::text_status(500, "clip failed"),
     );
-    assert!(clipper::fetch_to_epub(&article_url).is_err());
+    assert!(
+        clipper::fetch_and_extract_with_policy(
+            &article_url,
+            glow_core::netguard::NetworkPolicy::DevLoopback
+        )
+        .is_err()
+    );
 }

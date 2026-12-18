@@ -24,6 +24,13 @@ impl BookSource {
 
 // Only for on-screen previews. Authorization for AI requests still verifies the
 // current file and position independently, including when a reply arrives.
+type PreviewLoadResult = (
+    SpoilerSafeContext,
+    Option<usize>,
+    Option<usize>,
+    Option<String>,
+);
+
 struct PreviewInput {
     source: Option<BookSource>,
     title: String,
@@ -52,7 +59,7 @@ impl PreviewInput {
                     .map(|h| (&h.cfi, h.text.trim().is_empty())))
     }
 
-    fn load(&self, path: PathBuf) -> Option<(SpoilerSafeContext, Option<usize>, Option<usize>)> {
+    fn load(&self, path: PathBuf) -> Option<PreviewLoadResult> {
         let parsed = book_context::parse_epub_book(&fs::read(path).ok()?).ok()?;
         let ctx = book_context::context_from_parsed(
             &parsed,
@@ -63,6 +70,32 @@ impl PreviewInput {
             self.progress,
         )
         .ok()?;
+        // At the opening character of a chapter, the spoiler context's recent_tail
+        // deliberately falls back to the previous chapter for AI safety. The shelf
+        // preview should instead show the opening of the chapter named above it.
+        // Only show the chapter opening when the boundary is trustworthy: a fresh
+        // book at 0% (progress <= 1%) or a resolved boundary with verified read text.
+        // A CFI at offset 0 that conflicts with progress > 0 resolves to the earliest
+        // boundary and must not leak unread chapter text into the shelf preview.
+        let boundary_consistent = ctx.progress_percent > 0 || self.progress.unwrap_or(0.0) <= 0.01;
+        let chapter_start_excerpt = if boundary_consistent {
+            parsed
+                .chapter(ctx.cutoff_chapter_index)
+                .and_then(chapter_opening_excerpt)
+        } else {
+            None
+        };
+        let near_tail = ReadingApp::resume_excerpt(&ctx);
+        // At the exact chapter opening, the spoiler context's `recent_tail`
+        // intentionally falls back to the previous chapter; prefer the opening
+        // of the chapter named on the card. Mid-chapter, prefer the verified
+        // tail and only fall back to the chapter opening when the tail has no
+        // prose yet (e.g. boundary sits on a heading or first paragraph CFI).
+        let excerpt = if ctx.cutoff_char_offset == 0 && boundary_consistent {
+            chapter_start_excerpt.or(near_tail)
+        } else {
+            near_tail.or(chapter_start_excerpt)
+        };
         let mut latest = None;
         let mut nonempty = None;
         for (index, (cfi, empty)) in self.highlights.iter().enumerate().rev() {
@@ -74,7 +107,37 @@ impl PreviewInput {
                 }
             }
         }
-        Some((ctx, latest, nonempty))
+        Some((ctx, latest, nonempty, excerpt))
+    }
+}
+
+fn chapter_opening_excerpt(chapter: &glow_core::book_context::BookChapter) -> Option<String> {
+    let title = chapter.title.trim();
+    let mut picked: Vec<&str> = Vec::new();
+    for para in &chapter.paragraphs {
+        let clean = para.trim();
+        if clean.is_empty() || clean == title {
+            continue;
+        }
+        picked.push(clean);
+        if picked.iter().map(|p| p.chars().count()).sum::<usize>() >= 120 || picked.len() >= 2 {
+            break;
+        }
+    }
+    if picked.is_empty() && !chapter.text.trim().is_empty() {
+        picked.push(chapter.text.trim());
+    }
+    let joined = picked.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.chars().count() > 176 {
+        Some(format!(
+            "{}…",
+            trimmed.chars().take(176).collect::<String>().trim_end()
+        ))
+    } else {
+        Some(trimmed.to_owned())
     }
 }
 
@@ -90,9 +153,14 @@ pub(super) struct ShelfExcerptCache {
 impl ShelfExcerptCache {
     fn apply(
         &mut self,
-        (context, latest, nonempty): (SpoilerSafeContext, Option<usize>, Option<usize>),
+        (context, latest, nonempty, excerpt): (
+            SpoilerSafeContext,
+            Option<usize>,
+            Option<usize>,
+            Option<String>,
+        ),
     ) {
-        self.excerpt = ReadingApp::resume_excerpt(&context);
+        self.excerpt = excerpt;
         self.context = Some(context);
         self.latest = latest;
         self.nonempty = nonempty;

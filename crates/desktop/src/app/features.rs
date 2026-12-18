@@ -931,9 +931,15 @@ impl ReadingApp {
                     ));
                     cx.notify();
                 }
-                Ok(Err(err)) => {
+                Ok(Err(_err)) => {
                     self.opds_fetch_rx = None;
-                    self.error = Some(format!("拉取 OPDS 书源失败：{err}"));
+                    self.error = Some(
+                        self.tr(
+                            "无法连接这个 OPDS 书源。请检查地址是否可访问、网络是否正常，然后再试一次。",
+                            "Could not reach this OPDS catalog. Check that the address is reachable and your network is online, then try again.",
+                        )
+                        .into(),
+                    );
                     cx.notify();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -979,7 +985,117 @@ impl ReadingApp {
             }
         }
 
-        // 10. Poll Web Article Clipper fetch & distillation
+        // 10. Poll 书海检索结果（比对 search_id，过期的直接丢弃）
+        if let Some(res) = self.online_search_rx.as_ref().map(|rx| rx.try_recv()) {
+            match res {
+                Ok(payload) => {
+                    self.online_search_rx = None;
+                    if payload.search_id == self.online_search_id {
+                        self.finish_online_search(payload, cx);
+                    }
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.online_search_rx = None;
+                    if self.online_notice_state == OnlineNoticeState::Loading {
+                        self.online_notice_state = OnlineNoticeState::Error(
+                            self.tr(
+                                "检索任务已中断，请重试。",
+                                "The search task was interrupted. Please retry.",
+                            )
+                            .to_owned(),
+                        );
+                        self.online_retry_target = Some(OnlineRetryTarget::Search);
+                    }
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 11. Poll 书海详情（信笺）
+        if let Some(res) = self.online_detail_rx.as_ref().map(|rx| rx.try_recv()) {
+            match res {
+                Ok(payload) => {
+                    self.online_detail_rx = None;
+                    if self.online_selected == Some(payload.entry) {
+                        match payload.result {
+                            Ok(detail) => {
+                                self.online_detail = Some(detail);
+                                self.online_detail_state = OnlineDetailState::Ready;
+                            }
+                            Err(err) => {
+                                self.online_detail = None;
+                                self.online_detail_state =
+                                    OnlineDetailState::Error(err.to_string());
+                                self.online_retry_target =
+                                    Some(OnlineRetryTarget::Detail(payload.entry));
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.online_detail_rx = None;
+                    if self.online_detail_open {
+                        self.online_detail_state = OnlineDetailState::Error(
+                            self.tr(
+                                "详情任务已中断，请重试。",
+                                "The detail task was interrupted. Please retry.",
+                            )
+                            .to_owned(),
+                        );
+                    }
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 12. Poll 书海下载 → 校验 → 入库（仅 open_now 才打开阅读器）
+        if let Some(res) = self.online_download_rx.as_ref().map(|rx| rx.try_recv()) {
+            match res {
+                Ok(payload) => {
+                    self.online_download_rx = None;
+                    self.finish_online_download(payload, window, cx);
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.online_download_rx = None;
+                    let title = match self.online_dock.take() {
+                        Some(OnlineDockState::Downloading { title, entry, .. }) => {
+                            self.online_outcome_entry = Some(entry);
+                            Some(title)
+                        }
+                        other => {
+                            self.online_dock = other;
+                            None
+                        }
+                    };
+                    let message = self
+                        .tr(
+                            "下载任务已中断，没有产生任何文件，可以重试。",
+                            "The download task was interrupted. Nothing was written; you can retry.",
+                        )
+                        .to_owned();
+                    if let Some(title) = title {
+                        self.online_dock = Some(OnlineDockState::Failed {
+                            title,
+                            message: message.clone(),
+                            retryable: true,
+                        });
+                    }
+                    self.online_outcome = Some(OnlineOutcome::Failed {
+                        message,
+                        retryable: true,
+                    });
+                    cx.notify();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // 13. Poll Web Article Clipper fetch & distillation
         if let Some(res) = self.clip_rx.as_ref().map(|rx| rx.try_recv()) {
             match res {
                 Ok(Ok((epub_bytes, open_after))) => {
@@ -1058,6 +1174,215 @@ impl ReadingApp {
         }
     }
 
+    /// 检索结果落地：单来源失败只记一行中文提示，不把整次搜索当失败。
+    fn finish_online_search(&mut self, payload: OnlineSearchPayload, cx: &mut Context<Self>) {
+        match payload.result {
+            Ok(outcomes) => {
+                let mut rows = Vec::new();
+                let mut errors = Vec::new();
+                for outcome in outcomes {
+                    if let Some(err) = outcome.error {
+                        errors.push((outcome.source_name.clone(), err.to_string()));
+                    }
+                    let Some(page) = outcome.page else {
+                        continue;
+                    };
+                    for summary in page.items {
+                        rows.push(OnlineResultRow {
+                            provider: outcome.provider.clone(),
+                            license: outcome.license.clone(),
+                            summary,
+                        });
+                    }
+                }
+                self.online_focus.rows = (0..rows.len()).map(|_| cx.focus_handle()).collect();
+                self.online_results = rows;
+                self.online_source_errors = errors;
+                if !self.online_results.is_empty() {
+                    self.online_notice_state = OnlineNoticeState::Ready;
+                    self.online_retry_target = None;
+                } else if !self.online_source_errors.is_empty() {
+                    let reasons = self
+                        .online_source_errors
+                        .iter()
+                        .map(|(name, message)| format!("{name}：{message}"))
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    self.online_notice_state = OnlineNoticeState::Error(reasons);
+                    self.online_retry_target = Some(OnlineRetryTarget::Search);
+                } else {
+                    self.online_notice_state = OnlineNoticeState::Empty { searched: true };
+                    self.online_retry_target = None;
+                }
+            }
+            Err(err) => {
+                self.online_results.clear();
+                self.online_focus.rows.clear();
+                self.online_source_errors.clear();
+                self.online_notice_state = OnlineNoticeState::Error(err.to_string());
+                self.online_retry_target = Some(OnlineRetryTarget::Search);
+            }
+        }
+    }
+
+    /// 下载结果落地：校验 → 入库（带 provenance）→ 只有 `open_now` 才打开阅读器。
+    fn finish_online_download(
+        &mut self,
+        payload: OnlineDownloadPayload,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dock_had_focus = self.online_focus.dock_primary.is_focused(window)
+            || self.online_focus.dock_secondary.is_focused(window);
+        let entry = payload.entry;
+        let title = payload.title.clone();
+        match payload.result {
+            Ok(OnlineDownloadResult::Bytes {
+                bytes,
+                provenance,
+                url_hash,
+            }) => {
+                // 用户显式确认条款的自建书源 = 用户自己核验过 → 参与同步/备份；
+                // 第三方在线书源只有在能把登记的哈希在下载字节上重算比对时才算「已核验」。
+                let verified = payload.user_owned
+                    || (!provenance.sha256.is_empty()
+                        && glow_core::online::sha256_hex(&bytes) == provenance.sha256);
+                let source = glow_core::BookSource::from_provenance(
+                    "online",
+                    &provenance,
+                    &url_hash,
+                    verified,
+                );
+                let source_name = provenance.source_name.clone();
+                match self.store.import_epub_bytes_with_source(
+                    bytes,
+                    "online",
+                    &["书海", source_name.as_str()],
+                    source,
+                ) {
+                    Ok(book_id) => {
+                        self.online_dock = Some(OnlineDockState::Done {
+                            title: title.clone(),
+                            book_id: book_id.clone(),
+                        });
+                        self.online_outcome = Some(OnlineOutcome::Done {
+                            book_id: book_id.clone(),
+                            title: title.clone(),
+                        });
+                        self.online_outcome_entry = Some(entry);
+                        self.online_retry_target = None;
+                        if payload.open_now {
+                            if let Err(err) = self.open(&book_id, window, cx) {
+                                self.error = Some(err.to_string());
+                            }
+                            return;
+                        }
+                        self.set_notice(format!("已把《{title}》收入书房。"));
+                    }
+                    Err(err) => {
+                        let message = format!("{}：{err}", self.tr("入库失败", "Import failed"));
+                        self.online_dock = Some(OnlineDockState::Failed {
+                            title,
+                            message: message.clone(),
+                            retryable: true,
+                        });
+                        self.online_outcome = Some(OnlineOutcome::Failed {
+                            message,
+                            retryable: true,
+                        });
+                        self.online_outcome_entry = Some(entry);
+                        self.online_retry_target = Some(OnlineRetryTarget::Download(entry));
+                    }
+                }
+            }
+            Ok(OnlineDownloadResult::ExternalBrowser { url, reason }) => {
+                self.online_dock = None;
+                self.online_outcome = Some(OnlineOutcome::ExternalBrowser { url, reason });
+                self.online_outcome_entry = Some(entry);
+                self.online_retry_target = None;
+                self.set_notice(
+                    self.tr(
+                        "该书源不提供程序化下载：请在浏览器下载后用「导入」收入书房。",
+                        "This source offers no programmatic download. Download it in your browser, then use Import.",
+                    )
+                    .to_owned(),
+                );
+            }
+            Ok(OnlineDownloadResult::AuthRequired) => {
+                let message = self
+                    .tr(
+                        "该书源需要登录凭据；本应用不代存任何第三方账号，请改用外部浏览器或自建书源。",
+                        "This source needs credentials. Glow Reading never stores third-party accounts; use your browser or a self-hosted source.",
+                    )
+                    .to_owned();
+                self.online_dock = None;
+                self.online_outcome = Some(OnlineOutcome::AuthRequired);
+                self.online_outcome_entry = Some(entry);
+                self.online_retry_target = None;
+                self.set_notice(message);
+            }
+            Ok(OnlineDownloadResult::Unavailable { reason }) => {
+                self.online_dock = None;
+                self.online_outcome = Some(OnlineOutcome::Unavailable { reason });
+                self.online_outcome_entry = Some(entry);
+                self.online_retry_target = None;
+            }
+            Err(err) => {
+                // 限速与人工验证：只提示、不自动重试、不伪装。
+                let (message, retryable, outcome) = match &err {
+                    glow_core::online::ProviderError::RateLimited { retry_after_secs } => (
+                        format!(
+                            "{}（{retry_after_secs} {}）",
+                            self.tr("对方要求稍后再试", "The source asks you to try again later"),
+                            self.tr("秒后", "seconds")
+                        ),
+                        false,
+                        OnlineOutcome::RateLimited {
+                            retry_after_secs: *retry_after_secs,
+                        },
+                    ),
+                    glow_core::online::ProviderError::HumanVerificationRequired => (
+                        self.tr(
+                            "该来源要求人工验证，未自动继续。",
+                            "This source requires human verification; nothing was retried automatically.",
+                        )
+                        .to_owned(),
+                        false,
+                        OnlineOutcome::HumanVerification,
+                    ),
+                    glow_core::online::ProviderError::Disabled => (
+                        glow_core::online::ONLINE_DISABLED_MESSAGE_ZH.to_owned(),
+                        false,
+                        OnlineOutcome::Failed {
+                            message: glow_core::online::ONLINE_DISABLED_MESSAGE_ZH.to_owned(),
+                            retryable: false,
+                        },
+                    ),
+                    other => (
+                        other.to_string(),
+                        true,
+                        OnlineOutcome::Failed {
+                            message: other.to_string(),
+                            retryable: true,
+                        },
+                    ),
+                };
+                self.online_dock = Some(OnlineDockState::Failed {
+                    title,
+                    message: message.clone(),
+                    retryable,
+                });
+                self.online_outcome = Some(outcome);
+                self.online_outcome_entry = Some(entry);
+                self.online_retry_target = retryable.then_some(OnlineRetryTarget::Download(entry));
+            }
+        }
+        // 后台完成不移动焦点；只有重建前焦点就在篓内，才恢复到篓内主按钮。
+        if dock_had_focus {
+            window.focus(&self.online_focus.dock_primary.clone(), cx);
+        }
+    }
+
     pub(super) fn perform_feature(
         &mut self,
         action: Action,
@@ -1095,6 +1420,9 @@ impl ReadingApp {
             Action::ApplyMixRecipe(recipe_id) => {
                 let en = self.locale().is_english();
                 self.store.state.soundscape_mix = SoundscapeMix::from_recipe(recipe_id);
+                // Recipes are multi-track mixes, not a single preset. Clear the old
+                // single-track preset so every label and restart derives from the mix.
+                self.store.state.soundscape_preset = None;
                 self.save();
                 self.stop_radio_if_playing();
                 let label = self.start_audio(true)?;
@@ -1585,7 +1913,7 @@ impl ReadingApp {
                 let settings = self.store.state.sync.clone();
                 anyhow::ensure!(
                     settings.mode != "off",
-                    "请先在「主题与设置 → 多端同步」中选择 GitHub 或同步文件夹"
+                    "请先在「偏好设置 → 同步与备份」中选择 GitHub 或同步文件夹"
                 );
                 let secrets = self.store.load_secrets();
                 let token = secrets.github_token;
@@ -1728,10 +2056,23 @@ impl ReadingApp {
                 self.editing_book_id = None;
                 window.focus(&self.focus, cx);
             }
+            Action::OpdsToggleAcknowledge => {
+                self.opds_acknowledged = !self.opds_acknowledged;
+            }
             Action::OpdsAddFeed => {
                 let name = self.opds_name_input.read(cx).value().trim().to_owned();
                 let url = self.opds_url_input.read(cx).value().trim().to_owned();
-                let feed = self.store.add_opds_feed(name, url)?;
+                anyhow::ensure!(
+                    self.opds_acknowledged,
+                    "{}",
+                    self.tr(
+                        "请先勾选「我已确认该书源允许程序化访问（已阅读其 robots.txt 与使用条款）」后再保存；未确认的书源不会入库。",
+                        "Tick \"I confirm this catalog allows programmatic access (I have read its robots.txt and terms)\" before saving; unconfirmed catalogs are never stored.",
+                    )
+                );
+                let feed =
+                    self.store
+                        .add_opds_feed_acknowledged(name, url, self.opds_acknowledged)?;
                 self.opds_name_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.opds_url_input
@@ -1753,11 +2094,19 @@ impl ReadingApp {
                     glow_core::model::valid_radio_stream_url(&url),
                     "OPDS 书源地址无效"
                 );
+                // 用户已保存的自建书源只放宽这一台主机；内置预设走公网 HTTPS。
+                let policy = if self.store.state.opds_feeds.iter().any(|f| f.url == url) {
+                    glow_core::netguard::NetworkPolicy::for_user_feed(&url)
+                        .map_err(|err| anyhow::anyhow!("{err}"))?
+                } else {
+                    glow_core::netguard::NetworkPolicy::Production
+                };
                 let (tx, rx) = self.notifying_channel();
                 self.opds_fetch_rx = Some(rx);
                 self.notice = Some(format!("正在连接 OPDS 书源 {url} …"));
                 std::thread::spawn(move || {
-                    let outcome = opds::fetch_feed(&url).map(|feed| (url, feed));
+                    let outcome =
+                        opds::fetch_feed_with_policy(&url, policy).map(|feed| (url, feed));
                     let _ = tx.send(outcome);
                 });
             }
@@ -1771,15 +2120,261 @@ impl ReadingApp {
                     .cloned()
                     .context("未找到该 OPDS 书目")?;
                 if let Some(epub_url) = entry.epub_url {
+                    let active_url = self.opds_active_url.clone();
+                    let policy = if active_url.is_empty() {
+                        glow_core::netguard::NetworkPolicy::Production
+                    } else if self
+                        .store
+                        .state
+                        .opds_feeds
+                        .iter()
+                        .any(|f| f.url == active_url)
+                    {
+                        glow_core::netguard::NetworkPolicy::for_user_feed(&active_url)
+                            .map_err(|err| anyhow::anyhow!("{err}"))?
+                    } else {
+                        glow_core::netguard::NetworkPolicy::Production
+                    };
                     let (tx, rx) = self.notifying_channel();
                     self.opds_import_rx = Some(rx);
                     self.notice = Some(format!("正在下载《{}》…", entry.title));
                     std::thread::spawn(move || {
-                        let outcome = opds::download_epub(&epub_url);
+                        let outcome = opds::download_epub_with_policy(&epub_url, policy);
                         let _ = tx.send(outcome);
                     });
                 } else if let Some(sub_url) = entry.subsection_url {
                     self.perform_feature(Action::OpdsFetchFeed(sub_url), window, cx)?;
+                }
+            }
+            // ================= 书海（M2 · DESIGN §3.4） =================
+            Action::OnlineSearchSubmit => {
+                // 硬禁用：直接返回中文错误，不建 rx、不起线程、不发网络。
+                self.ensure_online_enabled()?;
+                let query = self.online_query_input.read(cx).value().trim().to_owned();
+                anyhow::ensure!(
+                    !query.is_empty(),
+                    "{}",
+                    self.tr(
+                        "请输入要寻找的书名或关键词。",
+                        "Enter a title or keyword to look for.",
+                    )
+                );
+                let search_id = self.online_search_id.wrapping_add(1);
+                self.online_search_id = search_id;
+                let registry = self.online_registry();
+                let context = self.online_context();
+                let worker = self.online_search_worker;
+                let request = glow_core::online::SearchRequest::new(query);
+                self.online_search_rx =
+                    Some(self.spawn_online_worker(move || OnlineSearchPayload {
+                        search_id,
+                        result: worker(&registry, &context, &request),
+                    }));
+                self.online_notice_state = OnlineNoticeState::Loading;
+                self.online_results.clear();
+                self.online_source_errors.clear();
+                self.online_selected = None;
+                self.online_detail_open = false;
+                self.online_detail = None;
+                self.online_detail_rx = None;
+                self.online_focus.rows.clear();
+                self.online_retry_target = Some(OnlineRetryTarget::Search);
+            }
+            Action::OnlineSelectSource(provider) => {
+                // 再次选中同一书源 = 恢复「全部已登记书源」。
+                self.online_source_id = if self.online_source_id.as_ref() == Some(&provider) {
+                    None
+                } else {
+                    Some(provider)
+                };
+            }
+            Action::OnlineOpenDetail(idx) => {
+                self.ensure_online_enabled()?;
+                let row = self
+                    .online_results
+                    .get(idx)
+                    .cloned()
+                    .context("未找到这条书海结果。")?;
+                self.online_selected = Some(idx);
+                self.online_detail_open = true;
+                self.online_detail = None;
+                self.online_detail_state = OnlineDetailState::Loading;
+                self.online_outcome = None;
+                self.online_outcome_entry = None;
+                let registry = self.online_registry();
+                let context = self.online_context();
+                let worker = self.online_detail_worker;
+                let id = row.summary.id.clone();
+                self.online_detail_rx =
+                    Some(self.spawn_online_worker(move || OnlineDetailPayload {
+                        entry: idx,
+                        result: worker(&registry, &context, &id),
+                    }));
+                window.focus(&self.online_focus.detail_title.clone(), cx);
+            }
+            Action::OnlineCloseDetail => {
+                let entry = self.online_selected;
+                self.online_detail_open = false;
+                self.online_detail = None;
+                self.online_detail_rx = None;
+                self.online_selected = None;
+                self.focus_online_row(entry, window, cx);
+            }
+            Action::OnlineOpenSourceSheet => {
+                self.online_source_sheet_open = true;
+                window.focus(&self.online_focus.sheet_title.clone(), cx);
+            }
+            Action::OnlineCloseSourceSheet => {
+                self.online_source_sheet_open = false;
+                window.focus(&self.online_focus.source_chip.clone(), cx);
+            }
+            Action::OnlineImportEntry(idx, open_now) => {
+                // 硬禁用：直接返回中文错误，不建 rx、不起线程、不发网络。
+                self.ensure_online_enabled()?;
+                if self.online_download_rx.is_some() {
+                    return Ok(());
+                }
+                let row = self
+                    .online_results
+                    .get(idx)
+                    .cloned()
+                    .context("未找到这条书海结果。")?;
+                let title = row.summary.title.clone();
+                let id = row.summary.id.clone();
+                let registry = self.online_registry();
+                let context = self.online_context();
+                let detail_worker = self.online_detail_worker;
+                let download_worker = self.online_download_worker;
+                let fetch_worker = self.online_fetch_worker;
+                self.online_dock = Some(OnlineDockState::Downloading {
+                    title: title.clone(),
+                    entry: idx,
+                    open_now,
+                });
+                self.online_dock_collapsed = false;
+                self.online_outcome = None;
+                self.online_outcome_entry = Some(idx);
+                self.online_retry_target = Some(OnlineRetryTarget::Download(idx));
+                self.online_download_rx = Some(self.spawn_online_worker(move || {
+                    // 用户显式确认条款的自建书源 = 用户自己核验过；第三方在线书源不是。
+                    let user_owned = id.provider.as_str() == "user-opds";
+                    let result = (|| {
+                        let detail = detail_worker(&registry, &context, &id)?;
+                        let request = glow_core::online::DownloadRequest {
+                            id: id.clone(),
+                            format: None,
+                        };
+                        match download_worker(&registry, &context, &request)? {
+                            glow_core::online::DownloadResolution::Ready(ticket) => {
+                                let bytes = fetch_worker(&context, &ticket)?;
+                                Ok(OnlineDownloadResult::Bytes {
+                                    bytes,
+                                    provenance: detail.provenance,
+                                    url_hash: ticket.offer.url_hash,
+                                })
+                            }
+                            glow_core::online::DownloadResolution::ExternalBrowser {
+                                url,
+                                reason,
+                            } => Ok(OnlineDownloadResult::ExternalBrowser { url, reason }),
+                            glow_core::online::DownloadResolution::AuthRequired => {
+                                Ok(OnlineDownloadResult::AuthRequired)
+                            }
+                            glow_core::online::DownloadResolution::Unavailable { reason } => {
+                                Ok(OnlineDownloadResult::Unavailable { reason })
+                            }
+                        }
+                    })();
+                    OnlineDownloadPayload {
+                        entry: idx,
+                        open_now,
+                        title,
+                        user_owned,
+                        result,
+                    }
+                }));
+            }
+            Action::OnlineCancelDownload => {
+                // 取消：清任务与 rx；后台结果被丢弃，不写盘、不入库、不产文件。
+                self.online_download_rx = None;
+                self.online_dock = None;
+                if self.online_outcome_entry.is_some() {
+                    self.online_outcome = Some(OnlineOutcome::Cancelled);
+                }
+                self.set_notice(
+                    self.tr(
+                        "已取消这次收书，没有产生任何文件。",
+                        "Cancelled. No file was written.",
+                    )
+                    .to_owned(),
+                );
+            }
+            Action::OnlineRetry => match self.online_retry_target {
+                Some(OnlineRetryTarget::Search) => {
+                    self.perform_feature(Action::OnlineSearchSubmit, window, cx)?;
+                }
+                Some(OnlineRetryTarget::Detail(idx)) => {
+                    self.perform_feature(Action::OnlineOpenDetail(idx), window, cx)?;
+                }
+                Some(OnlineRetryTarget::Download(idx)) => {
+                    self.perform_feature(Action::OnlineImportEntry(idx, false), window, cx)?;
+                }
+                None => {}
+            },
+            Action::OnlineClear => {
+                self.online_query_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.online_results.clear();
+                self.online_source_errors.clear();
+                self.online_focus.rows.clear();
+                self.online_selected = None;
+                self.online_detail_open = false;
+                self.online_detail = None;
+                self.online_detail_rx = None;
+                self.online_search_rx = None;
+                self.online_notice_state = OnlineNoticeState::Empty { searched: false };
+                self.online_retry_target = None;
+                // 清空后焦点留在输入框。
+                let focus = self.online_query_input.read(cx).focus_handle(cx).clone();
+                window.focus(&focus, cx);
+            }
+            Action::OnlineToggleDock => {
+                self.online_dock_collapsed = !self.online_dock_collapsed;
+            }
+            Action::OnlineRecomputeSnapshotSha => {
+                let path = glow_core::online::default_cache_dir(&self.store.root)
+                    .join(glow_core::online::GUTENBERG_CATALOG_FILE);
+                match glow_core::online::recompute_snapshot_sha256(&path) {
+                    Ok(sha) => {
+                        let recorded = self.online_snapshot_recorded_sha();
+                        self.online_snapshot_note = Some(match recorded {
+                            Some(recorded) if recorded == sha => self
+                                .tr(
+                                    "重算一致：目录快照的 SHA-256 与登记值相同。",
+                                    "Recomputed hash matches the recorded snapshot SHA-256.",
+                                )
+                                .to_owned(),
+                            Some(_) => self
+                                .tr(
+                                    "重算不一致：目录快照已变化，请以本次重算值为准。",
+                                    "Recomputed hash differs from the recorded value; trust the recomputed one.",
+                                )
+                                .to_owned(),
+                            None => format!(
+                                "{} {sha}",
+                                self.tr("重算 SHA-256：", "Recomputed SHA-256:")
+                            ),
+                        });
+                    }
+                    Err(_) => {
+                        self.online_snapshot_note = Some(
+                            self.tr(
+                                "本地还没有这份目录快照，首次检索该书源时才会下载。",
+                                "No local snapshot yet; it is downloaded on the first search of this source.",
+                            )
+                            .to_owned(),
+                        );
+                    }
                 }
             }
             Action::DismissReunion => {
@@ -3390,7 +3985,7 @@ impl ReadingApp {
             && !self.store.state.journal_locked;
         let loading = self.companion_rx.is_some();
 
-        let mut panel = v_flex().gap_4();
+        let mut panel = v_flex().gap_4().w_full().min_w_0();
 
         // Spoiler-free shield banner
         let shield_text = if let Some(c) = cache {
@@ -3430,8 +4025,10 @@ impl ReadingApp {
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
+                        .line_height(relative(1.45))
                         .text_color(rgb(hex(&t.accent)))
                         .child(shield_text),
                 ),
@@ -3680,6 +4277,7 @@ impl ReadingApp {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .line_height(relative(1.55))
@@ -4002,9 +4600,11 @@ impl ReadingApp {
 
         if !cache.is_ai {
             panel = panel.child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
                     .p_3()
                     .rounded_xl()
                     .bg(rgb(hex(&t.background)).opacity(0.52))
@@ -4012,9 +4612,11 @@ impl ReadingApp {
                     .border_color(self.border_subtle())
                     .child(
                         div()
-                            .flex_1()
+                            .w_full()
+                            .min_w_0()
                             .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
+                            .line_height(relative(1.5))
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(
                                 "支持 DeepSeek / 通义千问 / OpenAI 或本机 Ollama 离线模型",
@@ -4045,9 +4647,9 @@ impl ReadingApp {
             self.tr("正在合成语音…", "Synthesizing audio…").to_owned()
         } else if st.active && !st.paused {
             let engine = if st.engine_label.is_empty() {
-                self.tr("微光语音引擎", "Glow Speech Engine")
+                self.tr("微光语音引擎", "Glow Speech Engine").to_owned()
             } else {
-                st.engine_label.as_str()
+                localized_engine_label(&st.engine_label, en)
             };
             if en {
                 format!("Reading · {engine}")
@@ -4490,9 +5092,17 @@ impl ReadingApp {
             for &(rid, name_zh, desc_zh) in MIXER_RECIPES {
                 let (name, desc) = crate::soundscape::mixer_recipe_text(rid, name_zh, desc_zh, en);
                 let selected = mix.recipe.as_deref() == Some(rid);
+                let recipe_accessible = format!("{name}: {desc}");
                 recipe_row = recipe_row.child(
                     v_flex()
                         .id(SharedString::from(format!("mix-recipe-{rid}")))
+                        .role(Role::Button)
+                        .aria_label(recipe_accessible)
+                        .aria_toggled(if selected {
+                            gpui::accesskit::Toggled::True
+                        } else {
+                            gpui::accesskit::Toggled::False
+                        })
                         .cursor_pointer()
                         .min_h(px(36.))
                         .px_3()

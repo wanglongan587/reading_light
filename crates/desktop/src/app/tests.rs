@@ -1710,8 +1710,14 @@ fn phase1_onboarding_catalog_shelf_lifecycle_and_opds_work_end_to_end(cx: &mut T
         app.opds_url_input.update(cx, |s, cx| {
             s.set_value("https://books.example.com/opds", window, cx)
         });
+        // 未勾选合规确认 → 拒绝，不入库。
         app.act(Action::OpdsAddFeed, window, cx);
-        assert_eq!(app.store.state.opds_feeds.len(), 1);
+        assert!(app.store.state.opds_feeds.is_empty());
+        // 已确认但该地址不可达 → 可达性探测失败，同样不保存。
+        app.opds_acknowledged = true;
+        app.act(Action::OpdsAddFeed, window, cx);
+        assert!(app.store.state.opds_feeds.is_empty());
+        assert!(app.error.is_some() || app.notice.is_some());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
@@ -10662,4 +10668,821 @@ fn stage08_p1_11_event_driven_deadlines_window_visibility_and_radio_return_stack
         assert_eq!(app.shelf_filter, ShelfFilter::Reading);
         assert!(app.radio_status.playing);
     });
+}
+
+#[gpui::test]
+fn ordinary_reading_seconds_accumulate_and_focus_timer_guard_prevents_double_count(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.install_sample().unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, _window, _cx| {
+        app.active_book = Some(book_id.clone());
+        app.store.state.last_book = Some(book_id.clone());
+        app.page = Page::Reader;
+        app.opened = true;
+        app.window_visible = true;
+        app.window_active = true;
+
+        app.record_reader_seconds(65);
+        assert_eq!(app.store.state.reading_sessions.len(), 1);
+        assert_eq!(app.store.state.reading_sessions[0].minutes, 1);
+        assert_eq!(app.reader_session_carry_secs, 5);
+        assert_eq!(app.store.state.books[0].total_reading_minutes, 1);
+
+        // While the explicit focus timer owns the span, ordinary reading seconds
+        // must not be written again (the focus timer logs its own full span).
+        app.focus_timer_started = Some(Instant::now());
+        app.record_reader_seconds(120);
+        assert_eq!(app.store.state.reading_sessions.len(), 1);
+        assert_eq!(app.reader_session_carry_secs, 5);
+
+        app.focus_timer_started = None;
+        app.record_reader_seconds(55);
+        assert_eq!(app.store.state.reading_sessions.len(), 2);
+        assert_eq!(app.store.state.reading_sessions[1].minutes, 1);
+        assert_eq!(app.reader_session_carry_secs, 0);
+        assert_eq!(app.store.state.books[0].total_reading_minutes, 2);
+    });
+}
+
+// ───────────────────────────── 书海（M2 · DESIGN §3.4）ui-test ─────────────────────────────
+
+fn online_test_provider() -> glow_core::online::ProviderId {
+    glow_core::online::ProviderId::new("wikisource")
+}
+
+fn online_test_summary() -> glow_core::online::BookSummary {
+    glow_core::online::BookSummary {
+        id: glow_core::online::BookId {
+            provider: online_test_provider(),
+            value: "12345".into(),
+        },
+        title: "静夜思".into(),
+        author: "李白".into(),
+        year: Some("唐".into()),
+        summary: "床前明月光，疑是地上霜。".into(),
+        language: "zh".into(),
+        license: Some("CC BY-SA 4.0".into()),
+        source_name: "中文维基文库".into(),
+        formats: vec![glow_core::online::FormatOffer {
+            format: "wikisource-json".into(),
+            mime: "application/json".into(),
+            size_bytes: Some(2048),
+            label: "官方 API 正文（本地转 EPUB）".into(),
+            url_hash: "url-hash".into(),
+        }],
+    }
+}
+
+fn online_test_outcome() -> glow_core::online::OnlineSearchOutcome {
+    glow_core::online::OnlineSearchOutcome {
+        provider: online_test_provider(),
+        source_name: "中文维基文库".into(),
+        license: "CC BY-SA 4.0".into(),
+        page: Some(glow_core::online::SearchPage {
+            provider: online_test_provider(),
+            query: "静夜思".into(),
+            page: 1,
+            total: Some(1),
+            items: vec![online_test_summary()],
+        }),
+        error: None,
+        cached: false,
+    }
+}
+
+fn online_test_provenance() -> glow_core::online::ProvenanceRecord {
+    glow_core::online::ProvenanceRecord {
+        source_name: "中文维基文库（Wikisource）".into(),
+        source_url: "https://zh.wikisource.org/wiki/静夜思".into(),
+        fetched_at: "2026-12-18T00:00:00Z".into(),
+        license: "CC BY-SA 4.0（需署名：维基文库贡献者）".into(),
+        sha256: "0000000000000000000000000000000000000000000000000000000000000000".into(),
+        trademark_notice: "维基文库与 Wikimedia 是 Wikimedia Foundation 的商标；本应用与其无关联。"
+            .into(),
+    }
+}
+
+fn online_test_epub_bytes() -> Vec<u8> {
+    let item = rss::RssItem {
+        id: "online-test-1".into(),
+        title: "静夜思".into(),
+        author: "李白".into(),
+        link: Some("https://zh.wikisource.org/wiki/静夜思".into()),
+        published_at: None,
+        summary: "床前明月光".into(),
+        content_html: "<p>床前明月光，疑是地上霜。</p>".into(),
+    };
+    rss::item_to_epub(&item, "书海测试").expect("测试 EPUB 必须能生成")
+}
+
+fn online_test_row() -> OnlineResultRow {
+    OnlineResultRow {
+        provider: online_test_provider(),
+        summary: online_test_summary(),
+        license: "CC BY-SA 4.0".into(),
+    }
+}
+
+#[gpui::test]
+fn online_is_the_fifth_shelf_tab_and_old_indices_are_unchanged(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        // 5 个标签；书海在第 5 位，旧 4 项的顺序与索引不变。
+        assert_eq!(ShelfTab::ALL.len(), 5);
+        assert_eq!(
+            ShelfTab::ALL,
+            [
+                ShelfTab::Library,
+                ShelfTab::Catalog,
+                ShelfTab::SlowRead,
+                ShelfTab::Opds,
+                ShelfTab::Online
+            ]
+        );
+        assert_eq!(ShelfTab::Library.index(), 0);
+        assert_eq!(ShelfTab::Catalog.index(), 1);
+        assert_eq!(ShelfTab::SlowRead.index(), 2);
+        assert_eq!(ShelfTab::Opds.index(), 3);
+        assert_eq!(ShelfTab::Online.index(), 4);
+        assert!(matches!(
+            app.study_tab_label(ShelfTab::Online),
+            "书海" | "Book Sea"
+        ));
+
+        // 穷举 match 同步：5 个变体逐个走一遍（shelf.rs 的 match 与 tests 的数组都覆盖 5 项）。
+        for tab in ShelfTab::ALL {
+            app.act(Action::ShelfTab(tab), window, cx);
+            assert_eq!(app.shelf_tab, tab);
+        }
+
+        // 书海只在找书展开后出现；roving tabindex：选中项 0，其余 -1。
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        assert!(app.shelf_discover_open);
+        for idx in 0..ShelfTab::ALL.len() {
+            let handle = app
+                .study_tab_focus_handle(idx)
+                .expect("5 个标签都必须有焦点句柄");
+            assert_eq!(handle.tab_index, if idx == 4 { 0 } else { -1 });
+            assert_eq!(handle.tab_stop, idx == 4);
+        }
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+#[gpui::test]
+fn online_tablist_roving_focus_and_keyboard_navigation(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        // 与生产一致：全局 ← → 绑定（Previous / Next）会先于 keydown 监听触发。
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        // 用户点「找书」后标签条才出现（书海只在找书展开后出现）。
+        app.shelf_discover_open = true;
+        app.act(Action::ShelfTab(ShelfTab::Library), window, cx);
+        let handle = app.study_tab_focus_handle(0).unwrap();
+        window.focus(&handle, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let focused_tab = |cx: &mut VisualTestContext| -> Option<usize> {
+        let mut found = None;
+        cx.update(|window, cx| {
+            let app = app.read(cx);
+            for idx in 0..ShelfTab::ALL.len() {
+                if let Some(handle) = app.study_tab_focus_handle(idx)
+                    && handle.is_focused(window)
+                {
+                    found = Some(idx);
+                }
+            }
+        });
+        found
+    };
+    let selected_tab = |cx: &mut VisualTestContext| -> ShelfTab {
+        let mut tab = ShelfTab::Library;
+        cx.update(|_, cx| tab = app.read(cx).shelf_tab);
+        tab
+    };
+
+    assert_eq!(focused_tab(cx), Some(0));
+    cx.simulate_keystrokes("right");
+    assert_eq!(selected_tab(cx), ShelfTab::Catalog);
+    assert_eq!(focused_tab(cx), Some(1));
+    cx.simulate_keystrokes("end");
+    assert_eq!(selected_tab(cx), ShelfTab::Online);
+    assert_eq!(focused_tab(cx), Some(4));
+    cx.simulate_keystrokes("right");
+    assert_eq!(selected_tab(cx), ShelfTab::Library);
+    assert_eq!(focused_tab(cx), Some(0));
+    cx.simulate_keystrokes("left");
+    assert_eq!(selected_tab(cx), ShelfTab::Online);
+    assert_eq!(focused_tab(cx), Some(4));
+    cx.simulate_keystrokes("home");
+    assert_eq!(selected_tab(cx), ShelfTab::Library);
+    assert_eq!(focused_tab(cx), Some(0));
+}
+
+#[gpui::test]
+fn online_hard_disable_blocks_search_and_import_without_network(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    // core 门禁本身：未加固 / 未升 v2.4 都不是 Enabled。
+    assert_ne!(
+        glow_core::online::online_gate_for(false, "2.4"),
+        glow_core::online::OnlineGate::Enabled
+    );
+    assert_ne!(
+        glow_core::online::online_gate_for(true, "2.3"),
+        glow_core::online::OnlineGate::Enabled
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_query_input
+            .update(cx, |state, cx| state.set_value("静夜思", window, cx));
+        app.online_results = vec![online_test_row()];
+
+        // 把门禁关掉：命令层必须直接返回中文错误，不建 rx、不起线程、不发网络。
+        app.online_gate_override = Some(false);
+        let err = app
+            .perform_feature(Action::OnlineSearchSubmit, window, cx)
+            .expect_err("硬禁用时 OnlineSearchSubmit 必须直接报错");
+        assert_eq!(
+            err.to_string(),
+            glow_core::online::ONLINE_DISABLED_MESSAGE_ZH
+        );
+        assert!(app.online_search_rx.is_none());
+        assert!(app.online_detail_rx.is_none());
+        assert!(app.online_download_rx.is_none());
+        assert_eq!(app.online_worker_spawns, 0, "硬禁用时不得起任何后台线程");
+        assert_eq!(app.online_search_id, 0);
+        assert!(app.online_dock.is_none());
+        assert_eq!(
+            app.online_notice_state,
+            OnlineNoticeState::Empty { searched: false }
+        );
+
+        for action in [
+            Action::OnlineOpenDetail(0),
+            Action::OnlineImportEntry(0, false),
+            Action::OnlineImportEntry(0, true),
+        ] {
+            let err = app
+                .perform_feature(action.clone(), window, cx)
+                .expect_err("硬禁用时在线入口必须直接报错");
+            assert_eq!(
+                err.to_string(),
+                glow_core::online::ONLINE_DISABLED_MESSAGE_ZH
+            );
+        }
+        assert!(app.online_search_rx.is_none());
+        assert!(app.online_detail_rx.is_none());
+        assert!(app.online_download_rx.is_none());
+        assert_eq!(app.online_worker_spawns, 0);
+        assert!(app.online_dock.is_none());
+        assert!(!app.online_detail_open);
+    });
+}
+
+#[gpui::test]
+fn online_search_discards_stale_search_id(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_search_id = 7;
+        app.online_notice_state = OnlineNoticeState::Loading;
+
+        // 过期 payload（search_id 比当前小）：直接丢弃，不改任何界面状态。
+        let (tx, rx) = app.notifying_channel();
+        app.online_search_rx = Some(rx);
+        tx.send(OnlineSearchPayload {
+            search_id: 6,
+            result: Ok(vec![online_test_outcome()]),
+        })
+        .unwrap();
+        app.tick_features(window, cx);
+        assert!(app.online_search_rx.is_none());
+        assert!(app.online_results.is_empty());
+        assert!(app.online_focus.rows.is_empty());
+        assert_eq!(app.online_notice_state, OnlineNoticeState::Loading);
+
+        // 当前 search_id 的结果才会落地。
+        let (tx, rx) = app.notifying_channel();
+        app.online_search_rx = Some(rx);
+        tx.send(OnlineSearchPayload {
+            search_id: 7,
+            result: Ok(vec![online_test_outcome()]),
+        })
+        .unwrap();
+        app.tick_features(window, cx);
+        assert_eq!(app.online_results.len(), 1);
+        assert_eq!(app.online_focus.rows.len(), 1);
+        assert_eq!(app.online_notice_state, OnlineNoticeState::Ready);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("online-row-0").is_some());
+    assert!(cx.debug_bounds("online-scope-badge").is_some());
+}
+
+#[gpui::test]
+fn online_download_does_not_open_unless_open_now(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_results = vec![online_test_row()];
+
+        // open_now = false：书入库，但绝不打开阅读器。
+        let (tx, rx) = app.notifying_channel();
+        app.online_download_rx = Some(rx);
+        tx.send(OnlineDownloadPayload {
+            entry: 0,
+            open_now: false,
+            title: "静夜思".into(),
+            user_owned: false,
+            result: Ok(OnlineDownloadResult::Bytes {
+                bytes: online_test_epub_bytes(),
+                provenance: online_test_provenance(),
+                url_hash: "url-hash".into(),
+            }),
+        })
+        .unwrap();
+        app.tick_features(window, cx);
+        assert_ne!(app.page, Page::Reader, "下载完成不得自动跳转");
+        assert!(app.error.is_none(), "{:?}", app.error);
+        let seq_before_open = app.session_seq;
+        let book = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|book| book.source.is_some())
+            .expect("下载完成必须入库");
+        let source = book.source.as_ref().unwrap();
+        assert_eq!(source.kind, "online");
+        assert_eq!(source.name, "中文维基文库（Wikisource）");
+        assert_eq!(source.url_hash, "url-hash");
+        assert_eq!(
+            source.license.as_deref(),
+            Some("CC BY-SA 4.0（需署名：维基文库贡献者）")
+        );
+        assert!(!source.verified, "第三方在线书源默认未核验，不进同步与备份");
+        assert!(matches!(
+            app.online_dock,
+            Some(OnlineDockState::Done { .. })
+        ));
+        assert!(app.notice.is_some());
+
+        // open_now = true（用户点「下载后立即阅读」）：才调用 open()。
+        let (tx, rx) = app.notifying_channel();
+        app.online_download_rx = Some(rx);
+        tx.send(OnlineDownloadPayload {
+            entry: 0,
+            open_now: true,
+            title: "静夜思".into(),
+            user_owned: false,
+            result: Ok(OnlineDownloadResult::Bytes {
+                bytes: online_test_epub_bytes(),
+                provenance: online_test_provenance(),
+                url_hash: "url-hash".into(),
+            }),
+        })
+        .unwrap();
+        app.tick_features(window, cx);
+        // open_now 才允许打开阅读器：`open()` 一定会分配新的阅读会话序号。
+        // 无头 ui-test 环境里阅读 WebView 起不来，`open()` 会报错；两条断言共同证明
+        // 「只有 open_now 才走 open()」，而 open_now = false 时既不跳转也不报错。
+        assert_ne!(
+            app.session_seq, seq_before_open,
+            "open_now = true 时必须调用 open()"
+        );
+        assert!(
+            app.page == Page::Reader || app.error.is_some(),
+            "open_now = true 必须真的尝试打开阅读器"
+        );
+    });
+
+    // 用户显式确认条款的自建书源 = 用户自己核验过 → verified = true。
+    app.update_in(cx, |app, window, cx| {
+        let (tx, rx) = app.notifying_channel();
+        app.online_download_rx = Some(rx);
+        tx.send(OnlineDownloadPayload {
+            entry: 0,
+            open_now: false,
+            title: "自建书源的一本书".into(),
+            user_owned: true,
+            result: Ok(OnlineDownloadResult::Bytes {
+                bytes: online_test_epub_bytes(),
+                provenance: glow_core::online::ProvenanceRecord {
+                    source_name: "自建 OPDS 书源".into(),
+                    ..online_test_provenance()
+                },
+                url_hash: "url-hash".into(),
+            }),
+        })
+        .unwrap();
+        app.tick_features(window, cx);
+        let book = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|book| {
+                book.source
+                    .as_ref()
+                    .is_some_and(|source| source.name == "自建 OPDS 书源")
+            })
+            .expect("自建书源的书必须入库");
+        assert!(book.source.as_ref().unwrap().verified);
+    });
+}
+
+#[gpui::test]
+fn online_source_sheet_discloses_zlibrary_as_unfocusable_plain_text(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        // 模拟生产里更浅的同名绑定（Root 的 Tab）：书海覆盖层的 Tab 必须赢过它并停住传播。
+        cx.bind_keys([KeyBinding::new("tab", Escape, Some("GlowReading"))]);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.act(Action::OnlineOpenSourceSheet, window, cx);
+        assert!(app.online_source_sheet_open);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 披露文案：出现「不提供接入」与核查记录，且不含域名 / 路径 / 外链。
+    app.read_with(cx, |app, _| {
+        let (title, note) = app.online_disclosure_texts();
+        assert!(title.contains("不提供接入") || title.contains("not offered"));
+        assert!(note.contains("核查记录") || note.contains("Review note"));
+        for text in [title, note] {
+            let lower = text.to_lowercase();
+            for forbidden in [
+                "http",
+                "://",
+                "www.",
+                ".com",
+                ".org",
+                ".net",
+                "z-lib.org",
+                "zlib",
+                "z-library.org",
+                "href",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "披露文案不得出现域名 / 路径 / 外链：{forbidden} in {text}"
+                );
+            }
+        }
+    });
+
+    // 披露文本确实画进了这一帧（纯文本，不是按钮 / 链接）。
+    assert!(cx.debug_bounds("online-sheet-disclosure-title").is_some());
+    assert!(cx.debug_bounds("online-sheet-disclosure-note").is_some());
+
+    // Tab 走来源笺自己的按键上下文（比 Root 更深），在层内循环。
+    app.update_in(cx, |app, window, cx| {
+        let title = app.online_focus.sheet_title.clone();
+        window.focus(&title, cx);
+    });
+    cx.simulate_keystrokes("tab");
+    app.update_in(cx, |app, window, _cx| {
+        let targets = app.online_layer_focus_targets();
+        assert!(!targets[0].is_focused(window));
+        assert!(targets[1].is_focused(window), "Tab 必须移到层内下一个句柄");
+        assert!(
+            app.online_source_sheet_open,
+            "更浅的同名绑定不得抢走 Tab（否则会关掉来源笺）"
+        );
+    });
+    cx.simulate_keystrokes("shift-tab");
+    app.update_in(cx, |app, window, _cx| {
+        let targets = app.online_layer_focus_targets();
+        assert!(
+            targets[0].is_focused(window),
+            "Shift+Tab 必须移回上一个句柄"
+        );
+        assert!(app.online_source_sheet_open);
+    });
+
+    app.update_in(cx, |app, window, cx| {
+        // 焦点陷阱只在来源笺自己的句柄里循环：披露文本没有任何可聚焦入口。
+        let targets = app.online_layer_focus_targets();
+        // 标题 + 已登记书源 + 本地导入 + 重算 SHA-256 + 关闭。
+        assert_eq!(targets.len(), app.online_sources().len() + 4);
+        let first = targets[0].clone();
+        for _ in 0..targets.len() {
+            app.cycle_online_layer_focus(true, window, cx);
+            assert!(
+                targets.iter().any(|handle| handle.is_focused(window)),
+                "Tab 循环中焦点不得离开来源笺"
+            );
+        }
+        assert!(first.is_focused(window), "循环一整圈后回到第一个句柄");
+    });
+
+    // 这一帧里的可交互控件只有书海自己的按钮；没有任何披露 / 链接类控件。
+    app.read_with(cx, |app, _| {
+        let ids = app.rendered_button_ids.borrow();
+        assert!(ids.iter().any(|id| id == "online-sheet-close"));
+        assert!(ids.iter().any(|id| id == "online-sheet-verify"));
+        for id in ids.iter() {
+            let lower = id.to_lowercase();
+            assert!(
+                !lower.contains("z-lib")
+                    && !lower.contains("zlib")
+                    && !lower.contains("disclosure")
+                    && !lower.contains("link"),
+                "来源笺帧里出现披露 / 链接类可交互控件：{id}"
+            );
+        }
+    });
+
+    // Esc 逐层：先关来源笺，焦点还给书源 chip。
+    app.update_in(cx, |app, window, cx| {
+        app.handle_escape(window, cx);
+        assert!(!app.online_source_sheet_open);
+        assert!(app.online_focus.source_chip.is_focused(window));
+    });
+}
+
+#[gpui::test]
+fn online_book_card_shows_source_badge_and_unverified_hint(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let _ = store.install_catalog_book("wangwei-autumn").unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+
+        // 没有来源的既有书：零变化。
+        let existing = app.store.state.books[0].clone();
+        assert!(existing.source.is_none());
+        assert_eq!(app.book_source_badge_text(&existing), None);
+        assert!(!app.book_source_unverified_hint(&existing));
+        assert!(!app.book_card_aria_label(&existing).contains("未核验"));
+
+        // 入库一本带 provenance 的第三方在线书（verified = false）。
+        let source = glow_core::BookSource::from_provenance(
+            "online",
+            &online_test_provenance(),
+            "url-hash",
+            false,
+        );
+        let book_id = app
+            .store
+            .import_epub_bytes_with_source(online_test_epub_bytes(), "online", &["书海"], source)
+            .unwrap();
+        let book = app
+            .store
+            .state
+            .books
+            .iter()
+            .find(|book| book.id == book_id)
+            .unwrap()
+            .clone();
+        let badge = app
+            .book_source_badge_text(&book)
+            .expect("带来源的书必须有来源徽标");
+        assert!(badge.contains("中文维基文库（Wikisource）"));
+        assert!(badge.contains("CC BY-SA 4.0"));
+        assert!(app.book_source_unverified_hint(&book));
+        let aria = app.book_card_aria_label(&book);
+        assert!(aria.contains("中文维基文库（Wikisource）"));
+        assert!(aria.contains(app.tr(
+            "未核验来源：默认不参与同步与备份",
+            "Unverified source: excluded from sync & backup by default"
+        )));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 徽标与未核验提示确实画进了书房书列这一帧（新书在书库索引 1）。
+    assert!(cx.debug_bounds("book-source-badge-1").is_some());
+    assert!(cx.debug_bounds("book-source-unverified-1").is_some());
+    assert!(cx.debug_bounds("book-source-badge-0").is_none());
+}
+
+#[gpui::test]
+fn online_letter_escape_returns_focus_to_the_origin_row(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_results = vec![online_test_row()];
+        app.online_focus.rows = vec![cx.focus_handle()];
+        app.online_notice_state = OnlineNoticeState::Ready;
+
+        // 打开信笺：焦点必须落在信笺标题（模态内），而不是背景。
+        app.act(Action::OnlineOpenDetail(0), window, cx);
+        assert!(app.online_detail_open);
+        let title = app.online_focus.detail_title.clone();
+        assert!(title.is_focused(window), "信笺打开时焦点必须在信笺标题");
+
+        // Esc：关闭信笺并把焦点还给原行。
+        app.handle_escape(window, cx);
+        assert!(!app.online_detail_open, "Esc 必须关闭信笺");
+        assert!(
+            app.online_focus.rows[0].is_focused(window),
+            "Esc 关闭信笺后必须还焦原行"
+        );
+
+        // 来源笺比信笺更外层：先关来源笺，再关信笺。
+        app.online_detail_open = true;
+        app.online_source_sheet_open = true;
+        app.handle_escape(window, cx);
+        assert!(!app.online_source_sheet_open, "Esc 先关来源笺");
+        assert!(app.online_detail_open, "来源笺关闭后信笺仍在");
+    });
+}
+
+#[gpui::test]
+fn online_empty_error_and_loading_states_render_in_place(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_notice_state = OnlineNoticeState::Empty { searched: false };
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    // 空态原位替换结果区：没有骨架、没有错误条、没有结果行。
+    assert!(cx.debug_bounds("online-empty").is_some());
+    assert!(cx.debug_bounds("online-skeleton").is_none());
+    assert!(cx.debug_bounds("online-error").is_none());
+
+    app.update_in(cx, |app, window, cx| {
+        app.online_notice_state = OnlineNoticeState::Loading;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    // 加载态：静态骨架原位替换，空态与错误条都不出现。
+    assert!(cx.debug_bounds("online-skeleton").is_some());
+    assert!(cx.debug_bounds("online-empty").is_none());
+    assert!(cx.debug_bounds("online-error").is_none());
+
+    app.update_in(cx, |app, window, cx| {
+        app.online_notice_state =
+            OnlineNoticeState::Error("无法连接到「zh.wikisource.org」".into());
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    // 错态：原位给中文原因 + 重试，不弹窗、不替换整页。
+    assert!(cx.debug_bounds("online-error").is_some());
+    app.update_in(cx, |app, _window, _cx| {
+        assert!(
+            app.rendered_button_ids
+                .borrow()
+                .iter()
+                .any(|id| id == "online-error-retry"),
+            "错态必须给出「重试」按钮"
+        );
+    });
+    assert!(cx.debug_bounds("online-empty").is_none());
+    assert!(cx.debug_bounds("online-view").is_some());
+}
+
+#[gpui::test]
+fn online_page_requests_zero_motion_frames_when_idle(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_results = vec![online_test_row()];
+        app.online_notice_state = OnlineNoticeState::Ready;
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 静止态严格 0 FPS：书海页不贡献任何帧源（无呼吸骨架/无漂浮云/无指针追踪）。
+    app.update_in(cx, |app, _window, _cx| {
+        app.motion_frame_requests = 0;
+    });
+    for _ in 0..5 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    app.update_in(cx, |app, _window, _cx| {
+        assert_eq!(app.motion_frame_requests, 0, "书海静止态不得请求任何动画帧");
+    });
+
+    // 减动开启时同样为零。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleFlow, window, cx);
+        assert!(app.store.state.theme.reduced_motion);
+        app.motion_frame_requests = 0;
+    });
+    for _ in 0..5 {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    app.update_in(cx, |app, _window, _cx| {
+        assert_eq!(app.motion_frame_requests, 0, "减动下同样不得请求帧");
+    });
+}
+
+#[gpui::test]
+fn online_dark_theme_and_reduced_motion_surfaces_render_without_panic(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    // 暗色极性 + 减动：书海三态、信笺、来源笺与收书篓都必须能画出来且不 panic。
+    let dark_indices: Vec<usize> = app.update_in(cx, |app, _window, _cx| {
+        app.all_themes()
+            .iter()
+            .enumerate()
+            .filter(|(_, theme)| matches!(theme.id.as_str(), "night" | "lantern" | "prism"))
+            .map(|(idx, _)| idx)
+            .collect()
+    });
+    assert!(!dark_indices.is_empty(), "必须至少有一套暗色主题");
+    for idx in dark_indices {
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::PickTheme(idx), window, cx);
+            app.act(Action::ToggleFlow, window, cx);
+            app.act(Action::Page(Page::Shelf), window, cx);
+            app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+            app.online_results = vec![online_test_row()];
+            app.online_focus.rows = vec![cx.focus_handle()];
+            app.online_notice_state = OnlineNoticeState::Ready;
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("online-view").is_some(), "书海可渲染");
+        assert!(cx.debug_bounds("online-row-0").is_some(), "结果行可渲染");
+
+        app.update_in(cx, |app, window, cx| {
+            app.online_focus.rows = vec![cx.focus_handle()];
+            app.act(Action::OnlineOpenDetail(0), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("online-detail-scrim").is_some(),
+            "信笺可渲染"
+        );
+
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::OnlineOpenSourceSheet, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("online-view").is_some());
+
+        // 每轮收尾：关掉来源笺与信笺，下一轮从干净状态开始。
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::OnlineCloseSourceSheet, window, cx);
+            app.act(Action::OnlineCloseDetail, window, cx);
+            assert!(!app.online_source_sheet_open && !app.online_detail_open);
+        });
+    }
 }

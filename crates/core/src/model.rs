@@ -43,6 +43,25 @@ pub struct Book {
     pub completion_ticket_no: Option<u32>,
     #[serde(default)]
     pub total_reading_minutes: u32,
+    /// 来源 provenance（在线书源）；旧数据无此字段时为 `None`，行为零变化。
+    #[serde(default)]
+    pub source: Option<BookSource>,
+}
+
+/// 书卡上的来源记录（brief §2.5）。不升 `CURRENT_STATE_VERSION`：旧 JSON 无 `source` 可读。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct BookSource {
+    /// "online" | "opds" | "local" 等。
+    pub kind: String,
+    pub name: String,
+    pub host: String,
+    pub fetched_at: String,
+    /// 下载地址的 SHA-256（不保存真实 URL）。
+    pub url_hash: String,
+    pub license: Option<String>,
+    /// 未核验的来源默认不进 E2EE 同步与备份。
+    #[serde(default)]
+    pub verified: bool,
 }
 
 pub fn valid_shelf_status(value: &str) -> bool {
@@ -84,6 +103,8 @@ pub struct OpdsFeedConfig {
     pub id: String,
     pub name: String,
     pub url: String,
+    /// 用户已确认该书源的使用条款（未确认的书源不会保存）。
+    pub acknowledged: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

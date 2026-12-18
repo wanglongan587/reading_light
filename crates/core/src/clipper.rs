@@ -624,23 +624,35 @@ pub fn article_to_epub(article: &ClippedArticle) -> Result<Vec<u8>> {
 
 #[cfg(feature = "network")]
 pub fn fetch_and_extract(url: &str) -> Result<ClippedArticle> {
+    fetch_and_extract_with_policy(url, crate::netguard::NetworkPolicy::Production)
+}
+
+/// 抓取网页并提取可读正文（走加固通道：SSRF / 逐跳重定向 / 流式上限 / 类型校验）。
+#[cfg(feature = "network")]
+pub fn fetch_and_extract_with_policy(
+    url: &str,
+    policy: crate::netguard::NetworkPolicy,
+) -> Result<ClippedArticle> {
+    use crate::netguard::{ExpectKind, GuardedRequest, guarded_get};
     ensure!(
         crate::model::valid_radio_stream_url(url),
         "请输入以 http:// 或 https:// 开头的文章链接"
     );
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(25))
-        .user_agent("GlowReading/1.5 (SlowRead Clipper)")
-        .build()?;
-    let resp = client.get(url).send()?;
+    let response = guarded_get(
+        url,
+        &policy,
+        &GuardedRequest {
+            expect: ExpectKind::Text,
+            accept: Some("text/html,application/xhtml+xml;q=0.9".into()),
+            ..GuardedRequest::default()
+        },
+    )?;
     ensure!(
-        resp.status().is_success(),
-        "网页返回状态码 HTTP {}",
-        resp.status().as_u16()
+        response.is_success(),
+        "网页返回状态码 HTTP {}，请确认链接是否仍然有效。",
+        response.status
     );
-    let html = resp.text()?;
+    let html = response.text();
     extract_readable_article(&html, Some(url))
 }
 

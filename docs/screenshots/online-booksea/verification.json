@@ -1,0 +1,157 @@
+{
+  "passed": true,
+  "checks": [
+    {
+      "name": "CSP 响应头含 connect/form-action/frame/worker/frame-ancestors none；非本地请求在网络层被拦截",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "在线书海：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "在线书海作为找书末位标签打开：窄窗景+纸签行 8 本、常显不联网角标、无雨窗、无横向溢出",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "找书 tablist 支持 Home/End/方向键 roving 焦点",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "即时搜索保持输入焦点；空态给重置与连接书源/导入指引",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "分类筛选有效（古典3/治愈2/英文3/全部8）",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "书源说明：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "内置第二合法源（古登堡离线快照4本）；OPDS 地址可复制；Z-Library 以白话+不可聚焦纯文本核查记录披露",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "负向断言：DOM 无 z-lib 域名/路径、无外部链接；按钮容器不挂 aria-live",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "信笺详情展示来源/版权/格式/大小与开头；Esc 关闭后焦点回到原行",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "下载中标注演示进度且可取消；取消后不产生本地文件、不入库、不重复播报",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "下载完成信笺：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "下载生成真实 EPUB（mimetype/OPF/章节校验），标本次演示会话；再次下载不重复入库",
+      "passed": true,
+      "evidence": "微光阅读-赤壁夜游集.epub"
+    },
+    {
+      "name": "收书篓：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "下载可离开信笺并在收书篓继续；收书篓完成重建后焦点留在篓内；完成后显式进入阅读，返回仍回在线书海",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "信笺内下载：百分比文字/进度条/按钮三者同步；完成为模态内焦点回收（焦点留在对话框内，不夺背景焦点）",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "已下载书出现在我的书架并可再次打开；阅读器翻章与返回正常",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "月夜暗色下书海与信笺无白块，正文/辅助对比度达标",
+      "passed": true,
+      "evidence": {
+        "ink": "#e7edf5",
+        "paper": "#161f2b",
+        "muted": "#9ba9bc"
+      }
+    },
+    {
+      "name": "1024×720 无横向溢出，信笺以覆盖式抽屉呈现、结果区单列",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "移动端在线书海：所有可用按钮均有已注册处理器",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "390×844 移动仿真：搜索/信笺/下载/阅读/更多可达、无横向溢出；减动下空闲零 RAF",
+      "passed": true,
+      "evidence": {
+        "rafBefore": 12,
+        "rafAfter": 12
+      }
+    },
+    {
+      "name": "失败注入：中文原因+重试可见；重试后成功入库",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "强制颜色模式：窗景留白、控件保留真实边框",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "触控命中区：390 移动与 820 平板所有可用按钮（含信笺/遮罩）宽高均 ≥44px",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "200% 缩放（720×450）单列、无横向溢出",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "信笺无嵌套焦点元素；后台完成不抢焦点；EPUB 与可访问名称无 z-lib 字样",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "静态服务拒绝目录穿越（..%2f 与 ../ 均非 200）",
+      "passed": true,
+      "evidence": true
+    },
+    {
+      "name": "原型零外部请求、零 fetch/XHR/WebSocket、零 console/page error",
+      "passed": true,
+      "evidence": {
+        "requests": 147
+      }
+    }
+  ],
+  "errors": [],
+  "generatedAt": "2026-12-17T18:12:50.424Z",
+  "evidenceBoundary": "桌面与移动均为 Chromium 实际渲染/交互；移动为 390×844 仿真而非物理真机。原型不连接第三方书站；EPUB 由浏览器在本机生成并下载；入库仅本次演示会话内存。Z-Library 仅以白话+不可聚焦纯文本核查记录作文字披露，无域名/外链。"
+}

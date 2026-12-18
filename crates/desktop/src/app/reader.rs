@@ -968,7 +968,10 @@ impl ReadingApp {
         let mut content = v_flex()
             .id("reader-drawer")
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .size_full()
+            .w_full()
+            .min_w_0()
             .p(if is_echo { px(16.) } else { px(20.) })
             .gap(if is_echo { px(14.) } else { px(18.) })
             .child(
@@ -2742,9 +2745,13 @@ impl ReadingApp {
                          active: bool,
                          action: Action,
                          cx: &Context<Self>| {
+            let accessible_name = title.clone();
             div()
                 .id(SharedString::from(format!("reader-tool-{id}")))
                 .debug_selector(move || id.to_owned())
+                .role(Role::Button)
+                .aria_label(accessible_name)
+                .aria_description(desc.clone())
                 .cursor_pointer()
                 .w_full()
                 .p_3()

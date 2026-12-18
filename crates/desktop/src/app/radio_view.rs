@@ -650,7 +650,11 @@ impl ReadingApp {
             now_playing_title,
             current_line,
             source_hint,
-            stream_meta: self.radio_status.stream_meta.clone(),
+            stream_meta: self
+                .radio_status
+                .stream_meta
+                .as_ref()
+                .map(|meta| localized_engine_label(meta, en)),
             lamp_color: self.store.state.radio.lamp_color.clone(),
             lamp_mode: self.store.state.radio.lamp_mode.clone(),
             volume: self.store.state.radio.volume.clamp(0.05, 1.0),
@@ -3212,7 +3216,7 @@ impl ReadingApp {
                                 )
                                 .to_owned()
                             } else if let Some(meta) = &self.radio_status.stream_meta {
-                                meta.clone()
+                                localized_engine_label(meta, self.locale().is_english())
                             } else {
                                 self.tr(
                                     "沉浸伴听 · 切回书架仍可在后台轻声播放",

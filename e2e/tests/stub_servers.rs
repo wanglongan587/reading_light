@@ -94,7 +94,20 @@ pub struct GitHubFile {
 pub struct StubHttpAsset {
     pub status: u16,
     pub content_type: String,
+    /// 额外响应头（`Location` / `Retry-After` 等）。
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+/// 无 `Content-Length` 的分块流式路由：用于验证客户端在流式读取到上限时**提前中止**。
+#[derive(Debug, Clone)]
+pub struct StubStreamRoute {
+    pub status: u16,
+    pub content_type: String,
+    /// 计划写出的总字节数。
+    pub total_bytes: u64,
+    /// 每个分块的字节数。
+    pub chunk_size: usize,
 }
 
 struct StubState {
@@ -114,6 +127,9 @@ struct StubState {
     tts_audio: Vec<u8>,
     // Generic HTTP routes
     http_routes: BTreeMap<String, StubHttpAsset>,
+    // Chunked streaming routes + 实际写出的字节数（按 path 统计）
+    stream_routes: BTreeMap<String, StubStreamRoute>,
+    written: BTreeMap<String, u64>,
 }
 
 impl Default for StubState {
@@ -132,6 +148,8 @@ impl Default for StubState {
             default_responses_reply: "今晚的夜色很轻，先喝口温水，慢慢把这一页读完。".into(),
             tts_audio: vec![0xABu8; 512],
             http_routes: BTreeMap::new(),
+            stream_routes: BTreeMap::new(),
+            written: BTreeMap::new(),
         }
     }
 }
@@ -305,6 +323,18 @@ impl StubServers {
         content_type: impl Into<String>,
         body: impl Into<Vec<u8>>,
     ) {
+        self.register_route_full(path, status, content_type, Vec::new(), body);
+    }
+
+    /// 注册带额外响应头的路由（`Location` / `Retry-After` 等）。
+    pub fn register_route_full(
+        &self,
+        path: &str,
+        status: u16,
+        content_type: impl Into<String>,
+        headers: Vec<(String, String)>,
+        body: impl Into<Vec<u8>>,
+    ) {
         let normalized = if path.starts_with('/') {
             path.to_owned()
         } else {
@@ -315,9 +345,56 @@ impl StubServers {
             StubHttpAsset {
                 status,
                 content_type: content_type.into(),
+                headers,
                 body: body.into(),
             },
         );
+    }
+
+    /// 注册一个重定向路由（默认 302）。
+    pub fn register_redirect(&self, path: &str, status: u16, location: &str) {
+        self.register_route_full(
+            path,
+            status,
+            "text/plain; charset=utf-8",
+            vec![("Location".to_owned(), location.to_owned())],
+            Vec::new(),
+        );
+    }
+
+    /// 注册一个无 `Content-Length` 的分块流式路由。
+    pub fn register_stream_route(
+        &self,
+        path: &str,
+        content_type: impl Into<String>,
+        total_bytes: u64,
+        chunk_size: usize,
+    ) {
+        let normalized = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        self.state.lock().unwrap().stream_routes.insert(
+            normalized,
+            StubStreamRoute {
+                status: 200,
+                content_type: content_type.into(),
+                total_bytes,
+                chunk_size,
+            },
+        );
+    }
+
+    /// 某个 path 的响应体实际写出的字节数（客户端提前中止时小于计划总量）。
+    pub fn bytes_written_for(&self, path: &str) -> u64 {
+        self.state
+            .lock()
+            .unwrap()
+            .written
+            .get(path)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -399,8 +476,24 @@ fn handle_stream(stream: &mut TcpStream, state: &Arc<Mutex<StubState>>) {
         }
     }
 
+    let stream_route = {
+        let st = state.lock().unwrap();
+        st.stream_routes.get(&req.path).cloned()
+    };
+    if let Some(route) = stream_route {
+        write_chunked_stream(stream, &route, state, &req.path);
+        return;
+    }
+
     let (status, content_type, body) = route_request(&req, state);
-    let _ = write_http_response(stream, status, &content_type, &body);
+    let headers = {
+        let st = state.lock().unwrap();
+        st.http_routes
+            .get(&req.path)
+            .map(|asset| asset.headers.clone())
+            .unwrap_or_default()
+    };
+    let _ = write_http_response_with_headers(stream, status, &content_type, &headers, &body);
 }
 
 fn take_matching_fault(faults: &mut Vec<FaultRule>, path: &str) -> Option<FaultAction> {
@@ -560,16 +653,71 @@ fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) -> io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    write_http_response_with_headers(stream, status, content_type, &[], body)
+}
+
+fn write_http_response_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         status,
         reason_phrase(status),
         content_type,
         body.len()
     );
-    stream.write_all(header.as_bytes())?;
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
+}
+
+/// 分块（`Transfer-Encoding: chunked`、无 `Content-Length`）写出响应体，
+/// 并记录**实际写出的字节数**：客户端一旦中止连接，后续写入立即停止。
+fn write_chunked_stream(
+    stream: &mut TcpStream,
+    route: &StubStreamRoute,
+    state: &Arc<Mutex<StubState>>,
+    path: &str,
+) {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        route.status,
+        reason_phrase(route.status),
+        route.content_type
+    );
+    if stream.write_all(head.as_bytes()).is_err() {
+        state.lock().unwrap().written.insert(path.to_owned(), 0);
+        return;
+    }
+    let chunk = vec![b'x'; route.chunk_size.max(1)];
+    let mut written: u64 = 0;
+    while written < route.total_bytes {
+        let size = ((route.total_bytes - written) as usize).min(chunk.len());
+        let mut frame = format!("{size:x}\r\n").into_bytes();
+        frame.extend_from_slice(&chunk[..size]);
+        frame.extend_from_slice(b"\r\n");
+        if stream.write_all(&frame).is_err() {
+            break;
+        }
+        written += size as u64;
+    }
+    if written >= route.total_bytes {
+        let _ = stream.write_all(b"0\r\n\r\n");
+    }
+    let _ = stream.flush();
+    state
+        .lock()
+        .unwrap()
+        .written
+        .insert(path.to_owned(), written);
 }
 
 fn check_github_auth(req: &RecordedRequest, st: &StubState) -> bool {

@@ -14,6 +14,8 @@ pub mod library;
 pub mod model;
 #[cfg(feature = "network")]
 pub mod mood;
+pub mod netguard;
+pub mod online;
 pub mod opds;
 pub mod rss;
 pub mod store;

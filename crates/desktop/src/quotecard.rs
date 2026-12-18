@@ -488,6 +488,16 @@ pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
     render_png_with_font_system(draft, &mut font_system)
 }
 
+fn draw_quote_accent(canvas: &mut Canvas, x: i32, y: i32, color: [u8; 3]) {
+    // Drawn geometrically instead of relying on a decorative U+201C glyph, which
+    // some CJK fonts map to a missing-glyph placeholder in headless shaping.
+    for i in 0..2 {
+        let qx = x + i * 48;
+        canvas.fill_rounded_rect(BoxRect::new(qx, y, 36, 36), 18.0, color, 0.90);
+        canvas.fill_rounded_rect(BoxRect::new(qx + 3, y + 22, 22, 28), 11.0, color, 0.90);
+    }
+}
+
 fn render_png_with_font_system(
     draft: &QuoteCardDraft,
     font_system: &mut FontSystem,
@@ -600,15 +610,6 @@ fn render_png_with_font_system(
         TextStyle::fixed("Microsoft YaHei UI", 19, 600, accent),
     );
 
-    // Big decorative open quote glyph
-    draw_text(
-        &mut canvas,
-        &mut text_ctx,
-        "“",
-        BoxRect::new(pad_x - 8, cy + 116, 96, 96),
-        TextStyle::fixed("KaiTi", 92, 400, accent),
-    );
-
     // Main quote passage (auto-sized & fitted cleanly for both short and long multi-line text)
     let quote_clean = normalize_card_text(&draft.text, 360);
     let char_count = quote_clean.chars().count();
@@ -622,21 +623,22 @@ fn render_png_with_font_system(
         26
     };
     let has_note = draft.note.as_deref().is_some_and(|n| !n.trim().is_empty());
-    let quote_y = cy + 204;
+    let note_text = draft
+        .note
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| normalize_card_text(n, 180));
+    let quote_y_top = cy + 198;
     let footer_div_y = cy + ch - 138;
     let attr_y = footer_div_y - 46;
-    let note_box_h = 152;
-    let max_note_y = attr_y - 26 - note_box_h;
-    let max_quote_h = if has_note {
-        (max_note_y - quote_y - 28).max(260)
-    } else {
-        (attr_y - quote_y - 36).max(360)
-    };
-    let used_h = draw_text_fitted(
-        &mut canvas,
+    let region_bottom = attr_y - 30;
+
+    let (quote_px, quote_h) = measure_multiline_fitted(
         &mut text_ctx,
         &quote_clean,
-        BoxRect::new(pad_x, quote_y, content_w, max_quote_h),
+        content_w,
+        (region_bottom - quote_y_top - if has_note { 180 } else { 0 }).max(160),
         TextStyle {
             font_family: "KaiTi",
             max_font_px,
@@ -646,24 +648,67 @@ fn render_png_with_font_system(
             single_line: false,
         },
     );
+    let note_layout = note_text.as_ref().map(|note_clean| {
+        let (_px, text_h) = measure_multiline_fitted(
+            &mut text_ctx,
+            note_clean,
+            content_w - 44,
+            120,
+            TextStyle {
+                font_family: "Microsoft YaHei UI",
+                max_font_px: 21,
+                min_font_px: 17,
+                weight: 400,
+                color: ink,
+                single_line: false,
+            },
+        );
+        let box_h = (text_h + 64).clamp(108, 184);
+        (note_clean.clone(), box_h)
+    });
+    let block_h = quote_h
+        + note_layout
+            .as_ref()
+            .map(|(_, box_h)| box_h + 28)
+            .unwrap_or(0);
+    let spare = (region_bottom - quote_y_top - block_h).max(0);
+    let quote_y = quote_y_top + (spare / 2).min(188);
+    draw_quote_accent(&mut canvas, pad_x, quote_y - 62, accent);
+
+    let max_quote_h = (region_bottom
+        - quote_y
+        - note_layout
+            .as_ref()
+            .map(|(_, box_h)| box_h + 28)
+            .unwrap_or(0))
+    .max(80);
+    let _used_h = draw_text_fitted(
+        &mut canvas,
+        &mut text_ctx,
+        &quote_clean,
+        BoxRect::new(pad_x, quote_y, content_w, max_quote_h),
+        TextStyle {
+            font_family: "KaiTi",
+            max_font_px: quote_px,
+            min_font_px: 20,
+            weight: 400,
+            color: ink,
+            single_line: false,
+        },
+    );
 
     // Optional personal note callout box with guaranteed breathing room above attribution
-    if let Some(note) = draft
-        .note
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-    {
-        let note_clean = normalize_card_text(note, 180);
-        let box_y = (quote_y + used_h.min(max_quote_h) + 28).min(max_note_y);
+    if let Some((note_clean, note_box_h)) = note_layout.as_ref() {
+        let quote_bottom = quote_y + quote_h;
+        let box_y = (quote_bottom + 28).min(region_bottom - *note_box_h);
         canvas.fill_rounded_rect(
-            BoxRect::new(pad_x, box_y, content_w, note_box_h),
+            BoxRect::new(pad_x, box_y, content_w, *note_box_h),
             18.0,
             note_bg,
             0.92,
         );
         canvas.fill_rounded_rect(
-            BoxRect::new(pad_x, box_y + 14, 5, note_box_h - 28),
+            BoxRect::new(pad_x, box_y + 14, 5, *note_box_h - 28),
             2.5,
             accent,
             0.90,
@@ -682,8 +727,13 @@ fn render_png_with_font_system(
         draw_text_fitted(
             &mut canvas,
             &mut text_ctx,
-            &note_clean,
-            BoxRect::new(pad_x + 24, box_y + 48, content_w - 44, note_box_h - 60),
+            note_clean,
+            BoxRect::new(
+                pad_x + 24,
+                box_y + 48,
+                content_w - 44,
+                (*note_box_h - 62).max(30),
+            ),
             TextStyle {
                 font_family: "Microsoft YaHei UI",
                 max_font_px: 21,
@@ -732,8 +782,15 @@ fn render_png_with_font_system(
         &mut canvas,
         &mut text_ctx,
         if draft.english { "G" } else { "微" },
-        BoxRect::new(pad_x + 11, seal_y + 8, 36, 36),
-        TextStyle::fixed("KaiTi", 30, 700, card_bg),
+        BoxRect::new(pad_x + 10, seal_y + 10, 36, 32),
+        TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: 27,
+            min_font_px: 22,
+            weight: 600,
+            color: card_bg,
+            single_line: true,
+        },
     );
     draw_text(
         &mut canvas,
@@ -1051,12 +1108,14 @@ fn render_ticket_png_with_font_system(
         &mut text_ctx,
         if draft.english { "FIN" } else { "完读" },
         BoxRect::new(seal_x + 17, seal_y + 30, 72, 42),
-        TextStyle::fixed(
-            "KaiTi",
-            if draft.english { 28 } else { 34 },
-            700,
-            [255, 248, 242],
-        ),
+        TextStyle {
+            font_family: "Microsoft YaHei UI",
+            max_font_px: if draft.english { 28 } else { 34 },
+            min_font_px: if draft.english { 24 } else { 28 },
+            weight: 600,
+            color: [255, 248, 242],
+            single_line: true,
+        },
     );
 
     ensure!(
@@ -1171,6 +1230,80 @@ fn measure_single_line_width(buffer: &Buffer) -> f32 {
         .layout_runs()
         .map(|run| run.line_w)
         .fold(0.0f32, f32::max)
+}
+
+/// Predict the font size and rendered height used by `draw_text_fitted` for a
+/// wrapped text block, so callers can balance a card's vertical composition
+/// before drawing a single pixel.
+fn measure_multiline_fitted(
+    text_ctx: &mut TextCtx<'_>,
+    text: &str,
+    max_width: i32,
+    max_height: i32,
+    style: TextStyle<'_>,
+) -> (i32, i32) {
+    let TextStyle {
+        font_family,
+        max_font_px,
+        min_font_px,
+        weight,
+        single_line: _,
+        color: _,
+    } = style;
+    let family = resolve_font_family(text_ctx.font_system.db(), font_family);
+    let font_weight = Weight(weight.clamp(100, 900) as u16);
+    let attrs = Attrs::new().family(family).weight(font_weight);
+    let min_px = min_font_px.min(max_font_px).max(12);
+    let mut px_try = max_font_px.max(min_px);
+    let line_height_for = |px: i32| -> f32 { (px as f32 * 1.32).ceil().max(px as f32 + 4.0) };
+    let (chosen_px, chosen_lh, mut chosen_h) = loop {
+        let lh = line_height_for(px_try);
+        let buf = layout_buffer(
+            text_ctx.font_system,
+            text,
+            px_try,
+            lh,
+            Some(max_width as f32),
+            &attrs,
+        );
+        let mh = measure_buffer_height(&buf, lh);
+        if mh <= max_height || px_try <= min_px {
+            break (px_try, lh, mh);
+        }
+        px_try = (px_try - 2).max(min_px);
+    };
+    if chosen_h > max_height {
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 1usize;
+        let mut hi = chars.len();
+        let mut best_h = max_height;
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let mut candidate: String = chars[..mid].iter().collect();
+            candidate = candidate.trim_end().to_owned();
+            candidate.push('…');
+            let b = layout_buffer(
+                text_ctx.font_system,
+                &candidate,
+                chosen_px,
+                chosen_lh,
+                Some(max_width as f32),
+                &attrs,
+            );
+            let mh = measure_buffer_height(&b, chosen_lh);
+            if mh <= max_height {
+                best_h = mh;
+                lo = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+        chosen_h = best_h;
+    }
+    (chosen_px, chosen_h)
 }
 
 /// Unified cross-platform (Windows / macOS / Linux) text layout & rasterization via `cosmic-text`.
@@ -1775,6 +1908,11 @@ mod tests {
                 english: false,
             };
             let bytes = render_png(&draft).expect("render quote card png");
+            if style == QuoteCardStyle::Sky
+                && let Ok(path) = std::env::var("GLOW_DUMP_SHORT_CARD")
+            {
+                let _ = std::fs::write(path, &bytes);
+            }
             let (w, h, rgb) = decode_rgb(&bytes);
             assert_eq!((w, h), (WIDTH as u32, HEIGHT as u32));
             let (edge_px, distinct_colors) = measure_edge_px_and_colors(w, h, &rgb);
@@ -1801,6 +1939,9 @@ mod tests {
             english: false,
         };
         let t_bytes = render_ticket_png(&ticket).expect("render ticket png");
+        if let Ok(path) = std::env::var("GLOW_DUMP_TICKET") {
+            let _ = std::fs::write(path, &t_bytes);
+        }
         let (tw, th, trgb) = decode_rgb(&t_bytes);
         assert_eq!((tw, th), (WIDTH as u32, HEIGHT as u32));
         let (t_edge_px, t_colors) = measure_edge_px_and_colors(tw, th, &trgb);

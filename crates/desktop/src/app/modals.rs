@@ -1308,6 +1308,15 @@ impl ReadingApp {
                 action: Action::ShelfTab(ShelfTab::Opds),
             },
             PaletteItem {
+                zh_title: "书房 · 打开书海",
+                en_title: "Library · Open Book Sea",
+                zh_desc: "在已登记的官方书源里找书，看清来源与许可再收进书房",
+                en_desc: "Search registered official sources, check provenance, then shelve",
+                keywords: "online book sea search sources provenance",
+                icon: IconName::Search,
+                action: Action::ShelfTab(ShelfTab::Online),
+            },
+            PaletteItem {
                 zh_title: "光影 · 切换昼夜自然光影随动",
                 en_title: "Display · Toggle Circadian Daylight",
                 zh_desc: "依本地晨光/晴午/暮色/深夜自动调节暖光护眼",
@@ -1381,6 +1390,9 @@ impl ReadingApp {
             if self.page != Page::Reader {
                 return;
             }
+        } else if matches!(action, Action::ShelfTab(_)) && self.page != Page::Shelf {
+            // 先到书房，再展开找书并选中目标标签（含书海）。
+            self.act(Action::Page(Page::Shelf), window, cx);
         }
         self.act(action, window, cx);
     }
@@ -2757,18 +2769,24 @@ impl ReadingApp {
             for (keys, desc) in items {
                 card = card.child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .justify_between()
-                        .items_center()
+                        .items_start()
                         .gap_3()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(TEXT_SM))
                                 .font_family(self.ui_font())
+                                .line_height(relative(1.4))
                                 .text_color(rgb(hex(&t.text)))
                                 .child(desc),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .px_2()
                                 .py_0p5()
                                 .rounded_md()
@@ -2953,12 +2971,19 @@ impl ReadingApp {
                     .child(sound_group)
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .justify_between()
                             .items_center()
+                            .gap_3()
+                            .flex_wrap()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(260.))
                                     .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
+                                    .line_height(relative(1.45))
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(if en {
                                         format!(
@@ -3211,5 +3236,381 @@ impl ReadingApp {
                     )),
             )
             .into_any_element()
+    }
+
+    /// 来源笺里的披露文案（渲染与 ui-test 共用）：只出现名称，不出现域名 / 路径 / 外链。
+    pub(super) fn online_disclosure_texts(&self) -> (&'static str, &'static str) {
+        (
+            self.tr("Z-Library：不提供接入", "Z-Library: not offered"),
+            self.tr(
+                "核查记录（2026-12-18）：该站及其镜像不提供可程序化使用的官方接口，且分发内容存在版权风险；本应用不抓取、不镜像、不提供任何入口。",
+                "Review note (2026-12-18): that site and its mirrors offer no official programmatic interface and distribute material with copyright risk; this app does not scrape, mirror, or link to it.",
+            ),
+        )
+    }
+
+    /// 来源笺（modal）：当前来源与切换 + 完整替代源列表 + 快照 provenance + 可复制 OPDS 纯文本
+    /// + Z-Library 不可聚焦纯文本披露（无域名、无外链、无 details/summary、无可聚焦入口）。
+    pub(super) fn online_source_sheet(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let sources = self.online_sources();
+        let mut panel = v_flex()
+            .id("online-source-sheet")
+            .debug_selector(|| "online-source-sheet".into())
+            .key_context(ONLINE_LAYER_CONTEXT)
+            .on_action(cx.listener(|this, _: &OnlineLayerTab, window, cx| {
+                this.cycle_online_layer_focus(true, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &OnlineLayerTabPrev, window, cx| {
+                this.cycle_online_layer_focus(false, window, cx);
+                cx.stop_propagation();
+            }))
+            .role(Role::Dialog)
+            .aria_label(self.tr("书源与许可", "Sources & licenses").to_owned())
+            .a11y_synthetic_children(|builder| {
+                builder.parent_node().set_modal();
+            })
+            .occlude()
+            .w(px(560.))
+            .max_w_full()
+            .max_h_full()
+            .p_5()
+            .gap_3()
+            .rounded(px(8.))
+            .bg(rgb(hex(&t.paper)).opacity(0.98))
+            .border_1()
+            .border_color(self.border_strong())
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_start()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("online-sheet-title")
+                            .role(Role::Heading)
+                            .aria_level(2)
+                            .aria_label(self.tr("书源与许可", "Sources & licenses").to_owned())
+                            .track_focus(&self.online_focus.sheet_title)
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(TEXT_HEADING))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(self.tr("书源与许可", "Sources & licenses")),
+                    )
+                    .child(self.online_button(
+                        "online-sheet-close",
+                        self.tr("关闭", "Close"),
+                        Some(IconName::X),
+                        false,
+                        Some(&self.online_focus.sheet_close),
+                        Action::OnlineCloseSourceSheet,
+                        cx,
+                    )),
+            );
+
+        // ① 当前来源与切换（再次选中同一书源 = 恢复全部已登记书源）。
+        panel = panel.child(
+            div()
+                .id("online-sheet-current")
+                .text_size(px(TEXT_SM))
+                .font_family(self.ui_font())
+                .text_color(rgb(hex(&t.muted)))
+                .child(format!(
+                    "{} {}",
+                    self.tr("当前检索范围：", "Current scope:"),
+                    match self
+                        .online_source_id
+                        .as_ref()
+                        .and_then(|id| { sources.iter().find(|source| &source.id == id) })
+                    {
+                        Some(source) => source.source_name.clone(),
+                        None => self
+                            .tr("全部已登记书源", "All registered sources")
+                            .to_owned(),
+                    }
+                )),
+        );
+
+        let mut option_idx = 0usize;
+        for source in &sources {
+            let Some(focus) = self.online_focus.sheet_sources.get(option_idx).cloned() else {
+                break;
+            };
+            let selected = self.online_source_id.as_ref() == Some(&source.id);
+            let how = self.online_acquisition_note(source);
+            panel = panel.child(self.online_source_option(
+                option_idx,
+                &source.source_name,
+                &how,
+                &source.license,
+                &source.docs_url,
+                &source.tos_reviewed_at,
+                selected,
+                &focus,
+                Action::OnlineSelectSource(source.id.clone()),
+                cx,
+            ));
+            option_idx += 1;
+        }
+        if let Some(focus) = self.online_focus.sheet_sources.get(option_idx).cloned() {
+            panel = panel.child(self.online_source_option(
+                option_idx,
+                self.tr("本地导入", "Local import"),
+                self.tr(
+                    "用「导入」把本地 EPUB / TXT / PDF 收入书房",
+                    "Use Import to bring local EPUB / TXT / PDF files into your library",
+                ),
+                self.tr("由你自己提供文件", "You provide the file"),
+                "",
+                "",
+                false,
+                &focus,
+                Action::Import,
+                cx,
+            ));
+        }
+
+        // ② 快照 provenance：来源名 / 来源地址（纯文本）/ 取得日期 / 许可 / 可重算 SHA-256 / 商标。
+        let snapshot = self.online_snapshot_provenance();
+        let mut block = v_flex()
+            .id("online-sheet-snapshot")
+            .gap_1()
+            .p_3()
+            .rounded(px(8.))
+            .bg(self.subtle_surface())
+            .border_1()
+            .border_color(self.border_subtle())
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_weight(FontWeight::MEDIUM)
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(self.tr("目录快照 provenance", "Catalog snapshot provenance")),
+            );
+        match snapshot {
+            Some(record) => {
+                for (label, value) in [
+                    (self.tr("来源名", "Source"), record.source_name.clone()),
+                    (self.tr("来源地址", "Source URL"), record.source_url.clone()),
+                    (self.tr("取得日期", "Fetched at"), record.fetched_at.clone()),
+                    (self.tr("许可", "License"), record.license.clone()),
+                    (self.tr("SHA-256", "SHA-256"), record.sha256.clone()),
+                    (
+                        self.tr("商标声明", "Trademark"),
+                        record.trademark_notice.clone(),
+                    ),
+                ] {
+                    block = block.child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(format!("{label}：{value}")),
+                    );
+                }
+            }
+            None => {
+                block = block.child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(self.tr(
+                            "本地还没有目录快照；首次检索该书源时才会下载并登记。",
+                            "No local snapshot yet; it is downloaded and recorded on the first search of that source.",
+                        )),
+                );
+            }
+        }
+        block = block.child(self.online_button(
+            "online-sheet-verify",
+            self.tr("重算 SHA-256 比对", "Recompute SHA-256 and compare"),
+            Some(IconName::RefreshCw),
+            false,
+            Some(&self.online_focus.sheet_copy),
+            Action::OnlineRecomputeSnapshotSha,
+            cx,
+        ));
+        if let Some(note) = &self.online_snapshot_note {
+            block = block.child(
+                div()
+                    .id("online-sheet-verify-note")
+                    .role(Role::Status)
+                    .aria_label(note.clone())
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(note.clone()),
+            );
+        }
+        panel = panel.child(block);
+
+        // ③ 可复制 OPDS 纯文本地址（复制按钮，非链接）+ 导入指引。
+        let primary_feed = self
+            .store
+            .state
+            .opds_feeds
+            .first()
+            .map(|feed| (feed.name.clone(), feed.url.clone()))
+            .or_else(|| {
+                opds::preset_feeds()
+                    .into_iter()
+                    .next()
+                    .map(|feed| (feed.name, feed.url))
+            });
+        if let Some((name, url)) = primary_feed {
+            panel =
+                panel.child(self.online_copyable_opds_line("online-sheet-opds", &name, &url, cx));
+        }
+        panel = panel.child(
+            div()
+                .text_size(px(TEXT_SM))
+                .font_family(self.ui_font())
+                .text_color(rgb(hex(&t.muted)))
+                .child(self.tr(
+                    "导入指引：在「找书 → OPDS 书源」里勾选合规确认后添加自建书源，或直接用「导入」收入本地文件。",
+                    "How to import: tick the compliance confirmation under Find Books → OPDS to add a self-hosted catalog, or use Import for local files.",
+                )),
+        );
+
+        // ④ Z-Library：不可聚焦纯文本「不提供接入」+ 不可聚焦纯文本核查记录（无域名、无外链）。
+        let (disclosure_title, disclosure_note) = self.online_disclosure_texts();
+        panel = panel.child(
+            v_flex()
+                .id("online-sheet-disclosure")
+                .gap_1()
+                .child(
+                    div()
+                        .id("online-sheet-disclosure-title")
+                        .debug_selector(|| "online-sheet-disclosure-title".into())
+                        .role(Role::Paragraph)
+                        .aria_label(disclosure_title.to_owned())
+                        .text_size(px(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.text)))
+                        .child(disclosure_title),
+                )
+                .child(
+                    div()
+                        .id("online-sheet-disclosure-note")
+                        .debug_selector(|| "online-sheet-disclosure-note".into())
+                        .role(Role::Paragraph)
+                        .aria_label(disclosure_note.to_owned())
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(disclosure_note),
+                ),
+        );
+
+        div()
+            .id("online-sheet-scrim")
+            .debug_selector(|| "online-sheet-scrim".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .bg(self.modal_scrim())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.act(Action::OnlineCloseSourceSheet, window, cx);
+            }))
+            .child(panel)
+            .into_any_element()
+    }
+
+    /// 来源笺里的一个替代源（可聚焦；选中态用文字 + 边框，不只靠颜色）。
+    #[allow(clippy::too_many_arguments)]
+    fn online_source_option(
+        &self,
+        idx: usize,
+        title: &str,
+        how: &str,
+        license: &str,
+        docs_url: &str,
+        tos_reviewed_at: &str,
+        selected: bool,
+        focus: &FocusHandle,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        let accent: Hsla = rgb(hex(&t.accent)).into();
+        let mut meta = format!("{how} ｜ {} {license}", self.tr("许可：", "License:"));
+        if !docs_url.trim().is_empty() {
+            meta.push_str(&format!(" ｜ {} {docs_url}", self.tr("文档：", "Docs:")));
+        }
+        if !tos_reviewed_at.trim().is_empty() {
+            meta.push_str(&format!(
+                " ｜ {} {tos_reviewed_at}",
+                self.tr("条款审查：", "Terms reviewed:")
+            ));
+        }
+        let aria = if selected {
+            format!("{}（{}） · {meta}", title, self.tr("已选中", "selected"))
+        } else {
+            format!("{title} · {meta}")
+        };
+        div()
+            .id(SharedString::from(format!("online-sheet-source-{idx}")))
+            .role(Role::Button)
+            .aria_label(aria)
+            .track_focus(focus)
+            .w_full()
+            .min_h(px(44.))
+            .p_3()
+            .gap_1()
+            .rounded(px(8.))
+            .bg(if selected {
+                self.subtle_surface()
+            } else {
+                Hsla::from(rgb(hex(&t.paper)).opacity(0.92))
+            })
+            .border_1()
+            .border_color(if selected {
+                accent
+            } else {
+                self.border_subtle()
+            })
+            .focus_visible(|style| style.border_color(accent))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.act(action.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .text_size(px(TEXT_BODY))
+                    .font_weight(FontWeight::MEDIUM)
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(if selected {
+                        format!("{title}（{}）", self.tr("已选中", "selected"))
+                    } else {
+                        title.to_owned()
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(meta),
+            )
     }
 }

@@ -38,3 +38,18 @@ node prototype/verify.mjs --out=docs/screenshots/one-window
 **证据边界**：移动端是 Chromium 仿真，不是物理真机；CDP 长按未生成选区，因此不把选区 API 触发冒充真机长按。原型不读取真实数据库，也不调用 AI。
 
 最终设计稿见 `docs/GLOW_ONE_WINDOW_DESIGN.md`，专家对抗记录见 `docs/GLOW_EXPERT_REVIEW.md`。
+
+---
+
+## 在线书海（书海·本地演示）扩展
+
+找书 tablist 第 4 项「书海（本地演示）」：窄条静态水粉窗景 + 纸面搜索工具条（常显「仅检索本地演示书源（8 本 + 古登堡离线快照）· 不联网」）+ 纸签行列表 + 信笺详情 + 后台收书篓。仅本地公版/原创与古登堡离线快照，**零外联**（CSP `connect-src/form-action/frame-src/worker-src/frame-ancestors 'none'`）。下载在本机以 stored-ZIP 生成真实 EPUB（CRC 校验），入库仅本次演示会话内存；完成显式「立即阅读」，不自动跳转。来源笺列替代源（古登堡/维基文库/Open Library/Calibre-Web/本地导入）与快照 provenance，Z-Library 仅纯文本「不提供接入」+ 折叠技术细节，无域名/外链。
+
+```bash
+cd web
+npm run prototype:verify:online   # 28 项，独立端口/输出 target/prototype-verify-online
+```
+
+覆盖：入口/roving、搜索焦点/IME、空态+可复制 OPDS、筛选、来源切换/披露/provenance、负向 DOM/aria/EPUB 无 z-lib、信笺还焦/无嵌套、取消不产文件、演示进度、CRC、收书篓、书架 handoff、翻章、暗色对比、1024/390/200% 视口减半、减动零 RAF、失败重试、强制色、触控≥44、完成不抢焦、零外联/CSP 响应头/非本地拦截。基线 `prototype:verify` 34 项不回归。
+
+设计与评审：`docs/ONLINE_BOOKS_DESIGN.md`、`docs/ONLINE_BOOKS_COUNCIL.md`、`docs/ONLINE_BOOKS_RESEARCH.md`、`docs/ONLINE_BOOKS_INTEGRATION.md`；快照证据 `docs/screenshots/online-booksea/`。

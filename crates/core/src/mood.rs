@@ -591,11 +591,11 @@ impl Config {
         } else if provider == "openai" {
             // Seamlessly fall back to OPENAI_API_KEY / .env.local for existing setups
             Self::load_env_openai_key().map_err(|_| {
-                anyhow!("尚未配置 AI 密钥。请前往「主题与设置」填写 DeepSeek / 通义千问 / OpenAI 密钥，或切换至自定义 URL / 本机离线大模型。")
+                anyhow!("尚未配置 AI 密钥。请前往「偏好设置 → AI 共读」填写 DeepSeek / 通义千问 / OpenAI 密钥，或切换至自定义 URL / 本机离线大模型。")
             })?
         } else {
             return Err(anyhow!(
-                "尚未填写 {} 的 API Key，请前往「主题与设置 → AI 共读引擎」中保存密钥。",
+                "尚未填写 {} 的 API Key，请前往「偏好设置 → AI 共读」中保存密钥。",
                 provider_display_name(&provider)
             ));
         };
@@ -1107,7 +1107,7 @@ fn service_error(status: u16, code: Option<&str>) -> &'static str {
         (_, Some("insufficient_quota")) => {
             "API 余额或额度不足，请在对应模型平台补充额度后重试。文字已保留。"
         }
-        (401, _) => "API 密钥无效或已过期，请在「主题与设置」重新配置。文字已保留。",
+        (401, _) => "API 密钥无效或已过期，请在「偏好设置 → AI 共读」重新配置。文字已保留。",
         (403, _) => "当前账号没有模型调用权限，请检查平台设置。文字已保留。",
         (429, _) => "请求过于频繁，请稍等片刻再试。文字已保留。",
         (400 | 404, _) => "当前接口或模型名称不可用，请检查模型名称与 Base URL。文字已保留。",

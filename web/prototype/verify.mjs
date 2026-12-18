@@ -2,11 +2,20 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { mkdir, writeFile, readFile, readdir, unlink } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import net from 'node:net';
 import { chromium } from 'playwright';
 
 const ROOT = path.resolve(import.meta.dirname, '../..');
-const PORT = Number(process.env.GLOW_PROTOTYPE_VERIFY_PORT || 4299);
-const FIXTURE_PORT = PORT + 1;
+const freePort = (start) => new Promise((resolve) => {
+  const tryPort = (p) => {
+    const socket = net.connect(p, '127.0.0.1');
+    socket.on('connect', () => { socket.destroy(); tryPort(p + 1); });
+    socket.on('error', () => resolve(p));
+  };
+  tryPort(start);
+});
+const PORT = await freePort(Number(process.env.GLOW_PROTOTYPE_VERIFY_PORT || 4299));
+const FIXTURE_PORT = await freePort(PORT + 1);
 const base = `http://127.0.0.1:${PORT}/prototype/`;
 const outArg = process.argv.find((arg) => arg.startsWith('--out='));
 const out = outArg ? path.resolve(ROOT, outArg.slice(6)) : path.join(ROOT, 'target/prototype-verify');
@@ -28,7 +37,12 @@ const record = (name, evidence = true) => { checks.push({ name, passed: true, ev
 const state = (page) => page.evaluate(() => window.__glowPrototype.getState());
 const shot = async (page, name, options = {}) => page.screenshot({ path: path.join(out, `${name}.png`), fullPage: false, animations: 'disabled', ...options });
 const ready = async (page, url = base) => {
-  await page.goto(url);
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try { await page.goto(url); break; } catch (error) {
+      if (attempt === 5) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+  }
   await page.evaluate(() => document.fonts.ready);
   await page.waitForFunction(() => {
     const debug = window.__glowRain?.();

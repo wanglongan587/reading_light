@@ -119,6 +119,9 @@ impl ReadingApp {
                         "静读计时已满 {mins} 分钟，声音已轻声渐弱淡出，晚安。"
                     ));
                 }
+                // The focus span is already logged; resume ordinary reading timing
+                // if the reader is still open and visible.
+                self.begin_reader_session();
                 cx.notify();
             } else {
                 if self.store.state.tts.sleep_with_timer {
@@ -354,6 +357,7 @@ impl ReadingApp {
                 self.reader_load_started = None;
                 self.reader_retry_used = false;
                 self.record_perf_open("opened", self.active_book.as_deref());
+                self.begin_reader_session();
                 let current = (
                     self.bridge_theme(),
                     ReaderMode::from_state_str(&self.store.state.mode),
@@ -818,6 +822,9 @@ impl ReadingApp {
                     );
                     return Ok(());
                 }
+                if self.page == Page::Reader && page != Page::Reader {
+                    self.flush_reader_session();
+                }
                 let was_previewing = self.preview.is_some();
                 let leaving_radio = self.page == Page::Radio && page != Page::Radio;
                 let entering_radio = page == Page::Radio && self.page != Page::Radio;
@@ -834,6 +841,7 @@ impl ReadingApp {
                 self.page = page.clone();
                 if page == Page::Reader {
                     self.reader_sidebar_open = false;
+                    self.begin_reader_session();
                 }
                 if page == Page::Themes {
                     self.ensure_gallery_images_loaded(cx);
@@ -1104,17 +1112,49 @@ impl ReadingApp {
                 self.save();
             }
             Action::Prev => {
+                // 找书标签条持有焦点时，← 是 tablist roving（激活并移焦），不是翻页。
+                // 只有标签条真的画出来了才算（否则阅读页的 ← 翻页会被旧焦点句柄抢走）。
+                let tabs_rendered = self.page == Page::Shelf
+                    && (self.shelf_discover_open || self.shelf_tab != ShelfTab::Library);
+                if tabs_rendered && let Some(idx) = self.focused_study_tab_index(window) {
+                    let next = self.study_tab_step(idx, false);
+                    self.perform(Action::ShelfTab(ShelfTab::ALL[next]), window, cx)?;
+                    if let Some(handle) = self.study_tab_focus_handle(next) {
+                        window.focus(&handle, cx);
+                    }
+                    cx.notify();
+                    return Ok(());
+                }
                 if self.page == Page::Reader && self.active_modal.is_none() {
                     self.send(BridgeCommand::Prev {}, cx);
                 }
             }
             Action::Next => {
+                let tabs_rendered = self.page == Page::Shelf
+                    && (self.shelf_discover_open || self.shelf_tab != ShelfTab::Library);
+                if tabs_rendered && let Some(idx) = self.focused_study_tab_index(window) {
+                    let next = self.study_tab_step(idx, true);
+                    self.perform(Action::ShelfTab(ShelfTab::ALL[next]), window, cx)?;
+                    if let Some(handle) = self.study_tab_focus_handle(next) {
+                        window.focus(&handle, cx);
+                    }
+                    cx.notify();
+                    return Ok(());
+                }
                 if self.page == Page::Reader && self.active_modal.is_none() {
                     self.send(BridgeCommand::Next {}, cx);
                 }
             }
             Action::Focus => {
                 self.focus_mode = !self.focus_mode;
+                if self.focus_mode {
+                    // Focus mode is prose + one progress cue only. Use the same
+                    // cleanup as CloseEcho (drawers, echo slips, search, pending AI
+                    // previews) and hide the reader sidebar so the next Esc leaves
+                    // focus in one step.
+                    self.reader_sidebar_open = false;
+                    self.perform(Action::CloseEcho, window, cx)?;
+                }
                 self.zen_reveal_top = false;
                 self.zen_reveal_bottom = false;
                 self.zen_revealed_at = None;
@@ -1739,15 +1779,34 @@ impl ReadingApp {
             }
             Action::Bookmark => {
                 if let Some(book_id) = self.active_book.clone()
-                    && let Some(location) = self
+                    && let Some((location, chapter, progress)) = self
                         .store
                         .state
                         .books
                         .iter()
                         .find(|b| b.id == book_id)
-                        .and_then(|b| b.location.clone())
+                        .and_then(|b| {
+                            b.location
+                                .clone()
+                                .map(|loc| (loc, b.chapter.clone(), b.progress.unwrap_or(0.0)))
+                        })
                     && self.store.add_bookmark(&book_id, location)?
                 {
+                    // Replace the bare system index with a human-readable cue so
+                    // the bookmark drawer is scannable at a glance.
+                    if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == book_id)
+                        && let Some(mark) = book.bookmarks.last_mut()
+                    {
+                        let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+                        mark.label = match chapter
+                            .map(|c| c.trim().to_owned())
+                            .filter(|c| !c.is_empty())
+                        {
+                            Some(ch) => format!("{ch} · {pct}%"),
+                            None => format!("{pct}%"),
+                        };
+                        let _ = self.store.save();
+                    }
                     self.notice = Some(
                         self.tr("已留下这一页的书签。", "Bookmark saved for this page.")
                             .into(),
@@ -1939,6 +1998,9 @@ impl ReadingApp {
             Action::StartFocusTimer(minutes) => {
                 let en = self.locale().is_english();
                 let mins = minutes.clamp(1, 180);
+                // Close the ordinary span before the explicit focus timer begins so
+                // elapsed minutes are neither lost nor double-counted at page leave.
+                self.flush_reader_session();
                 self.focus_timer_total_secs = mins * 60;
                 self.focus_timer_started = Some(Instant::now());
                 self.last_focus_timer_sec = Some(self.focus_timer_total_secs);
@@ -2003,6 +2065,7 @@ impl ReadingApp {
                 } else {
                     self.set_notice(self.tr("已结束本次静读计时。", "Focus timer stopped."));
                 }
+                self.begin_reader_session();
             }
             Action::Favorite(id) => {
                 anyhow::ensure!(

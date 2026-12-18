@@ -7,7 +7,8 @@
     "build": "tsc --noEmit && node build.mjs",
     "test": "playwright test",
     "prototype": "node prototype/serve.mjs",
-    "prototype:verify": "node prototype/verify.mjs"
+    "prototype:verify": "node prototype/verify.mjs",
+    "prototype:verify:online": "node prototype/verify-online.mjs"
   },
   "dependencies": {
     "epubjs": "0.3.93",

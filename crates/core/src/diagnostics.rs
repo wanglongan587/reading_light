@@ -274,7 +274,13 @@ impl Store {
         let mut book_files_included = 0usize;
         let mut running_total = 0u64;
         let books_root = self.root.join("books");
+        // 与快照保持一致：未核验来源的书既不进快照，也不进备份包（brief §2.5）。
+        let included_book_ids: HashSet<&str> =
+            snapshot.books.iter().map(|book| book.id.as_str()).collect();
         for book in &self.state.books {
+            if !included_book_ids.contains(book.id.as_str()) {
+                continue;
+            }
             let book_dir = books_root.join(&book.id);
             let epub_path = book_dir.join("book.epub");
             if let Ok(meta) = fs::metadata(&epub_path)
@@ -315,13 +321,13 @@ impl Store {
             }
         }
 
-        let highlight_count: usize = self.state.books.iter().map(|b| b.highlights.len()).sum();
+        let highlight_count: usize = snapshot.books.iter().map(|b| b.highlights.len()).sum();
         let manifest = BackupManifest {
             format: BACKUP_FORMAT.into(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             created_at: now(),
             encrypted,
-            book_count: self.state.books.len(),
+            book_count: snapshot.books.len(),
             journal_count: self.state.journal.len(),
             highlight_count,
             book_files_included,

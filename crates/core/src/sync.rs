@@ -103,7 +103,13 @@ impl SyncSnapshot {
             version: 1,
             updated_at: now(),
             device_name,
-            books: state.books.clone(),
+            // 未核验来源的书默认不进 E2EE 同步（brief §2.5）；source: None 的既有书行为零变化。
+            books: state
+                .books
+                .iter()
+                .filter(|book| book.source.as_ref().is_none_or(|source| source.verified))
+                .cloned()
+                .collect(),
             journal: state.journal.clone(),
             custom_themes: state.custom_themes.clone(),
             soundscape_mix: state.soundscape_mix.clamped(),
@@ -691,6 +697,7 @@ mod tests {
             finish_letter: None,
             completion_ticket_no: None,
             total_reading_minutes: 0,
+            source: None,
         }
     }
 

@@ -523,7 +523,7 @@ pub fn synthesize_with_config(
     if cfg.provider == "openai_compatible" {
         let Some(api) = api_provider else {
             return Err(anyhow!(
-                "尚未配置合规语音接口（请在「主题与设置」填写本地或云端语音服务地址）"
+                "尚未配置合规语音接口（请在「偏好设置 → 听书语音」填写本地或云端语音服务地址）"
             ));
         };
         return api.synthesize(&req).map(|a| (a, api.label()));

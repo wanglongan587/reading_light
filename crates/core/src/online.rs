@@ -1,0 +1,3559 @@
+//! 在线书海核心层（M2 · brief §2.1–§2.3）。
+//!
+//! - 硬禁用门禁：[`online_gate`] / [`online_enabled`] / [`ONLINE_DISABLED_MESSAGE_ZH`]。
+//! - Provider 契约（**同步阻塞**，桌面层用 `std::thread::spawn` 调用）。
+//! - [`ProviderRegistry`] 白名单：只有登记了「来源名 / 官方文档 URL / ToS 审查日期 /
+//!   allowlist host / 认证 / 限速 / 许可」的 provider 可用。
+//! - 外层：per-provider [`TokenBucket`] + 全局并发上限 + `Retry-After` 尊重 + 短期 TTL 缓存
+//!   + [`CircuitBreaker`]。
+//! - 首批 4 个合规 provider：`wikisource` / `gutenberg` / `openlibrary` / `user-opds`。
+//!   **不接入 Z-Library 及任何镜像**，不抓 HTML、不存 Cookie、不绕验证码、不破 DRM。
+
+use crate::model::{BookSource, OpdsFeedConfig};
+use crate::netguard::{
+    self, ExpectKind, GuardedRequest, GuardedResponse, NetworkPolicy, RemoteUrl,
+};
+use anyhow::{Context, Result};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+// ───────────────────────────── 硬禁用门禁（brief §2.1） ─────────────────────────────
+
+/// §2.4 网络加固是否全部落地（量化门槛达标后置 true）。
+pub const ONLINE_HARDENING_COMPLETE: bool = true;
+/// 必须与 `DESIGN.md` 首行版本一致。
+pub const DESIGN_SSOT_VERSION: &str = "2.4";
+/// 硬禁用时返回给用户的可执行中文文案。
+pub const ONLINE_DISABLED_MESSAGE_ZH: &str = "在线找书尚未启用：网络加固与设计规格 v2.4 尚未同时完成。请先在「找书 → OPDS 书源」或「导入」里使用本地/自建书源。";
+
+/// 门禁判定结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnlineGate {
+    Enabled,
+    DisabledHardening,
+    DisabledDesignVersion,
+}
+
+impl OnlineGate {
+    /// 面向用户的中文说明。
+    pub fn message_zh(self) -> &'static str {
+        match self {
+            OnlineGate::Enabled => "在线找书已启用。",
+            OnlineGate::DisabledHardening => {
+                "在线找书尚未启用：网络加固（SSRF / 重定向 / 流式上限）尚未完成。请先使用本地或自建书源。"
+            }
+            OnlineGate::DisabledDesignVersion => {
+                "在线找书尚未启用：设计规格尚未升级到 v2.4。请先使用本地或自建书源。"
+            }
+        }
+    }
+}
+
+/// 纯函数门禁：加固完成 **且** 设计规格版本匹配才启用。
+pub fn online_gate_for(hardening: bool, design_version: &str) -> OnlineGate {
+    if !hardening {
+        return OnlineGate::DisabledHardening;
+    }
+    if design_version.trim() != DESIGN_SSOT_VERSION {
+        return OnlineGate::DisabledDesignVersion;
+    }
+    OnlineGate::Enabled
+}
+
+/// 当前构建的门禁。
+pub fn online_gate() -> OnlineGate {
+    online_gate_for(ONLINE_HARDENING_COMPLETE, DESIGN_SSOT_VERSION)
+}
+
+/// 在线搜索/下载是否可用。
+pub fn online_enabled() -> bool {
+    matches!(online_gate(), OnlineGate::Enabled)
+}
+
+// ───────────────────────────── 契约类型（brief §2.2） ─────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProviderId(pub String);
+
+impl ProviderId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthState {
+    Anonymous,
+    OAuthPkceExternalBrowser,
+    ApiKey,
+    Basic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCapabilities {
+    pub search: bool,
+    pub detail: bool,
+    pub download: bool,
+    pub auth: AuthState,
+    pub max_page: u32,
+    pub formats: Vec<String>,
+    pub opds_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchRequest {
+    pub query: String,
+    pub page: u32,
+    pub lang_hint: Option<String>,
+}
+
+impl SearchRequest {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            page: 1,
+            lang_hint: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookId {
+    pub provider: ProviderId,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatOffer {
+    pub format: String,
+    pub mime: String,
+    pub size_bytes: Option<u64>,
+    pub label: String,
+    /// 下载地址的 SHA-256（用于 provenance；不暴露、不持久化真实 URL）。
+    pub url_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookSummary {
+    pub id: BookId,
+    pub title: String,
+    pub author: String,
+    pub year: Option<String>,
+    pub summary: String,
+    pub language: String,
+    pub license: Option<String>,
+    pub source_name: String,
+    pub formats: Vec<FormatOffer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPage {
+    pub provider: ProviderId,
+    pub query: String,
+    pub page: u32,
+    pub total: Option<u64>,
+    pub items: Vec<BookSummary>,
+}
+
+/// 来源 / 日期 / 许可 / SHA-256 / 商标声明。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProvenanceRecord {
+    pub source_name: String,
+    pub source_url: String,
+    pub fetched_at: String,
+    pub license: String,
+    pub sha256: String,
+    pub trademark_notice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookDetail {
+    pub summary: BookSummary,
+    pub description: String,
+    pub provenance: ProvenanceRecord,
+    pub offers: Vec<FormatOffer>,
+}
+
+/// 短期下载票据。`url` **不持久化、不写日志**（见手写 `Debug`）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadTicket {
+    pub offer: FormatOffer,
+    pub expires_at: Option<u64>,
+    pub expected_mime: String,
+    pub expected_size: Option<u64>,
+    /// 短期有效的下载地址：只允许在内存中流转，禁止落盘/日志/快照。
+    pub url: String,
+}
+
+impl std::fmt::Debug for DownloadTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DownloadTicket")
+            .field("offer", &self.offer)
+            .field("expires_at", &self.expires_at)
+            .field("expected_mime", &self.expected_mime)
+            .field("expected_size", &self.expected_size)
+            .field("url", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadResolution {
+    Ready(DownloadTicket),
+    AuthRequired,
+    ExternalBrowser { url: String, reason: String },
+    Unavailable { reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProviderError {
+    RateLimited { retry_after_secs: u64 },
+    HumanVerificationRequired,
+    LinkExpired,
+    UpstreamChanged,
+    NotFound,
+    Network(String),
+    Disabled,
+    Invalid(String),
+}
+
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProviderError::RateLimited { retry_after_secs } => write!(
+                f,
+                "该书源暂时限流，请在 {retry_after_secs} 秒后再试（不会自动重试）。"
+            ),
+            ProviderError::HumanVerificationRequired => f.write_str(
+                "该书源要求人工验证（验证码或浏览器校验），本应用不会绕过验证，请改用浏览器访问或换用其它书源。",
+            ),
+            ProviderError::LinkExpired => f.write_str("下载链接已过期，请重新获取后再试。"),
+            ProviderError::UpstreamChanged => f.write_str(
+                "上游接口返回的结构与预期不符（可能已变更），请稍后再试或换用其它书源。",
+            ),
+            ProviderError::NotFound => f.write_str("未在该书源找到这本书。"),
+            ProviderError::Network(message) => f.write_str(message),
+            ProviderError::Disabled => f.write_str(ONLINE_DISABLED_MESSAGE_ZH),
+            ProviderError::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub provider: ProviderId,
+    pub ok: bool,
+    pub detail: String,
+    pub checked_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadRequest {
+    pub id: BookId,
+    /// 指定格式（`None` = 该书源的首个可用格式）。
+    pub format: Option<String>,
+}
+
+/// `search_all` 的单来源结果：某来源失败不影响其它来源。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnlineSearchOutcome {
+    pub provider: ProviderId,
+    pub source_name: String,
+    pub license: String,
+    pub page: Option<SearchPage>,
+    pub error: Option<ProviderError>,
+    pub cached: bool,
+}
+
+/// 调用方提供的运行上下文。
+#[derive(Debug, Clone)]
+pub struct ProviderContext {
+    /// 短期缓存目录（建议 `<store root>/online-cache`）。
+    pub cache_dir: PathBuf,
+    pub network: NetworkPolicy,
+    pub user_agent: String,
+    /// 当前时间（秒），便于测试与缓存 TTL 判定。
+    pub clock_now_secs: u64,
+    /// 用户已在「OPDS 书源」里显式确认条款的自建书源主机（家庭 LAN / 回环）。
+    /// 只有这些主机会被放宽为 [`NetworkPolicy::UserFeed`]；书海的在线 provider 不受影响。
+    pub user_feed_hosts: Vec<String>,
+}
+
+impl ProviderContext {
+    pub fn new(cache_dir: impl Into<PathBuf>, network: NetworkPolicy, clock_now_secs: u64) -> Self {
+        Self {
+            cache_dir: cache_dir.into(),
+            network,
+            user_agent: netguard::DEFAULT_USER_AGENT.to_owned(),
+            clock_now_secs,
+            user_feed_hosts: Vec::new(),
+        }
+    }
+
+    /// 登记用户已确认的自建书源主机（desktop 从 `store.state.opds_feeds` 填入）。
+    pub fn with_user_feed_hosts<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.user_feed_hosts = hosts
+            .into_iter()
+            .map(|h| h.into().trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        self
+    }
+
+    /// 该地址应使用的出网策略：用户自建书源主机 → `UserFeed`（只放宽这一台主机）；
+    /// 其余一律沿用 `self.network`（书海在线 provider 永远走 `Production`）。
+    pub fn policy_for(&self, url: &str) -> NetworkPolicy {
+        if matches!(self.network, NetworkPolicy::DevLoopback) {
+            return self.network.clone();
+        }
+        let Ok(parsed) = netguard::parse_remote_url(url) else {
+            return self.network.clone();
+        };
+        let host = parsed.host.to_ascii_lowercase();
+        if self.user_feed_hosts.iter().any(|h| h == &host) {
+            return NetworkPolicy::UserFeed { allowed_host: host };
+        }
+        self.network.clone()
+    }
+
+    fn cache(&self) -> TtlCache {
+        TtlCache::new(self.cache_dir.clone())
+    }
+
+    fn guarded(&self, expect: ExpectKind, accept: Option<&str>) -> GuardedRequest {
+        GuardedRequest {
+            user_agent: self.user_agent.clone(),
+            accept: accept.map(str::to_owned),
+            expect,
+            max_bytes: netguard::MAX_SINGLE_FILE_BYTES,
+        }
+    }
+}
+
+/// 书源根目录下的默认缓存目录。
+pub fn default_cache_dir(store_root: &Path) -> PathBuf {
+    store_root.join("online-cache")
+}
+
+/// Provider 契约（同步阻塞）。
+pub trait Provider: Send + Sync {
+    fn id(&self) -> &ProviderId;
+    fn capabilities(&self) -> ProviderCapabilities;
+    fn search(
+        &self,
+        ctx: &ProviderContext,
+        req: &SearchRequest,
+    ) -> Result<SearchPage, ProviderError>;
+    fn detail(&self, ctx: &ProviderContext, id: &BookId) -> Result<BookDetail, ProviderError>;
+    fn resolve_download(
+        &self,
+        ctx: &ProviderContext,
+        req: &DownloadRequest,
+    ) -> Result<DownloadResolution, ProviderError>;
+    fn health(&self, ctx: &ProviderContext) -> HealthReport;
+}
+
+// ───────────────────────────── 限速 / 熔断 / 缓存 ─────────────────────────────
+
+/// 连续失败多少次后打开熔断器。
+pub const CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
+/// 熔断器打开后的冷却时长（秒），冷却后进入半开。
+pub const CIRCUIT_BREAKER_COOLDOWN_SECS: u64 = 60;
+/// 全局并发上限（同时在途的 provider 请求数）。
+pub const MAX_GLOBAL_CONCURRENCY: usize = 4;
+/// 搜索结果缓存 TTL（秒）。
+pub const SEARCH_CACHE_TTL_SECS: u64 = 300;
+/// 详情缓存 TTL（秒）。
+pub const DETAIL_CACHE_TTL_SECS: u64 = 600;
+/// 每页条目数。
+pub const PAGE_SIZE: usize = 20;
+
+/// 令牌桶：per-provider 限速。
+#[derive(Debug, Clone)]
+pub struct TokenBucket {
+    capacity: f64,
+    refill_per_sec: f64,
+    tokens: f64,
+    last_secs: u64,
+}
+
+impl TokenBucket {
+    pub fn new(capacity: u32, refill_per_sec: u32, now_secs: u64) -> Self {
+        let capacity = capacity.max(1) as f64;
+        Self {
+            capacity,
+            refill_per_sec: refill_per_sec.max(1) as f64,
+            tokens: capacity,
+            last_secs: now_secs,
+        }
+    }
+
+    /// 尝试取一个令牌：`None` = 通过；`Some(秒)` = 需要等待（调用方据此返回 `RateLimited`）。
+    pub fn try_acquire(&mut self, now_secs: u64) -> Option<u64> {
+        if now_secs > self.last_secs {
+            let elapsed = (now_secs - self.last_secs) as f64;
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_secs = now_secs;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            return None;
+        }
+        let deficit = 1.0 - self.tokens;
+        let wait = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+        Some(wait)
+    }
+}
+
+/// 熔断器：连续失败 N 次打开，冷却后半开。
+#[derive(Debug, Clone)]
+pub struct CircuitBreaker {
+    threshold: u32,
+    cooldown_secs: u64,
+    failures: u32,
+    opened_at: Option<u64>,
+    half_open: bool,
+}
+
+impl CircuitBreaker {
+    pub fn new(threshold: u32, cooldown_secs: u64) -> Self {
+        Self {
+            threshold: threshold.max(1),
+            cooldown_secs,
+            failures: 0,
+            opened_at: None,
+            half_open: false,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.opened_at.is_some() && !self.half_open
+    }
+
+    /// 当前是否允许发起请求（半开时允许一次探测）。
+    pub fn allows(&mut self, now_secs: u64) -> bool {
+        match self.opened_at {
+            None => true,
+            Some(opened) => {
+                if now_secs.saturating_sub(opened) >= self.cooldown_secs {
+                    self.half_open = true;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn record_success(&mut self) {
+        self.failures = 0;
+        self.opened_at = None;
+        self.half_open = false;
+    }
+
+    pub fn record_failure(&mut self, now_secs: u64) {
+        self.failures = self.failures.saturating_add(1);
+        if self.half_open || self.failures >= self.threshold {
+            self.opened_at = Some(now_secs);
+            self.half_open = false;
+        }
+    }
+}
+
+/// 短期磁盘缓存（带 TTL）。
+#[derive(Debug, Clone)]
+pub struct TtlCache {
+    dir: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheEnvelope<T> {
+    expires_at: u64,
+    payload: T,
+}
+
+impl TtlCache {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    fn path_for(&self, key: &str) -> PathBuf {
+        self.dir
+            .join(format!("{}.json", sha256_hex(key.as_bytes())))
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, key: &str, now_secs: u64) -> Option<T> {
+        let raw = std::fs::read(self.path_for(key)).ok()?;
+        let envelope: CacheEnvelope<T> = serde_json::from_slice(&raw).ok()?;
+        (envelope.expires_at > now_secs).then_some(envelope.payload)
+    }
+
+    pub fn put<T: Serialize>(&self, key: &str, value: &T, ttl_secs: u64, now_secs: u64) {
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return;
+        }
+        let envelope = CacheEnvelope {
+            expires_at: now_secs.saturating_add(ttl_secs),
+            payload: value,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&envelope) {
+            let _ = crate::store::atomic_write(&self.path_for(key), &bytes);
+        }
+    }
+}
+
+struct GlobalGate {
+    max: usize,
+    active: Mutex<usize>,
+}
+
+impl GlobalGate {
+    fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            active: Mutex::new(0),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<GlobalPermit> {
+        let mut active = self.active.lock().unwrap();
+        if *active >= self.max {
+            return None;
+        }
+        *active += 1;
+        Some(GlobalPermit {
+            gate: Arc::clone(self),
+        })
+    }
+}
+
+struct GlobalPermit {
+    gate: Arc<GlobalGate>,
+}
+
+impl Drop for GlobalPermit {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap();
+        *active = active.saturating_sub(1);
+    }
+}
+
+// ───────────────────────────── 注册表 ─────────────────────────────
+
+/// 白名单登记表：缺任何一项都不得注册。
+#[derive(Clone)]
+pub struct ProviderRegistration {
+    pub id: ProviderId,
+    /// 来源名（界面常显）。
+    pub source_name: String,
+    /// 官方文档 URL。
+    pub docs_url: String,
+    /// ToS / robots 审查日期。
+    pub tos_reviewed_at: String,
+    /// 允许访问的 host（allowlist）。
+    pub allowed_hosts: Vec<String>,
+    pub auth: AuthState,
+    /// 令牌桶补充速率（每秒）。
+    pub rate_limit_per_sec: u32,
+    /// 令牌桶容量（突发）。
+    pub burst: u32,
+    /// 许可 / 使用条款摘要。
+    pub license: String,
+    pub provider: Arc<dyn Provider>,
+}
+
+struct ProviderRuntime {
+    bucket: TokenBucket,
+    breaker: CircuitBreaker,
+    cooldown_until: u64,
+}
+
+/// Provider 白名单 + 外层限速/熔断/冷却状态。
+pub struct ProviderRegistry {
+    entries: Vec<ProviderRegistration>,
+    runtime: Mutex<HashMap<String, ProviderRuntime>>,
+    global: Arc<GlobalGate>,
+}
+
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProviderRegistry {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            runtime: Mutex::new(HashMap::new()),
+            global: Arc::new(GlobalGate::new(MAX_GLOBAL_CONCURRENCY)),
+        }
+    }
+
+    /// 首批 4 个合规 provider（不含用户自建 OPDS 书源）。
+    pub fn with_builtin() -> Self {
+        Self::with_user_opds_feeds(Vec::new())
+    }
+
+    /// 首批 4 个合规 provider + 用户自建 OPDS 书源（来自 `state.opds_feeds`）。
+    pub fn with_user_opds_feeds(feeds: Vec<OpdsFeedConfig>) -> Self {
+        let mut registry = Self::new();
+        registry.push(wikisource_registration());
+        registry.push(gutenberg_registration());
+        registry.push(openlibrary_registration());
+        if !feeds.is_empty() {
+            registry.push(user_opds_registration(feeds));
+        }
+        registry
+    }
+
+    fn push(&mut self, registration: ProviderRegistration) {
+        // 内置登记表在编译期已核对过必填项；这里失败属于编程错误。
+        if let Err(err) = validate_registration(&registration) {
+            debug_assert!(false, "内置 provider 登记不完整：{err}");
+            return;
+        }
+        self.entries.push(registration);
+    }
+
+    /// 登记一个 provider（白名单）：必填项缺失或重复 id 都会被拒绝。
+    pub fn register(&mut self, registration: ProviderRegistration) -> Result<(), ProviderError> {
+        validate_registration(&registration)?;
+        if self.entries.iter().any(|entry| entry.id == registration.id) {
+            return Err(ProviderError::Invalid(format!(
+                "书源「{}」已登记，不能重复登记。",
+                registration.id
+            )));
+        }
+        self.entries.push(registration);
+        Ok(())
+    }
+
+    pub fn registrations(&self) -> &[ProviderRegistration] {
+        &self.entries
+    }
+
+    pub fn get(&self, id: &ProviderId) -> Option<&ProviderRegistration> {
+        self.entries.iter().find(|entry| &entry.id == id)
+    }
+
+    pub fn is_registered(&self, id: &ProviderId) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub fn ids(&self) -> Vec<ProviderId> {
+        self.entries.iter().map(|entry| entry.id.clone()).collect()
+    }
+
+    /// 外层闸门：冷却 → 熔断 → 令牌桶 → 全局并发。返回的许可在调用期间持有。
+    fn acquire(
+        &self,
+        registration: &ProviderRegistration,
+        ctx: &ProviderContext,
+    ) -> Result<GlobalPermit, ProviderError> {
+        let now = ctx.clock_now_secs;
+        {
+            let mut runtime = self.runtime.lock().unwrap();
+            let state =
+                runtime
+                    .entry(registration.id.0.clone())
+                    .or_insert_with(|| ProviderRuntime {
+                        bucket: TokenBucket::new(
+                            registration.burst,
+                            registration.rate_limit_per_sec,
+                            now,
+                        ),
+                        breaker: CircuitBreaker::new(
+                            CIRCUIT_BREAKER_THRESHOLD,
+                            CIRCUIT_BREAKER_COOLDOWN_SECS,
+                        ),
+                        cooldown_until: 0,
+                    });
+            if now < state.cooldown_until {
+                return Err(ProviderError::RateLimited {
+                    retry_after_secs: state.cooldown_until - now,
+                });
+            }
+            if !state.breaker.allows(now) {
+                return Err(ProviderError::Network(format!(
+                    "书源「{}」连续失败已熔断，请在 {} 秒后再试。",
+                    registration.source_name, CIRCUIT_BREAKER_COOLDOWN_SECS
+                )));
+            }
+            if let Some(wait) = state.bucket.try_acquire(now) {
+                return Err(ProviderError::RateLimited {
+                    retry_after_secs: wait,
+                });
+            }
+        }
+        self.global.try_acquire().ok_or(ProviderError::RateLimited {
+            retry_after_secs: 1,
+        })
+    }
+
+    fn record(
+        &self,
+        registration: &ProviderRegistration,
+        ctx: &ProviderContext,
+        result: &Result<(), ProviderError>,
+    ) {
+        let now = ctx.clock_now_secs;
+        let mut runtime = self.runtime.lock().unwrap();
+        let Some(state) = runtime.get_mut(&registration.id.0) else {
+            return;
+        };
+        match result {
+            Ok(()) => state.breaker.record_success(),
+            Err(ProviderError::RateLimited { retry_after_secs }) => {
+                // 尊重 Retry-After：冷却期内不再发任何请求。
+                state.cooldown_until = now.saturating_add((*retry_after_secs).max(1));
+            }
+            Err(ProviderError::Disabled) => {}
+            Err(_) => state.breaker.record_failure(now),
+        }
+    }
+
+    fn search_one(
+        &self,
+        registration: &ProviderRegistration,
+        ctx: &ProviderContext,
+        req: &SearchRequest,
+    ) -> OnlineSearchOutcome {
+        let mut outcome = OnlineSearchOutcome {
+            provider: registration.id.clone(),
+            source_name: registration.source_name.clone(),
+            license: registration.license.clone(),
+            page: None,
+            error: None,
+            cached: false,
+        };
+        if !registration.provider.capabilities().search {
+            outcome.error = Some(ProviderError::Invalid(format!(
+                "书源「{}」不支持检索。",
+                registration.source_name
+            )));
+            return outcome;
+        }
+        let cache_key = format!(
+            "search|{}|{}|{}|{}",
+            registration.id,
+            req.query,
+            req.page,
+            req.lang_hint.as_deref().unwrap_or("")
+        );
+        let cache = ctx.cache();
+        if let Some(page) = cache.get::<SearchPage>(&cache_key, ctx.clock_now_secs) {
+            outcome.page = Some(page);
+            outcome.cached = true;
+            return outcome;
+        }
+        match self.acquire(registration, ctx) {
+            Err(err) => outcome.error = Some(err),
+            Ok(permit) => {
+                let result = registration.provider.search(ctx, req);
+                drop(permit);
+                match result {
+                    Ok(page) => {
+                        self.record(registration, ctx, &Ok(()));
+                        cache.put(&cache_key, &page, SEARCH_CACHE_TTL_SECS, ctx.clock_now_secs);
+                        outcome.page = Some(page);
+                    }
+                    Err(err) => {
+                        self.record(registration, ctx, &Err(err.clone()));
+                        outcome.error = Some(err);
+                    }
+                }
+            }
+        }
+        outcome
+    }
+}
+
+fn validate_registration(registration: &ProviderRegistration) -> Result<(), ProviderError> {
+    let mut missing: Vec<&str> = Vec::new();
+    if registration.source_name.trim().is_empty() {
+        missing.push("来源名");
+    }
+    if registration.docs_url.trim().is_empty() {
+        missing.push("官方文档 URL");
+    }
+    if registration.tos_reviewed_at.trim().is_empty() {
+        missing.push("ToS 审查日期");
+    }
+    if registration.allowed_hosts.is_empty()
+        || registration
+            .allowed_hosts
+            .iter()
+            .any(|host| host.trim().is_empty())
+    {
+        missing.push("allowlist host");
+    }
+    if registration.license.trim().is_empty() {
+        missing.push("许可");
+    }
+    if registration.id.0.trim().is_empty() {
+        missing.push("provider id");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ProviderError::Invalid(format!(
+        "书源登记信息不完整，缺少：{}。未登记的书源不可用。",
+        missing.join("、")
+    )))
+}
+
+// ───────────────────────────── 顶层 API ─────────────────────────────
+
+/// 检索全部已登记书源（单来源失败不影响其它来源）。
+pub fn search_all(
+    registry: &ProviderRegistry,
+    ctx: &ProviderContext,
+    req: &SearchRequest,
+) -> Result<Vec<OnlineSearchOutcome>, ProviderError> {
+    if !online_enabled() {
+        return Err(ProviderError::Disabled);
+    }
+    let outcomes: Vec<OnlineSearchOutcome> = registry
+        .registrations()
+        .iter()
+        .map(|registration| registry.search_one(registration, ctx, req))
+        .collect();
+    if outcomes.is_empty() {
+        return Err(ProviderError::Invalid(
+            "尚未登记任何书源，请先在「找书 → OPDS 书源」里添加自建书源。".into(),
+        ));
+    }
+    Ok(outcomes)
+}
+
+/// 单书详情。
+pub fn detail(
+    registry: &ProviderRegistry,
+    ctx: &ProviderContext,
+    id: &BookId,
+) -> Result<BookDetail, ProviderError> {
+    if !online_enabled() {
+        return Err(ProviderError::Disabled);
+    }
+    let registration = registry.get(&id.provider).ok_or_else(|| {
+        ProviderError::Invalid(format!("书源「{}」未登记，不能使用。", id.provider))
+    })?;
+    if !registration.provider.capabilities().detail {
+        return Err(ProviderError::Invalid(format!(
+            "书源「{}」不提供详情。",
+            registration.source_name
+        )));
+    }
+    let cache_key = format!("detail|{}|{}", registration.id, id.value);
+    let cache = ctx.cache();
+    if let Some(detail) = cache.get::<BookDetail>(&cache_key, ctx.clock_now_secs) {
+        return Ok(detail);
+    }
+    let permit = registry.acquire(registration, ctx)?;
+    let result = registration.provider.detail(ctx, id);
+    drop(permit);
+    match result {
+        Ok(detail) => {
+            registry.record(registration, ctx, &Ok(()));
+            cache.put(
+                &cache_key,
+                &detail,
+                DETAIL_CACHE_TTL_SECS,
+                ctx.clock_now_secs,
+            );
+            Ok(detail)
+        }
+        Err(err) => {
+            registry.record(registration, ctx, &Err(err.clone()));
+            Err(err)
+        }
+    }
+}
+
+/// 解析下载地址（票据 `url` 只在内存中流转，不缓存、不落盘、不写日志）。
+pub fn resolve_download(
+    registry: &ProviderRegistry,
+    ctx: &ProviderContext,
+    req: &DownloadRequest,
+) -> Result<DownloadResolution, ProviderError> {
+    if !online_enabled() {
+        return Err(ProviderError::Disabled);
+    }
+    let registration = registry.get(&req.id.provider).ok_or_else(|| {
+        ProviderError::Invalid(format!("书源「{}」未登记，不能使用。", req.id.provider))
+    })?;
+    let permit = registry.acquire(registration, ctx)?;
+    let result = registration.provider.resolve_download(ctx, req);
+    drop(permit);
+    match result {
+        Ok(resolution) => {
+            // 运行时主机白名单：票据 URL 的主机必须是该 provider 登记的 allowlist 主机。
+            // 这道校验补上「被篡改的用户自建 OPDS 书源把 acquisition link 指向任意主机」
+            // 的空档（此前 allowed_hosts 只在注册期校验非空）。
+            if let DownloadResolution::Ready(ticket) = &resolution {
+                ensure_ticket_host_allowed(registration, &ticket.url)?;
+            }
+            registry.record(registration, ctx, &Ok(()));
+            Ok(resolution)
+        }
+        Err(err) => {
+            registry.record(registration, ctx, &Err(err.clone()));
+            Err(err)
+        }
+    }
+}
+
+/// 票据 URL 的主机必须在该 provider 登记的 `allowed_hosts` 内（运行时强校验）。
+fn ensure_ticket_host_allowed(
+    registration: &ProviderRegistration,
+    url: &str,
+) -> Result<(), ProviderError> {
+    let parsed = netguard::parse_remote_url(url)
+        .map_err(|err| ProviderError::Invalid(format!("下载地址无效，已拒绝：{err}")))?;
+    let host = parsed.host.to_ascii_lowercase();
+    let allowed = registration
+        .allowed_hosts
+        .iter()
+        .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host));
+    if allowed {
+        return Ok(());
+    }
+    Err(ProviderError::Invalid(format!(
+        "已拒绝从「{host}」取书：该地址不在书源「{}」登记的主机白名单内。",
+        registration.source_name
+    )))
+}
+
+/// 维基文库票据的格式标记：官方 API JSON → 本地转 EPUB。
+pub const FORMAT_WIKISOURCE_JSON: &str = "wikisource-json";
+
+/// 按票据取回字节（走加固通道 + Content-Type/魔数/加密校验）。
+pub fn fetch_ready_ticket(
+    ctx: &ProviderContext,
+    ticket: &DownloadTicket,
+) -> Result<Vec<u8>, ProviderError> {
+    if !online_enabled() {
+        return Err(ProviderError::Disabled);
+    }
+    if let Some(expires_at) = ticket.expires_at
+        && ctx.clock_now_secs >= expires_at
+    {
+        return Err(ProviderError::LinkExpired);
+    }
+    let bytes = if ticket.offer.format == FORMAT_WIKISOURCE_JSON {
+        let response = netguard::guarded_get(
+            &ticket.url,
+            &ctx.policy_for(&ticket.url),
+            &ctx.guarded(ExpectKind::Json, Some("application/json")),
+        )
+        .map_err(netguard_error)?;
+        if let Some(err) = classify_response(&response) {
+            return Err(err);
+        }
+        let html = wikisource_parse_html(&response.body)?;
+        let article = crate::clipper::extract_readable_article(&html, None).map_err(|err| {
+            ProviderError::Invalid(format!("官方 API 返回的内容无法转换为书籍：{err}"))
+        })?;
+        let epub = crate::clipper::article_to_epub(&article)
+            .map_err(|err| ProviderError::Invalid(format!("本地生成 EPUB 失败：{err}")))?;
+        netguard::verify_epub_bytes(&epub).map_err(netguard_error)?;
+        epub
+    } else {
+        let expect = if ticket.expected_mime.contains("pdf") {
+            ExpectKind::Pdf
+        } else {
+            ExpectKind::Epub
+        };
+        let response = netguard::guarded_get(
+            &ticket.url,
+            &ctx.policy_for(&ticket.url),
+            &ctx.guarded(expect, None),
+        )
+        .map_err(netguard_error)?;
+        if let Some(err) = classify_response(&response) {
+            return Err(err);
+        }
+        if let Some(expected) = ticket.expected_size {
+            let actual = response.body.len() as u64;
+            if actual != expected {
+                return Err(ProviderError::Invalid(format!(
+                    "下载大小与预期不符（预期 {expected} 字节，实际 {actual} 字节），已拒绝入库。"
+                )));
+            }
+        }
+        response.body
+    };
+    Ok(bytes)
+}
+
+/// 全部 provider 的健康报告（只读轻量、带缓存，不探测未知域名）。
+pub fn health_all(registry: &ProviderRegistry, ctx: &ProviderContext) -> Vec<HealthReport> {
+    registry
+        .registrations()
+        .iter()
+        .map(|registration| {
+            let cache_key = format!("health|{}", registration.id);
+            let cache = ctx.cache();
+            if let Some(report) = cache.get::<HealthReport>(&cache_key, ctx.clock_now_secs) {
+                return report;
+            }
+            let report = registration.provider.health(ctx);
+            cache.put(
+                &cache_key,
+                &report,
+                SEARCH_CACHE_TTL_SECS,
+                ctx.clock_now_secs,
+            );
+            report
+        })
+        .collect()
+}
+
+// ───────────────────────────── 工具 ─────────────────────────────
+
+/// SHA-256（hex）。
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// 下载地址的哈希（provenance 用；不暴露真实 URL）。
+pub fn url_hash(url: &str) -> String {
+    sha256_hex(url.as_bytes())
+}
+
+/// 重算任意文件（快照 / 目录缓存）的 SHA-256，供 provenance 复核。
+pub fn recompute_snapshot_sha256(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("无法读取文件：{}", path.display()))?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn encode(value: &str) -> String {
+    utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
+}
+
+fn rfc3339(secs: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(secs as i64)
+        .ok()
+        .and_then(|dt| {
+            dt.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+fn netguard_error(err: anyhow::Error) -> ProviderError {
+    ProviderError::Network(err.to_string())
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn strip_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(240));
+    let mut in_tag = false;
+    for ch in raw.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+        if out.chars().count() >= 200 {
+            out.push('…');
+            break;
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 把上游 HTTP 状态映射为契约错误（challenge/429/401 只提示，不重试、不伪装）。
+fn classify_response(response: &GuardedResponse) -> Option<ProviderError> {
+    if response.is_success() {
+        return None;
+    }
+    match response.status {
+        429 => Some(ProviderError::RateLimited {
+            retry_after_secs: response.retry_after_secs.unwrap_or(60),
+        }),
+        401 | 407 => Some(ProviderError::Network(
+            "该书源需要登录凭据；本应用不代存任何第三方账号，请改用外部浏览器或自建书源。".into(),
+        )),
+        403 | 503 => {
+            let text = response.text().to_ascii_lowercase();
+            if text.contains("checking your browser")
+                || text.contains("cf-challenge")
+                || text.contains("just a moment")
+                || text.contains("captcha")
+                || text.contains("人机验证")
+            {
+                Some(ProviderError::HumanVerificationRequired)
+            } else {
+                Some(ProviderError::Network(format!(
+                    "该书源返回 HTTP {}，请稍后再试。",
+                    response.status
+                )))
+            }
+        }
+        404 => Some(ProviderError::NotFound),
+        status => Some(ProviderError::Network(format!(
+            "该书源返回 HTTP {status}，请稍后再试。"
+        ))),
+    }
+}
+
+impl BookSource {
+    /// 由 provenance 生成书卡上的来源记录。
+    pub fn from_provenance(
+        kind: &str,
+        record: &ProvenanceRecord,
+        url_hash: &str,
+        verified: bool,
+    ) -> Self {
+        let host = netguard::parse_remote_url(&record.source_url)
+            .map(|url| url.host)
+            .unwrap_or_default();
+        Self {
+            kind: kind.to_owned(),
+            name: record.source_name.clone(),
+            host,
+            fetched_at: record.fetched_at.clone(),
+            url_hash: url_hash.to_owned(),
+            license: Some(record.license.clone()).filter(|value| !value.is_empty()),
+            verified,
+        }
+    }
+}
+
+// ───────────────────────────── provider：中文维基文库 ─────────────────────────────
+
+/// 官方 MediaWiki API 端点。
+pub const WIKISOURCE_API: &str = "https://zh.wikisource.org/w/api.php";
+/// 官方文档。
+pub const WIKISOURCE_DOCS_URL: &str = "https://www.mediawiki.org/wiki/API:Main_page";
+const WIKISOURCE_LICENSE: &str = "CC BY-SA 4.0（需署名：维基文库贡献者）";
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+const WIKISOURCE_TRADEMARK: &str =
+    "维基文库与 Wikimedia 是 Wikimedia Foundation 的商标；本应用与其无关联。";
+
+/// 中文维基文库（官方 MediaWiki API；Ready 下载：官方 JSON → 本地转 EPUB）。
+pub struct WikisourceProvider {
+    id: ProviderId,
+    base: String,
+}
+
+impl Default for WikisourceProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WikisourceProvider {
+    pub fn new() -> Self {
+        Self {
+            id: ProviderId::new("wikisource"),
+            base: WIKISOURCE_API.to_owned(),
+        }
+    }
+
+    /// 仅供单测指向回环 stub；生产构建无法改写官方端点（不做镜像发现）。
+    #[cfg(test)]
+    pub(crate) fn with_base(base: &str) -> Self {
+        Self {
+            id: ProviderId::new("wikisource"),
+            base: base.to_owned(),
+        }
+    }
+
+    fn parse_url(&self, pageid: &str) -> String {
+        format!(
+            "{}?action=parse&pageid={}&prop=text&format=json&formatversion=2",
+            self.base,
+            encode(pageid)
+        )
+    }
+
+    fn offer(&self, pageid: &str) -> FormatOffer {
+        FormatOffer {
+            format: FORMAT_WIKISOURCE_JSON.into(),
+            mime: "application/json".into(),
+            size_bytes: None,
+            label: "官方 API 正文（本地转 EPUB）".into(),
+            url_hash: url_hash(&self.parse_url(pageid)),
+        }
+    }
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// 把 `action=parse&prop=text` 的官方 JSON 转成带标题的完整 HTML，供本地 EPUB 转换使用。
+fn wikisource_parse_html(body: &[u8]) -> Result<String, ProviderError> {
+    let value: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| ProviderError::UpstreamChanged)?;
+    let parse = value.get("parse").ok_or(ProviderError::UpstreamChanged)?;
+    let fragment = parse
+        .get("text")
+        .and_then(|text| text.as_str())
+        .ok_or(ProviderError::UpstreamChanged)?;
+    let title = parse
+        .get("title")
+        .and_then(|title| title.as_str())
+        .unwrap_or("维基文库条目");
+    Ok(format!(
+        "<!doctype html><html><head><title>{title}</title><meta name=\"author\" content=\"维基文库贡献者\"/></head><body><h1>{title}</h1>{fragment}</body></html>",
+        title = escape_html(title),
+    ))
+}
+
+impl Provider for WikisourceProvider {
+    fn id(&self) -> &ProviderId {
+        &self.id
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            search: true,
+            detail: true,
+            download: true,
+            auth: AuthState::Anonymous,
+            max_page: 50,
+            formats: vec![FORMAT_WIKISOURCE_JSON.into(), "epub".into()],
+            opds_version: None,
+        }
+    }
+
+    fn search(
+        &self,
+        ctx: &ProviderContext,
+        req: &SearchRequest,
+    ) -> Result<SearchPage, ProviderError> {
+        #[cfg(feature = "network")]
+        {
+            let query = req.query.trim();
+            if query.is_empty() {
+                return Err(ProviderError::Invalid(
+                    "请输入要寻找的书名或关键词。".into(),
+                ));
+            }
+            let page = req.page.max(1);
+            let url = format!(
+                "{}?action=query&list=search&srsearch={}&srlimit={PAGE_SIZE}&sroffset={}&format=json&formatversion=2&utf8=1",
+                self.base,
+                encode(query),
+                (page - 1) as usize * PAGE_SIZE
+            );
+            let response = netguard::guarded_get(
+                &url,
+                &ctx.network,
+                &ctx.guarded(ExpectKind::Json, Some("application/json")),
+            )
+            .map_err(netguard_error)?;
+            if let Some(err) = classify_response(&response) {
+                return Err(err);
+            }
+            let value: serde_json::Value = serde_json::from_slice(&response.body)
+                .map_err(|_| ProviderError::UpstreamChanged)?;
+            let hits = value
+                .get("query")
+                .and_then(|query| query.get("search"))
+                .and_then(|search| search.as_array())
+                .ok_or(ProviderError::UpstreamChanged)?;
+            let total = value
+                .get("query")
+                .and_then(|query| query.get("searchinfo"))
+                .and_then(|info| info.get("totalhits"))
+                .and_then(|total| total.as_u64());
+            let mut items = Vec::new();
+            for hit in hits {
+                let Some(pageid) = hit.get("pageid").and_then(|id| id.as_i64()) else {
+                    continue;
+                };
+                let title = hit
+                    .get("title")
+                    .and_then(|title| title.as_str())
+                    .unwrap_or("未命名条目")
+                    .to_owned();
+                let summary = strip_html(
+                    hit.get("snippet")
+                        .and_then(|snippet| snippet.as_str())
+                        .unwrap_or(""),
+                );
+                let pageid = pageid.to_string();
+                items.push(BookSummary {
+                    id: BookId {
+                        provider: self.id.clone(),
+                        value: pageid.clone(),
+                    },
+                    title,
+                    author: "维基文库贡献者".into(),
+                    year: None,
+                    summary,
+                    language: "zh".into(),
+                    license: Some(WIKISOURCE_LICENSE.into()),
+                    source_name: "中文维基文库".into(),
+                    formats: vec![self.offer(&pageid)],
+                });
+            }
+            Ok(SearchPage {
+                provider: self.id.clone(),
+                query: req.query.clone(),
+                page,
+                total,
+                items,
+            })
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = (ctx, req);
+            Err(ProviderError::Disabled)
+        }
+    }
+
+    fn detail(&self, ctx: &ProviderContext, id: &BookId) -> Result<BookDetail, ProviderError> {
+        #[cfg(feature = "network")]
+        {
+            if id.value.trim().is_empty() || !id.value.chars().all(|c| c.is_ascii_digit()) {
+                return Err(ProviderError::Invalid("维基文库条目编号无效。".into()));
+            }
+            let url = format!(
+                "{}?action=query&prop=info%7Cextracts&pageids={}&exintro=1&explaintext=1&inprop=url&format=json&formatversion=2",
+                self.base,
+                encode(&id.value)
+            );
+            let response = netguard::guarded_get(
+                &url,
+                &ctx.network,
+                &ctx.guarded(ExpectKind::Json, Some("application/json")),
+            )
+            .map_err(netguard_error)?;
+            if let Some(err) = classify_response(&response) {
+                return Err(err);
+            }
+            let value: serde_json::Value = serde_json::from_slice(&response.body)
+                .map_err(|_| ProviderError::UpstreamChanged)?;
+            let page = value
+                .get("query")
+                .and_then(|query| query.get("pages"))
+                .and_then(|pages| pages.as_array())
+                .and_then(|pages| pages.first())
+                .ok_or(ProviderError::UpstreamChanged)?;
+            if page.get("missing").is_some() {
+                return Err(ProviderError::NotFound);
+            }
+            let title = page
+                .get("title")
+                .and_then(|title| title.as_str())
+                .unwrap_or("未命名条目")
+                .to_owned();
+            let description = page
+                .get("extract")
+                .and_then(|extract| extract.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let source_url = page
+                .get("fullurl")
+                .and_then(|url| url.as_str())
+                .unwrap_or("https://zh.wikisource.org/")
+                .to_owned();
+            let offer = self.offer(&id.value);
+            let summary = BookSummary {
+                id: id.clone(),
+                title,
+                author: "维基文库贡献者".into(),
+                year: None,
+                summary: description.chars().take(200).collect(),
+                language: "zh".into(),
+                license: Some(WIKISOURCE_LICENSE.into()),
+                source_name: "中文维基文库".into(),
+                formats: vec![offer.clone()],
+            };
+            Ok(BookDetail {
+                summary,
+                description,
+                provenance: ProvenanceRecord {
+                    source_name: "中文维基文库（Wikisource）".into(),
+                    source_url,
+                    fetched_at: rfc3339(ctx.clock_now_secs),
+                    license: WIKISOURCE_LICENSE.into(),
+                    sha256: sha256_hex(&response.body),
+                    trademark_notice: WIKISOURCE_TRADEMARK.into(),
+                },
+                offers: vec![offer],
+            })
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = (ctx, id);
+            Err(ProviderError::Disabled)
+        }
+    }
+
+    fn resolve_download(
+        &self,
+        ctx: &ProviderContext,
+        req: &DownloadRequest,
+    ) -> Result<DownloadResolution, ProviderError> {
+        let offer = self.offer(&req.id.value);
+        Ok(DownloadResolution::Ready(DownloadTicket {
+            offer,
+            expires_at: Some(ctx.clock_now_secs.saturating_add(300)),
+            expected_mime: "application/json".into(),
+            expected_size: None,
+            url: self.parse_url(&req.id.value),
+        }))
+    }
+
+    fn health(&self, ctx: &ProviderContext) -> HealthReport {
+        #[cfg(feature = "network")]
+        {
+            let url = format!(
+                "{}?action=query&meta=siteinfo&format=json&formatversion=2",
+                self.base
+            );
+            let report = match netguard::guarded_get(
+                &url,
+                &ctx.network,
+                &ctx.guarded(ExpectKind::Json, Some("application/json")),
+            ) {
+                Ok(response) => match classify_response(&response) {
+                    Some(err) => HealthReport {
+                        provider: self.id.clone(),
+                        ok: false,
+                        detail: err.to_string(),
+                        checked_at: ctx.clock_now_secs,
+                    },
+                    None => HealthReport {
+                        provider: self.id.clone(),
+                        ok: true,
+                        detail: "官方 MediaWiki API 可达。".into(),
+                        checked_at: ctx.clock_now_secs,
+                    },
+                },
+                Err(err) => HealthReport {
+                    provider: self.id.clone(),
+                    ok: false,
+                    detail: err.to_string(),
+                    checked_at: ctx.clock_now_secs,
+                },
+            };
+            report
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = ctx;
+            HealthReport {
+                provider: self.id.clone(),
+                ok: false,
+                detail: "当前构建未启用网络功能。".into(),
+                checked_at: 0,
+            }
+        }
+    }
+}
+
+fn wikisource_registration() -> ProviderRegistration {
+    ProviderRegistration {
+        id: ProviderId::new("wikisource"),
+        source_name: "中文维基文库".into(),
+        docs_url: WIKISOURCE_DOCS_URL.into(),
+        tos_reviewed_at: "2026-12-18".into(),
+        allowed_hosts: vec!["zh.wikisource.org".into()],
+        auth: AuthState::Anonymous,
+        rate_limit_per_sec: 1,
+        burst: 2,
+        license: WIKISOURCE_LICENSE.into(),
+        provider: Arc::new(WikisourceProvider::new()),
+    }
+}
+
+// ───────────────────────────── provider：Project Gutenberg（仅公共领域目录） ─────────────────────────────
+
+/// 唯一允许请求的地址：公共领域机器可读目录（brief §0.1）。
+pub const GUTENBERG_CATALOG_URL: &str = "https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv";
+/// 官方文档（离线目录说明）。
+pub const GUTENBERG_DOCS_URL: &str = "https://www.gutenberg.org/ebooks/offline_catalogs.html";
+const GUTENBERG_LICENSE: &str = "公共领域（Project Gutenberg 机器可读目录数据）";
+const GUTENBERG_TRADEMARK: &str =
+    "Project Gutenberg 是 Project Gutenberg Literary Archive Foundation 的商标；本应用与其无关联。";
+/// 本地缓存文件名。
+pub const GUTENBERG_CATALOG_FILE: &str = "gutenberg-pg_catalog.csv";
+/// 目录缓存的 provenance 文件名。
+pub const GUTENBERG_PROVENANCE_FILE: &str = "gutenberg-pg_catalog.provenance.json";
+
+/// 该地址是否被允许（**只**允许公共领域目录；搜索/OPDS/单书文件一律禁止）。
+pub fn gutenberg_url_allowed(url: &str) -> bool {
+    url == GUTENBERG_CATALOG_URL
+}
+
+/// Project Gutenberg：仅本地缓存的公共领域目录 + 本地检索；下载一律 `ExternalBrowser`。
+pub struct GutenbergProvider {
+    id: ProviderId,
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
+    catalog_url: String,
+    /// 生产构造器始终强制「只允许公共领域目录」白名单。
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
+    allowlist_enforced: bool,
+}
+
+impl Default for GutenbergProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GutenbergProvider {
+    pub fn new() -> Self {
+        Self {
+            id: ProviderId::new("gutenberg"),
+            catalog_url: GUTENBERG_CATALOG_URL.to_owned(),
+            allowlist_enforced: true,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_catalog_url(url: &str) -> Self {
+        Self {
+            id: ProviderId::new("gutenberg"),
+            catalog_url: url.to_owned(),
+            allowlist_enforced: false,
+        }
+    }
+
+    fn catalog_path(ctx: &ProviderContext) -> PathBuf {
+        ctx.cache_dir.join(GUTENBERG_CATALOG_FILE)
+    }
+
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
+    fn provenance_path(ctx: &ProviderContext) -> PathBuf {
+        ctx.cache_dir.join(GUTENBERG_PROVENANCE_FILE)
+    }
+
+    /// 确保目录已缓存（首次使用时流式下载并登记 provenance）。
+    fn ensure_catalog(&self, ctx: &ProviderContext) -> Result<PathBuf, ProviderError> {
+        let path = Self::catalog_path(ctx);
+        if path.exists() {
+            return Ok(path);
+        }
+        #[cfg(feature = "network")]
+        {
+            if self.allowlist_enforced && !gutenberg_url_allowed(&self.catalog_url) {
+                return Err(ProviderError::Invalid(
+                    "古登堡只允许使用公共领域机器可读目录。".into(),
+                ));
+            }
+            let response = netguard::guarded_get(
+                &self.catalog_url,
+                &ctx.network,
+                &ctx.guarded(ExpectKind::Csv, Some("text/csv")),
+            )
+            .map_err(netguard_error)?;
+            if let Some(err) = classify_response(&response) {
+                return Err(err);
+            }
+            std::fs::create_dir_all(&ctx.cache_dir)
+                .map_err(|err| ProviderError::Invalid(format!("无法创建缓存目录：{err}")))?;
+            crate::store::atomic_write(&path, &response.body)
+                .map_err(|err| ProviderError::Invalid(format!("无法写入古登堡目录缓存：{err}")))?;
+            let record = ProvenanceRecord {
+                source_name: "Project Gutenberg 机器可读目录".into(),
+                source_url: GUTENBERG_CATALOG_URL.into(),
+                fetched_at: rfc3339(ctx.clock_now_secs),
+                license: GUTENBERG_LICENSE.into(),
+                sha256: sha256_hex(&response.body),
+                trademark_notice: GUTENBERG_TRADEMARK.into(),
+            };
+            if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
+                let _ = crate::store::atomic_write(&Self::provenance_path(ctx), &bytes);
+            }
+            Ok(path)
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = ctx;
+            Err(ProviderError::Disabled)
+        }
+    }
+
+    fn rows(&self, ctx: &ProviderContext) -> Result<Vec<CatalogRow>, ProviderError> {
+        let path = self.ensure_catalog(ctx)?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| ProviderError::Invalid(format!("无法读取古登堡目录缓存：{err}")))?;
+        parse_catalog(&text)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CatalogRow {
+    id: String,
+    issued: String,
+    title: String,
+    language: String,
+    authors: String,
+    subjects: String,
+    bookshelves: String,
+}
+
+impl CatalogRow {
+    fn matches(&self, terms: &[String]) -> bool {
+        let haystack = format!(
+            "{} {} {} {}",
+            self.title, self.authors, self.subjects, self.bookshelves
+        )
+        .to_lowercase();
+        terms.iter().all(|term| haystack.contains(term))
+    }
+
+    fn summary(&self, provider: &ProviderId) -> BookSummary {
+        BookSummary {
+            id: BookId {
+                provider: provider.clone(),
+                value: self.id.clone(),
+            },
+            title: self.title.clone(),
+            author: if self.authors.is_empty() {
+                "佚名".into()
+            } else {
+                self.authors.clone()
+            },
+            year: Some(self.issued.clone()).filter(|value| !value.is_empty()),
+            summary: format!("主题：{}", self.subjects),
+            language: self.language.clone(),
+            license: Some(GUTENBERG_LICENSE.into()),
+            source_name: "Project Gutenberg 目录".into(),
+            formats: vec![],
+        }
+    }
+}
+
+/// 解析 `pg_catalog.csv`（列：`Text#,Type,Issued,Title,Language,Authors,Subjects,LoCC,Bookshelves`）。
+fn parse_catalog(text: &str) -> Result<Vec<CatalogRow>, ProviderError> {
+    let table = parse_csv(text);
+    let Some(header) = table.first() else {
+        return Err(ProviderError::UpstreamChanged);
+    };
+    let index = |name: &str| -> Option<usize> {
+        header
+            .iter()
+            .position(|cell| cell.trim().eq_ignore_ascii_case(name))
+    };
+    let (Some(id_idx), Some(title_idx)) = (index("Text#"), index("Title")) else {
+        return Err(ProviderError::UpstreamChanged);
+    };
+    let issued_idx = index("Issued");
+    let language_idx = index("Language");
+    let authors_idx = index("Authors");
+    let subjects_idx = index("Subjects");
+    let shelves_idx = index("Bookshelves");
+    let cell = |row: &[String], idx: Option<usize>| -> String {
+        idx.and_then(|i| row.get(i))
+            .map(|value| value.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let mut rows = Vec::new();
+    for row in table.iter().skip(1) {
+        let id = cell(row, Some(id_idx));
+        if id.is_empty() {
+            continue;
+        }
+        rows.push(CatalogRow {
+            id,
+            issued: cell(row, issued_idx),
+            title: cell(row, Some(title_idx)),
+            language: cell(row, language_idx),
+            authors: cell(row, authors_idx),
+            subjects: cell(row, subjects_idx),
+            bookshelves: cell(row, shelves_idx),
+        });
+    }
+    Ok(rows)
+}
+
+/// 最小 CSV 解析（支持引号字段、字段内逗号/换行与 `""` 转义）。
+fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => row.push(std::mem::take(&mut field)),
+            '\n' if !in_quotes => {
+                row.push(std::mem::take(&mut field));
+                rows.push(std::mem::take(&mut row));
+            }
+            '\r' if !in_quotes => {}
+            other => field.push(other),
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+impl Provider for GutenbergProvider {
+    fn id(&self) -> &ProviderId {
+        &self.id
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            search: true,
+            detail: true,
+            download: false,
+            auth: AuthState::Anonymous,
+            max_page: 100,
+            formats: vec![],
+            opds_version: None,
+        }
+    }
+
+    fn search(
+        &self,
+        ctx: &ProviderContext,
+        req: &SearchRequest,
+    ) -> Result<SearchPage, ProviderError> {
+        let rows = self.rows(ctx)?;
+        let terms: Vec<String> = req
+            .query
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let matched: Vec<&CatalogRow> = rows.iter().filter(|row| row.matches(&terms)).collect();
+        let page = req.page.max(1) as usize;
+        let start = (page - 1) * PAGE_SIZE;
+        let items = matched
+            .iter()
+            .skip(start)
+            .take(PAGE_SIZE)
+            .map(|row| row.summary(&self.id))
+            .collect();
+        Ok(SearchPage {
+            provider: self.id.clone(),
+            query: req.query.clone(),
+            page: page as u32,
+            total: Some(matched.len() as u64),
+            items,
+        })
+    }
+
+    fn detail(&self, ctx: &ProviderContext, id: &BookId) -> Result<BookDetail, ProviderError> {
+        let rows = self.rows(ctx)?;
+        let row = rows
+            .iter()
+            .find(|row| row.id == id.value)
+            .ok_or(ProviderError::NotFound)?;
+        let summary = row.summary(&self.id);
+        let path = Self::catalog_path(ctx);
+        let sha256 = recompute_snapshot_sha256(&path).unwrap_or_default();
+        Ok(BookDetail {
+            description: format!(
+                "主题：{}；书架：{}。该书在古登堡页面提供多种格式，请在浏览器中下载后导入。",
+                row.subjects, row.bookshelves
+            ),
+            provenance: ProvenanceRecord {
+                source_name: "Project Gutenberg 机器可读目录".into(),
+                source_url: GUTENBERG_CATALOG_URL.into(),
+                fetched_at: rfc3339(ctx.clock_now_secs),
+                license: GUTENBERG_LICENSE.into(),
+                sha256,
+                trademark_notice: GUTENBERG_TRADEMARK.into(),
+            },
+            summary,
+            offers: vec![],
+        })
+    }
+
+    fn resolve_download(
+        &self,
+        _ctx: &ProviderContext,
+        req: &DownloadRequest,
+    ) -> Result<DownloadResolution, ProviderError> {
+        if req.id.value.trim().is_empty() || !req.id.value.chars().all(|c| c.is_ascii_digit()) {
+            return Err(ProviderError::Invalid("古登堡书籍编号无效。".into()));
+        }
+        Ok(DownloadResolution::ExternalBrowser {
+            url: format!("https://www.gutenberg.org/ebooks/{}", req.id.value),
+            reason: "Project Gutenberg 的 robots.txt 与 robot_access 政策只允许人类访问与机器可读目录数据，\
+本应用不会程序化抓取单书文件。请在浏览器打开该书页面下载 EPUB 后，用「导入」收入书房。"
+                .into(),
+        })
+    }
+
+    fn health(&self, ctx: &ProviderContext) -> HealthReport {
+        let path = Self::catalog_path(ctx);
+        let detail = if path.exists() {
+            match std::fs::metadata(&path) {
+                Ok(meta) => format!("本地目录缓存就绪（{} MB）。", meta.len() / (1024 * 1024)),
+                Err(err) => format!("本地目录缓存不可读：{err}"),
+            }
+        } else {
+            "尚未下载公共领域目录（首次检索时自动获取）。".into()
+        };
+        HealthReport {
+            provider: self.id.clone(),
+            ok: path.exists(),
+            detail,
+            checked_at: ctx.clock_now_secs,
+        }
+    }
+}
+
+fn gutenberg_registration() -> ProviderRegistration {
+    ProviderRegistration {
+        id: ProviderId::new("gutenberg"),
+        source_name: "Project Gutenberg 目录".into(),
+        docs_url: GUTENBERG_DOCS_URL.into(),
+        tos_reviewed_at: "2026-12-18".into(),
+        allowed_hosts: vec!["www.gutenberg.org".into()],
+        auth: AuthState::Anonymous,
+        rate_limit_per_sec: 1,
+        burst: 1,
+        license: GUTENBERG_LICENSE.into(),
+        provider: Arc::new(GutenbergProvider::new()),
+    }
+}
+
+// ───────────────────────────── provider：Open Library（仅元数据） ─────────────────────────────
+
+pub const OPENLIBRARY_SEARCH_URL: &str = "https://openlibrary.org/search.json";
+pub const OPENLIBRARY_DOCS_URL: &str = "https://openlibrary.org/developers/api";
+const OPENLIBRARY_LICENSE: &str = "书目元数据（Open Library，CC0 / 各自版权声明）";
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+const OPENLIBRARY_TRADEMARK: &str = "Open Library 是 Internet Archive 的项目；本应用与其无关联。";
+
+/// Open Library：search/detail；下载返回 `Unavailable`（仅元数据）。
+pub struct OpenLibraryProvider {
+    id: ProviderId,
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
+    base: String,
+}
+
+impl Default for OpenLibraryProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OpenLibraryProvider {
+    pub fn new() -> Self {
+        Self {
+            id: ProviderId::new("openlibrary"),
+            base: OPENLIBRARY_SEARCH_URL.to_owned(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base(base: &str) -> Self {
+        Self {
+            id: ProviderId::new("openlibrary"),
+            base: base.to_owned(),
+        }
+    }
+
+    /// 把 `key`（如 `/works/OL45804W`）转成详情地址；只接受规范 key，防止任意路径。
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
+    fn key_to_url(&self, key: &str) -> Option<String> {
+        let key = key.trim();
+        let rest = key
+            .strip_prefix("/works/")
+            .or_else(|| key.strip_prefix("/books/"))?;
+        if rest.is_empty()
+            || !rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return None;
+        }
+        let origin = self
+            .base
+            .split("/search.json")
+            .next()
+            .unwrap_or("https://openlibrary.org");
+        Some(format!("{origin}{key}.json"))
+    }
+}
+
+impl Provider for OpenLibraryProvider {
+    fn id(&self) -> &ProviderId {
+        &self.id
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            search: true,
+            detail: true,
+            download: false,
+            auth: AuthState::Anonymous,
+            max_page: 50,
+            formats: vec![],
+            opds_version: None,
+        }
+    }
+
+    fn search(
+        &self,
+        ctx: &ProviderContext,
+        req: &SearchRequest,
+    ) -> Result<SearchPage, ProviderError> {
+        #[cfg(feature = "network")]
+        {
+            let query = req.query.trim();
+            if query.is_empty() {
+                return Err(ProviderError::Invalid(
+                    "请输入要寻找的书名或关键词。".into(),
+                ));
+            }
+            let page = req.page.max(1);
+            let url = format!(
+                "{}?q={}&limit={PAGE_SIZE}&page={page}&fields=key,title,author_name,first_publish_year,language",
+                self.base,
+                encode(query)
+            );
+            let response = netguard::guarded_get(
+                &url,
+                &ctx.network,
+                &ctx.guarded(ExpectKind::Json, Some("application/json")),
+            )
+            .map_err(netguard_error)?;
+            if let Some(err) = classify_response(&response) {
+                return Err(err);
+            }
+            let value: serde_json::Value = serde_json::from_slice(&response.body)
+                .map_err(|_| ProviderError::UpstreamChanged)?;
+            let docs = value
+                .get("docs")
+                .and_then(|docs| docs.as_array())
+                .ok_or(ProviderError::UpstreamChanged)?;
+            let total = value.get("numFound").and_then(|total| total.as_u64());
+            let mut items = Vec::new();
+            for doc in docs {
+                let Some(key) = doc.get("key").and_then(|key| key.as_str()) else {
+                    continue;
+                };
+                if self.key_to_url(key).is_none() {
+                    continue;
+                }
+                items.push(BookSummary {
+                    id: BookId {
+                        provider: self.id.clone(),
+                        value: key.to_owned(),
+                    },
+                    title: doc
+                        .get("title")
+                        .and_then(|title| title.as_str())
+                        .unwrap_or("未命名条目")
+                        .to_owned(),
+                    author: doc
+                        .get("author_name")
+                        .and_then(|authors| authors.as_array())
+                        .map(|authors| {
+                            authors
+                                .iter()
+                                .filter_map(|author| author.as_str())
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        })
+                        .filter(|value| !value.is_empty())
+                        .unwrap_or_else(|| "佚名".into()),
+                    year: doc
+                        .get("first_publish_year")
+                        .and_then(|year| year.as_i64())
+                        .map(|year| year.to_string()),
+                    summary: "Open Library 书目元数据（不提供电子书下载）。".into(),
+                    language: doc
+                        .get("language")
+                        .and_then(|lang| lang.as_array())
+                        .and_then(|lang| lang.first())
+                        .and_then(|lang| lang.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    license: Some(OPENLIBRARY_LICENSE.into()),
+                    source_name: "Open Library".into(),
+                    formats: vec![],
+                });
+            }
+            Ok(SearchPage {
+                provider: self.id.clone(),
+                query: req.query.clone(),
+                page,
+                total,
+                items,
+            })
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = (ctx, req);
+            Err(ProviderError::Disabled)
+        }
+    }
+
+    fn detail(&self, ctx: &ProviderContext, id: &BookId) -> Result<BookDetail, ProviderError> {
+        #[cfg(feature = "network")]
+        {
+            let url = self
+                .key_to_url(&id.value)
+                .ok_or_else(|| ProviderError::Invalid("Open Library 条目编号无效。".into()))?;
+            let response = netguard::guarded_get(
+                &url,
+                &ctx.network,
+                &ctx.guarded(ExpectKind::Json, Some("application/json")),
+            )
+            .map_err(netguard_error)?;
+            if let Some(err) = classify_response(&response) {
+                return Err(err);
+            }
+            let value: serde_json::Value = serde_json::from_slice(&response.body)
+                .map_err(|_| ProviderError::UpstreamChanged)?;
+            let title = value
+                .get("title")
+                .and_then(|title| title.as_str())
+                .ok_or(ProviderError::UpstreamChanged)?
+                .to_owned();
+            let description = value
+                .get("description")
+                .and_then(|description| {
+                    description.as_str().map(str::to_owned).or_else(|| {
+                        description
+                            .get("value")
+                            .and_then(|value| value.as_str())
+                            .map(str::to_owned)
+                    })
+                })
+                .unwrap_or_default();
+            let summary = BookSummary {
+                id: id.clone(),
+                title,
+                author: "佚名".into(),
+                year: None,
+                summary: description.chars().take(200).collect(),
+                language: String::new(),
+                license: Some(OPENLIBRARY_LICENSE.into()),
+                source_name: "Open Library".into(),
+                formats: vec![],
+            };
+            Ok(BookDetail {
+                summary,
+                description,
+                provenance: ProvenanceRecord {
+                    source_name: "Open Library".into(),
+                    source_url: url,
+                    fetched_at: rfc3339(ctx.clock_now_secs),
+                    license: OPENLIBRARY_LICENSE.into(),
+                    sha256: sha256_hex(&response.body),
+                    trademark_notice: OPENLIBRARY_TRADEMARK.into(),
+                },
+                offers: vec![],
+            })
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = (ctx, id);
+            Err(ProviderError::Disabled)
+        }
+    }
+
+    fn resolve_download(
+        &self,
+        _ctx: &ProviderContext,
+        _req: &DownloadRequest,
+    ) -> Result<DownloadResolution, ProviderError> {
+        Ok(DownloadResolution::Unavailable {
+            reason: "Open Library 只提供书目元数据，不提供电子书下载。请在浏览器中查看该书页面，\
+自行寻找合法的公版或自建书源后再导入。"
+                .into(),
+        })
+    }
+
+    fn health(&self, ctx: &ProviderContext) -> HealthReport {
+        #[cfg(feature = "network")]
+        {
+            let url = format!("{}?q=glow&limit=1", self.base);
+            match netguard::guarded_get(
+                &url,
+                &ctx.network,
+                &ctx.guarded(ExpectKind::Json, Some("application/json")),
+            ) {
+                Ok(response) => match classify_response(&response) {
+                    Some(err) => HealthReport {
+                        provider: self.id.clone(),
+                        ok: false,
+                        detail: err.to_string(),
+                        checked_at: ctx.clock_now_secs,
+                    },
+                    None => HealthReport {
+                        provider: self.id.clone(),
+                        ok: true,
+                        detail: "Open Library 检索接口可达（限速 1 次/秒）。".into(),
+                        checked_at: ctx.clock_now_secs,
+                    },
+                },
+                Err(err) => HealthReport {
+                    provider: self.id.clone(),
+                    ok: false,
+                    detail: err.to_string(),
+                    checked_at: ctx.clock_now_secs,
+                },
+            }
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = ctx;
+            HealthReport {
+                provider: self.id.clone(),
+                ok: false,
+                detail: "当前构建未启用网络功能。".into(),
+                checked_at: 0,
+            }
+        }
+    }
+}
+
+fn openlibrary_registration() -> ProviderRegistration {
+    ProviderRegistration {
+        id: ProviderId::new("openlibrary"),
+        source_name: "Open Library".into(),
+        docs_url: OPENLIBRARY_DOCS_URL.into(),
+        tos_reviewed_at: "2026-12-18".into(),
+        allowed_hosts: vec!["openlibrary.org".into()],
+        auth: AuthState::Anonymous,
+        rate_limit_per_sec: 1,
+        burst: 1,
+        license: OPENLIBRARY_LICENSE.into(),
+        provider: Arc::new(OpenLibraryProvider::new()),
+    }
+}
+
+// ───────────────────────────── provider：用户自建 OPDS ─────────────────────────────
+
+/// 用户自建 Calibre-Web / Komga / Kavita（复用 `opds::parse_feed`；`Ready` 下载）。
+pub struct UserOpdsProvider {
+    id: ProviderId,
+    feeds: Vec<OpdsFeedConfig>,
+}
+
+impl UserOpdsProvider {
+    pub fn new(feeds: Vec<OpdsFeedConfig>) -> Self {
+        Self {
+            id: ProviderId::new("user-opds"),
+            feeds,
+        }
+    }
+
+    fn fetch_feed(
+        &self,
+        ctx: &ProviderContext,
+        feed: &OpdsFeedConfig,
+    ) -> Result<crate::opds::OpdsFeed, ProviderError> {
+        #[cfg(feature = "network")]
+        {
+            let response = netguard::guarded_get(
+                &feed.url,
+                &ctx.policy_for(&feed.url),
+                &ctx.guarded(ExpectKind::Xml, Some("application/atom+xml")),
+            )
+            .map_err(netguard_error)?;
+            if let Some(err) = classify_response(&response) {
+                return Err(err);
+            }
+            let text = response.text();
+            crate::opds::parse_feed(&text, &feed.url).map_err(|err| {
+                ProviderError::Invalid(format!(
+                    "书源「{}」返回的不是有效的 OPDS 1.2 目录：{err}",
+                    feed.name
+                ))
+            })
+        }
+        #[cfg(not(feature = "network"))]
+        {
+            let _ = (ctx, feed);
+            Err(ProviderError::Disabled)
+        }
+    }
+
+    fn entries(
+        &self,
+        ctx: &ProviderContext,
+    ) -> Result<Vec<(String, crate::opds::OpdsEntry)>, ProviderError> {
+        let mut all = Vec::new();
+        for feed in &self.feeds {
+            let parsed = self.fetch_feed(ctx, feed)?;
+            for entry in parsed.entries {
+                all.push((feed.name.clone(), entry));
+            }
+        }
+        Ok(all)
+    }
+
+    fn summary(
+        provider: &ProviderId,
+        source_name: &str,
+        entry: &crate::opds::OpdsEntry,
+    ) -> BookSummary {
+        let offer = entry.epub_url.as_ref().map(|url| FormatOffer {
+            format: "epub".into(),
+            mime: "application/epub+zip".into(),
+            size_bytes: None,
+            label: "EPUB".into(),
+            url_hash: url_hash(url),
+        });
+        BookSummary {
+            id: BookId {
+                provider: provider.clone(),
+                value: entry.id.clone(),
+            },
+            title: entry.title.clone(),
+            author: entry.author.clone(),
+            year: None,
+            summary: entry.summary.clone(),
+            language: String::new(),
+            license: Some("用户自建书源（由该服务器自行声明）".into()),
+            source_name: source_name.to_owned(),
+            formats: offer.into_iter().collect(),
+        }
+    }
+}
+
+impl Provider for UserOpdsProvider {
+    fn id(&self) -> &ProviderId {
+        &self.id
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            search: true,
+            detail: true,
+            download: true,
+            auth: AuthState::Basic,
+            max_page: 100,
+            formats: vec!["epub".into()],
+            opds_version: Some("1.2".into()),
+        }
+    }
+
+    fn search(
+        &self,
+        ctx: &ProviderContext,
+        req: &SearchRequest,
+    ) -> Result<SearchPage, ProviderError> {
+        if self.feeds.is_empty() {
+            return Err(ProviderError::Invalid(
+                "尚未添加自建 OPDS 书源，请先在「找书 → OPDS 书源」里添加。".into(),
+            ));
+        }
+        let terms: Vec<String> = req
+            .query
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let matched: Vec<(String, crate::opds::OpdsEntry)> = self
+            .entries(ctx)?
+            .into_iter()
+            .filter(|(_, entry)| {
+                if terms.is_empty() {
+                    return true;
+                }
+                let haystack =
+                    format!("{} {} {}", entry.title, entry.author, entry.summary).to_lowercase();
+                terms.iter().all(|term| haystack.contains(term))
+            })
+            .collect();
+        let page = req.page.max(1) as usize;
+        let start = (page - 1) * PAGE_SIZE;
+        let items = matched
+            .iter()
+            .skip(start)
+            .take(PAGE_SIZE)
+            .map(|(source, entry)| Self::summary(&self.id, source, entry))
+            .collect();
+        Ok(SearchPage {
+            provider: self.id.clone(),
+            query: req.query.clone(),
+            page: page as u32,
+            total: Some(matched.len() as u64),
+            items,
+        })
+    }
+
+    fn detail(&self, ctx: &ProviderContext, id: &BookId) -> Result<BookDetail, ProviderError> {
+        let entries = self.entries(ctx)?;
+        let (source, entry) = entries
+            .iter()
+            .find(|(_, entry)| entry.id == id.value)
+            .ok_or(ProviderError::NotFound)?;
+        let summary = Self::summary(&self.id, source, entry);
+        let offers = summary.formats.clone();
+        Ok(BookDetail {
+            description: entry.summary.clone(),
+            provenance: ProvenanceRecord {
+                source_name: source.clone(),
+                source_url: self
+                    .feeds
+                    .iter()
+                    .find(|feed| &feed.name == source)
+                    .map(|feed| feed.url.clone())
+                    .unwrap_or_default(),
+                fetched_at: rfc3339(ctx.clock_now_secs),
+                license: "用户自建书源（由该服务器自行声明）".into(),
+                sha256: sha256_hex(entry.id.as_bytes()),
+                trademark_notice: "该书源由用户自行搭建，本应用与其无关联。".into(),
+            },
+            summary,
+            offers,
+        })
+    }
+
+    fn resolve_download(
+        &self,
+        ctx: &ProviderContext,
+        req: &DownloadRequest,
+    ) -> Result<DownloadResolution, ProviderError> {
+        let entries = self.entries(ctx)?;
+        let (_, entry) = entries
+            .iter()
+            .find(|(_, entry)| entry.id == req.id.value)
+            .ok_or(ProviderError::NotFound)?;
+        let Some(url) = entry.epub_url.clone() else {
+            return Ok(DownloadResolution::Unavailable {
+                reason: "该条目没有 EPUB 下载链接（可能是目录节点），请进入子目录后再选择。".into(),
+            });
+        };
+        let offer = FormatOffer {
+            format: "epub".into(),
+            mime: "application/epub+zip".into(),
+            size_bytes: None,
+            label: "EPUB".into(),
+            url_hash: url_hash(&url),
+        };
+        Ok(DownloadResolution::Ready(DownloadTicket {
+            offer,
+            expires_at: Some(ctx.clock_now_secs.saturating_add(300)),
+            expected_mime: "application/epub+zip".into(),
+            expected_size: None,
+            url,
+        }))
+    }
+
+    fn health(&self, ctx: &ProviderContext) -> HealthReport {
+        if self.feeds.is_empty() {
+            return HealthReport {
+                provider: self.id.clone(),
+                ok: false,
+                detail: "尚未添加自建 OPDS 书源。".into(),
+                checked_at: ctx.clock_now_secs,
+            };
+        }
+        let mut details = Vec::new();
+        let mut ok = true;
+        for feed in &self.feeds {
+            match self.fetch_feed(ctx, feed) {
+                Ok(parsed) => details.push(format!("{}：{} 条", feed.name, parsed.entries.len())),
+                Err(err) => {
+                    ok = false;
+                    details.push(format!("{}：{}", feed.name, err));
+                }
+            }
+        }
+        HealthReport {
+            provider: self.id.clone(),
+            ok,
+            detail: details.join("；"),
+            checked_at: ctx.clock_now_secs,
+        }
+    }
+}
+
+fn user_opds_registration(feeds: Vec<OpdsFeedConfig>) -> ProviderRegistration {
+    let allowed_hosts: Vec<String> = feeds
+        .iter()
+        .filter_map(|feed| netguard::parse_remote_url(&feed.url).ok())
+        .map(|url: RemoteUrl| url.host)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    ProviderRegistration {
+        id: ProviderId::new("user-opds"),
+        source_name: "自建 OPDS 书源".into(),
+        docs_url: "https://opds-spec.org/opds-1.2".into(),
+        tos_reviewed_at: "2026-12-18".into(),
+        allowed_hosts,
+        auth: AuthState::Basic,
+        rate_limit_per_sec: 4,
+        burst: 4,
+        license: "用户自建书源（由该服务器自行声明）".into(),
+        provider: Arc::new(UserOpdsProvider::new(feeds)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::netguard::stub::{self, StubResponse, StubServer};
+
+    fn ctx(dir: &Path, now: u64) -> ProviderContext {
+        ProviderContext::new(dir, NetworkPolicy::DevLoopback, now)
+    }
+
+    #[test]
+    fn user_feed_hosts_only_relax_the_acknowledged_self_hosted_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let production = ProviderContext::new(dir.path(), NetworkPolicy::Production, 0)
+            .with_user_feed_hosts(["192.168.1.10", "Books.Local"]);
+        // 已确认的自建主机：放宽为 UserFeed（仅这一台主机）。
+        match production.policy_for("http://192.168.1.10:8080/opds") {
+            NetworkPolicy::UserFeed { allowed_host } => assert_eq!(allowed_host, "192.168.1.10"),
+            other => panic!("应为 UserFeed，实际 {other:?}"),
+        }
+        // 其它主机（含公网与其它内网地址）仍然是 Production。
+        assert_eq!(
+            production.policy_for("https://www.gutenberg.org/x"),
+            NetworkPolicy::Production
+        );
+        assert_eq!(
+            production.policy_for("http://192.168.1.11:8080/opds"),
+            NetworkPolicy::Production
+        );
+        // dev 回环上下文不受影响。
+        assert_eq!(
+            ctx(dir.path(), 0).policy_for("http://127.0.0.1:1/x"),
+            NetworkPolicy::DevLoopback
+        );
+    }
+
+    fn test_registration(
+        provider: Arc<dyn Provider>,
+        rate_limit_per_sec: u32,
+        burst: u32,
+    ) -> ProviderRegistration {
+        ProviderRegistration {
+            id: provider.id().clone(),
+            source_name: "测试书源".into(),
+            docs_url: "https://example.com/docs".into(),
+            tos_reviewed_at: "2026-12-18".into(),
+            allowed_hosts: vec!["127.0.0.1".into(), "example.com".into()],
+            auth: AuthState::Anonymous,
+            rate_limit_per_sec,
+            burst,
+            license: "测试许可".into(),
+            provider,
+        }
+    }
+
+    /// 回环 stub 计数的 provider：每次调用把计数 +1。
+    struct CountingProvider {
+        id: ProviderId,
+        calls: Arc<Mutex<usize>>,
+        fail: bool,
+    }
+
+    impl Provider for CountingProvider {
+        fn id(&self) -> &ProviderId {
+            &self.id
+        }
+
+        fn capabilities(&self) -> ProviderCapabilities {
+            ProviderCapabilities {
+                search: true,
+                detail: true,
+                download: true,
+                auth: AuthState::Anonymous,
+                max_page: 1,
+                formats: vec![],
+                opds_version: None,
+            }
+        }
+
+        fn search(
+            &self,
+            _ctx: &ProviderContext,
+            req: &SearchRequest,
+        ) -> Result<SearchPage, ProviderError> {
+            *self.calls.lock().unwrap() += 1;
+            if self.fail {
+                return Err(ProviderError::Network("上游失败".into()));
+            }
+            Ok(SearchPage {
+                provider: self.id.clone(),
+                query: req.query.clone(),
+                page: req.page,
+                total: Some(1),
+                items: vec![],
+            })
+        }
+
+        fn detail(
+            &self,
+            _ctx: &ProviderContext,
+            _id: &BookId,
+        ) -> Result<BookDetail, ProviderError> {
+            *self.calls.lock().unwrap() += 1;
+            Err(ProviderError::NotFound)
+        }
+
+        fn resolve_download(
+            &self,
+            _ctx: &ProviderContext,
+            _req: &DownloadRequest,
+        ) -> Result<DownloadResolution, ProviderError> {
+            *self.calls.lock().unwrap() += 1;
+            Ok(DownloadResolution::AuthRequired)
+        }
+
+        fn health(&self, ctx: &ProviderContext) -> HealthReport {
+            HealthReport {
+                provider: self.id.clone(),
+                ok: true,
+                detail: "ok".into(),
+                checked_at: ctx.clock_now_secs,
+            }
+        }
+    }
+
+    #[test]
+    fn gate_is_disabled_unless_hardening_and_design_version_both_match() {
+        assert_eq!(online_gate_for(true, "2.4"), OnlineGate::Enabled);
+        let hardening_missing = online_gate_for(false, "2.4");
+        assert_eq!(hardening_missing, OnlineGate::DisabledHardening);
+        assert!(!matches!(hardening_missing, OnlineGate::Enabled));
+        assert!(hardening_missing.message_zh().contains("在线找书尚未启用"));
+        let design_missing = online_gate_for(true, "2.3");
+        assert_eq!(design_missing, OnlineGate::DisabledDesignVersion);
+        assert!(!matches!(design_missing, OnlineGate::Enabled));
+        assert!(design_missing.message_zh().contains("v2.4"));
+        assert_eq!(online_gate(), OnlineGate::Enabled);
+        assert!(online_enabled());
+        assert!(ONLINE_DISABLED_MESSAGE_ZH.contains("在线找书尚未启用"));
+        assert!(!ONLINE_DISABLED_MESSAGE_ZH.contains("即将上线"));
+        assert!(!ONLINE_DISABLED_MESSAGE_ZH.contains("敬请期待"));
+    }
+
+    #[test]
+    fn design_ssot_version_matches_design_md_first_line() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../DESIGN.md");
+        let text = std::fs::read_to_string(&path).expect("读取 DESIGN.md 失败");
+        let first_line = text.lines().next().expect("DESIGN.md 为空");
+        assert!(
+            first_line.ends_with(&format!("v{DESIGN_SSOT_VERSION}")),
+            "DESIGN.md 首行必须以 v{DESIGN_SSOT_VERSION} 结尾，实际：{first_line}"
+        );
+    }
+
+    #[test]
+    fn registry_rejects_incomplete_or_duplicate_registrations() {
+        let mut registry = ProviderRegistry::new();
+        let provider = Arc::new(CountingProvider {
+            id: ProviderId::new("t"),
+            calls: Arc::new(Mutex::new(0)),
+            fail: false,
+        });
+        let mut incomplete = test_registration(provider.clone(), 1, 1);
+        incomplete.docs_url = "  ".into();
+        let err = registry.register(incomplete).unwrap_err();
+        assert!(err.to_string().contains("官方文档 URL"));
+
+        let complete = test_registration(provider.clone(), 1, 1);
+        registry.register(complete.clone()).unwrap();
+        assert!(registry.is_registered(&ProviderId::new("t")));
+        assert!(registry.register(complete).is_err());
+        assert!(!registry.is_registered(&ProviderId::new("unknown")));
+    }
+
+    #[test]
+    fn unregistered_provider_cannot_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::with_builtin();
+        // 任何未登记的来源（包括被合规审查明确排除的镜像站）都不可用。
+        let err = detail(
+            &registry,
+            &ctx(dir.path(), 1_000),
+            &BookId {
+                provider: ProviderId::new("unregistered-mirror"),
+                value: "1".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("未登记"));
+    }
+
+    #[test]
+    fn global_concurrency_limit_rejects_when_saturated() {
+        let gate = Arc::new(GlobalGate::new(2));
+        let first = gate.try_acquire().expect("第 1 个许可");
+        let second = gate.try_acquire().expect("第 2 个许可");
+        assert!(gate.try_acquire().is_none(), "超过并发上限必须拒绝");
+        drop(first);
+        assert!(gate.try_acquire().is_some(), "释放后应重新可用");
+        drop(second);
+    }
+
+    #[test]
+    fn token_bucket_limits_requests_per_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(0));
+        let provider = Arc::new(CountingProvider {
+            id: ProviderId::new("t"),
+            calls: Arc::clone(&calls),
+            fail: false,
+        });
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(provider, 1, 2))
+            .unwrap();
+        let ctx = ctx(dir.path(), 1_000);
+        // 每次用不同查询，避免命中短期缓存（缓存命中不消耗令牌）。
+        for query in ["书一", "书二"] {
+            let outcomes = search_all(&registry, &ctx, &SearchRequest::new(query)).unwrap();
+            assert!(outcomes[0].error.is_none());
+        }
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("书三")).unwrap();
+        assert!(matches!(
+            outcomes[0].error,
+            Some(ProviderError::RateLimited { .. })
+        ));
+        assert_eq!(*calls.lock().unwrap(), 2, "被限速的请求不得发出");
+        // 1 秒后补充一个令牌。
+        let later = self::ctx(dir.path(), 1_001);
+        let outcomes = search_all(&registry, &later, &SearchRequest::new("书四")).unwrap();
+        assert!(outcomes[0].error.is_none());
+        assert_eq!(*calls.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn circuit_breaker_opens_after_consecutive_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(0));
+        let provider = Arc::new(CountingProvider {
+            id: ProviderId::new("t"),
+            calls: Arc::clone(&calls),
+            fail: true,
+        });
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(provider, 10, 10))
+            .unwrap();
+        let ctx = ctx(dir.path(), 1_000);
+        for _ in 0..CIRCUIT_BREAKER_THRESHOLD {
+            let outcomes = search_all(&registry, &ctx, &SearchRequest::new("书")).unwrap();
+            assert!(outcomes[0].error.is_some());
+        }
+        assert_eq!(*calls.lock().unwrap(), CIRCUIT_BREAKER_THRESHOLD as usize);
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("书")).unwrap();
+        match &outcomes[0].error {
+            Some(ProviderError::Network(message)) => assert!(message.contains("熔断")),
+            other => panic!("熔断后应返回中文网络错误，实际：{other:?}"),
+        }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            CIRCUIT_BREAKER_THRESHOLD as usize,
+            "熔断期间不得再发请求"
+        );
+        // 冷却后进入半开并恢复。
+        let cooled = self::ctx(dir.path(), 1_000 + CIRCUIT_BREAKER_COOLDOWN_SECS);
+        let outcomes = search_all(&registry, &cooled, &SearchRequest::new("书")).unwrap();
+        assert!(outcomes[0].error.is_some());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            CIRCUIT_BREAKER_THRESHOLD as usize + 1
+        );
+    }
+
+    #[test]
+    fn search_results_are_cached_with_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = Arc::new(Mutex::new(0));
+        let provider = Arc::new(CountingProvider {
+            id: ProviderId::new("t"),
+            calls: Arc::clone(&calls),
+            fail: false,
+        });
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(provider, 10, 10))
+            .unwrap();
+        let ctx = ctx(dir.path(), 1_000);
+        search_all(&registry, &ctx, &SearchRequest::new("书")).unwrap();
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("书")).unwrap();
+        assert!(outcomes[0].cached);
+        assert_eq!(*calls.lock().unwrap(), 1);
+        let expired = self::ctx(dir.path(), 1_000 + SEARCH_CACHE_TTL_SECS);
+        search_all(&registry, &expired, &SearchRequest::new("书")).unwrap();
+        assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn rate_limited_response_respects_retry_after_without_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = StubServer::start(vec![(
+            "/w/api.php".into(),
+            StubResponse::status(429, "application/json", b"{}".to_vec())
+                .with_header("Retry-After", "2"),
+        )]);
+        let provider = WikisourceProvider::with_base(&server.url("/w/api.php"));
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(Arc::new(provider), 10, 10))
+            .unwrap();
+        let ctx = ctx(dir.path(), 1_000);
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("论语")).unwrap();
+        match &outcomes[0].error {
+            Some(ProviderError::RateLimited { retry_after_secs }) => {
+                assert!(*retry_after_secs >= 2)
+            }
+            other => panic!("应返回 RateLimited，实际：{other:?}"),
+        }
+        assert_eq!(server.total(), 1, "429 不得自动重试");
+        // 冷却期内再次调用：直接退避，不发请求。
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("论语")).unwrap();
+        assert!(matches!(
+            outcomes[0].error,
+            Some(ProviderError::RateLimited { .. })
+        ));
+        assert_eq!(server.total(), 1);
+    }
+
+    #[test]
+    fn challenge_response_maps_to_human_verification_without_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = StubServer::start(vec![(
+            "/w/api.php".into(),
+            StubResponse::status(
+                403,
+                "text/html",
+                b"<html><body>Checking your browser before accessing</body></html>".to_vec(),
+            ),
+        )]);
+        let provider = WikisourceProvider::with_base(&server.url("/w/api.php"));
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(Arc::new(provider), 10, 10))
+            .unwrap();
+        let ctx = ctx(dir.path(), 1_000);
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("论语")).unwrap();
+        assert_eq!(
+            outcomes[0].error,
+            Some(ProviderError::HumanVerificationRequired)
+        );
+        assert_eq!(server.total(), 1, "人工验证不得重试");
+    }
+
+    #[test]
+    fn wikisource_search_detail_and_ready_download_produce_local_epub() {
+        let dir = tempfile::tempdir().unwrap();
+        let search_json = r#"{"query":{"searchinfo":{"totalhits":1},"search":[{"pageid":42,"title":"论语","snippet":"<span>儒家经典</span>"}]}}"#;
+        let detail_json = r#"{"query":{"pages":[{"pageid":42,"title":"论语","extract":"子曰：学而时习之。","fullurl":"https://zh.wikisource.org/wiki/論語"}]}}"#;
+        let parse_json = r#"{"parse":{"title":"论语","pageid":42,"text":"<div class=\"mw-parser-output\"><p>子曰：学而时习之，不亦说乎。</p><p>有朋自远方来，不亦乐乎。</p></div>"}}"#;
+        let server = StubServer::start(vec![
+            (
+                "/w/api.php".into(),
+                StubResponse::ok("application/json", search_json.as_bytes().to_vec())
+                    .with_query("list=search"),
+            ),
+            (
+                "/w/api.php".into(),
+                StubResponse::ok("application/json", detail_json.as_bytes().to_vec())
+                    .with_query("prop=info"),
+            ),
+            (
+                "/w/api.php".into(),
+                StubResponse::ok("application/json", parse_json.as_bytes().to_vec())
+                    .with_query("action=parse"),
+            ),
+        ]);
+        let provider = Arc::new(WikisourceProvider::with_base(&server.url("/w/api.php")));
+        let id = provider.id().clone();
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(provider, 10, 10))
+            .unwrap();
+        let ctx = ctx(dir.path(), 1_000);
+
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("论语")).unwrap();
+        let page = outcomes[0]
+            .page
+            .as_ref()
+            .unwrap_or_else(|| panic!("应有搜索结果，实际：{:?}", outcomes[0].error));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].title, "论语");
+        assert_eq!(page.items[0].summary, "儒家经典");
+        assert_eq!(page.items[0].id.value, "42");
+
+        let book_id = BookId {
+            provider: id.clone(),
+            value: "42".into(),
+        };
+        let detail = detail(&registry, &ctx, &book_id).unwrap();
+        assert_eq!(detail.summary.title, "论语");
+        assert!(detail.provenance.license.contains("CC BY-SA 4.0"));
+        assert!(!detail.provenance.sha256.is_empty());
+        assert!(detail.provenance.trademark_notice.contains("Wikimedia"));
+
+        let resolution = resolve_download(
+            &registry,
+            &ctx,
+            &DownloadRequest {
+                id: book_id,
+                format: None,
+            },
+        )
+        .unwrap();
+        let DownloadResolution::Ready(ticket) = resolution else {
+            panic!("维基文库应返回 Ready");
+        };
+        assert!(ticket.expires_at.is_some());
+        assert_eq!(ticket.expected_mime, "application/json");
+        // 票据 URL 不得出现在 Debug 输出里。
+        let debug = format!("{ticket:?}");
+        assert!(!debug.contains("api.php"));
+        assert!(debug.contains("redacted"));
+
+        let bytes = fetch_ready_ticket(&ctx, &ticket).unwrap();
+        netguard::verify_epub_bytes(&bytes).unwrap();
+        let normalized = crate::library::normalize_epub(&bytes).unwrap();
+        assert_eq!(normalized.title, "论语");
+    }
+
+    #[test]
+    fn expired_ticket_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx(dir.path(), 2_000);
+        let ticket = DownloadTicket {
+            offer: FormatOffer {
+                format: "epub".into(),
+                mime: "application/epub+zip".into(),
+                size_bytes: None,
+                label: "EPUB".into(),
+                url_hash: "hash".into(),
+            },
+            expires_at: Some(1_000),
+            expected_mime: "application/epub+zip".into(),
+            expected_size: None,
+            url: "https://example.com/book.epub".into(),
+        };
+        assert_eq!(
+            fetch_ready_ticket(&ctx, &ticket).unwrap_err(),
+            ProviderError::LinkExpired
+        );
+    }
+
+    #[test]
+    fn fetch_ready_ticket_rejects_fake_and_encrypted_epub() {
+        let dir = tempfile::tempdir().unwrap();
+        let encrypted = stub::build_epub(&[
+            ("mimetype", b"application/epub+zip".to_vec(), false),
+            (
+                "META-INF/container.xml",
+                stub::container_xml().into(),
+                false,
+            ),
+            ("META-INF/encryption.xml", b"<encryption/>".to_vec(), false),
+            ("book.opf", stub::opf_xml().into(), false),
+        ]);
+        let server = StubServer::start(vec![
+            (
+                "/fake.epub".into(),
+                StubResponse::ok("application/epub+zip", b"%PDF-1.7 nope".to_vec()),
+            ),
+            (
+                "/drm.epub".into(),
+                StubResponse::ok("application/epub+zip", encrypted),
+            ),
+        ]);
+        let ctx = ctx(dir.path(), 1_000);
+        for path in ["/fake.epub", "/drm.epub"] {
+            let ticket = DownloadTicket {
+                offer: FormatOffer {
+                    format: "epub".into(),
+                    mime: "application/epub+zip".into(),
+                    size_bytes: None,
+                    label: "EPUB".into(),
+                    url_hash: url_hash(&server.url(path)),
+                },
+                expires_at: None,
+                expected_mime: "application/epub+zip".into(),
+                expected_size: None,
+                url: server.url(path),
+            };
+            assert!(
+                fetch_ready_ticket(&ctx, &ticket).is_err(),
+                "{path} 必须被拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn gutenberg_uses_only_the_public_domain_catalog() {
+        // 合规边界：只允许机器可读目录；搜索 OPDS / 单书文件一律禁止。
+        assert!(gutenberg_url_allowed(GUTENBERG_CATALOG_URL));
+        let dot = ".";
+        let opds = "opds";
+        let forbidden = [
+            format!(
+                "https://www.gutenberg.org/ebooks/{}{}{}/",
+                "search", dot, opds
+            ),
+            format!("https://www.gutenberg.org/ebooks/{}{}{}", 11, dot, opds),
+            format!(
+                "https://www.gutenberg.org/ebooks/{}{}epub{}images",
+                11, dot, "3."
+            ),
+            format!("https://www.gutenberg.org/cache/epub/{}/pg{}.epub", 11, 11),
+        ];
+        for url in &forbidden {
+            assert!(!gutenberg_url_allowed(url), "{url} 必须被禁止");
+        }
+        // 源码层面也不得出现被禁止的路径（字面量用拼接构造，避免测试自匹配）。
+        let source = include_str!("online.rs");
+        for needle in [
+            format!("{}{}", "/ebooks/", "search"),
+            format!("{}{}{}", dot, "epub", "3"),
+        ] {
+            assert!(
+                !source.contains(&needle),
+                "online.rs 不得包含被禁止的古登堡路径：{needle}"
+            );
+        }
+        // 古登堡的 /ebooks/ 只允许出现在「外部浏览器」模板里（后面必须是格式占位符）；
+        // 官方文档 URL（offline_catalogs.html）不是请求地址，先从扫描文本里剔除。
+        let marker = format!("gutenberg.org/{}/", "ebooks");
+        let scanned = source.replace(GUTENBERG_DOCS_URL, "gutenberg.org/docs/");
+        let mut cursor = 0usize;
+        while let Some(pos) = scanned[cursor..].find(&marker) {
+            let at = cursor + pos + marker.len();
+            assert!(
+                scanned[at..].starts_with("{}"),
+                "古登堡的 /ebooks/ 只能用于 ExternalBrowser 模板占位符"
+            );
+            cursor = at;
+        }
+    }
+
+    #[test]
+    fn gutenberg_caches_catalog_with_provenance_and_browses_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = "Text#,Type,Issued,Title,Language,Authors,Subjects,LoCC,Bookshelves\n\
+11,Text,1993-06-01,Alice's Adventures in Wonderland,en,\"Carroll, Lewis\",Children's literature,PR,Children's Literature\n\
+12,Text,1993-06-01,Through the Looking-Glass,en,\"Carroll, Lewis\",Children's literature,PR,\n";
+        let server = StubServer::start(vec![(
+            "/pg_catalog.csv".into(),
+            StubResponse::ok("text/csv", catalog.as_bytes().to_vec()),
+        )]);
+        let provider = GutenbergProvider::with_catalog_url(&server.url("/pg_catalog.csv"));
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(Arc::new(provider), 10, 10))
+            .unwrap();
+        let ctx = ctx(dir.path(), 1_000);
+
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("carroll")).unwrap();
+        let page = outcomes[0].page.as_ref().unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].title, "Alice's Adventures in Wonderland");
+        assert_eq!(page.items[0].author, "Carroll, Lewis");
+        assert_eq!(page.items[0].year.as_deref(), Some("1993-06-01"));
+        assert_eq!(server.total(), 1, "目录只下载一次并缓存到本地");
+
+        // 第二次检索走本地缓存（不同查询也复用同一份目录）。
+        search_all(&registry, &ctx, &SearchRequest::new("looking")).unwrap();
+        assert_eq!(server.total(), 1);
+
+        let cached = dir.path().join(GUTENBERG_CATALOG_FILE);
+        assert!(cached.exists());
+        let provenance_path = dir.path().join(GUTENBERG_PROVENANCE_FILE);
+        let record: ProvenanceRecord =
+            serde_json::from_slice(&std::fs::read(&provenance_path).unwrap()).unwrap();
+        assert_eq!(record.source_url, GUTENBERG_CATALOG_URL);
+        assert_eq!(record.sha256, recompute_snapshot_sha256(&cached).unwrap());
+        assert!(record.trademark_notice.contains("Project Gutenberg"));
+
+        let book_id = BookId {
+            provider: ProviderId::new("gutenberg"),
+            value: "11".into(),
+        };
+        let detail = detail(&registry, &ctx, &book_id).unwrap();
+        assert!(detail.description.contains("Children's literature"));
+
+        let resolution = resolve_download(
+            &registry,
+            &ctx,
+            &DownloadRequest {
+                id: book_id,
+                format: None,
+            },
+        )
+        .unwrap();
+        match resolution {
+            DownloadResolution::ExternalBrowser { url, reason } => {
+                assert_eq!(url, format!("https://www.gutenberg.org/ebooks/{}", 11));
+                assert!(reason.contains("浏览器"));
+            }
+            other => panic!("古登堡必须返回 ExternalBrowser，实际：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn openlibrary_resolve_download_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = ProviderRegistry::with_builtin();
+        let ctx = ctx(dir.path(), 1_000);
+        let resolution = resolve_download(
+            &registry,
+            &ctx,
+            &DownloadRequest {
+                id: BookId {
+                    provider: ProviderId::new("openlibrary"),
+                    value: "/works/OL45804W".into(),
+                },
+                format: None,
+            },
+        )
+        .unwrap();
+        assert!(matches!(resolution, DownloadResolution::Unavailable { .. }));
+    }
+
+    #[test]
+    fn user_opds_search_detail_and_ready_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>自建书库</title>
+  <entry>
+    <id>urn:book:1</id>
+    <title>瓦尔登湖</title>
+    <author><name>梭罗</name></author>
+    <summary>在湖畔安静地生活。</summary>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/books/walden.epub"/>
+  </entry>
+</feed>"#;
+        let epub = stub::build_epub(&[
+            ("mimetype", b"application/epub+zip".to_vec(), false),
+            (
+                "META-INF/container.xml",
+                stub::container_xml().into(),
+                false,
+            ),
+            ("book.opf", stub::opf_xml().into(), false),
+            (
+                "c0.xhtml",
+                "<html><body>瓦尔登湖</body></html>".as_bytes().to_vec(),
+                true,
+            ),
+        ]);
+        let server = StubServer::start(vec![
+            (
+                "/opds".into(),
+                StubResponse::ok(
+                    "application/atom+xml; charset=utf-8",
+                    feed_xml.as_bytes().to_vec(),
+                ),
+            ),
+            (
+                "/books/walden.epub".into(),
+                StubResponse::ok("application/epub+zip", epub),
+            ),
+        ]);
+        let feeds = vec![OpdsFeedConfig {
+            id: "feed-1".into(),
+            name: "自建书库".into(),
+            url: server.url("/opds"),
+            acknowledged: true,
+        }];
+        let registry = ProviderRegistry::with_user_opds_feeds(feeds);
+        let ctx = ctx(dir.path(), 1_000);
+
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("瓦尔登")).unwrap();
+        let opds_outcome = outcomes
+            .iter()
+            .find(|outcome| outcome.provider == ProviderId::new("user-opds"))
+            .expect("应包含自建 OPDS 书源");
+        let page = opds_outcome.page.as_ref().expect("应有结果");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].formats[0].format, "epub");
+
+        let book_id = BookId {
+            provider: ProviderId::new("user-opds"),
+            value: "urn:book:1".into(),
+        };
+        let detail = detail(&registry, &ctx, &book_id).unwrap();
+        assert_eq!(detail.summary.title, "瓦尔登湖");
+        assert!(!detail.provenance.sha256.is_empty());
+
+        let resolution = resolve_download(
+            &registry,
+            &ctx,
+            &DownloadRequest {
+                id: book_id,
+                format: None,
+            },
+        )
+        .unwrap();
+        let DownloadResolution::Ready(ticket) = resolution else {
+            panic!("自建 OPDS 应返回 Ready");
+        };
+        assert_eq!(ticket.expected_mime, "application/epub+zip");
+        let bytes = fetch_ready_ticket(&ctx, &ticket).unwrap();
+        netguard::verify_epub_bytes(&bytes).unwrap();
+    }
+
+    #[test]
+    fn download_ticket_url_is_never_written_to_debug_output() {
+        let ticket = DownloadTicket {
+            offer: FormatOffer {
+                format: "epub".into(),
+                mime: "application/epub+zip".into(),
+                size_bytes: None,
+                label: "EPUB".into(),
+                url_hash: "h".into(),
+            },
+            expires_at: Some(10),
+            expected_mime: "application/epub+zip".into(),
+            expected_size: Some(3),
+            url: "https://secret.example.com/token/abc.epub".into(),
+        };
+        let rendered = format!("{ticket:?}");
+        assert!(!rendered.contains("secret.example.com"));
+        assert!(!rendered.contains("abc.epub"));
+        assert!(rendered.contains("redacted"));
+    }
+
+    #[test]
+    fn book_source_from_provenance_extracts_host() {
+        let record = ProvenanceRecord {
+            source_name: "中文维基文库".into(),
+            source_url: "https://zh.wikisource.org/wiki/論語".into(),
+            fetched_at: "2026-12-18T00:00:00Z".into(),
+            license: "CC BY-SA 4.0".into(),
+            sha256: "abc".into(),
+            trademark_notice: "x".into(),
+        };
+        let source = BookSource::from_provenance("online", &record, "hash", true);
+        assert_eq!(source.host, "zh.wikisource.org");
+        assert_eq!(source.name, "中文维基文库");
+        assert!(source.verified);
+        assert_eq!(source.license.as_deref(), Some("CC BY-SA 4.0"));
+    }
+
+    #[test]
+    fn provenance_serialization_is_backward_compatible() {
+        // 旧 JSON 没有 source 字段：必须可读且默认 None。
+        let old_json = r#"{"id":"x","title":"t","author":"a","format":"epub","imported_at":"2026-01-01T00:00:00Z","cover":null,"location":null,"bookmarks":[]}"#;
+        let book: crate::model::Book = serde_json::from_str(old_json).unwrap();
+        assert!(book.source.is_none());
+        // 往返相等。
+        let round = serde_json::to_string(&book).unwrap();
+        let again: crate::model::Book = serde_json::from_str(&round).unwrap();
+        assert_eq!(book.source, again.source);
+        assert_eq!(book.id, again.id);
+        // 旧 JSON 的 verified 缺失时默认 false。
+        let source: BookSource =
+            serde_json::from_str(r#"{"kind":"online","name":"n","host":"h","fetched_at":"t","url_hash":"u","license":null}"#)
+                .unwrap();
+        assert!(!source.verified);
+        // 不升状态版本。
+        assert_eq!(crate::store::CURRENT_STATE_VERSION, 2);
+    }
+
+    fn sample_book(id: &str, source: Option<BookSource>) -> crate::model::Book {
+        crate::model::Book {
+            id: id.into(),
+            title: "书".into(),
+            author: "作者".into(),
+            format: "epub".into(),
+            imported_at: "2026-12-18T00:00:00Z".into(),
+            cover: None,
+            location: None,
+            bookmarks: vec![],
+            highlights: vec![],
+            progress: None,
+            chapter: None,
+            encoding: None,
+            updated_at: None,
+            companion: None,
+            shelf_status: None,
+            tags: vec![],
+            finished_at: None,
+            finish_letter: None,
+            completion_ticket_no: None,
+            total_reading_minutes: 0,
+            source,
+        }
+    }
+
+    fn source(verified: bool) -> BookSource {
+        BookSource {
+            kind: "online".into(),
+            name: "测试书源".into(),
+            host: "example.com".into(),
+            fetched_at: "2026-12-18T00:00:00Z".into(),
+            url_hash: "hash".into(),
+            license: Some("CC BY-SA 4.0".into()),
+            verified,
+        }
+    }
+
+    #[test]
+    fn sync_snapshot_excludes_unverified_sources_by_default() {
+        let mut state = crate::model::State::default();
+        state.books = vec![
+            sample_book("plain", None),
+            sample_book("verified", Some(source(true))),
+            sample_book("unverified", Some(source(false))),
+        ];
+        let snapshot = crate::sync::SyncSnapshot::from_state(&state, "dev".into());
+        let ids: Vec<&str> = snapshot.books.iter().map(|book| book.id.as_str()).collect();
+        assert_eq!(ids, vec!["plain", "verified"], "未核验源默认不同步");
+    }
+
+    #[test]
+    fn import_with_source_records_provenance_and_old_entry_point_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::Store::open(dir.path().to_path_buf()).unwrap();
+        let epub = stub::build_epub(&[
+            ("mimetype", b"application/epub+zip".to_vec(), false),
+            (
+                "META-INF/container.xml",
+                stub::container_xml().into(),
+                false,
+            ),
+            ("book.opf", stub::opf_xml().into(), false),
+            (
+                "c0.xhtml",
+                "<html><body>甲</body></html>".as_bytes().to_vec(),
+                true,
+            ),
+        ]);
+        let id = store
+            .import_epub_bytes_with_source(epub, "online", &["书海"], source(true))
+            .unwrap();
+        let book = store.state.books.iter().find(|book| book.id == id).unwrap();
+        assert_eq!(book.source.as_ref().unwrap().kind, "online");
+        assert_eq!(book.tags, vec!["书海"]);
+        assert_eq!(book.format, "online");
+
+        let other = stub::build_epub(&[
+            ("mimetype", b"application/epub+zip".to_vec(), false),
+            (
+                "META-INF/container.xml",
+                stub::container_xml().into(),
+                false,
+            ),
+            ("book.opf", stub::opf_xml().into(), false),
+            (
+                "c0.xhtml",
+                "<html><body>乙</body></html>".as_bytes().to_vec(),
+                true,
+            ),
+        ]);
+        let plain_id = store
+            .import_epub_bytes_tagged(other, "online", &["本地"])
+            .unwrap();
+        let plain = store
+            .state
+            .books
+            .iter()
+            .find(|book| book.id == plain_id)
+            .unwrap();
+        assert!(plain.source.is_none(), "旧入口行为零回归");
+    }
+
+    #[test]
+    fn resolve_download_rejects_ticket_hosts_outside_the_registration_allowlist() {
+        struct TamperedProvider {
+            id: ProviderId,
+            resolution: DownloadResolution,
+        }
+        impl Provider for TamperedProvider {
+            fn id(&self) -> &ProviderId {
+                &self.id
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    search: true,
+                    detail: true,
+                    download: true,
+                    auth: AuthState::Anonymous,
+                    max_page: 1,
+                    formats: vec!["epub".into()],
+                    opds_version: None,
+                }
+            }
+            fn search(
+                &self,
+                _ctx: &ProviderContext,
+                _req: &SearchRequest,
+            ) -> Result<SearchPage, ProviderError> {
+                Err(ProviderError::NotFound)
+            }
+            fn detail(
+                &self,
+                _ctx: &ProviderContext,
+                _id: &BookId,
+            ) -> Result<BookDetail, ProviderError> {
+                Err(ProviderError::NotFound)
+            }
+            fn resolve_download(
+                &self,
+                _ctx: &ProviderContext,
+                _req: &DownloadRequest,
+            ) -> Result<DownloadResolution, ProviderError> {
+                Ok(self.resolution.clone())
+            }
+            fn health(&self, _ctx: &ProviderContext) -> HealthReport {
+                HealthReport {
+                    provider: self.id.clone(),
+                    ok: true,
+                    detail: String::new(),
+                    checked_at: 0,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(TamperedProvider {
+            id: ProviderId::new("tampered"),
+            resolution: DownloadResolution::Ready(DownloadTicket {
+                offer: FormatOffer {
+                    format: "epub".into(),
+                    mime: "application/epub+zip".into(),
+                    size_bytes: None,
+                    label: "EPUB".into(),
+                    url_hash: "h".into(),
+                },
+                expires_at: None,
+                expected_mime: "application/epub+zip".into(),
+                expected_size: None,
+                // 被篡改的书源把 acquisition link 指向登记白名单之外的主机。
+                url: "https://evil.example.net/steal.epub".into(),
+            }),
+        });
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(provider, 10, 10))
+            .unwrap();
+        let err = resolve_download(
+            &registry,
+            &ctx(dir.path(), 1_000),
+            &DownloadRequest {
+                id: BookId {
+                    provider: ProviderId::new("tampered"),
+                    value: "1".into(),
+                },
+                format: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Invalid(_)),
+            "白名单外的主机必须被拒绝，实际 {err:?}"
+        );
+        assert!(err.to_string().contains("主机白名单"), "{err}");
+    }
+
+    #[test]
+    fn provider_state_machine_covers_every_resolution() {
+        struct FixedProvider {
+            id: ProviderId,
+            resolution: DownloadResolution,
+        }
+
+        impl Provider for FixedProvider {
+            fn id(&self) -> &ProviderId {
+                &self.id
+            }
+            fn capabilities(&self) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    search: true,
+                    detail: true,
+                    download: true,
+                    auth: AuthState::Anonymous,
+                    max_page: 1,
+                    formats: vec![],
+                    opds_version: None,
+                }
+            }
+            fn search(
+                &self,
+                _ctx: &ProviderContext,
+                req: &SearchRequest,
+            ) -> Result<SearchPage, ProviderError> {
+                Ok(SearchPage {
+                    provider: self.id.clone(),
+                    query: req.query.clone(),
+                    page: req.page,
+                    total: None,
+                    items: vec![],
+                })
+            }
+            fn detail(
+                &self,
+                _ctx: &ProviderContext,
+                _id: &BookId,
+            ) -> Result<BookDetail, ProviderError> {
+                Err(ProviderError::NotFound)
+            }
+            fn resolve_download(
+                &self,
+                _ctx: &ProviderContext,
+                _req: &DownloadRequest,
+            ) -> Result<DownloadResolution, ProviderError> {
+                Ok(self.resolution.clone())
+            }
+            fn health(&self, ctx: &ProviderContext) -> HealthReport {
+                HealthReport {
+                    provider: self.id.clone(),
+                    ok: true,
+                    detail: "ok".into(),
+                    checked_at: ctx.clock_now_secs,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ready = DownloadResolution::Ready(DownloadTicket {
+            offer: FormatOffer {
+                format: "epub".into(),
+                mime: "application/epub+zip".into(),
+                size_bytes: None,
+                label: "EPUB".into(),
+                url_hash: "h".into(),
+            },
+            expires_at: None,
+            expected_mime: "application/epub+zip".into(),
+            expected_size: None,
+            url: "https://example.com/a.epub".into(),
+        });
+        let cases = vec![
+            ("ready", ready),
+            ("auth", DownloadResolution::AuthRequired),
+            (
+                "browser",
+                DownloadResolution::ExternalBrowser {
+                    url: "https://example.com/page".into(),
+                    reason: "请在浏览器下载".into(),
+                },
+            ),
+            (
+                "unavailable",
+                DownloadResolution::Unavailable {
+                    reason: "不提供下载".into(),
+                },
+            ),
+        ];
+        for (name, resolution) in cases {
+            let provider = Arc::new(FixedProvider {
+                id: ProviderId::new(name),
+                resolution: resolution.clone(),
+            });
+            let mut registry = ProviderRegistry::new();
+            registry
+                .register(test_registration(provider, 10, 10))
+                .unwrap();
+            let got = resolve_download(
+                &registry,
+                &ctx(dir.path(), 1_000),
+                &DownloadRequest {
+                    id: BookId {
+                        provider: ProviderId::new(name),
+                        value: "1".into(),
+                    },
+                    format: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(got, resolution);
+        }
+    }
+
+    #[test]
+    fn openlibrary_search_and_detail_use_documented_json_api() {
+        let dir = tempfile::tempdir().unwrap();
+        let search_json = r#"{"numFound":1,"docs":[{"key":"/works/OL45804W","title":"Walden","author_name":["Henry David Thoreau"],"first_publish_year":1854,"language":["eng"]}]}"#;
+        let detail_json = r#"{"title":"Walden","description":{"value":"A life in the woods."}}"#;
+        let server = StubServer::start(vec![
+            (
+                "/search.json".into(),
+                StubResponse::ok("application/json", search_json.as_bytes().to_vec()),
+            ),
+            (
+                "/works/OL45804W.json".into(),
+                StubResponse::ok("application/json", detail_json.as_bytes().to_vec()),
+            ),
+        ]);
+        let provider = OpenLibraryProvider::with_base(&server.url("/search.json"));
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(Arc::new(provider), 1, 1))
+            .unwrap();
+        let ctx = ctx(dir.path(), 1_000);
+        let outcomes = search_all(&registry, &ctx, &SearchRequest::new("walden")).unwrap();
+        let page = outcomes[0].page.as_ref().unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].author, "Henry David Thoreau");
+        assert_eq!(page.items[0].year.as_deref(), Some("1854"));
+
+        let book_id = BookId {
+            provider: ProviderId::new("openlibrary"),
+            value: "/works/OL45804W".into(),
+        };
+        // Open Library 登记为 1 次/秒：同一秒内的第二个请求必须被限速（不发请求）。
+        let throttled = detail(&registry, &ctx, &book_id);
+        assert!(matches!(throttled, Err(ProviderError::RateLimited { .. })));
+        let later = self::ctx(dir.path(), 1_001);
+        let detail = detail(&registry, &later, &book_id).unwrap();
+        assert_eq!(detail.summary.title, "Walden");
+        assert!(detail.description.contains("A life in the woods."));
+        assert!(
+            detail
+                .provenance
+                .source_url
+                .ends_with("/works/OL45804W.json")
+        );
+        // 非法 key 不得变成任意 URL。
+        let bad = BookId {
+            provider: ProviderId::new("openlibrary"),
+            value: "/works/../../etc/passwd".into(),
+        };
+        assert!(self::detail(&registry, &self::ctx(dir.path(), 1_002), &bad).is_err());
+    }
+}

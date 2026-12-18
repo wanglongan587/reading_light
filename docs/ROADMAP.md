@@ -350,3 +350,43 @@ flowchart LR
 | **情感深度与幸福感** | 月活用户中产生过“划线 / 手账 / 完读票根”行为的比例 | **≥ 40%** |
 | **自然口碑裂变** | 金句卡 / 完读票根 / 主题包导出分享率 | **≥ 12% 月活产生导出动作** |
 | **商业化效率** | 免费转付费率（早鸟买断 + Glow+） / 单户云成本占比 | **付费率 ≥ 3%–5%，云可变成本 < 会员收入 30%** |
+
+---
+
+## 8. M2「书海」在线找书：进行中 · 门禁清单（2026-12-18）
+
+> **状态**：进行中（M2 实施阶段）。书海是找书展开后的第 5 个标签，不占书房首屏 ≤ 6 预算、不新增侧栏项、不改动移动三底栏；规格见 [DESIGN §3.4](../DESIGN.md)，非回归项见 [UI_TRIAGE_CONTRACT §5](UI_TRIAGE_CONTRACT.md)。**本节只列门禁与未决项，不代表功能已通过实测。**
+
+### 8.1 启用门禁（全部达标才允许启用在线搜索 / 下载）
+
+| 门槛 | 量化要求 |
+|---|---|
+| 单文件 | ≤ **32 MB**（流式 `take(MAX+1)` 即时判限，不先全量缓冲） |
+| 解压总量 | ≤ **100 MB** |
+| 重定向 | ≤ **3** 跳，且逐跳重验 scheme / host / DNS |
+| 传输 | **仅 HTTPS**（dev / 测试回环例外）；拒 `javascript:` / `file:` / `data:` |
+| 超时 | 连接 ≤ **10 s**，总 ≤ **45 s** |
+| SSRF | 拒私网 / 环回 / 链路本地 / 元数据地址（用户显式确认的自建书源主机除外，见下） |
+| 内容校验 | Content-Type + 魔数（EPUB ZIP + mimetype 首项、PDF `%PDF-`）；拒加密 EPUB |
+| 错误 | 中文可执行文案，不透出网络库英文原文 |
+| 规格 | `DESIGN.md` 首行版本 = **v2.4** |
+
+- **自建书源的唯一放宽**：用户在「OPDS 书源」里显式确认条款后添加的那一台主机允许明文 http 与私网 / 环回 / CGNAT 地址（`NetworkPolicy::UserFeed`），但只限该主机：跳到其它主机一律拒绝，链路本地与云元数据地址始终拒绝；书海的在线 provider 永远走 `Production`。
+- **代理 fake-IP 的唯一放宽**：已配置出网代理时，**仅**放行解析结果落在 fake-IP 段 `198.18.0.0/15` 的地址（Clash / Surge 默认 `fake-ip-range`；开代理时本机 DNS 结果不是实际连接地址）；私网 / 环回 / 链路本地 / 元数据在开代理时仍无条件拒绝。字面量 IP、协议、逐跳重验全部保留。
+- **运行时主机白名单**：`resolve_download` 对 `Ready(ticket)` 强制校验 `ProviderRegistration.allowed_hosts`，白名单外主机直接 `ProviderError::Invalid` 且不取数。
+- **硬禁用**：网络加固未全部完成 **且** DESIGN 未升 v2.4 之前，在线搜索 / 下载在命令层硬禁用并返回中文错误，且有负向单测；不得用「即将上线」之类文案掩盖。
+- **Bridge v1 零漂移**：书海不向冻结的 Rust ↔ WebView 协议新增任何字段或变体。
+
+### 8.2 合规边界（按 2026-12-18 实测收窄）
+
+- **Project Gutenberg 不提供可程序化使用的搜索与取书**：`robots.txt` 有 `Disallow: /ebooks/search`，`policy/robot_access.html` 声明站点仅供人类、自动化访问会封 IP，例外只有镜像 / `robot/harvest` / 机器可读目录数据。因此只用公共领域目录 `pg_catalog.csv`（本地缓存 + 本地检索），取书一律 `ExternalBrowser`。
+- **Open Library** 仅元数据；**中文维基文库** 走官方 MediaWiki API；**用户自建 OPDS**（Calibre-Web / Komga / Kavita）按用户配置走既有解析。
+- **不接入 Z-Library 及其镜像**，不抓 HTML、不绕验证、不存 Cookie、不破 DRM。
+
+### 8.3 未决项
+
+1. **Wikimedia UA 联系方式**：UA 政策要求带可联系到人的方式；项目尚无公开仓库地址与联系邮箱。默认 UA 保持诚实（`GlowReading/2.1 (+local desktop client)`），**不得编造**地址或邮箱。
+2. **Open Library 联系方式**：同上，需项目方提供后才可更新 UA；限速按 1 req/s。
+3. **未核验源同步 opt-in**：provenance 中 `verified == false` 的书默认不进 E2EE 同步与备份；是否提供显式 opt-in、opt-in 的粒度（单书 / 全局）与界面文案尚未定案。
+4. **Standard Ebooks**：完整 OPDS 需 Patrons Circle 令牌，M2 不接，保留为后续候选。
+5. **证据缺口**：真机 CUA 走查与回环 stub / 仿真视口的证据需分开记录；未在真机取得的结论一律记为「未验」。

@@ -33,7 +33,9 @@ const server = http.createServer(async (req, res) => {
         ? `web/prototype/${pathname.slice('/prototype/'.length)}`
         : pathname.slice(1);
     const target = path.resolve(ROOT, relative);
-    if (!target.startsWith(`${ROOT}${path.sep}`)) {
+    const allowedRoots = [path.join(ROOT, 'web', 'prototype'), path.join(ROOT, 'assets')];
+    const insideAllowed = allowedRoots.some((root) => target === root || target.startsWith(`${root}${path.sep}`));
+    if (!insideAllowed || pathname.split('/').includes('..')) {
       res.writeHead(403).end('Forbidden');
       return;
     }
@@ -42,7 +44,7 @@ const server = http.createServer(async (req, res) => {
       'Content-Type': mime[path.extname(target)] || 'application/octet-stream',
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',
-      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'none'; font-src 'self'; object-src 'none'; base-uri 'none'",
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'none'; form-action 'none'; frame-src 'none'; worker-src 'none'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
     });
     res.end(body);
   } catch (error) {

@@ -1174,7 +1174,21 @@ impl Store {
         Ok((ticket_no, entry_id))
     }
 
+    /// 保存 OPDS 书源。**未确认使用条款的书源不会保存**（合规确认）。
     pub fn add_opds_feed(&mut self, name: String, url: String) -> Result<OpdsFeedConfig> {
+        let _ = (name, url);
+        anyhow::bail!(
+            "请先勾选「我已确认该书源允许程序化访问（已阅读其 robots.txt 与使用条款）」后再保存；未确认的书源不会入库。"
+        )
+    }
+
+    /// 保存 OPDS 书源：必须显式确认使用条款，并走加固通道做可达性探测。
+    pub fn add_opds_feed_acknowledged(
+        &mut self,
+        name: String,
+        url: String,
+        acknowledged: bool,
+    ) -> Result<OpdsFeedConfig> {
         let name = name.trim().to_owned();
         let url = url.trim().to_owned();
         ensure!(
@@ -1185,13 +1199,25 @@ impl Store {
             crate::model::valid_radio_stream_url(&url),
             "OPDS 书源地址必须以 http:// 或 https:// 开头"
         );
+        ensure!(
+            acknowledged,
+            "请先勾选「我已确认该书源允许程序化访问（已阅读其 robots.txt 与使用条款）」后再保存；未确认的书源不会入库。"
+        );
         if let Some(existing) = self.state.opds_feeds.iter().find(|f| f.url == url) {
             return Ok(existing.clone());
         }
+        // 用户已显式确认的自建书源：只放宽这一台主机（家庭 LAN 的 Calibre-Web / Komga / Kavita），
+        // 跳到其它主机仍一律拒绝。书海的在线 provider 不走这条策略。
+        let policy = crate::netguard::NetworkPolicy::for_user_feed(&url)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        crate::netguard::validate_remote_url(&url, &policy)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        crate::opds::probe_feed_with_policy(&url, policy)?;
         let feed = OpdsFeedConfig {
             id: uuid::Uuid::new_v4().to_string(),
             name,
             url,
+            acknowledged: true,
         };
         let previous = self.state.opds_feeds.clone();
         self.state.opds_feeds.push(feed.clone());
@@ -1868,14 +1894,46 @@ mod tests {
         assert_eq!(store.state.journal[0].kind, "ticket");
         assert!(store.state.journal[0].favorite);
 
-        let feed = store
-            .add_opds_feed("Calibre".into(), "https://books.example.com/opds".into())
-            .unwrap();
+        // 未确认使用条款的书源不会保存（brief §2.4 合规确认）。
         assert!(
             store
-                .add_opds_feed("坏源".into(), "file:///etc/passwd".into())
+                .add_opds_feed("Calibre".into(), "https://books.example.com/opds".into())
                 .is_err()
         );
+        assert!(
+            store
+                .add_opds_feed_acknowledged(
+                    "Calibre".into(),
+                    "https://books.example.com/opds".into(),
+                    false
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .add_opds_feed_acknowledged("坏源".into(), "file:///etc/passwd".into(), true)
+                .is_err()
+        );
+        // 可达性探测失败（内网/保留地址）同样不保存。
+        assert!(
+            store
+                .add_opds_feed_acknowledged(
+                    "内网源".into(),
+                    "https://127.0.0.1:9/opds".into(),
+                    true
+                )
+                .is_err()
+        );
+        assert!(store.state.opds_feeds.is_empty());
+
+        let feed = OpdsFeedConfig {
+            id: "feed-1".into(),
+            name: "Calibre".into(),
+            url: "https://books.example.com/opds".into(),
+            acknowledged: true,
+        };
+        store.state.opds_feeds.push(feed.clone());
+        store.save().unwrap();
 
         let reopened = Store::open(root).unwrap();
         assert_eq!(reopened.state.books[0].title, "辋川山居诗笺 · 精校");

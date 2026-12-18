@@ -29,6 +29,35 @@ fn extract_demo_first_paragraph(content: &str, english: bool) -> String {
     }
 }
 
+fn localize_builtin_author(raw: &str, en: bool) -> String {
+    if !en {
+        return raw.to_owned();
+    }
+    let trimmed = raw.trim();
+    if let Some(suffix) = trimmed.strip_prefix("微光阅读 · ") {
+        let localized = match suffix {
+            "原创示例" => "Original Sample",
+            "原创散文" => "Original Essay",
+            "睡前故事" => "Bedtime Stories",
+            "生活随笔" => "Life Essays",
+            "书信札记" => "Letters & Notes",
+            "双语随笔" => "Bilingual Notes",
+            other => other,
+        };
+        return format!("Glow Reading · {localized}");
+    }
+    match trimmed {
+        "本地文本" => "Local Text",
+        "PDF 文档" => "PDF Document",
+        "网页剪藏" => "Web Clip",
+        "Markdown 笔记" => "Markdown Notes",
+        "Word 文档" => "Word Document",
+        "微光深夜电台" => "Glow Late-Night Radio",
+        _ => raw,
+    }
+    .to_owned()
+}
+
 fn truncate_excerpt(raw: &str, max_chars: usize) -> String {
     let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.chars().count() > max_chars {
@@ -42,6 +71,301 @@ fn truncate_excerpt(raw: &str, max_chars: usize) -> String {
 }
 
 impl ReadingApp {
+    // ───────────────────────────── 找书标签条（roving tabindex） ─────────────────────────────
+
+    pub(super) fn study_tab_label(&self, tab: ShelfTab) -> &'static str {
+        match tab {
+            ShelfTab::Library => self.tr("我的书架", "Library"),
+            ShelfTab::Catalog => self.tr("微光公版馆", "Public Library"),
+            ShelfTab::SlowRead => self.tr("慢读箱", "Slow Read"),
+            ShelfTab::Opds => self.tr("OPDS 书源", "OPDS"),
+            ShelfTab::Online => self.tr("书海", "Book Sea"),
+        }
+    }
+
+    pub(super) fn study_tab_icon(tab: ShelfTab) -> IconName {
+        match tab {
+            ShelfTab::Library => IconName::LibraryBig,
+            ShelfTab::Catalog => IconName::BookOpen,
+            ShelfTab::SlowRead => IconName::ScrollText,
+            ShelfTab::Opds => IconName::Download,
+            ShelfTab::Online => IconName::Search,
+        }
+    }
+
+    /// roving tabindex：选中项 `tab_index(0)`，其余 `-1`（不进 Tab 序，仍可被方向键聚焦）。
+    pub(super) fn study_tab_focus_handle(&self, idx: usize) -> Option<FocusHandle> {
+        let active = self.shelf_tab.index() == idx;
+        self.online_focus.tabs.get(idx).cloned().map(|handle| {
+            handle
+                .tab_index(if active { 0 } else { -1 })
+                .tab_stop(active)
+        })
+    }
+
+    /// 标签条键盘（Home / End）：在 5 项间移动（激活并移焦）。
+    /// ← → 不在这里接：全局 `Previous` / `Next` 按键绑定先于 keydown 监听触发并停住传播，
+    /// 方向键的 roving 必须在动作层（`Action::Prev` / `Action::Next`）接。
+    pub(super) fn study_tab_target(&self, key: &str) -> Option<usize> {
+        match key {
+            "home" => Some(0),
+            "end" => Some(ShelfTab::ALL.len() - 1),
+            _ => None,
+        }
+    }
+
+    /// ← → roving：下一个标签索引（循环）。
+    pub(super) fn study_tab_step(&self, current: usize, forward: bool) -> usize {
+        let len = ShelfTab::ALL.len();
+        if forward {
+            (current + 1) % len
+        } else {
+            (current + len - 1) % len
+        }
+    }
+
+    /// 当前持有键盘焦点的找书标签索引。
+    pub(super) fn focused_study_tab_index(&self, window: &Window) -> Option<usize> {
+        (0..ShelfTab::ALL.len()).find(|idx| {
+            self.online_focus
+                .tabs
+                .get(*idx)
+                .is_some_and(|handle| handle.is_focused(window))
+        })
+    }
+
+    // ───────────────────────────── 书卡来源徽标（provenance 全链路） ─────────────────────────────
+
+    /// 书卡来源徽标文案（渲染与 ui-test 共用）：来源名 + 许可；没有来源的既有书返回 `None`（零变化）。
+    pub(super) fn book_source_badge_text(&self, book: &glow_core::Book) -> Option<String> {
+        let source = book.source.as_ref()?;
+        Some(
+            match source
+                .license
+                .as_deref()
+                .map(str::trim)
+                .filter(|license| !license.is_empty())
+            {
+                Some(license) => format!("{} · {license}", source.name),
+                None => source.name.clone(),
+            },
+        )
+    }
+
+    pub(super) fn book_source_unverified_hint(&self, book: &glow_core::Book) -> bool {
+        book.source.as_ref().is_some_and(|source| !source.verified)
+    }
+
+    /// 书卡行的可访问名称：书名 · 作者（· 来源名 · 未核验提示）。
+    pub(super) fn book_card_aria_label(&self, book: &glow_core::Book) -> String {
+        let author = localize_builtin_author(&book.author, self.locale().is_english());
+        let mut label = format!("{} · {}", book.title, author);
+        if let Some(source) = book.source.as_ref() {
+            label.push_str(&format!(" · {}", source.name));
+            if !source.verified {
+                label.push_str(&format!(
+                    " · {}",
+                    self.tr(
+                        "未核验来源：默认不参与同步与备份",
+                        "Unverified source: excluded from sync & backup by default",
+                    )
+                ));
+            }
+        }
+        label
+    }
+
+    // ───────────────────────────── 书海（M2 · DESIGN §3.4） ─────────────────────────────
+
+    pub(super) fn online_format_size(bytes: u64) -> String {
+        const KB: f64 = 1024.0;
+        let bytes = bytes as f64;
+        if bytes >= KB * KB {
+            format!("{:.1} MB", bytes / (KB * KB))
+        } else if bytes >= KB {
+            format!("{:.0} KB", bytes / KB)
+        } else {
+            format!("{bytes:.0} B")
+        }
+    }
+
+    /// 静态窗景（远山 / 积云 / 海平线 / 暖灯小屋 / 飞鸟）：纯装饰，无 id 无 role → 不进 Tab 序与无障碍树。
+    /// 只用现有令牌（paper / text / muted / accent）；`#D8A65A` 仅作光源。
+    pub(super) fn online_window_scene(&self, narrow: bool) -> impl IntoElement {
+        let t = self.theme();
+        let ink = rgb(hex(&t.text));
+        let paper = rgb(hex(&t.paper));
+        let muted = rgb(hex(&t.muted));
+        let accent = rgb(hex(&t.accent));
+        let lamp = rgb(0xd8a65a);
+        let height = if narrow { 96.0 } else { 148.0 };
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                let w = f32::from(bounds.size.width).max(1.0);
+                let h = f32::from(bounds.size.height).max(1.0);
+                let mut quad =
+                    |x: f32, y: f32, width: f32, height: f32, radius: f32, color: Rgba| {
+                        window.paint_quad(PaintQuad {
+                            bounds: Bounds::new(
+                                point(px(ox + x), px(oy + y)),
+                                size(px(width), px(height)),
+                            ),
+                            corner_radii: Corners::all(px(radius)),
+                            background: color.into(),
+                            border_widths: Edges::default(),
+                            border_color: transparent_black(),
+                            border_style: BorderStyle::default(),
+                        });
+                    };
+                // 天空（纸色）与海面（淡墨）
+                quad(0.0, 0.0, w, h, 0.0, paper.opacity(0.92));
+                quad(0.0, h * 0.62, w, h * 0.38, 0.0, muted.opacity(0.16));
+                // 海平线
+                quad(0.0, h * 0.62, w, 1.0, 0.0, ink.opacity(0.16));
+                // 远山（两层圆顶）
+                quad(
+                    w * 0.04,
+                    h * 0.40,
+                    w * 0.34,
+                    h * 0.24,
+                    h * 0.12,
+                    ink.opacity(0.10),
+                );
+                quad(
+                    w * 0.30,
+                    h * 0.34,
+                    w * 0.30,
+                    h * 0.30,
+                    h * 0.15,
+                    ink.opacity(0.14),
+                );
+                quad(
+                    w * 0.56,
+                    h * 0.44,
+                    w * 0.26,
+                    h * 0.20,
+                    h * 0.10,
+                    ink.opacity(0.08),
+                );
+                // 积云
+                quad(
+                    w * 0.08,
+                    h * 0.12,
+                    w * 0.22,
+                    h * 0.10,
+                    h * 0.05,
+                    paper.opacity(0.96),
+                );
+                quad(
+                    w * 0.42,
+                    h * 0.08,
+                    w * 0.26,
+                    h * 0.12,
+                    h * 0.06,
+                    paper.opacity(0.96),
+                );
+                quad(
+                    w * 0.70,
+                    h * 0.16,
+                    w * 0.18,
+                    h * 0.09,
+                    h * 0.045,
+                    paper.opacity(0.96),
+                );
+                // 暖灯小屋：墙体 + 屋顶 + 一扇暖灯窗（唯一光源）
+                let hut_w = 34.0_f32.min(w * 0.2);
+                let hut_h = 22.0_f32;
+                let hut_x = w * 0.80;
+                let hut_y = h * 0.62 - hut_h;
+                quad(hut_x, hut_y, hut_w, hut_h, 2.0, ink.opacity(0.34));
+                quad(
+                    hut_x - 3.0,
+                    hut_y - 8.0,
+                    hut_w + 6.0,
+                    9.0,
+                    2.0,
+                    accent.opacity(0.42),
+                );
+                quad(
+                    hut_x + hut_w * 0.55,
+                    hut_y + 6.0,
+                    8.0,
+                    8.0,
+                    1.5,
+                    lamp.opacity(0.95),
+                );
+                // 飞鸟
+                for (bx, by) in [(0.18, 0.24), (0.24, 0.20), (0.29, 0.26)] {
+                    quad(w * bx, h * by, 6.0, 2.0, 1.0, ink.opacity(0.45));
+                }
+            },
+        )
+        .w_full()
+        .h(px(height))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(self.border_subtle())
+        .overflow_hidden()
+    }
+
+    /// 纸墨书脊签：无彩色封面，竖排书名（中日韩字逐字竖排，其余横向截断）。
+    pub(super) fn online_spine_tag(&self, title: &str) -> Div {
+        let t = self.theme();
+        let ink = rgb(hex(&t.text));
+        let vertical = title
+            .chars()
+            .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch));
+        let mut body = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .p_1()
+            .gap_0p5()
+            .items_center()
+            .justify_start();
+        if vertical {
+            for ch in title.chars().filter(|ch| !ch.is_whitespace()).take(5) {
+                body = body.child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(ink)
+                        .child(ch.to_string()),
+                );
+            }
+        } else {
+            body = body.child(
+                div()
+                    .w_full()
+                    .text_size(px(10.))
+                    .font_family(self.ui_font())
+                    .text_color(ink)
+                    .line_clamp(3)
+                    .child(title.to_owned()),
+            );
+        }
+        h_flex()
+            .flex_shrink_0()
+            .w(px(44.))
+            .h(px(62.))
+            .rounded(px(6.))
+            .bg(rgb(hex(&t.paper)))
+            .border_1()
+            .border_color(ink.opacity(0.22))
+            .overflow_hidden()
+            // 书脊线：唯一强调色，只作结构线。
+            .child(
+                div()
+                    .w(px(3.))
+                    .h_full()
+                    .bg(rgb(hex(&t.accent)).opacity(0.55)),
+            )
+            .child(body)
+    }
+
     fn prepare_reader_on_hover(
         &mut self,
         hovered: &bool,
@@ -242,6 +566,25 @@ impl ReadingApp {
                                 .h_full()
                                 .bg(self.spine_highlight_color()),
                         )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(16.))
+                                .font_family(self.editorial_font())
+                                .text_color(rgb(hex(&t.paper)).opacity(0.92))
+                                .child(
+                                    book.title
+                                        .trim()
+                                        .chars()
+                                        .next()
+                                        .map(|c| c.to_string())
+                                        .unwrap_or_else(|| "微".into()),
+                                ),
+                        )
                         .into_any_element()
                 };
 
@@ -251,7 +594,11 @@ impl ReadingApp {
                 let author_line = if book.author.trim().is_empty() {
                     chapter.to_owned()
                 } else {
-                    format!("{} · {}", book.author, chapter)
+                    format!(
+                        "{} · {}",
+                        localize_builtin_author(&book.author, self.locale().is_english()),
+                        chapter
+                    )
                 };
 
                 let mut paper_card = v_flex()
@@ -331,7 +678,12 @@ impl ReadingApp {
                                 div()
                                     .id(SharedString::from(format!("book-more-{orig_idx}")))
                                     .debug_selector(move || format!("book-more-{orig_idx}"))
-                                    .aria_label(self.tr("书目更多操作", "Book options").to_owned())
+                                    .role(Role::Button)
+                                    .aria_label(format!(
+                                        "{}: {}",
+                                        self.tr("书目更多操作", "Book options"),
+                                        book.title
+                                    ))
                                     .cursor_pointer()
                                     .flex_shrink_0()
                                     .size(px(32.))
@@ -693,6 +1045,25 @@ impl ReadingApp {
                             .h_full()
                             .bg(self.spine_highlight_color()),
                     )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(15.))
+                            .font_family(self.editorial_font())
+                            .text_color(rgb(hex(&t.paper)).opacity(0.92))
+                            .child(
+                                b.title
+                                    .trim()
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "微".into()),
+                            ),
+                    )
                     .into_any_element()
             };
 
@@ -711,7 +1082,10 @@ impl ReadingApp {
                     .font_family(self.ui_font())
                     .text_color(rgb(hex(&t.muted)))
                     .text_ellipsis()
-                    .child(b.author.clone()),
+                    .child(localize_builtin_author(
+                        &b.author,
+                        self.locale().is_english(),
+                    )),
             );
             for tag in b.tags.iter().take(2) {
                 meta_line = meta_line.child(
@@ -723,6 +1097,26 @@ impl ReadingApp {
                         .child(format!("#{tag}")),
                 );
             }
+            // 来源徽标（provenance 全链路）：普通文本（来源名 + 许可），不做彩色胶囊/统计徽章。
+            if let Some(badge) = self.book_source_badge_text(b) {
+                meta_line = meta_line.child(
+                    div()
+                        .id(SharedString::from(format!("book-source-badge-{i}")))
+                        .debug_selector(move || format!("book-source-badge-{i}"))
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(hex(&t.text)).opacity(0.12))
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(badge),
+                );
+            }
+            let unverified_hint = self.book_source_unverified_hint(b);
+            let row_aria_label = self.book_card_aria_label(b);
 
             let row = h_flex()
                 .w_full()
@@ -754,6 +1148,8 @@ impl ReadingApp {
                     h_flex()
                         .id(SharedString::from(format!("book-open-{i}")))
                         .debug_selector(move || format!("book-open-{i}"))
+                        .role(Role::Button)
+                        .aria_label(row_aria_label)
                         .on_hover(cx.listener(Self::prepare_reader_on_hover))
                         .on_mouse_move(cx.listener({
                             let hover_id = open_book_id.clone();
@@ -786,7 +1182,26 @@ impl ReadingApp {
                                         .text_ellipsis()
                                         .child(b.title.clone()),
                                 )
-                                .child(meta_line),
+                                .child(meta_line)
+                                .when(unverified_hint, |column| {
+                                    column.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "book-source-unverified-{i}"
+                                            )))
+                                            .debug_selector(move || {
+                                                format!("book-source-unverified-{i}")
+                                            })
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .text_ellipsis()
+                                            .child(self.tr(
+                                                "未核验来源：默认不参与同步与备份",
+                                                "Unverified source: excluded from sync & backup by default",
+                                            )),
+                                    )
+                                }),
                         )
                         .child(
                             h_flex()
@@ -823,7 +1238,12 @@ impl ReadingApp {
                     div()
                         .id(SharedString::from(format!("book-more-{i}")))
                         .debug_selector(move || format!("book-more-{i}"))
-                        .aria_label(self.tr("书目更多操作", "Book options").to_owned())
+                        .role(Role::Button)
+                        .aria_label(format!(
+                            "{}: {}",
+                            self.tr("书目更多操作", "Book options"),
+                            b.title
+                        ))
                         .cursor_pointer()
                         .flex_shrink_0()
                         .size(px(32.))
@@ -958,33 +1378,20 @@ impl ReadingApp {
             );
         }
 
-        let mut study_tabs = h_flex().gap_5().items_end();
-        for (idx, (label, tab, icon)) in [
-            (
-                self.tr("我的书架", "Library"),
-                ShelfTab::Library,
-                IconName::LibraryBig,
-            ),
-            (
-                self.tr("微光公版馆", "Public Library"),
-                ShelfTab::Catalog,
-                IconName::BookOpen,
-            ),
-            (
-                self.tr("慢读箱", "Slow Read"),
-                ShelfTab::SlowRead,
-                IconName::ScrollText,
-            ),
-            (
-                self.tr("OPDS 书源", "OPDS"),
-                ShelfTab::Opds,
-                IconName::Download,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let mut study_tabs = h_flex()
+            .id("shelf-study-tabs")
+            .debug_selector(|| "shelf-study-tabs".into())
+            .role(Role::TabList)
+            .gap_5()
+            .items_end();
+        for (idx, tab) in ShelfTab::ALL.into_iter().enumerate() {
+            let label = self.study_tab_label(tab);
+            let icon = Self::study_tab_icon(tab);
             let active = self.shelf_tab == tab;
+            // roving tabindex：选中项 0，其余 -1；5 项全部可聚焦。
+            let Some(focus_handle) = self.study_tab_focus_handle(idx) else {
+                continue;
+            };
             study_tabs = study_tabs.child(
                 v_flex()
                     .id(SharedString::from(format!("shelf-tab-{idx}")))
@@ -992,11 +1399,33 @@ impl ReadingApp {
                         let label = label.to_owned();
                         move || label.clone()
                     })
+                    .role(Role::Tab)
+                    .aria_selected(active)
+                    .aria_label(label.to_owned())
+                    .track_focus(&focus_handle)
+                    .border_1()
+                    .border_color(Hsla::transparent_black())
+                    .rounded(px(6.))
+                    .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
                     .cursor_pointer()
                     .gap_2()
                     .pt_1()
+                    .min_h(px(44.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.act(Action::ShelfTab(tab), window, cx);
+                        if let Some(handle) = this.study_tab_focus_handle(idx) {
+                            window.focus(&handle, cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        let Some(next) = this.study_tab_target(event.keystroke.key.as_str()) else {
+                            return;
+                        };
+                        this.act(Action::ShelfTab(ShelfTab::ALL[next]), window, cx);
+                        if let Some(handle) = this.study_tab_focus_handle(next) {
+                            window.focus(&handle, cx);
+                        }
+                        cx.stop_propagation();
                     }))
                     .child(
                         h_flex()
@@ -1284,6 +1713,9 @@ impl ReadingApp {
             }
             ShelfTab::Opds => {
                 root = root.child(self.shelf_opds_view(cx));
+            }
+            ShelfTab::Online => {
+                root = root.child(self.shelf_online_view(window, cx));
             }
         }
         v_flex()
@@ -1895,6 +2327,1248 @@ impl ReadingApp {
             .into_any_element()
     }
 
+    /// 书海里的按钮（可传入任意点击行为；复制等一次性动作用它）。
+    pub(super) fn online_click_button(
+        &self,
+        id: &'static str,
+        label: &str,
+        icon: Option<IconName>,
+        primary: bool,
+        focus: Option<&FocusHandle>,
+        on_click: impl Fn(&mut ReadingApp, &mut Window, &mut Context<ReadingApp>) + 'static,
+        cx: &Context<Self>,
+    ) -> Button {
+        #[cfg(all(test, feature = "ui-test"))]
+        self.record_rendered_button_id(id);
+        let mut button = Button::new(id)
+            .label(label.to_owned())
+            .accessibility_label(label.to_owned())
+            .font_family(self.ui_font())
+            .text_size(px(TEXT_BODY))
+            .min_h(px(44.));
+        if let Some(icon) = icon {
+            button = button.icon(icon);
+        }
+        button = if primary {
+            button.primary()
+        } else {
+            button.outline()
+        };
+        if let Some(handle) = focus {
+            button = button.track_focus(handle);
+        }
+        button.on_click(cx.listener(move |this, _, window, cx| {
+            on_click(this, window, cx);
+        }))
+    }
+
+    pub(super) fn online_button(
+        &self,
+        id: &'static str,
+        label: &str,
+        icon: Option<IconName>,
+        primary: bool,
+        focus: Option<&FocusHandle>,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Button {
+        self.online_click_button(
+            id,
+            label,
+            icon,
+            primary,
+            focus,
+            move |this, window, cx| this.act(action.clone(), window, cx),
+            cx,
+        )
+    }
+
+    /// 可复制的 OPDS 纯文本地址：纯文本 + 复制按钮，不是链接。
+    pub(super) fn online_copyable_opds_line(
+        &self,
+        id: &'static str,
+        name: &str,
+        url: &str,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = self.theme();
+        let url_owned = url.to_owned();
+        h_flex()
+            .gap_2()
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.))
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(format!("{name}：{url_owned}")),
+            )
+            .child(self.online_click_button(
+                id,
+                self.tr("复制地址", "Copy address"),
+                Some(IconName::Copy),
+                false,
+                None,
+                move |this, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(url_owned.clone()));
+                    this.set_notice(
+                        this.tr(
+                            "已复制 OPDS 地址（纯文本）。",
+                            "Copied the OPDS address as plain text.",
+                        )
+                        .to_owned(),
+                    );
+                },
+                cx,
+            ))
+    }
+
+    /// 加载态：同色静态骨架原位替换结果区（不呼吸、不闪烁、不请求帧）。
+    pub(super) fn online_static_skeleton(&self, id: &'static str) -> Stateful<Div> {
+        let t = self.theme();
+        let bar = |width: f32| {
+            div()
+                .w(px(width))
+                .h(px(12.))
+                .rounded(px(6.))
+                .bg(rgb(hex(&t.muted)).opacity(0.16))
+        };
+        v_flex()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .gap_2()
+            .p_4()
+            .rounded(px(8.))
+            .bg(rgb(hex(&t.paper)).opacity(0.92))
+            .border_1()
+            .border_color(self.border_subtle())
+            .child(bar(220.))
+            .child(bar(320.))
+            .child(bar(260.))
+    }
+
+    pub(super) fn online_acquisition_note(&self, source: &OnlineSourceInfo) -> String {
+        if source.download {
+            self.tr(
+                "程序化下载（经加固通道校验后入库）",
+                "Programmatic download (validated through the hardened channel)",
+            )
+            .to_owned()
+        } else if source.id.as_str() == "gutenberg" {
+            self.tr(
+                "不提供程序化下载：在浏览器下载后导入",
+                "No programmatic download: download in your browser, then import",
+            )
+            .to_owned()
+        } else {
+            self.tr("仅元数据，不提供取书", "Metadata only; no download")
+                .to_owned()
+        }
+    }
+
+    pub(super) fn online_formats_and_size(&self, row: &OnlineResultRow) -> (String, String) {
+        let formats = if row.summary.formats.is_empty() {
+            self.tr("格式未提供", "format n/a").to_owned()
+        } else {
+            row.summary
+                .formats
+                .iter()
+                .map(|offer| offer.format.clone())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        let size = row
+            .summary
+            .formats
+            .iter()
+            .find_map(|offer| offer.size_bytes)
+            .map(Self::online_format_size)
+            .unwrap_or_else(|| self.tr("大小未提供", "size n/a").to_owned());
+        (formats, size)
+    }
+
+    /// 书海（DESIGN §3.4）：页题 + 静态窗景 + 搜索表单 + 常显角标 + 单列纸签行 + 三态原位骨架。
+    pub(super) fn shelf_online_view(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let en = self.locale().is_english();
+        let narrow = window.viewport_size().width < px(700.);
+        let sources = self.online_sources();
+        let scoped = self
+            .online_source_id
+            .as_ref()
+            .and_then(|id| sources.iter().find(|source| &source.id == id));
+        let scope_names = match scoped {
+            Some(source) => source.source_name.clone(),
+            None => sources
+                .iter()
+                .map(|source| source.source_name.clone())
+                .collect::<Vec<_>>()
+                .join(" · "),
+        };
+        let license_note = match scoped {
+            Some(source) => source.license.clone(),
+            None => self
+                .tr(
+                    "各书源自行声明（见「书源与许可」）",
+                    "Declared by each source (see Sources & licenses)",
+                )
+                .to_owned(),
+        };
+        let rows: Vec<(usize, &OnlineResultRow)> = self
+            .online_results
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| match &self.online_source_id {
+                Some(id) => &row.provider == id,
+                None => true,
+            })
+            .collect();
+
+        let mut view = v_flex()
+            .id("online-view")
+            .debug_selector(|| "online-view".into())
+            .w_full()
+            .gap_4();
+
+        // 页题：h1 24/600 + 一句说明（只显示当前语言）
+        view = view.child(
+            v_flex()
+                .gap_1()
+                .child(
+                    div()
+                        .id("online-title")
+                        .role(Role::Heading)
+                        .aria_level(1)
+                        .aria_label(self.tr("书海", "Book Sea").to_owned())
+                        .text_size(px(TEXT_DISPLAY))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.text)))
+                        .child(self.tr("书海", "Book Sea")),
+                )
+                .child(
+                    div()
+                        .text_size(px(TEXT_BODY))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(self.tr(
+                            "只在已登记的官方书源里找书，看清来源与许可，再收进书房。",
+                            "Search only registered official sources, see where each book comes from, then bring it into your study.",
+                        )),
+                ),
+        );
+
+        // 静态窗景（aria-hidden）
+        view = view.child(self.online_window_scene(narrow));
+
+        // 搜索表单：标签在输入框上方（间距 6px）+ 输入框 + 清空 + 主按钮「寻找」。
+        view = view.child(
+            v_flex()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id("online-query-label")
+                        .text_size(px(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(self.tr("书名或关键词", "Title or keyword")),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(240.))
+                                .child(Input::new(&self.online_query_input).w_full()),
+                        )
+                        .child(self.online_button(
+                            "online-query-clear",
+                            self.tr("清空", "Clear"),
+                            Some(IconName::X),
+                            false,
+                            None,
+                            Action::OnlineClear,
+                            cx,
+                        ))
+                        .child(self.online_button(
+                            "online-search-submit",
+                            self.tr("寻找", "Search"),
+                            Some(IconName::Search),
+                            true,
+                            None,
+                            Action::OnlineSearchSubmit,
+                            cx,
+                        )),
+                ),
+        );
+
+        // 常显角标：范围 + 许可 + 「仅检索已登记的官方书源」（普通文本，不折叠）+ 书源 chip。
+        view = view.child(
+            h_flex()
+                .id("online-scope-badge")
+                .debug_selector(|| "online-scope-badge".into())
+                .w_full()
+                .gap_3()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(240.))
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.text)))
+                        .child(format!(
+                            "{} {scope_names} ｜ {} {license_note} ｜ {}",
+                            self.tr("检索范围：", "Scope:"),
+                            self.tr("许可：", "License:"),
+                            self.tr(
+                                "仅检索已登记的官方书源",
+                                "Only registered official sources are searched"
+                            ),
+                        )),
+                )
+                .child(self.online_button(
+                    "online-source-chip",
+                    self.tr("书源与许可", "Sources & licenses"),
+                    Some(IconName::BookOpen),
+                    false,
+                    Some(&self.online_focus.source_chip.clone().tab_stop(true)),
+                    Action::OnlineOpenSourceSheet,
+                    cx,
+                )),
+        );
+
+        // 结果头：计数标题（只改同一结果集）。
+        if matches!(self.online_notice_state, OnlineNoticeState::Ready) {
+            let count = rows.len();
+            let count_label = if en {
+                format!("{count} results")
+            } else {
+                format!("找到 {count} 条结果")
+            };
+            view = view.child(
+                div()
+                    .id("online-results-count")
+                    .role(Role::Heading)
+                    .aria_level(2)
+                    .aria_label(count_label.clone())
+                    .text_size(px(TEXT_BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(count_label),
+            );
+        }
+
+        // 单来源失败：只提示（role=alert），不把整次搜索当失败。
+        for (idx, (name, message)) in self.online_source_errors.iter().enumerate() {
+            view = view.child(
+                div()
+                    .id(SharedString::from(format!("online-source-error-{idx}")))
+                    .role(Role::Alert)
+                    .aria_label(format!("{name}：{message}"))
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(self.danger_hex()))
+                    .child(format!("{name}：{message}")),
+            );
+        }
+
+        match &self.online_notice_state {
+            OnlineNoticeState::Loading => {
+                view = view.child(self.online_static_skeleton("online-skeleton"));
+            }
+            OnlineNoticeState::Error(message) => {
+                view = view.child(
+                    v_flex()
+                        .id("online-error")
+                        .debug_selector(|| "online-error".into())
+                        .gap_2()
+                        .p_4()
+                        .rounded(px(8.))
+                        .bg(rgb(hex(&t.paper)).opacity(0.92))
+                        .border_1()
+                        .border_color(rgb(self.danger_hex()).opacity(0.55))
+                        .child(
+                            div()
+                                .id("online-error-text")
+                                .role(Role::Alert)
+                                .aria_label(message.clone())
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.text)))
+                                .child(format!(
+                                    "{}：{message}",
+                                    self.tr("检索没有完成", "The search did not complete")
+                                )),
+                        )
+                        .child(self.online_button(
+                            "online-error-retry",
+                            self.tr("重试", "Retry"),
+                            Some(IconName::RefreshCw),
+                            true,
+                            None,
+                            Action::OnlineRetry,
+                            cx,
+                        )),
+                );
+            }
+            OnlineNoticeState::Empty { searched } => {
+                let mut empty = v_flex()
+                    .id("online-empty")
+                    .debug_selector(|| "online-empty".into())
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .bg(rgb(hex(&t.paper)).opacity(0.92))
+                    .border_1()
+                    .border_color(self.border_subtle())
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BODY))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(if *searched {
+                                self.tr("没有找到匹配的书。", "No matching books.")
+                            } else {
+                                self.tr(
+                                    "还没有检索。输入书名或关键词再寻找。",
+                                    "Nothing searched yet. Enter a title or keyword.",
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(
+                                "也可以在「找书 → OPDS 书源」里接入自建书源，或用「导入」收入本地文件。",
+                                "You can also connect a self-hosted catalog under Find Books → OPDS, or use Import for local files.",
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(self.online_button(
+                                "online-empty-reset",
+                                self.tr("重置", "Reset"),
+                                Some(IconName::RefreshCw),
+                                false,
+                                None,
+                                Action::OnlineClear,
+                                cx,
+                            ))
+                            .child(self.online_button(
+                                "online-empty-import",
+                                self.tr("导入本地文件", "Import a local file"),
+                                Some(IconName::Plus),
+                                false,
+                                None,
+                                Action::Import,
+                                cx,
+                            ))
+                            .child(self.online_button(
+                                "online-empty-sources",
+                                self.tr("书源与许可", "Sources & licenses"),
+                                Some(IconName::BookOpen),
+                                false,
+                                None,
+                                Action::OnlineOpenSourceSheet,
+                                cx,
+                            )),
+                    );
+                // 可复制的 OPDS 纯文本地址（非链接）：自建书源优先，其次内置预设。
+                let mut feeds: Vec<(String, String)> = self
+                    .store
+                    .state
+                    .opds_feeds
+                    .iter()
+                    .map(|feed| (feed.name.clone(), feed.url.clone()))
+                    .collect();
+                feeds.extend(
+                    opds::preset_feeds()
+                        .into_iter()
+                        .map(|feed| (feed.name, feed.url)),
+                );
+                for (idx, (name, url)) in feeds.into_iter().take(3).enumerate() {
+                    empty = empty.child(self.online_copyable_opds_line(
+                        if idx == 0 {
+                            "online-empty-opds-0"
+                        } else if idx == 1 {
+                            "online-empty-opds-1"
+                        } else {
+                            "online-empty-opds-2"
+                        },
+                        &name,
+                        &url,
+                        cx,
+                    ));
+                }
+                view = view.child(empty);
+            }
+            OnlineNoticeState::Ready => {
+                // 纸签行：结果区始终单列；每行一个可聚焦 button、只有一个主操作（「查看」）。
+                for (idx, row) in rows {
+                    let Some(focus) = self.online_focus.rows.get(idx).cloned() else {
+                        continue;
+                    };
+                    let focus = focus.tab_stop(true);
+                    let summary = &row.summary;
+                    let license = summary
+                        .license
+                        .clone()
+                        .unwrap_or_else(|| row.license.clone());
+                    let (formats, size) = self.online_formats_and_size(row);
+                    let author_line = match &summary.year {
+                        Some(year) if !year.is_empty() => {
+                            format!("{} · {year}", summary.author)
+                        }
+                        _ => summary.author.clone(),
+                    };
+                    let meta_line = format!(
+                        "{} {} · {} {} · {} {} · {} {}",
+                        self.tr("来源", "Source"),
+                        summary.source_name,
+                        self.tr("许可", "License"),
+                        license,
+                        self.tr("格式", "Format"),
+                        formats,
+                        self.tr("大小", "Size"),
+                        size,
+                    );
+                    let aria = format!(
+                        "{}《{}》 · {} · {}",
+                        self.tr("查看", "Open"),
+                        summary.title,
+                        author_line,
+                        meta_line,
+                    );
+                    view = view.child(
+                        h_flex()
+                            .id(SharedString::from(format!("online-row-{idx}")))
+                            .debug_selector(move || format!("online-row-{idx}"))
+                            .role(Role::Button)
+                            .aria_label(aria)
+                            .track_focus(&focus)
+                            .w_full()
+                            .p_3()
+                            .gap_3()
+                            .items_start()
+                            .rounded(px(8.))
+                            .bg(rgb(hex(&t.paper)).opacity(0.92))
+                            .border_1()
+                            .border_color(self.border_subtle())
+                            .hover(|style| style.border_color(self.border_strong()))
+                            .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act(Action::OnlineOpenDetail(idx), window, cx);
+                            }))
+                            .child(self.online_spine_tag(&summary.title))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_BODY))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.text)))
+                                            .line_clamp(2)
+                                            .child(summary.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(author_line),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .text_ellipsis()
+                                            .child(summary.summary.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.text)))
+                                            .child(meta_line),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .min_h(px(44.))
+                                    .gap_1()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.accent)))
+                                            .child(self.tr("查看", "Open")),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ChevronRight)
+                                            .size(px(14.))
+                                            .text_color(rgb(hex(&t.accent))),
+                                    ),
+                            ),
+                    );
+                }
+            }
+        }
+
+        view.into_any_element()
+    }
+
+    /// 信笺抽屉（覆盖式）：role=dialog + aria-modal + 焦点陷阱；宽窗右侧，≤700 底部单列。
+    /// 结果区始终保持单列（信笺是覆盖层，不挤成第二栏）。
+    pub(super) fn online_detail_drawer(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let narrow = window.viewport_size().width < px(700.);
+        let Some(idx) = self.online_selected else {
+            return div().into_any_element();
+        };
+        let Some(row) = self.online_results.get(idx) else {
+            return div().into_any_element();
+        };
+        let summary = &row.summary;
+        let title = summary.title.clone();
+        let license = summary
+            .license
+            .clone()
+            .unwrap_or_else(|| row.license.clone());
+        let (formats, size) = self.online_formats_and_size(row);
+        let author_line = match &summary.year {
+            Some(year) if !year.is_empty() => format!("{} · {year}", summary.author),
+            _ => summary.author.clone(),
+        };
+        let acquisition = self
+            .online_sources()
+            .iter()
+            .find(|source| source.id == row.provider)
+            .map(|source| self.online_acquisition_note(source))
+            .unwrap_or_default();
+        let detail = self.online_detail.as_ref();
+        let description = detail
+            .map(|detail| detail.description.clone())
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| summary.summary.clone());
+        let provenance = detail.map(|detail| detail.provenance.clone());
+        let actions = self.online_detail_actions();
+        let outcome = self
+            .online_outcome
+            .as_ref()
+            .filter(|_| self.online_outcome_entry == Some(idx));
+
+        let mut panel = v_flex()
+            .id("online-detail-dialog")
+            .key_context(ONLINE_LAYER_CONTEXT)
+            .on_action(cx.listener(|this, _: &OnlineLayerTab, window, cx| {
+                this.cycle_online_layer_focus(true, window, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &OnlineLayerTabPrev, window, cx| {
+                this.cycle_online_layer_focus(false, window, cx);
+                cx.stop_propagation();
+            }))
+            .role(Role::Dialog)
+            .aria_label(title.clone())
+            .a11y_synthetic_children(|builder| {
+                builder.parent_node().set_modal();
+            })
+            .occlude()
+            .bg(rgb(hex(&t.paper)).opacity(0.98))
+            .border_1()
+            .border_color(self.border_strong())
+            .p_5()
+            .gap_3()
+            .overflow_y_scroll()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
+        panel = panel
+            .when(narrow, |el| el.w_full().max_h(px(520.)).rounded_t(px(8.)))
+            .when(!narrow, |el| el.w(px(460.)).h_full());
+
+        panel = panel.child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_start()
+                .justify_between()
+                .child(
+                    div()
+                        .id("online-detail-title")
+                        .role(Role::Heading)
+                        .aria_level(2)
+                        .aria_label(title.clone())
+                        .track_focus(&self.online_focus.detail_title)
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(TEXT_HEADING))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.text)))
+                        .child(title.clone()),
+                )
+                .child(self.online_button(
+                    "online-detail-close",
+                    self.tr("关闭", "Close"),
+                    Some(IconName::X),
+                    false,
+                    Some(&self.online_focus.detail_close),
+                    Action::OnlineCloseDetail,
+                    cx,
+                )),
+        );
+
+        panel = panel.child(
+            h_flex()
+                .gap_3()
+                .items_start()
+                .child(self.online_spine_tag(&title))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(author_line),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(summary.source_name.clone()),
+                        ),
+                ),
+        );
+
+        // 简介（详情未回来时用检索摘要；加载中用静态骨架）。
+        match &self.online_detail_state {
+            OnlineDetailState::Loading => {
+                panel = panel.child(self.online_static_skeleton("online-detail-skeleton"));
+            }
+            OnlineDetailState::Error(message) => {
+                panel = panel.child(
+                    v_flex()
+                        .id("online-detail-error")
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("online-detail-error-text")
+                                .role(Role::Alert)
+                                .aria_label(message.clone())
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(self.danger_hex()))
+                                .child(message.clone()),
+                        )
+                        .child(self.online_button(
+                            "online-detail-error-retry",
+                            self.tr("重试", "Retry"),
+                            Some(IconName::RefreshCw),
+                            false,
+                            None,
+                            Action::OnlineRetry,
+                            cx,
+                        )),
+                );
+            }
+            OnlineDetailState::Ready => {
+                panel = panel.child(
+                    div()
+                        .id("online-detail-description")
+                        .text_size(px(TEXT_BODY))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.text)))
+                        .child(description),
+                );
+            }
+        }
+
+        // 事实表：来源 / 许可 / 格式 / 大小 / 语言 / 取得方式（常显）。
+        let facts = vec![
+            (self.tr("来源", "Source"), summary.source_name.clone()),
+            (self.tr("许可", "License"), license.clone()),
+            (self.tr("格式", "Format"), formats.clone()),
+            (self.tr("大小", "Size"), size.clone()),
+            (
+                self.tr("语言", "Language"),
+                if summary.language.trim().is_empty() {
+                    self.tr("未提供", "n/a").to_owned()
+                } else {
+                    summary.language.clone()
+                },
+            ),
+            (self.tr("取得方式", "How to get"), acquisition),
+        ];
+        for (fact_idx, (label, value)) in facts.into_iter().enumerate() {
+            panel = panel.child(
+                h_flex()
+                    .id(SharedString::from(format!("online-detail-fact-{fact_idx}")))
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        div()
+                            .w(px(88.))
+                            .flex_shrink_0()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(label.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(value),
+                    ),
+            );
+        }
+
+        // provenance 摘要：来源名 / 来源地址（纯文本）/ 取得日期 / 许可 / SHA-256 / 商标。
+        if let Some(record) = provenance {
+            let mut block = v_flex()
+                .id("online-detail-provenance")
+                .gap_1()
+                .p_3()
+                .rounded(px(8.))
+                .bg(self.subtle_surface())
+                .border_1()
+                .border_color(self.border_subtle())
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.text)))
+                        .child(self.tr("来源登记（provenance）", "Provenance")),
+                );
+            for (label, value) in [
+                (self.tr("来源名", "Source"), record.source_name.clone()),
+                (self.tr("来源地址", "Source URL"), record.source_url.clone()),
+                (self.tr("取得日期", "Fetched at"), record.fetched_at.clone()),
+                (self.tr("许可", "License"), record.license.clone()),
+                (self.tr("SHA-256", "SHA-256"), record.sha256.clone()),
+                (
+                    self.tr("商标声明", "Trademark"),
+                    record.trademark_notice.clone(),
+                ),
+            ] {
+                block = block.child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(format!("{label}：{value}")),
+                );
+            }
+            panel = panel.child(block);
+        }
+
+        // 下载结果 / 只提示类信息（失败行 role=alert；不自动重试、不伪装）。
+        if let Some(outcome) = outcome {
+            let (text, alert) = match outcome {
+                OnlineOutcome::Done { title, .. } => (
+                    format!("{}《{title}》", self.tr("已收入书房：", "Added to your library:")),
+                    false,
+                ),
+                OnlineOutcome::Failed { message, .. } => (message.clone(), true),
+                OnlineOutcome::RateLimited { retry_after_secs } => (
+                    format!(
+                        "{}（{retry_after_secs} {}）",
+                        self.tr("对方要求稍后再试", "The source asks you to try again later"),
+                        self.tr("秒后", "seconds")
+                    ),
+                    true,
+                ),
+                OnlineOutcome::HumanVerification => (
+                    self.tr(
+                        "该来源要求人工验证，未自动继续。",
+                        "This source requires human verification; nothing was retried automatically.",
+                    )
+                    .to_owned(),
+                    true,
+                ),
+                OnlineOutcome::ExternalBrowser { reason, .. } => (
+                    format!(
+                        "{} {reason}",
+                        self.tr(
+                            "该书源不提供程序化下载，请在浏览器下载后用「导入」收入书房。",
+                            "This source offers no programmatic download. Download it in your browser, then use Import.",
+                        )
+                    ),
+                    false,
+                ),
+                OnlineOutcome::AuthRequired => (
+                    self.tr(
+                        "该书源需要登录凭据；本应用不代存任何第三方账号。",
+                        "This source needs credentials; Glow Reading never stores third-party accounts.",
+                    )
+                    .to_owned(),
+                    true,
+                ),
+                OnlineOutcome::Unavailable { reason } => (reason.clone(), true),
+                OnlineOutcome::Cancelled => (
+                    self.tr("已取消，没有产生任何文件。", "Cancelled. No file was written.")
+                        .to_owned(),
+                    false,
+                ),
+            };
+            panel = panel.child(
+                div()
+                    .id("online-detail-outcome")
+                    .when(alert, |el| el.role(Role::Alert))
+                    .aria_label(text.clone())
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(if alert {
+                        rgb(self.danger_hex())
+                    } else {
+                        rgb(hex(&t.text))
+                    })
+                    .child(text),
+            );
+        }
+
+        // 主操作区（下载只在信笺内发起）。
+        let action_row = match actions {
+            OnlineDetailActions::Download => h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(self.online_button(
+                    "online-detail-download",
+                    self.tr("下载到书架", "Download to shelf"),
+                    Some(IconName::Download),
+                    true,
+                    Some(&self.online_focus.detail_primary),
+                    Action::OnlineImportEntry(idx, false),
+                    cx,
+                ))
+                .child(self.online_button(
+                    "online-detail-download-open",
+                    self.tr("下载后立即阅读", "Download and read now"),
+                    Some(IconName::BookOpen),
+                    false,
+                    Some(&self.online_focus.detail_secondary),
+                    Action::OnlineImportEntry(idx, true),
+                    cx,
+                )),
+            OnlineDetailActions::Downloading => h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(self.tr("下载中…", "Downloading…")),
+                )
+                .child(self.online_button(
+                    "online-detail-cancel",
+                    self.tr("先不收了", "Cancel"),
+                    Some(IconName::X),
+                    false,
+                    Some(&self.online_focus.detail_secondary),
+                    Action::OnlineCancelDownload,
+                    cx,
+                )),
+            OnlineDetailActions::Done => {
+                let book_id = match outcome {
+                    Some(OnlineOutcome::Done { book_id, .. }) => book_id.clone(),
+                    _ => String::new(),
+                };
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(self.online_button(
+                        "online-detail-read",
+                        self.tr("立即阅读", "Read now"),
+                        Some(IconName::BookOpen),
+                        true,
+                        Some(&self.online_focus.detail_primary),
+                        Action::Open(book_id),
+                        cx,
+                    ))
+                    .child(self.online_button(
+                        "online-detail-again",
+                        self.tr("再次下载", "Download again"),
+                        Some(IconName::Download),
+                        false,
+                        Some(&self.online_focus.detail_secondary),
+                        Action::OnlineImportEntry(idx, false),
+                        cx,
+                    ))
+            }
+            OnlineDetailActions::Retry => h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(self.online_button(
+                    "online-detail-retry",
+                    self.tr("重试", "Retry"),
+                    Some(IconName::RefreshCw),
+                    true,
+                    Some(&self.online_focus.detail_primary),
+                    Action::OnlineRetry,
+                    cx,
+                ))
+                .child(self.online_button(
+                    "online-detail-retry-close",
+                    self.tr("关闭", "Close"),
+                    Some(IconName::X),
+                    false,
+                    Some(&self.online_focus.detail_secondary),
+                    Action::OnlineCloseDetail,
+                    cx,
+                )),
+            OnlineDetailActions::ExternalBrowser => {
+                let url = match outcome {
+                    Some(OnlineOutcome::ExternalBrowser { url, .. }) => url.clone(),
+                    _ => String::new(),
+                };
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(self.online_click_button(
+                        "online-detail-browser",
+                        self.tr("在浏览器打开", "Open in browser"),
+                        Some(IconName::BookOpen),
+                        true,
+                        Some(&self.online_focus.detail_primary),
+                        move |this, _, cx| {
+                            // 显式按钮才打开浏览器；下载流程本身从不自动打开。
+                            if url.starts_with("https://") {
+                                cx.open_url(&url);
+                            }
+                            this.set_notice(
+                                this.tr(
+                                    "已在浏览器打开；下载后请用「导入」收入书房。",
+                                    "Opened in your browser. After downloading, use Import.",
+                                )
+                                .to_owned(),
+                            );
+                        },
+                        cx,
+                    ))
+                    .child(self.online_button(
+                        "online-detail-browser-close",
+                        self.tr("关闭", "Close"),
+                        Some(IconName::X),
+                        false,
+                        Some(&self.online_focus.detail_secondary),
+                        Action::OnlineCloseDetail,
+                        cx,
+                    ))
+            }
+            OnlineDetailActions::Notice => h_flex().gap_2().flex_wrap().child(self.online_button(
+                "online-detail-notice-close",
+                self.tr("关闭", "Close"),
+                Some(IconName::X),
+                true,
+                Some(&self.online_focus.detail_primary),
+                Action::OnlineCloseDetail,
+                cx,
+            )),
+        };
+        panel = panel.child(action_row);
+
+        div()
+            .id("online-detail-scrim")
+            .debug_selector(|| "online-detail-scrim".into())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .when(narrow, |el| el.items_end())
+            .when(!narrow, |el| el.justify_end())
+            .bg(self.modal_scrim())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.act(Action::OnlineCloseDetail, window, cx);
+            }))
+            .child(panel)
+            .into_any_element()
+    }
+
+    /// 收书篓：底部状态条（下载中 / 失败 / 完成）；空篓隐藏；不遮内容、不夺焦。
+    pub(super) fn online_dock_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let dock = self.online_dock.as_ref()?;
+        let t = self.theme();
+        let collapsed = self.online_dock_collapsed;
+        let title = match dock {
+            OnlineDockState::Downloading { title, .. }
+            | OnlineDockState::Failed { title, .. }
+            | OnlineDockState::Done { title, .. } => title.clone(),
+        };
+        let status = match dock {
+            OnlineDockState::Downloading { .. } => self.tr("下载中…", "Downloading…").to_owned(),
+            OnlineDockState::Failed { message, .. } => message.clone(),
+            OnlineDockState::Done { .. } => {
+                self.tr("已收入书房。", "Added to your library.").to_owned()
+            }
+        };
+        let alert = matches!(dock, OnlineDockState::Failed { .. });
+
+        let mut actions = h_flex().gap_2().items_center().flex_shrink_0();
+        if collapsed {
+            actions = actions.child(self.online_button(
+                "online-dock-expand",
+                self.tr("恢复", "Restore"),
+                Some(IconName::ChevronRight),
+                false,
+                Some(&self.online_focus.dock_primary),
+                Action::OnlineToggleDock,
+                cx,
+            ));
+        } else {
+            match dock {
+                OnlineDockState::Downloading { .. } => {
+                    actions = actions.child(self.online_button(
+                        "online-dock-cancel",
+                        self.tr("先不收了", "Cancel"),
+                        Some(IconName::X),
+                        false,
+                        Some(&self.online_focus.dock_primary),
+                        Action::OnlineCancelDownload,
+                        cx,
+                    ));
+                }
+                OnlineDockState::Failed { retryable, .. } => {
+                    if *retryable {
+                        actions = actions.child(self.online_button(
+                            "online-dock-retry",
+                            self.tr("重试", "Retry"),
+                            Some(IconName::RefreshCw),
+                            true,
+                            Some(&self.online_focus.dock_primary),
+                            Action::OnlineRetry,
+                            cx,
+                        ));
+                    }
+                    actions = actions.child(self.online_button(
+                        if *retryable {
+                            "online-dock-collapse"
+                        } else {
+                            "online-dock-collapse-only"
+                        },
+                        self.tr("收起", "Collapse"),
+                        Some(IconName::X),
+                        !*retryable,
+                        Some(if *retryable {
+                            &self.online_focus.dock_secondary
+                        } else {
+                            &self.online_focus.dock_primary
+                        }),
+                        Action::OnlineToggleDock,
+                        cx,
+                    ));
+                }
+                OnlineDockState::Done { book_id, .. } => {
+                    actions = actions
+                        .child(self.online_button(
+                            "online-dock-open",
+                            self.tr("打开", "Open"),
+                            Some(IconName::BookOpen),
+                            true,
+                            Some(&self.online_focus.dock_primary),
+                            Action::Open(book_id.clone()),
+                            cx,
+                        ))
+                        .child(self.online_button(
+                            "online-dock-collapse",
+                            self.tr("收起", "Collapse"),
+                            Some(IconName::X),
+                            false,
+                            Some(&self.online_focus.dock_secondary),
+                            Action::OnlineToggleDock,
+                            cx,
+                        ));
+                }
+            }
+        }
+
+        Some(
+            h_flex()
+                .id("online-dock")
+                .debug_selector(|| "online-dock".into())
+                .w_full()
+                .min_h(px(44.))
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .bg(rgb(hex(&t.paper)).opacity(0.96))
+                .border_t_1()
+                .border_color(self.border_strong())
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.text)))
+                                .text_ellipsis()
+                                .child(format!("{}：{title}", self.tr("收书篓", "Book basket"))),
+                        )
+                        .when(!collapsed, |column| {
+                            column.child(
+                                div()
+                                    .id("online-dock-status")
+                                    .when(alert, |el| el.role(Role::Alert))
+                                    .aria_label(status.clone())
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(if alert {
+                                        rgb(self.danger_hex())
+                                    } else {
+                                        rgb(hex(&t.muted))
+                                    })
+                                    .child(status),
+                            )
+                        }),
+                )
+                .child(actions)
+                .into_any_element(),
+        )
+    }
+
     fn shelf_opds_view(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let is_dark = self.is_dark();
@@ -1985,9 +3659,66 @@ impl ReadingApp {
                                     Action::OpdsAddFeed,
                                     cx,
                                 )
-                                .primary(),
+                                .primary()
+                                .disabled(!self.opds_acknowledged),
                             ),
-                    ),
+                    )
+                    .child(
+                        div()
+                            .id("opds-acknowledge")
+                            .debug_selector(|| "opds-acknowledge".into())
+                            .role(Role::CheckBox)
+                            .aria_toggled(if self.opds_acknowledged {
+                                Toggled::True
+                            } else {
+                                Toggled::False
+                            })
+                            .aria_label(
+                                self.tr(
+                                    "我已确认该书源允许程序化访问（已阅读其 robots.txt 与使用条款）",
+                                    "I confirm this catalog allows programmatic access (I have read its robots.txt and terms)",
+                                )
+                                .to_owned(),
+                            )
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .min_h(px(44.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(Hsla::transparent_black())
+                            .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.act(Action::OpdsToggleAcknowledge, window, cx);
+                            }))
+                            .child(self.switch_pill_visual(self.opds_acknowledged))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(self.tr(
+                                        "我已确认该书源允许程序化访问（已阅读其 robots.txt 与使用条款）",
+                                        "I confirm this catalog allows programmatic access (I have read its robots.txt and terms)",
+                                    )),
+                            ),
+                    )
+                    .when(!self.opds_acknowledged, |card| {
+                        card.child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(self.tr(
+                                    "未勾选确认时不会保存任何书源。",
+                                    "Nothing is saved until the confirmation is ticked.",
+                                )),
+                        )
+                    }),
             );
 
         if !self.opds_entries.is_empty() {

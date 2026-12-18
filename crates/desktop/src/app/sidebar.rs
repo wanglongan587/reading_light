@@ -24,7 +24,17 @@ impl ReadingApp {
                 self.current_radio_station().display_name(en)
             }
         } else if audio_on {
-            if en {
+            if let Some(recipe_id) = active_mix.recipe.as_deref() {
+                crate::soundscape::MIXER_RECIPES
+                    .iter()
+                    .find(|(id, _, _)| *id == recipe_id)
+                    .map(|(id, zh, _)| {
+                        crate::soundscape::mixer_recipe_text(id, zh, "", en)
+                            .0
+                            .to_owned()
+                    })
+                    .unwrap_or_else(|| active_mix.summary_label())
+            } else if en {
                 SoundscapePreset::from_id(self.active_soundscape_preset().id())
                     .map(|p| p.label_for(true).to_owned())
                     .unwrap_or_else(|| active_mix.summary_label())
@@ -54,14 +64,15 @@ impl ReadingApp {
                 h_flex()
                     .id("palette-trigger")
                     .debug_selector(|| "palette-trigger".into())
+                    .role(Role::Button)
                     .aria_label(self.tr("打开快捷指令", "Open Command Palette").to_owned())
                     .cursor_pointer()
                     .flex_1()
                     .min_w_0()
                     .min_h(px(36.))
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
-                    .px_1p5()
+                    .px_1()
                     .py_1()
                     .rounded(px(8.))
                     .hover(|s| s.bg(self.hover_surface()))
@@ -79,7 +90,7 @@ impl ReadingApp {
                             .border_color(rgb(hex(&t.accent)).opacity(0.22))
                             .child(
                                 img("glow-icon.png")
-                                    .size(px(24.))
+                                    .size(px(22.))
                                     .object_fit(ObjectFit::Contain)
                                     .rounded(px(5.)),
                             ),
@@ -88,22 +99,23 @@ impl ReadingApp {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(15.))
+                            .text_size(px(if en { 14. } else { 15. }))
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.text)))
                             .text_ellipsis()
-                            .child(self.tr("微光阅读", "Glow Reading")),
+                            .child(self.tr("微光阅读", "Glow")),
                     ),
             )
             .child(
                 div()
                     .id("sidebar-collapse-btn")
                     .debug_selector(|| "sidebar-collapse-btn".into())
+                    .role(Role::Button)
                     .aria_label(self.tr("收起菜单", "Collapse Menu").to_owned())
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .size(px(32.))
+                    .size(px(28.))
                     .rounded(px(8.))
                     .flex()
                     .items_center()
@@ -196,6 +208,12 @@ impl ReadingApp {
                     h_flex()
                         .id("mixer-trigger")
                         .debug_selector(|| "mixer-trigger".into())
+                        .role(Role::Button)
+                        .aria_label(format!(
+                            "{}: {}",
+                            self.tr("氛围声景", "Ambient sound"),
+                            ambient_label
+                        ))
                         .track_focus(&self.mixer_trigger_focus)
                         .cursor_pointer()
                         .flex_1()
@@ -251,6 +269,7 @@ impl ReadingApp {
                     div()
                         .id("radio-trigger")
                         .debug_selector(|| "深夜电台".into())
+                        .role(Role::Button)
                         .aria_label(self.tr("深夜电台", "Late-Night Radio").to_owned())
                         .cursor_pointer()
                         .flex_shrink_0()
@@ -282,6 +301,8 @@ impl ReadingApp {
         let settings_row = div()
             .id("settings-trigger")
             .debug_selector(|| "主题与设置".into())
+            .role(Role::Button)
+            .aria_label(self.tr("偏好设置", "Settings").to_owned())
             .cursor_pointer()
             .w_full()
             .min_h(px(34.))
@@ -351,6 +372,7 @@ impl ReadingApp {
                 div()
                     .id("sidebar-edge-trigger")
                     .debug_selector(|| "sidebar-edge-trigger".into())
+                    .role(Role::Button)
                     .aria_label(self.tr("展开菜单", "Open Menu").to_owned())
                     .cursor_pointer()
                     .size(px(32.))

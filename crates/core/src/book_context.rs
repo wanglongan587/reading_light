@@ -73,6 +73,14 @@ pub struct ParsedEpubBook {
     chapters: Vec<SpineChapterMeta>,
 }
 
+impl ParsedEpubBook {
+    /// Read-only access to a normalized chapter for UI previews whose boundary
+    /// has already been verified by `context_from_parsed`.
+    pub fn chapter(&self, index: usize) -> Option<&BookChapter> {
+        self.chapters.get(index).map(|meta| &meta.chapter)
+    }
+}
+
 fn resolve_epub_href(base_file: &str, href: &str) -> Option<String> {
     if href.contains(':') || href.starts_with(['/', '\\']) || href.contains('\\') {
         return None;
@@ -1276,7 +1284,7 @@ pub fn offline_companion_preview(ctx: &SpoilerSafeContext) -> BookCompanionCache
         .collect::<String>();
 
     let summary = format!(
-        "当前阅读至《{}》的「{}」（约 {}%），系统已严格屏蔽后续 {} 个未读章节以防剧透。已为您提取本段之前的正文脉络；在「主题与设置」配置 DeepSeek、通义千问、OpenAI 或本地 Ollama 大模型后，即可一键生成完整文学级前情提要与精准人物关系图谱。",
+        "当前阅读至《{}》的「{}」（约 {}%），系统已严格屏蔽后续 {} 个未读章节以防剧透。已为您提取本段之前的正文脉络；在「偏好设置 → AI 共读」配置 DeepSeek、通义千问、OpenAI 或本地 Ollama 大模型后，即可一键生成完整文学级前情提要与精准人物关系图谱。",
         ctx.book_title, ctx.cutoff_chapter_title, ctx.progress_percent, ctx.skipped_future_chapters
     );
 

@@ -24,6 +24,7 @@ pub fn preset_feeds() -> Vec<OpdsFeedConfig> {
         id: "preset-standard-ebooks".into(),
         name: "Standard Ebooks · 精排英文公版馆".into(),
         url: "https://standardebooks.org/feeds/opds".into(),
+        acknowledged: true,
     }]
 }
 
@@ -159,44 +160,111 @@ pub fn parse_feed(xml_text: &str, base_url: &str) -> Result<OpdsFeed> {
 
 #[cfg(feature = "network")]
 pub fn fetch_feed(url: &str) -> Result<OpdsFeed> {
+    fetch_feed_with_policy(url, crate::netguard::NetworkPolicy::Production)
+}
+
+/// 取回 OPDS 目录（走加固通道：SSRF / 逐跳重定向 / 流式上限 / Content-Type 校验）。
+#[cfg(feature = "network")]
+pub fn fetch_feed_with_policy(
+    url: &str,
+    policy: crate::netguard::NetworkPolicy,
+) -> Result<OpdsFeed> {
+    use crate::netguard::{ExpectKind, GuardedRequest, guarded_get};
     ensure!(valid_radio_stream_url(url), "OPDS 书源地址无效");
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent("GlowReading/1.0 (OPDS 1.2)")
-        .build()?;
-    let resp = client.get(url).send()?;
+    let response = guarded_get(
+        url,
+        &policy,
+        &GuardedRequest {
+            expect: ExpectKind::Xml,
+            accept: Some("application/atom+xml, application/xml;q=0.9".into()),
+            ..GuardedRequest::default()
+        },
+    )?;
     ensure!(
-        resp.status().is_success(),
-        "服务器返回 HTTP {}",
-        resp.status().as_u16()
+        response.status != 401 && response.status != 403,
+        "该 OPDS 书源需要登录或拒绝访问（HTTP {}），请在书源设置里填写正确的凭据或改用其它书源。",
+        response.status
     );
-    let xml = resp.text()?;
+    ensure!(
+        response.is_success(),
+        "服务器返回 HTTP {}，请稍后再试或检查书源地址。",
+        response.status
+    );
+    let xml = response.text();
     parse_feed(&xml, url)
 }
 
 #[cfg(feature = "network")]
 pub fn download_epub(epub_url: &str) -> Result<Vec<u8>> {
+    download_epub_with_policy(epub_url, crate::netguard::NetworkPolicy::Production)
+}
+/// 下载 EPUB（走加固通道：流式上限 + Content-Type + ZIP 魔数 + 拒加密/DRM）。
+#[cfg(feature = "network")]
+pub fn download_epub_with_policy(
+    epub_url: &str,
+    policy: crate::netguard::NetworkPolicy,
+) -> Result<Vec<u8>> {
+    use crate::netguard::{ExpectKind, GuardedRequest, guarded_get};
     ensure!(valid_radio_stream_url(epub_url), "OPDS 电子书地址无效");
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::blocking::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(45))
-        .user_agent("GlowReading/1.0 (OPDS 1.2)")
-        .build()?;
-    let resp = client.get(epub_url).send()?;
+    let response = guarded_get(
+        epub_url,
+        &policy,
+        &GuardedRequest {
+            expect: ExpectKind::Epub,
+            accept: Some("application/epub+zip".into()),
+            ..GuardedRequest::default()
+        },
+    )?;
     ensure!(
-        resp.status().is_success(),
-        "下载返回 HTTP {}",
-        resp.status().as_u16()
+        response.is_success(),
+        "下载返回 HTTP {}，请稍后再试。",
+        response.status
     );
-    let bytes = resp.bytes()?.to_vec();
-    ensure!(
-        bytes.len() as u64 <= crate::library::MAX_ARCHIVE,
-        "EPUB 文件超过 100 MB 限制"
-    );
-    Ok(bytes)
+    Ok(response.body)
+}
+
+/// 可达性探测：走加固通道取一次目录；失败时给中文可执行错误。
+#[cfg(feature = "network")]
+pub fn probe_feed(url: &str) -> Result<()> {
+    probe_feed_with_policy(url, crate::netguard::NetworkPolicy::Production)
+}
+
+/// 可达性探测（指定出网策略；用户自建书源用 `NetworkPolicy::for_user_feed`）。
+#[cfg(feature = "network")]
+pub fn probe_feed_with_policy(url: &str, policy: crate::netguard::NetworkPolicy) -> Result<()> {
+    use crate::netguard::{ExpectKind, GuardedRequest, probe_url};
+    ensure!(valid_radio_stream_url(url), "OPDS 书源地址无效");
+    let response = probe_url(
+        url,
+        &policy,
+        &GuardedRequest {
+            expect: ExpectKind::Xml,
+            accept: Some("application/atom+xml, application/xml;q=0.9".into()),
+            ..GuardedRequest::default()
+        },
+    )?;
+    let text = response.text();
+    if text.trim_start().starts_with('<') {
+        parse_feed(&text, url).map_err(|err| {
+            anyhow::anyhow!("该地址可以访问，但返回的不是有效的 OPDS 1.2 目录：{err}")
+        })?;
+    }
+    Ok(())
+}
+
+/// 可达性探测（无网络功能的构建）。
+#[cfg(not(feature = "network"))]
+pub fn probe_feed(_url: &str) -> Result<()> {
+    anyhow::bail!("当前构建未启用网络功能，无法探测书源是否可达。")
+}
+
+/// 可达性探测（无网络功能的构建）。
+#[cfg(not(feature = "network"))]
+pub fn probe_feed_with_policy(url: &str, _policy: crate::netguard::NetworkPolicy) -> Result<()> {
+    ensure!(valid_radio_stream_url(url), "OPDS 书源地址无效");
+    anyhow::bail!(
+        "当前构建未启用网络功能（缺少 network feature），无法探测书源是否可达；请使用带网络功能的桌面版本。"
+    )
 }
 
 fn child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {

@@ -665,6 +665,25 @@ impl Store {
         format_label: &str,
         tags: &[&str],
     ) -> Result<String> {
+        self.import_epub_bytes_inner(bytes, format_label, tags, None)
+    }
+    /// 在线书源入库：额外登记 provenance（brief §2.5）。旧入口签名不变。
+    pub fn import_epub_bytes_with_source(
+        &mut self,
+        bytes: Vec<u8>,
+        format_label: &str,
+        tags: &[&str],
+        source: crate::model::BookSource,
+    ) -> Result<String> {
+        self.import_epub_bytes_inner(bytes, format_label, tags, Some(source))
+    }
+    fn import_epub_bytes_inner(
+        &mut self,
+        bytes: Vec<u8>,
+        format_label: &str,
+        tags: &[&str],
+        source: Option<crate::model::BookSource>,
+    ) -> Result<String> {
         let mut prepared = prepare_epub_bytes(bytes)?;
         if !format_label.trim().is_empty() {
             prepared.ext = format_label.trim().to_ascii_lowercase();
@@ -676,6 +695,9 @@ impl Store {
                 if !clean.is_empty() && !book.tags.iter().any(|t| t == clean) {
                     book.tags.push(clean.to_owned());
                 }
+            }
+            if source.is_some() {
+                book.source = source;
             }
             let _ = self.save();
         }
@@ -824,6 +846,7 @@ impl Store {
                 .as_ref()
                 .map(|book| book.total_reading_minutes)
                 .unwrap_or(0),
+            source: previous.as_ref().and_then(|book| book.source.clone()),
         });
         self.state
             .deleted_book_ids

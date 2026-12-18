@@ -1476,6 +1476,20 @@ pub(super) fn is_late_night_hour() -> bool {
     !(5..=20).contains(&hour)
 }
 
+/// Localize provider labels that originate from the core TTS runtime.
+pub(super) fn localized_engine_label(raw: &str, en: bool) -> String {
+    if !en {
+        return raw.to_owned();
+    }
+    match raw.trim() {
+        "本机离线系统语音" | "纯离线系统语音" => "Offline System Voice",
+        "本地神经语音服务" => "Local Neural Voice",
+        "合规云端语音服务" | "合规云端神经语音" => "Cloud Speech",
+        other => other,
+    }
+    .to_owned()
+}
+
 pub(super) fn today_ymd() -> String {
     let dt = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc());
     format!("{:04}-{:02}-{:02}", dt.year(), dt.month() as u8, dt.day())

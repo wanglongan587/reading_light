@@ -1,4 +1,8 @@
 import { RainWindow } from './rain.js';
+import {
+  ONLINE_SOURCE, ONLINE_SOURCES, ONLINE_FILTERS, GUTENBERG_OPDS_URL, SNAPSHOT_PROVENANCE,
+  findOnlineBook, searchOnlineBooks, buildOnlineEpub, onlineEpubFilename,
+} from './online.js';
 
 // Three Study layouts (A editorial / B immersive / C one-window-one-page) and
 // one end-to-end reading loop. All state is intentionally memory-only.
@@ -32,6 +36,7 @@ const iconPaths = {
   pause: '<path d="M8 5v14M16 5v14"/>',
   volume: '<path d="M5 10v4h4l5 4V6L9 10Z"/><path d="M17 9a4 4 0 0 1 0 6"/>',
   prev: '<path d="m15 5-7 7 7 7"/>',
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
 };
 const icon = (name) => `<svg viewBox="0 0 24 24" aria-hidden="true">${iconPaths[name] || iconPaths.book}</svg>`;
 
@@ -101,6 +106,18 @@ const state = {
   view: 'study',
   variant: ['A', 'B', 'C'].includes(params.get('variant')) ? params.get('variant') : 'C',
   studyTab: 'shelf',
+  activeBookId: 'local:forest',
+  localChapter: 1,
+  shelfBooks: books.map((book) => ({ ...book })),
+  onlineQuery: '',
+  onlineSubmittedQuery: '',
+  onlineSourceId: 'glow-demo',
+  onlineFilter: 'all',
+  onlineSelectedId: null,
+  onlineDownload: { id: null, status: 'idle', progress: 0, reason: '' },
+  onlineFailUsed: false,
+  onlineDownloaded: [],
+  onlineDownloadDock: false,
   shelfFilter: 'all',
   moodPick: '疲惫',
   chapter: 1,
@@ -145,6 +162,26 @@ let toastTimer = null;
 let lastFocused = null;
 let audio = null;
 let entrySequence = 0;
+let onlineDownloadTimer = null;
+let onlinePendingEpub = null;
+const onlineFailArmed = params.get('fail') === '1';
+
+function activeBook() {
+  if (state.activeBookId.startsWith('online:')) {
+    const online = findOnlineBook(state.activeBookId.slice(7));
+    if (online) {
+      return {
+        id: state.activeBookId, title: online.title, author: online.author, chapters: online.chapters,
+        onlineId: online.id, category: online.category, era: online.era,
+      };
+    }
+  }
+  return { id: 'local:forest', title: '在林间，慢慢来', author: '微光原创短篇', chapters, onlineId: null };
+}
+
+function activeChapters() {
+  return activeBook().chapters;
+}
 
 function renderShell() {
   $('#sidebar').innerHTML = `
@@ -201,8 +238,8 @@ function syncRadioPlayback() {
 
 function studyTabs() {
   return `<div class="tabs study-tabs" role="tablist" aria-label="书房内容">
-    ${[['shelf', '我的书架'], ['discover', '今晚读得完'], ['inbox', '慢读箱']].map(([key, label]) => `
-      <button class="tab" type="button" role="tab" data-action="study-tab" data-value="${key}" aria-selected="${state.studyTab === key}">${label}</button>`).join('')}
+    ${[['shelf', '我的书架'], ['discover', '今晚读得完'], ['inbox', '慢读箱'], ['online', '书海（本地演示）']].map(([key, label]) => `
+      <button class="tab" type="button" role="tab" data-action="study-tab" data-value="${key}" aria-selected="${state.studyTab === key}" tabindex="${state.studyTab === key ? 0 : -1}">${label}</button>`).join('')}
   </div>`;
 }
 
@@ -228,26 +265,27 @@ function rainWindow(immersive = false) {
 }
 
 function bookRows() {
-  let indexed = books.map((book, index) => ({ book, index }));
+  let indexed = state.shelfBooks.map((book, index) => ({ book, index }));
   if (state.shelfFilter === 'reading') indexed = indexed.filter(({ index }) => index === 0);
-  if (state.shelfFilter === 'want') indexed = indexed.filter(({ index }) => index !== 0);
+  if (state.shelfFilter === 'want') indexed = indexed.filter(({ book, index }) => index !== 0 && !book.onlineId);
   if (state.studyTab === 'discover') {
     const orders = { '疲惫': [0, 3, 2, 1], '睡前': [2, 0, 3, 1], '独处': [1, 0, 2, 3] };
-    indexed.sort((a, b) => orders[state.moodPick].indexOf(a.index) - orders[state.moodPick].indexOf(b.index));
+    const rank = (index) => orders[state.moodPick].includes(index) ? orders[state.moodPick].indexOf(index) : 10 + index;
+    indexed.sort((a, b) => rank(a.index) - rank(b.index));
   }
   if (!indexed.length) return '<div class="journal-empty">这一格还空着，不需要特意填满。</div>';
   return `<div class="book-list">${indexed.map(({ book, index }) => {
     const content = `<span class="mini-cover ${book.className}">${book.cover}</span>
       <span class="book-row-copy"><strong>${book.title}</strong><span>${book.author}</span></span>
-      <span class="book-row-state">${index === 0 ? `在读 · 第 ${state.chapter + 1} 章` : book.status}</span>`;
-    return index === 0
-      ? `<button class="book-row" type="button" data-action="start-reading" aria-label="继续阅读《${book.title}》">${content}</button>`
-      : `<div class="book-row">${content}</div>`;
+      <span class="book-row-state">${index === 0 ? `在读 · 第 ${state.localChapter + 1} 章` : book.status}</span>`;
+    if (index === 0) return `<button class="book-row" type="button" data-action="start-reading" aria-label="继续阅读《${book.title}》">${content}</button>`;
+    if (book.onlineId) return `<button class="book-row" type="button" data-action="open-shelf-online-book" data-value="${book.onlineId}" aria-label="打开已收入的《${esc(book.title)}》">${content}</button>`;
+    return `<div class="book-row">${content}</div>`;
   }).join('')}</div>`;
 }
 
 function studyC() {
-  const chapter = chapters[state.chapter];
+  const chapter = chapters[state.localChapter];
   return `<div class="study-shell">
     <header class="study-heading"><div><h1>接着读，不必赶。</h1></div><span class="study-date">${new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(new Date())}</span><button class="icon-button mobile-more" type="button" data-action="open-more" aria-label="更多偏好与导出">${icon('more')}</button></header>
     ${studyTabs()}
@@ -258,7 +296,7 @@ function studyC() {
         <p class="continue-excerpt">${chapter.paras[1]}</p>
         <div class="continue-actions">
           <button class="primary-button" type="button" data-action="start-reading">从上次那一页继续${icon('arrow')}</button>
-          <div class="reading-position"><div class="reading-position-label"><span>全书六章</span><span>第 ${state.chapter + 1} 章</span></div><div class="progress-track" style="--progress:${(state.chapter + 1) / chapters.length * 100}%"><span></span></div></div>
+          <div class="reading-position"><div class="reading-position-label"><span>全书六章</span><span>第 ${state.localChapter + 1} 章</span></div><div class="progress-track" style="--progress:${(state.localChapter + 1) / chapters.length * 100}%"><span></span></div></div>
         </div>
       </section>
       <section class="rain-window" aria-label="书房窗景">${rainWindow()}</section>
@@ -271,7 +309,7 @@ function studyC() {
 }
 
 function studyA() {
-  const chapter = chapters[state.chapter];
+  const chapter = chapters[state.localChapter];
   return `<div class="paper-study">${studyTabs()}
     <section class="paper-intro"><span class="date-vertical">今夜的书桌<br>只放一本书</span><div><h1>在林间，<br>慢慢来</h1><p class="intro-chapter">${chapter.title}</p><blockquote>${chapter.paras[1]}</blockquote><button class="primary-button" type="button" data-action="start-reading">读一小段${icon('arrow')}</button></div></section>
     <section class="paper-library"><h2>藏书与旧纸条</h2><div>${bookRows()}<p class="paper-note">“你不必马上把石子变成花。”<br>这句话仍夹在去年的那一页。</p></div></section>
@@ -279,7 +317,7 @@ function studyA() {
 }
 
 function studyB() {
-  const chapter = chapters[state.chapter];
+  const chapter = chapters[state.localChapter];
   return `<section class="immersive-stage" aria-label="雨夜中的书房">
     ${rainWindow(true)}
     <div class="immersive-top">${studyTabs()}</div>
@@ -300,7 +338,200 @@ function inboxView() {
     <section><div class="section-title"><h2>留给周末的三篇</h2><p>没有未读红点</p></div><div class="timeline"><article class="timeline-entry"><div class="entry-meta"><span>长文剪藏</span><span>留待周末</span></div><blockquote>城市散步与注意力</blockquote><p>已经提纯为离线书页，随时可以从第一段开始。</p></article><article class="timeline-entry"><div class="entry-meta"><span>订阅更新</span><span>慢慢来</span></div><blockquote>冬日窗台植物记</blockquote><p>订阅只安静送到这里，不推送提醒。</p></article></div></section></div></div>`;
 }
 
+function bookSpine(book) {
+  return `<span class="book-spine${book.coverLatin ? ' book-spine--latin' : ''}" aria-hidden="true"><span class="book-spine-title">${esc(book.coverMark)}</span></span>`;
+}
+
+function onlineArt() {
+  return `<svg class="online-art-svg" viewBox="0 0 560 270" preserveAspectRatio="xMidYMax slice" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="sea-sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#dce8de"/><stop offset=".55" stop-color="#f0e8d2"/><stop offset="1" stop-color="#f3d7b2"/></linearGradient>
+      <radialGradient id="sea-glow" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#f8d58f" stop-opacity=".95"/><stop offset=".55" stop-color="#f1c478" stop-opacity=".35"/><stop offset="1" stop-color="#f1c478" stop-opacity="0"/></radialGradient>
+      <linearGradient id="sea-water" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#8eaa9a"/><stop offset="1" stop-color="#4d7465"/></linearGradient>
+    </defs>
+    <rect width="560" height="270" fill="url(#sea-sky)"/>
+    <circle cx="412" cy="88" r="82" fill="url(#sea-glow)"/>
+    <circle cx="412" cy="88" r="31" fill="#f6d58f" opacity=".92"/>
+    <g fill="#f8f5ec" opacity=".62">
+      <ellipse cx="105" cy="62" rx="58" ry="15"/><ellipse cx="146" cy="53" rx="38" ry="13"/><ellipse cx="75" cy="52" rx="28" ry="10"/>
+      <ellipse cx="270" cy="42" rx="46" ry="11"/><ellipse cx="302" cy="35" rx="28" ry="9"/>
+    </g>
+    <path d="M0 176 C68 142 124 148 180 166 C230 182 276 152 326 160 C384 170 423 150 466 158 C508 166 540 156 560 150 L560 270 L0 270 Z" fill="#a9c0b0" opacity=".72"/>
+    <path d="M0 203 C56 176 124 188 186 196 C252 204 300 176 362 184 C424 192 468 176 516 184 C538 188 552 186 560 182 L560 270 L0 270 Z" fill="#769985"/>
+    <path d="M0 231 C74 208 142 220 216 221 C288 222 336 202 406 212 C458 219 512 210 560 204 L560 270 L0 270 Z" fill="#3e6653"/>
+    <path d="M314 270 C334 242 360 234 392 227 C424 220 446 214 470 198 C450 218 422 224 396 233 C368 243 352 252 342 270 Z" fill="#d9c9a6" opacity=".74"/>
+    <path d="M440 215 C450 212 468 212 478 216 L486 247 C470 251 448 251 432 247 Z" fill="#f4ead6"/>
+    <path d="M428 217 L460 198 L494 217 Z" fill="#6c4f3e"/>
+    <rect x="455" y="222" width="14" height="16" rx="1.5" fill="#f5c977"/>
+    <circle cx="462" cy="230" r="22" fill="url(#sea-glow)" opacity=".7"/>
+    <path d="M462 198 V185 M457 185 H467" stroke="#6c4f3e" stroke-width="2.5" stroke-linecap="round"/>
+    <g fill="none" stroke="#415d50" stroke-width="2" stroke-linecap="round" opacity=".72">
+      <path d="M138 104 q7 -7 14 0 q7 -7 14 0"/><path d="M186 84 q5 -5 10 0 q5 -5 10 0"/><path d="M82 130 q5 -5 10 0 q5 -5 10 0"/>
+    </g>
+    <g stroke="#2f5142" stroke-width="2.2" stroke-linecap="round" opacity=".75">
+      <path d="M24 260 q4 -28 0 -48 M31 260 q7 -20 14 -35 M18 260 q-5 -22 -14 -32"/>
+      <path d="M512 260 q4 -30 0 -52 M520 260 q7 -19 16 -33 M505 260 q-6 -25 -15 -36"/>
+    </g>
+    <g fill="#e2b265" opacity=".78"><ellipse cx="86" cy="178" rx="3" ry="1.4" transform="rotate(-28 86 178)"/><ellipse cx="112" cy="196" rx="2.4" ry="1.1" transform="rotate(22 112 196)"/><ellipse cx="380" cy="132" rx="2.6" ry="1.2" transform="rotate(-18 380 132)"/></g>
+  </svg>`;
+}
+
+function onlineDownloadStatus(book) {
+  const job = state.onlineDownload;
+  const active = job.id === book.id;
+  if (active && job.status === 'downloading') {
+    return `<div class="online-progress-row"><span>正在收进书房…</span><strong data-download-percent-row>${job.progress}%</strong></div>
+      <div class="online-progress-track" role="progressbar" aria-label="下载进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${job.progress}"><span style="width:${job.progress}%"></span></div>
+      <p class="online-progress-note">演示进度 · 原型在本机整理章节并生成 EPUB，先不用守着这一页。</p>`;
+  }
+  if (active && job.status === 'error') {
+    return `<div class="online-error-row" role="alert">${icon('close')}<span><strong>这次没收到</strong><small>${esc(job.reason || '书源暂时无法回应。')}</small></span></div>`;
+  }
+  if (state.onlineDownloaded.includes(book.id)) {
+    return `<div class="online-done-row">${icon('check')}<span><strong>已收入书房</strong><small>本地 EPUB 已备好，断网也能读。</small></span></div>`;
+  }
+  return '';
+}
+
+function onlineSourceName(book) {
+  return (ONLINE_SOURCES.find((s) => s.id === book.source) || ONLINE_SOURCE).name;
+}
+
+function onlineDetailHtml(book) {
+  const job = state.onlineDownload;
+  const active = job.id === book.id;
+  const downloading = active && job.status === 'downloading';
+  const errored = active && job.status === 'error';
+  const done = state.onlineDownloaded.includes(book.id);
+  const primary = downloading
+    ? `<button class="primary-button online-primary" type="button" data-action="download-online-book" data-book-id="${book.id}" disabled>${icon('download')}<span>正在下载 <span data-download-percent>${job.progress}%</span></span></button>`
+    : errored
+      ? `<button class="primary-button online-primary" type="button" data-action="retry-online-download" data-book-id="${book.id}">${icon('download')}<span>重试</span></button>`
+      : done
+        ? `<button class="primary-button online-primary" type="button" data-action="open-online-book" data-book-id="${book.id}">${icon('book')}<span>立即阅读</span></button>`
+        : `<button class="primary-button online-primary" type="button" data-action="download-online-book" data-book-id="${book.id}">${icon('download')}<span>下载到书架</span></button>`;
+  return `<aside class="online-detail" id="online-detail" role="dialog" aria-modal="true" aria-labelledby="online-detail-title">
+    <div class="online-detail-top"><span class="online-detail-source">${icon('book')} ${onlineSourceName(book)}</span><button class="icon-button online-detail-close" type="button" data-action="close-online-detail" aria-label="收起书目详情">${icon('close')}</button></div>
+    <div class="online-detail-head">
+      ${bookSpine(book)}
+      <div class="online-detail-headcopy">
+        <h2 id="online-detail-title" tabindex="-1">${esc(book.title)}</h2>
+        <p class="online-detail-author">${esc(book.author)} · ${book.era}</p>
+      </div>
+    </div>
+    <p class="online-detail-tagline">${esc(book.tagline)}</p>
+    <blockquote class="online-detail-excerpt">${esc(book.excerpt)}</blockquote>
+    <dl class="online-detail-facts">
+      <div><dt>格式</dt><dd>${book.format} · ${book.size}</dd></div>
+      <div><dt>阅读</dt><dd>约 ${book.minutes} 分钟</dd></div>
+      <div><dt>版权</dt><dd>${esc(book.license)}</dd></div>
+      <div><dt>来源</dt><dd>${onlineSourceName(book)}（离线演示）</dd></div>
+    </dl>
+    <div class="online-detail-status" data-online-status>${onlineDownloadStatus(book)}</div>
+    <div class="online-detail-actions">
+      <div class="online-detail-buttons">${primary}${downloading || errored ? `<button class="quiet-button" type="button" data-action="cancel-online-download">先不收了</button>` : ''}${done ? `<button class="quiet-button" type="button" data-action="redownload-online-book" data-book-id="${book.id}">${icon('download')}再次下载 EPUB</button>` : ''}</div>
+      <button class="text-button online-source-link" type="button" data-action="open-source-sheet">来源与接入说明${icon('arrow')}</button>
+    </div>
+    <p class="online-detail-honesty">${done ? '已收入书房（本次演示会话）。打开后进入微光阅读器，保留排版、划线与手账。' : '原型会在本机生成一份可离线阅读的 EPUB（演示进度），不上传、不抓取第三方站点。'}</p>
+  </aside>`;
+}
+
+function onlineRow(book) {
+  const selected = state.onlineSelectedId === book.id;
+  const job = state.onlineDownload;
+  const downloading = job.id === book.id && job.status === 'downloading';
+  const done = state.onlineDownloaded.includes(book.id);
+  const stateText = downloading ? `收书中 ${job.progress}%` : done ? '已收入书房' : '';
+  return `<button class="online-row${selected ? ' is-selected' : ''}${done ? ' is-done' : ''}" type="button" data-action="select-online-book" data-book-id="${book.id}" ${selected ? 'aria-current="true"' : ''} aria-label="打开《${esc(book.title)}》书笺，${esc(book.author)}，${book.format}，${esc(book.license)}">
+    ${bookSpine(book)}
+    <span class="online-row-copy">
+      <strong>${esc(book.title)}</strong>
+      <span class="online-row-author">${esc(book.author)} · ${book.era}</span>
+      <span class="online-row-tagline">${esc(book.tagline)}</span>
+      <span class="online-row-meta"><span>${onlineSourceName(book)}</span><span>${esc(book.license)}</span><span>${book.format} · ${book.size}</span><span>约 ${book.minutes} 分钟</span></span>
+    </span>
+    <span class="online-row-side">${stateText ? `<span class="online-row-state">${stateText}</span>` : ''}<span class="online-row-arrow">${icon('next')}</span></span>
+  </button>`;
+}
+
+function onlineEmpty() {
+  return `<div class="online-empty">
+    <span class="online-empty-mark" aria-hidden="true">${icon('search')}</span>
+    <h2>这一格里暂时没有匹配的书</h2>
+    <p>换个更短的词，或看看当前书源的全部藏书。也可以连接你自己的 OPDS 书源，或把浏览器里找到的合法文件拖进书房。</p>
+    <div class="online-empty-actions"><button class="primary-button" type="button" data-action="reset-online-search">看看全部</button><button class="quiet-button" type="button" data-action="open-source-sheet">连接书源 / 导入指引</button></div>
+    <div class="source-copyrow"><code class="source-url">${GUTENBERG_OPDS_URL}</code><button class="quiet-button" type="button" data-action="copy-opds-url">${icon('download')}复制 OPDS 地址</button></div>
+  </div>`;
+}
+
+function onlineView() {
+  const results = searchOnlineBooks({ query: state.onlineSubmittedQuery, filter: state.onlineFilter, sourceId: state.onlineSourceId });
+  const selected = state.onlineSelectedId ? findOnlineBook(state.onlineSelectedId) : null;
+  const hasQuery = state.onlineSubmittedQuery.length > 0;
+  const source = ONLINE_SOURCES.find((s) => s.id === state.onlineSourceId) || ONLINE_SOURCE;
+  const resultTitle = hasQuery
+    ? `为“${esc(state.onlineSubmittedQuery)}”找到 ${results.length} 本`
+    : state.onlineFilter === 'all' ? `${source.name} · ${results.length} 本` : `这一类的 ${results.length} 本`;
+  return `<div class="study-shell online-shell">
+    <header class="study-heading online-heading"><div><h1>书海（本地演示）</h1><p>先读两行再决定要不要收进书房；收进后离线也能慢慢读。</p></div><span class="study-date">${new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(new Date())}</span><button class="icon-button mobile-more" type="button" data-action="open-more" aria-label="更多偏好与导出">${icon('more')}</button></header>
+    ${studyTabs()}
+    <div class="online-band" aria-hidden="true">${onlineArt()}</div>
+    <div class="online-toolbar">
+      <div class="online-search-dock" role="search" aria-label="在当前书源中找书">
+        <div class="online-search-field">
+          <span class="online-search-icon" aria-hidden="true">${icon('search')}</span>
+          <input id="online-search-input" type="search" value="${esc(state.onlineQuery)}" placeholder="书名、作者，或此刻的心绪" aria-label="搜索书海" autocomplete="off" spellcheck="false" enterkeyhint="search">
+          <button class="online-search-clear" type="button" data-action="clear-online-search" aria-label="清空搜索" ${state.onlineQuery ? '' : 'hidden'}>${icon('close')}</button>
+          <button class="primary-button online-search-submit" type="button" data-action="submit-online-search" aria-label="寻找">${icon('search')}<span>寻找</span></button>
+        </div>
+      </div>
+      <div class="online-toolbar-foot">
+        <span class="online-honesty-badge">${icon('lock')}仅检索本地演示书源（8 本 + 古登堡离线快照）· 不联网</span>
+        <button class="online-source-chip" type="button" data-action="open-source-sheet" aria-label="查看当前书源与接入说明">
+          <span class="online-source-mark" aria-hidden="true">${icon('book')}</span>
+          <span class="online-source-copy"><strong>${source.name}</strong><small>${source.caption}</small></span>
+          <span class="online-source-arrow">${icon('arrow')}</span>
+        </button>
+      </div>
+    </div>
+    <div class="online-results-head">
+      <div><h2 id="online-results-title" tabindex="-1">${resultTitle}</h2><p>${hasQuery ? '只检索当前书源的本地书目。' : '点开一本书，先读两行，再决定要不要收进书房。'}</p></div>
+      <div class="online-filters segmented" role="group" aria-label="书目分类">${ONLINE_FILTERS.map((filter) => `<button type="button" data-action="online-filter" data-value="${filter.id}" aria-pressed="${state.onlineFilter === filter.id}">${filter.label}</button>`).join('')}</div>
+    </div>
+    <div class="online-layout${selected ? ' has-detail' : ''}">
+      <div class="online-results">${results.length ? results.map(onlineRow).join('') : onlineEmpty()}</div>
+      ${selected ? '<button class="online-detail-backdrop" type="button" data-action="close-online-detail" aria-label="收起书目详情"></button>' + onlineDetailHtml(selected) : ''}
+    </div>
+    <p class="online-footnote">演示书源只含公版与原创内容；EPUB 在本机生成，不上传任何书房数据。</p>
+  </div>`;
+}
+
+function updateOnlineResults() {
+  const results = searchOnlineBooks({ query: state.onlineSubmittedQuery, filter: state.onlineFilter, sourceId: state.onlineSourceId });
+  const hasQuery = state.onlineSubmittedQuery.length > 0;
+  const source = ONLINE_SOURCES.find((s) => s.id === state.onlineSourceId) || ONLINE_SOURCE;
+  const title = hasQuery
+    ? `为“${state.onlineSubmittedQuery}”找到 ${results.length} 本`
+    : state.onlineFilter === 'all' ? `${source.name} · ${results.length} 本` : `这一类的 ${results.length} 本`;
+  const heading = $('#online-results-title');
+  if (heading) heading.textContent = title;
+  const badge = $('.online-honesty-badge');
+  if (badge) badge.innerHTML = `${icon('lock')}仅检索本地演示书源（8 本 + 古登堡离线快照）· 不联网`;
+  const layout = $('.online-layout');
+  if (layout) {
+    layout.className = 'online-layout';
+    layout.innerHTML = `<div class="online-results">${results.length ? results.map(onlineRow).join('') : onlineEmpty()}</div>`;
+  }
+  announce(`找到 ${results.length} 本书`);
+}
+
+function announce(message) {
+  const region = $('#live-region');
+  if (region) region.textContent = message;
+}
+
 function renderStudy() {
+  if (state.studyTab === 'online') return onlineView();
   if (state.studyTab === 'discover') return discoverView();
   if (state.studyTab === 'inbox') return inboxView();
   if (state.variant === 'A') return studyA();
@@ -310,6 +541,7 @@ function renderStudy() {
 
 function paragraphHtml(text) {
   let html = esc(text);
+  if (activeBook().onlineId) return html;
   for (const entry of state.entries.filter((item) => item.kind === 'highlight' && item.chapter === state.chapter)) {
     const selected = esc(entry.text);
     if (selected.length > 3 && html.includes(selected)) html = html.replace(selected, `<mark class="reader-mark" role="button" tabindex="0" data-action="open-highlight" data-entry-id="${entry.id}">${selected}</mark>`);
@@ -337,8 +569,10 @@ function findMemory(text) {
 
 function readerDrawer() {
   if (!state.drawer) return '';
-  const original = esc(state.selectedText || chapters[state.chapter].paras[0]);
-  const selectedRaw = state.selectedText || chapters[state.chapter].paras[0];
+  const bookChapters = activeChapters();
+  const fallbackText = bookChapters[state.chapter]?.paras?.[0] || '';
+  const original = esc(state.selectedText || fallbackText);
+  const selectedRaw = state.selectedText || fallbackText;
   const footnote = selectedRaw.includes('空白')
     ? '这里的“空白”不是缺失，而是还没有被答案填满。它与本章的森林、雨和叶影放在一起，指向一种不必立刻知道目的地的状态。'
     : selectedRaw.includes('石子')
@@ -347,7 +581,7 @@ function readerDrawer() {
   if (state.drawer === 'footnote') {
     return `<aside class="reader-drawer" aria-labelledby="drawer-title"><div class="drawer-head"><h2 id="drawer-title">纸边注脚</h2><button class="icon-button" data-action="close-drawer" aria-label="收起注脚">${icon('close')}</button></div><blockquote class="selected-original">${original}</blockquote><p>${footnote}</p><p class="local-explain">这是原型内置的本章注释。正式版会先给本地释义；只有主动点击 AI 解惑时，才说明并发送最小上下文。</p></aside>`;
   }
-  const memory = findMemory(state.selectedText || chapters[state.chapter].paras[0]);
+  const memory = findMemory(state.selectedText || fallbackText);
   return `<aside class="reader-drawer" aria-labelledby="drawer-title"><div class="drawer-head"><h2 id="drawer-title">文字有了回响</h2><button class="icon-button" data-action="close-drawer" aria-label="收起回响">${icon('close')}</button></div><blockquote class="selected-original">${original}</blockquote>${memory ? `<div class="memory-note"><span class="memory-date">${memory.date} · ${memory.source}</span><p>${memory.text}</p><p>当时你写：${memory.note}</p></div><p class="local-explain">和你之前写下的这句有相通之处：${memory.themes.join('、') || '相似的感受'}。只展示最相关的一条，没有上传书库。</p>` : '<div class="memory-note"><span class="memory-date">第一次相遇</span><p>以往的书页里，还没有与这句话相近的记忆。</p><p>不需要制造共鸣。你可以只留下原句，也可以写下此刻真正想到的事。</p></div>'}<div class="drawer-actions"><button class="primary-button" type="button" data-action="save-echo">把原句带到手账</button><button class="text-button" type="button" data-action="open-footnote">只看本章注脚</button></div></aside>`;
 }
 
@@ -360,25 +594,34 @@ function typographyPanel() {
 }
 
 function completionCeremony() {
-  if (state.chapter !== chapters.length - 1) return '';
+  const book = activeBook();
+  const bookChapters = book.chapters;
+  if (state.chapter !== bookChapters.length - 1) return '';
   if (!state.completion) return '<div class="completion-inline"><p>这一晚的故事，到这里刚刚好。</p></div>';
-  const highlights = state.entries.filter((entry) => entry.kind === 'highlight');
+  const savedHighlights = state.entries.filter((entry) => entry.kind === 'highlight');
+  const quickChoices = book.onlineId
+    ? (bookChapters[state.chapter]?.paras || []).filter((line) => line.length >= 8 && line.length <= 72).slice(0, 3).map((text, index) => ({ id: `quick-${index}`, text }))
+    : [];
+  const highlights = savedHighlights.length ? savedHighlights : quickChoices;
   const chosen = highlights.find((entry) => entry.id === state.ticketQuote);
   const today = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }).format(new Date());
-  return `<section class="completion-inline expanded" aria-labelledby="completion-title"><h2 id="completion-title">这一本，读到这里。</h2><p>选一句想带走的文字，其余的留在这里。</p><div class="completion-choices" role="group" aria-label="选择票根上的句子">${highlights.map((entry) => `<button class="completion-choice" type="button" data-action="choose-ticket-quote" data-value="${entry.id}" aria-pressed="${state.ticketQuote === entry.id}">${esc(entry.text)}</button>`).join('')}</div><div class="completion-ticket"><strong>在林间，慢慢来</strong><span>${today} · 完读纸签</span><blockquote>${chosen ? esc(chosen.text) : '先在上面选一句，票根只放你真正想留下的话。'}</blockquote></div><div class="modal-actions"><button class="primary-button" type="button" data-action="save-ticket" ${chosen ? '' : 'disabled'}>收进手账</button><button class="quiet-button" type="button" data-action="download-ticket" ${chosen ? '' : 'disabled'}>${icon('download')}保存票根</button></div></section>`;
+  return `<section class="completion-inline expanded" aria-labelledby="completion-title"><h2 id="completion-title">这一本，读到这里。</h2><p>选一句想带走的文字，其余的留在这里。</p><div class="completion-choices" role="group" aria-label="选择票根上的句子">${highlights.map((entry) => `<button class="completion-choice" type="button" data-action="choose-ticket-quote" data-value="${entry.id}" aria-pressed="${state.ticketQuote === entry.id}">${esc(entry.text)}</button>`).join('')}</div><div class="completion-ticket"><strong>${esc(book.title)}</strong><span>${today} · 完读纸签</span><blockquote>${chosen ? esc(chosen.text) : '先在上面选一句，票根只放你真正想留下的话。'}</blockquote></div><div class="modal-actions"><button class="primary-button" type="button" data-action="save-ticket" ${chosen ? '' : 'disabled'}>收进手账</button><button class="quiet-button" type="button" data-action="download-ticket" ${chosen ? '' : 'disabled'}>${icon('download')}保存票根</button></div></section>`;
 }
 
 function renderReader() {
-  const chapter = chapters[state.chapter];
-  const percent = Math.round((state.chapter + 1) / chapters.length * 100);
+  const book = activeBook();
+  const bookChapters = book.chapters;
+  const chapter = bookChapters[Math.min(state.chapter, bookChapters.length - 1)];
+  const lastChapter = bookChapters.length - 1;
+  const percent = Math.round((state.chapter + 1) / bookChapters.length * 100);
   return `<section class="reader-main" aria-label="阅读器">
-    <header class="reader-header"><div class="reader-book-meta"><button class="icon-button" type="button" data-action="back-study" aria-label="回到书房">${icon('back')}</button><strong>在林间，慢慢来</strong><span>${chapter.title}</span></div>
+    <header class="reader-header"><div class="reader-book-meta"><button class="icon-button" type="button" data-action="back-study" aria-label="回到书房">${icon('back')}</button><strong>${esc(book.title)}</strong><span>${esc(chapter.title)}</span></div>
       <div class="reader-actions"><button class="quiet-button" type="button" data-action="toggle-typography" aria-expanded="${state.typography}">${icon('type')}<span>排版</span></button><button class="quiet-button" type="button" data-action="toggle-focus" aria-pressed="${state.focus}">${icon('focus')}<span>${state.focus ? '退出专注' : '专注'}</span></button><button class="icon-button mobile-more" type="button" data-action="open-more" aria-label="更多偏好与导出">${icon('more')}</button></div>${typographyPanel()}</header>
-    <button class="page-turn-zone prev" type="button" data-action="prev-chapter" aria-label="点击左缘翻到上一章" ${state.chapter === 0 ? 'disabled' : ''}></button><button class="page-turn-zone next" type="button" data-action="next-chapter" aria-label="点击右缘翻到下一章" ${state.chapter === chapters.length - 1 ? 'disabled' : ''}></button>
-    <div class="reader-scroll" id="reader-scroll"><div class="reader-layout ${state.drawer ? 'has-drawer' : ''}"><article class="book-page" aria-labelledby="chapter-title"><div class="chapter-mark">第 ${state.chapter + 1} 章 · 共 ${chapters.length} 章</div><div class="book-copy" id="book-copy"><h1 id="chapter-title">${chapter.title}</h1>${chapter.paras.map((p) => `<p>${paragraphHtml(p)}</p>`).join('')}${state.chapter === 0 ? '<p class="reading-invitation">可以选中任意一句，留下一道墨痕，或听听它的回响。</p>' : ''}${completionCeremony()}</div></article>${readerDrawer()}</div></div>
+    <button class="page-turn-zone prev" type="button" data-action="prev-chapter" aria-label="点击左缘翻到上一章" ${state.chapter === 0 ? 'disabled' : ''}></button><button class="page-turn-zone next" type="button" data-action="next-chapter" aria-label="点击右缘翻到下一章" ${state.chapter === lastChapter ? 'disabled' : ''}></button>
+    <div class="reader-scroll" id="reader-scroll"><div class="reader-layout ${state.drawer ? 'has-drawer' : ''}"><article class="book-page" aria-labelledby="chapter-title"><div class="chapter-mark">第 ${state.chapter + 1} 章 · 共 ${bookChapters.length} 章</div><div class="book-copy" id="book-copy"><h1 id="chapter-title">${esc(chapter.title)}</h1>${chapter.paras.map((p) => `<p>${paragraphHtml(p)}</p>`).join('')}${state.chapter === 0 ? '<p class="reading-invitation">可以选中任意一句，留下一道墨痕，或听听它的回响。</p>' : ''}${completionCeremony()}</div></article>${readerDrawer()}</div></div>
     <footer class="reader-footer"><button class="text-button" type="button" data-action="prev-chapter" ${state.chapter === 0 ? 'disabled' : ''}>${icon('prev')}上一章</button>
-      ${state.chapter === chapters.length - 1 ? `<button class="${state.completion ? 'quiet-button' : 'primary-button'} finish-book" type="button" data-action="${state.completion ? 'close-completion' : 'complete-book'}">${state.completion ? '收起仪式' : '合上书'}${icon('book')}</button>` : `<div class="page-progress"><span class="progress-chapter">第 ${state.chapter + 1} 章 · </span><span>${percent}%</span></div>`}
-      <button class="text-button next" type="button" data-action="next-chapter" ${state.chapter === chapters.length - 1 ? 'disabled' : ''}>下一章${icon('next')}</button></footer>
+      ${state.chapter === lastChapter ? `<button class="${state.completion ? 'quiet-button' : 'primary-button'} finish-book" type="button" data-action="${state.completion ? 'close-completion' : 'complete-book'}">${state.completion ? '收起仪式' : '合上书'}${icon('book')}</button>` : `<div class="page-progress"><span class="progress-chapter">第 ${state.chapter + 1} 章 · </span><span>${percent}%</span></div>`}
+      <button class="text-button next" type="button" data-action="next-chapter" ${state.chapter === lastChapter ? 'disabled' : ''}>下一章${icon('next')}</button></footer>
   </section>`;
 }
 
@@ -412,6 +655,34 @@ function renderModal(shouldFocus = false) {
     }
   } else if (state.modal === 'more') {
     root.innerHTML = `<div class="modal-backdrop"><section class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><h2 id="modal-title">偏好与导出</h2><button class="icon-button" data-action="close-modal" aria-label="关闭偏好与导出">${icon('close')}</button></div><p>这些动作不必占据阅读和书写的首屏。</p><div class="drawer-actions"><button class="quiet-button" type="button" data-action="open-radio">${icon('echo')}进入深夜电台</button><button class="quiet-button" type="button" data-action="open-guide">${icon('guide')}体验首次入座</button><button class="quiet-button" type="button" data-action="toggle-space">${icon('moon')}${state.space === 'light' ? '切换到月夜窗景' : '切换到苔光窗景'}</button><button class="quiet-button" type="button" data-action="export-journal">${icon('download')}导出本地 Markdown</button><button class="quiet-button" type="button" data-action="toggle-privacy">${icon('lock')}${state.privateMode ? '关闭私密遮罩' : '开启私密遮罩'}</button><button class="quiet-button" type="button" data-action="toggle-reduced">${icon('moon')}${state.staticMode ? '恢复窗景动效权限' : '开启静帧护眼'}</button><button class="quiet-button" type="button" data-action="toggle-sound">${icon('echo')}${state.sound ? '关闭窗边雨声' : '播放轻声雨声'}</button></div><p class="local-explain">原型只导出内存中的示例手账，不读取真实书库，也不包含清空数据的快捷动作。</p></section></div>`;
+  } else if (state.modal === 'source') {
+    root.innerHTML = `<div class="modal-backdrop"><section class="modal-sheet source-sheet" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-head"><h2 id="modal-title">书源与接入说明</h2><button class="icon-button" type="button" data-action="close-modal" aria-label="关闭书源说明">${icon('close')}</button></div>
+      <p class="source-intro">微光默认只放公版与原创，或你主动添加的书源。每本书的来源与版权都写在书笺里。原型不联网，以下均为离线演示。</p>
+      <div class="source-options" role="group" aria-label="切换演示书源">
+        ${ONLINE_SOURCES.map((s) => `<button class="source-option" type="button" data-action="switch-online-source" data-value="${s.id}" aria-pressed="${state.onlineSourceId === s.id}">
+          <span class="source-option-icon">${icon('book')}</span><span class="source-option-copy"><strong>${s.name}</strong><small>${s.caption}</small></span><span class="source-tag${state.onlineSourceId === s.id ? '' : ' source-tag--quiet'}">${state.onlineSourceId === s.id ? '当前' : '切换'}</span>
+        </button>`).join('')}
+      </div>
+      <div class="source-note">
+        <h3>想读更多合法的书？</h3>
+        <ul class="source-facts">
+          <li><strong>公版 OPDS</strong><span>古登堡计划提供开放公版目录。复制下面的地址，到「OPDS 书源」粘贴连接，即可浏览并下载公版书。离线快照登记：来源 ${SNAPSHOT_PROVENANCE.sourceUrl} · 抓取 ${SNAPSHOT_PROVENANCE.fetchedAt} · ${SNAPSHOT_PROVENANCE.license} · SHA-256 ${SNAPSHOT_PROVENANCE.sha256} · ${SNAPSHOT_PROVENANCE.trademark}</span></li>
+          <li><strong>中文公版</strong><span>中文维基文库收录古籍与自由文本；可在浏览器阅读后导出，再拖入书房。</span></li>
+          <li><strong>自己的书库</strong><span>Calibre-Web / Komga / Kavita 自建 OPDS，连接后即可浏览与下载。</span></li>
+          <li><strong>Open Library</strong><span>提供书目与封面等元数据（不等于全文下载），适合做发现与核对。</span></li>
+          <li><strong>本地导入</strong><span>把已合法持有的 EPUB / PDF / TXT 拖进微光，或经「导入书籍」选择文件。</span></li>
+        </ul>
+        <div class="source-copyrow"><code class="source-url">${GUTENBERG_OPDS_URL}</code><button class="quiet-button" type="button" data-action="copy-opds-url">${icon('download')}复制地址</button></div>
+        <p class="source-plan">浏览器找书后导入：在浏览器打开合法来源 → 下载 EPUB / PDF 到本机 → 回到微光「导入书籍」或拖入窗口 → 校验后入库阅读。</p>
+      </div>
+      <div class="source-note source-note--quiet">
+        <h3>关于 Z-Library</h3>
+        <p class="source-plan">微光不提供 Z-Library 接入：它没有公开接口，版权与站点条款不允许自动抓取，镜像与钓鱼风险高。我们不会绕过验证、不代管账号、不内置下载通道。</p>
+        <p class="source-tech">核查记录：2026-12-17 无登录请求返回 HTTP 503 浏览器校验页（真实浏览器依赖 Cloudflare 与滑块验证）；未发现官方公开 API 或 OPDS，内部接口非稳定契约；robots 全站禁止抓取，服务条款禁止自动化访问、抓取与绕过限制。</p>
+      </div>
+      <div class="modal-actions"><button class="primary-button" type="button" data-action="close-source-sheet">明白了，继续看书海</button></div>
+    </section></div>`;
   }
   if (shouldFocus) requestAnimationFrame(() => $('.modal-sheet button')?.focus());
 }
@@ -455,6 +726,7 @@ function render(options = {}) {
   document.documentElement.style.setProperty('--measure', `${state.measure}px`);
   renderVariantSwitcher();
   renderModal();
+  renderOnlineDock();
   if ($('#reader-scroll')) $('#reader-scroll').scrollTo({ top: previousReaderScroll, behavior: 'instant' });
   if (focusSelector) requestAnimationFrame(() => $(focusSelector)?.focus({ preventScroll: true }));
   const canvas = $('#rain-canvas');
@@ -508,7 +780,7 @@ function saveHighlight() {
   if (!text) return;
   const duplicate = state.entries.some((entry) => entry.kind === 'highlight' && entry.text === text && entry.chapter === state.chapter);
   if (!duplicate) {
-    const entry = { id: `highlight-${++entrySequence}`, kind: 'highlight', date: '刚刚', title: '留下的墨痕', text, source: `《在林间，慢慢来》 · 第 ${state.chapter + 1} 章`, chapter: state.chapter };
+    const entry = { id: `highlight-${++entrySequence}`, kind: 'highlight', date: '刚刚', title: '留下的墨痕', text, source: `《${activeBook().title}》 · 第 ${state.chapter + 1} 章`, chapter: state.chapter };
     state.entries.unshift(entry);
     if (savedRange) {
       try {
@@ -603,7 +875,7 @@ function downloadBlob(blob, filename) {
 }
 
 function downloadTicket() {
-  const quoteEntry = state.entries.find((entry) => entry.id === state.ticketQuote && entry.kind === 'highlight');
+  const quoteEntry = selectedTicket();
   if (!quoteEntry) return;
   const today = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }).format(new Date());
   const canvas = document.createElement('canvas');
@@ -620,7 +892,7 @@ function downloadTicket() {
   ctx.fillText('微光阅读 · 完读纸签', 120, 160);
   ctx.fillStyle = '#26332d';
   ctx.font = '64px "LXGW WenKai", "STZhongsong", "FangSong", serif';
-  ctx.fillText('在林间，慢慢来', 120, 310);
+  ctx.fillText(activeBook().title, 120, 310);
   ctx.font = '30px "Microsoft YaHei UI"';
   ctx.fillStyle = '#626e65';
   ctx.fillText(today, 120, 375);
@@ -661,11 +933,179 @@ function setVariant(variant) {
   render();
 }
 
+function updateOnlineDownloadUI() {
+  const job = state.onlineDownload;
+  if (job.id === state.onlineSelectedId) {
+    const track = $('.online-detail .online-progress-track span');
+    if (track) track.style.width = `${job.progress}%`;
+    const bar = $('.online-detail .online-progress-track');
+    if (bar) bar.setAttribute('aria-valuenow', String(job.progress));
+    const pct = $('.online-detail [data-download-percent]');
+    if (pct) pct.textContent = `${job.progress}%`;
+    const rowPct = $('.online-detail [data-download-percent-row]');
+    if (rowPct) rowPct.textContent = `${job.progress}%`;
+  }
+  const card = $(`[data-action="select-online-book"][data-book-id="${job.id}"] .online-row-state`);
+  if (card && job.status === 'downloading') card.textContent = `收书中 ${job.progress}%`;
+  updateDockProgress();
+}
+
+function updateDockProgress() {
+  const job = state.onlineDownload;
+  const bar = $('#download-dock .download-dock-progress i');
+  if (bar) bar.style.width = `${job.progress}%`;
+  const pct = $('#download-dock .download-dock-percent');
+  if (pct) pct.textContent = `${job.progress}%`;
+}
+
+let dockRenderedKey = '';
+function renderOnlineDock() {
+  const dock = $('#download-dock');
+  if (!dock) return;
+  const job = state.onlineDownload;
+  const book = findOnlineBook(job.id);
+  const detailVisible = state.view === 'study' && state.studyTab === 'online' && state.onlineSelectedId === job.id;
+  const shouldShow = book && state.onlineDownloadDock && !detailVisible && state.view !== 'reader' && (job.status === 'downloading' || job.status === 'done' || job.status === 'error');
+  if (!shouldShow) {
+    dock.hidden = true;
+    dock.innerHTML = '';
+    dockRenderedKey = '';
+    document.body.dataset.dock = '0';
+    return;
+  }
+  dock.hidden = false;
+  document.body.dataset.dock = '1';
+  const key = `${job.id}:${job.status}`;
+  if (key === dockRenderedKey) {
+    updateDockProgress();
+    return;
+  }
+  const hadFocus = !!document.activeElement?.closest('#download-dock');
+  dockRenderedKey = key;
+  if (job.status === 'downloading') {
+    dock.innerHTML = `<button class="download-dock-main" type="button" data-action="resume-online-download" aria-label="回到正在下载的《${esc(book.title)}》">
+      <span class="download-dock-icon">${icon('download')}</span>
+      <span class="download-dock-copy"><strong>收书篓 · 正在收下</strong><span>《${esc(book.title)}》</span><span class="download-dock-progress"><i style="width:${job.progress}%"></i></span></span>
+      <span class="download-dock-percent">${job.progress}%</span>
+    </button><button class="download-dock-close" type="button" data-action="dismiss-online-dock" aria-label="收起收书篓">${icon('close')}</button>`;
+  } else if (job.status === 'error') {
+    dock.innerHTML = `<button class="download-dock-main" type="button" data-action="retry-online-download" data-book-id="${book.id}" aria-label="重试下载《${esc(book.title)}》">
+      <span class="download-dock-icon download-dock-icon--error">${icon('close')}</span>
+      <span class="download-dock-copy"><strong>这次没收到</strong><span>《${esc(book.title)}》 · 点击重试</span></span>
+      <span class="download-dock-arrow">${icon('arrow')}</span>
+    </button><button class="download-dock-close" type="button" data-action="dismiss-online-dock" aria-label="收起收书篓">${icon('close')}</button>`;
+  } else {
+    dock.innerHTML = `<button class="download-dock-main" type="button" data-action="open-online-book" data-book-id="${book.id}" aria-label="打开已收入的《${esc(book.title)}》">
+      <span class="download-dock-icon">${icon('check')}</span>
+      <span class="download-dock-copy"><strong>已收进书房</strong><span>《${esc(book.title)}》 · 打开阅读</span></span>
+      <span class="download-dock-arrow">${icon('arrow')}</span>
+    </button><button class="download-dock-close" type="button" data-action="dismiss-online-dock" aria-label="收起收书篓">${icon('close')}</button>`;
+  }
+  if (hadFocus) requestAnimationFrame(() => $('#download-dock .download-dock-main')?.focus({ preventScroll: true }));
+}
+
+function startOnlineDownload(book) {
+  if (!book) return;
+  if (state.onlineDownloaded.includes(book.id)) {
+    openOnlineBook(book.id);
+    return;
+  }
+  if (onlineDownloadTimer) {
+    clearInterval(onlineDownloadTimer);
+    onlineDownloadTimer = null;
+  }
+  onlinePendingEpub = buildOnlineEpub(book);
+  state.onlineDownload = { id: book.id, status: 'downloading', progress: 6 };
+  state.onlineDownloadDock = true;
+  render();
+  announce(`开始下载《${book.title}》`);
+  requestAnimationFrame(() => $('.online-detail [data-action="cancel-online-download"]')?.focus({ preventScroll: true }));
+  onlineDownloadTimer = setInterval(() => {
+    if (state.onlineDownload.status !== 'downloading' || state.onlineDownload.id !== book.id) return;
+    state.onlineDownload.progress = Math.min(100, state.onlineDownload.progress + 11);
+    if (onlineFailArmed && !state.onlineFailUsed && state.onlineDownload.progress >= 39) {
+      clearInterval(onlineDownloadTimer);
+      onlineDownloadTimer = null;
+      onlinePendingEpub = null;
+      state.onlineFailUsed = true;
+      state.onlineDownload = { id: book.id, status: 'error', progress: state.onlineDownload.progress, reason: '演示注入：书源暂时无法回应。可重试，或改用其他书源 / 本地导入。' };
+      render();
+      announce(state.onlineDownload.reason);
+      return;
+    }
+    if (state.onlineDownload.progress >= 100) finishOnlineDownload(book);
+    else updateOnlineDownloadUI();
+  }, 250);
+}
+
+function finishOnlineDownload(book) {
+  if (!onlinePendingEpub || state.onlineDownload.id !== book.id || state.onlineDownload.status !== 'downloading') return;
+  clearInterval(onlineDownloadTimer);
+  onlineDownloadTimer = null;
+  const bytes = onlinePendingEpub;
+  onlinePendingEpub = null;
+  state.onlineDownload = { id: book.id, status: 'done', progress: 100 };
+  if (!state.onlineDownloaded.includes(book.id)) {
+    state.onlineDownloaded.push(book.id);
+    const shelfClass = { moss: 'cover-forest', dusk: 'cover-red', mountain: 'cover-blue', lake: 'cover-blue', night: 'cover-blue', tea: 'cover-straw', sunrise: 'cover-red', rain: 'cover-blue' }[book.cover] || 'cover-forest';
+    state.shelfBooks.push({ title: book.title, author: book.author, cover: book.coverMark.slice(0, 4), className: shelfClass, status: '已收入 · 可离线读', onlineId: book.id });
+  }
+  downloadBlob(new Blob([bytes], { type: 'application/epub+zip' }), onlineEpubFilename(book));
+  render();
+  announce(`《${book.title}》已收入书房`);
+  const letterOpen = state.view === 'study' && state.studyTab === 'online' && state.onlineSelectedId === book.id;
+  if (letterOpen) requestAnimationFrame(() => $('#online-detail-title')?.focus({ preventScroll: true }));
+}
+
+function cancelOnlineDownload() {
+  clearInterval(onlineDownloadTimer);
+  onlineDownloadTimer = null;
+  onlinePendingEpub = null;
+  const id = state.onlineDownload.id;
+  state.onlineDownload = { id: null, status: 'idle', progress: 0, reason: '' };
+  state.onlineDownloadDock = false;
+  render();
+  requestAnimationFrame(() => ($('.online-detail [data-action="download-online-book"]') || $('.online-detail [data-action="retry-online-download"]') || $(`[data-action="select-online-book"][data-book-id="${id}"]`))?.focus({ preventScroll: true }));
+  announce('已取消下载。书还在书海里，随时可以再取。');
+}
+
+function openOnlineBook(id) {
+  const book = findOnlineBook(id);
+  if (!book) return;
+  if (!state.onlineDownloaded.includes(id)) {
+    state.view = 'study'; state.studyTab = 'online'; state.onlineSelectedId = id; render();
+    requestAnimationFrame(() => $('#online-detail-title')?.focus({ preventScroll: true }));
+    showToast('先把这本书收进书房，再慢慢读。');
+    return;
+  }
+  state.activeBookId = `online:${id}`;
+  state.view = 'reader';
+  state.focus = false;
+  state.drawer = null;
+  state.typography = false;
+  state.completion = false;
+  state.chapter = 0;
+  state.ticketQuote = null;
+  state.onlineDownloadDock = false;
+  render({ keepScroll: false });
+}
+
+function selectedTicket() {
+  const saved = state.entries.find((entry) => entry.id === state.ticketQuote && entry.kind === 'highlight');
+  if (saved) return saved;
+  if (state.ticketQuote?.startsWith('quick-') && activeBook().onlineId) {
+    const paras = activeChapters()[state.chapter]?.paras || [];
+    const text = paras[Number(state.ticketQuote.slice(6))];
+    if (text) return { id: state.ticketQuote, text };
+  }
+  return null;
+}
+
 const actions = {
   'nav-study': () => { state.view = 'study'; state.focus = false; state.drawer = null; render(); },
   'nav-reader': () => { state.view = 'reader'; state.drawer = null; render(); },
   'nav-journal': () => { state.view = 'journal'; state.focus = false; state.drawer = null; render(); },
-  'start-reading': () => { state.view = 'reader'; state.focus = false; state.drawer = null; state.typography = false; state.completion = false; render({ keepScroll: false }); },
+  'start-reading': () => { state.activeBookId = 'local:forest'; state.chapter = state.localChapter; state.view = 'reader'; state.focus = false; state.drawer = null; state.typography = false; state.completion = false; render({ keepScroll: false }); },
   'back-study': () => { state.view = 'study'; state.focus = false; state.typography = false; render(); },
   'study-tab': (el) => { state.studyTab = el.dataset.value; render(); },
   'shelf-filter': (el) => { state.shelfFilter = el.dataset.value; render(); },
@@ -673,8 +1113,43 @@ const actions = {
   'set-variant': (el) => setVariant(el.dataset.value),
   'variant-prev': () => setVariant(['A', 'B', 'C'][(['A', 'B', 'C'].indexOf(state.variant) + 2) % 3]),
   'variant-next': () => setVariant(['A', 'B', 'C'][(['A', 'B', 'C'].indexOf(state.variant) + 1) % 3]),
-  'prev-chapter': () => { state.chapter = Math.max(0, state.chapter - 1); state.drawer = null; state.typography = false; state.completion = false; render({ keepScroll: false }); },
-  'next-chapter': () => { state.chapter = Math.min(chapters.length - 1, state.chapter + 1); state.drawer = null; state.typography = false; state.completion = false; render({ keepScroll: false }); },
+  'prev-chapter': () => { state.chapter = Math.max(0, state.chapter - 1); if (!activeBook().onlineId) state.localChapter = state.chapter; state.drawer = null; state.typography = false; state.completion = false; render({ keepScroll: false }); },
+  'next-chapter': () => { state.chapter = Math.min(activeChapters().length - 1, state.chapter + 1); if (!activeBook().onlineId) state.localChapter = state.chapter; state.drawer = null; state.typography = false; state.completion = false; render({ keepScroll: false }); },
+  'online-filter': (el) => { state.onlineFilter = el.dataset.value; state.onlineSelectedId = null; render(); },
+  'switch-online-source': (el) => { state.onlineSourceId = el.dataset.value; state.onlineSelectedId = null; state.onlineFilter = 'all'; render(); requestAnimationFrame(() => $(`[data-action="switch-online-source"][data-value="${state.onlineSourceId}"]`)?.focus({ preventScroll: true })); },
+  'copy-opds-url': async (el) => {
+    const original = el.innerHTML;
+    try {
+      await navigator.clipboard.writeText(GUTENBERG_OPDS_URL);
+      el.innerHTML = `${icon('check')}已复制`;
+      announce('古登堡 OPDS 地址已复制，可粘到「OPDS 书源」里连接。');
+    } catch {
+      el.innerHTML = '复制失败，请手动选中地址';
+      announce('复制失败，请手动选中地址文本复制。');
+    }
+    setTimeout(() => { if (el.isConnected) el.innerHTML = original; }, 2000);
+  },
+  'redownload-online-book': (el) => {
+    const book = findOnlineBook(el.dataset.bookId);
+    if (!book) return;
+    downloadBlob(new Blob([buildOnlineEpub(book)], { type: 'application/epub+zip' }), onlineEpubFilename(book));
+    announce('已在本机重新生成一份 EPUB。');
+  },
+  'submit-online-search': () => { state.onlineSubmittedQuery = state.onlineQuery.trim(); state.onlineSelectedId = null; render(); requestAnimationFrame(() => $('#online-results-title')?.focus({ preventScroll: true })); },
+  'clear-online-search': () => { state.onlineQuery = ''; state.onlineSubmittedQuery = ''; state.onlineSelectedId = null; render(); requestAnimationFrame(() => $('#online-search-input')?.focus({ preventScroll: true })); },
+  'reset-online-search': () => { state.onlineQuery = ''; state.onlineSubmittedQuery = ''; state.onlineFilter = 'all'; state.onlineSelectedId = null; render(); requestAnimationFrame(() => $('#online-search-input')?.focus({ preventScroll: true })); },
+  'select-online-book': (el) => { state.onlineSelectedId = el.dataset.bookId; render(); requestAnimationFrame(() => $('#online-detail-title')?.focus({ preventScroll: true })); },
+  'close-online-detail': () => { const id = state.onlineSelectedId; state.onlineSelectedId = null; render(); requestAnimationFrame(() => $(`[data-action="select-online-book"][data-book-id="${id}"]`)?.focus({ preventScroll: true })); },
+  'download-online-book': (el) => startOnlineDownload(findOnlineBook(el.dataset.bookId)),
+  'cancel-online-download': () => cancelOnlineDownload(),
+  'retry-online-download': (el) => startOnlineDownload(findOnlineBook(el.dataset.bookId)),
+  'resume-online-download': () => { if (!state.onlineDownload.id) return; state.view = 'study'; state.studyTab = 'online'; state.onlineSelectedId = state.onlineDownload.id; render(); requestAnimationFrame(() => $('#online-detail-title')?.focus({ preventScroll: true })); },
+  'dismiss-online-dock': () => { state.onlineDownloadDock = false; renderOnlineDock(); },
+  'open-online-book': (el) => openOnlineBook(el.dataset.bookId),
+  'open-shelf-online-book': (el) => openOnlineBook(el.dataset.value),
+  'open-source-sheet': () => openModal('source'),
+  'close-source-sheet': () => closeModal(),
+
   'toggle-typography': () => { state.typography = !state.typography; state.drawer = null; render(); },
   'reset-type': () => { state.fontSize = 20; state.leading = 1.9; state.measure = 680; render(); showToast('已恢复这本书的默认排版。'); },
   'toggle-focus': () => { state.focus = !state.focus; state.typography = false; state.drawer = null; render(); },
@@ -683,17 +1158,17 @@ const actions = {
   'open-highlight': (el) => {
     const entry = state.entries.find((item) => item.id === el.dataset.entryId);
     if (!entry) return;
-    state.selectedText = entry.text; state.chapter = entry.chapter; state.drawer = 'echo'; render();
+    state.activeBookId = 'local:forest'; state.localChapter = entry.chapter; state.selectedText = entry.text; state.chapter = entry.chapter; state.drawer = 'echo'; render();
   },
   'save-echo': () => {
-    const text = state.selectedText || chapters[state.chapter].paras[0];
+    const text = state.selectedText || activeChapters()[state.chapter]?.paras?.[0] || '';
     state.draft = state.draft.trim() ? `${state.draft.trimEnd()}\n\n「${text}」\n` : `「${text}」\n`;
     state.view = 'journal'; state.drawer = null; render();
     $('#journal-draft')?.focus();
     showToast('原句已放在纸上，感受由你来写。');
   },
-  'open-rediscovery': () => { state.view = 'reader'; state.chapter = 0; state.selectedText = '你不必马上把石子变成花。先坐下来，把肩膀放松一点。'; state.drawer = 'echo'; render(); },
-  'return-highlight': (el) => { state.chapter = Number(el.dataset.chapter); state.view = 'reader'; state.drawer = null; render(); },
+  'open-rediscovery': () => { state.activeBookId = 'local:forest'; state.localChapter = 0; state.view = 'reader'; state.chapter = 0; state.selectedText = '你不必马上把石子变成花。先坐下来，把肩膀放松一点。'; state.drawer = 'echo'; render(); },
+  'return-highlight': (el) => { state.activeBookId = 'local:forest'; state.localChapter = Number(el.dataset.chapter); state.chapter = state.localChapter; state.view = 'reader'; state.drawer = null; render(); },
   'save-journal': () => {
     const text = state.draft.trim();
     if (!text) return;
@@ -733,17 +1208,17 @@ const actions = {
   },
   'guide-next': () => { state.guideStep = Math.min(2, state.guideStep + 1); renderModal(true); },
   'guide-back': () => { state.guideStep = Math.max(0, state.guideStep - 1); renderModal(true); },
-  'guide-finish': () => { closeModal(); state.view = 'reader'; state.chapter = 0; render(); },
+  'guide-finish': () => { closeModal(); state.activeBookId = 'local:forest'; state.localChapter = 0; state.view = 'reader'; state.chapter = 0; render(); },
   'open-more': () => openModal('more'),
   'close-modal': () => closeModal(),
   'complete-book': () => { state.completion = true; render(); $('.completion-inline.expanded')?.scrollIntoView({ block: 'end', behavior: state.reducedMotion ? 'auto' : 'smooth' }); },
   'close-completion': () => { state.completion = false; render(); },
   'choose-ticket-quote': (el) => { state.ticketQuote = el.dataset.value; render(); },
   'save-ticket': () => {
-    const chosen = state.entries.find((entry) => entry.id === state.ticketQuote && entry.kind === 'highlight');
+    const chosen = selectedTicket();
     if (!chosen) return;
     const today = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }).format(new Date());
-    state.entries.unshift({ id: `ticket-${++entrySequence}`, kind: 'ticket', date: today, title: '一张完读纸签', text: chosen.text, source: '在林间，慢慢来 · 全书完' });
+    state.entries.unshift({ id: `ticket-${++entrySequence}`, kind: 'ticket', date: today, title: '一张完读纸签', text: chosen.text, source: `${activeBook().title} · 全书完` });
     state.completion = false; state.view = 'journal'; state.filter = 'all'; render(); showToast('你选的这句话已夹进手账。');
   },
   'download-ticket': () => downloadTicket(),
@@ -822,6 +1297,16 @@ document.addEventListener('touchend', (event) => {
 
 document.addEventListener('input', (event) => {
   const target = event.target;
+  if (target.id === 'online-search-input') {
+    state.onlineQuery = target.value;
+    const clear = $('.online-search-clear');
+    if (clear) clear.hidden = !target.value;
+    if (!event.isComposing) {
+      state.onlineSubmittedQuery = target.value.trim();
+      state.onlineSelectedId = null;
+      updateOnlineResults();
+    }
+  }
   if (target.dataset.rain) {
     const key = target.dataset.rain;
     state.rain[key] = Number(target.value);
@@ -854,6 +1339,17 @@ document.addEventListener('input', (event) => {
   }
 });
 
+document.addEventListener('compositionend', (event) => {
+  if (event.target.id === 'online-search-input') {
+    state.onlineQuery = event.target.value;
+    state.onlineSubmittedQuery = event.target.value.trim();
+    state.onlineSelectedId = null;
+    const clear = $('.online-search-clear');
+    if (clear) clear.hidden = !event.target.value;
+    updateOnlineResults();
+  }
+});
+
 document.addEventListener('change', (event) => {
   if (event.target.id === 'rain-upload' && event.target.files?.[0]) {
     try {
@@ -873,6 +1369,8 @@ document.addEventListener('keydown', (event) => {
     else if (state.stationDrawer) actions['toggle-stations']();
     else if (state.radioMixer) actions['toggle-radio-mixer']();
     else if (state.view === 'radio') actions['close-radio']();
+    else if (event.target.id === 'online-search-input' && state.onlineQuery) actions['clear-online-search']();
+    else if (state.view === 'study' && state.studyTab === 'online' && state.onlineSelectedId) actions['close-online-detail']();
     else if (state.drawer || state.typography) { state.drawer = null; state.typography = false; render(); }
     else if (state.focus) { state.focus = false; render(); }
     return;
@@ -884,6 +1382,36 @@ document.addEventListener('keydown', (event) => {
     const last = focusable.at(-1);
     if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
     if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    return;
+  }
+  if (!state.modal && state.view === 'study' && state.studyTab === 'online' && state.onlineSelectedId && event.key === 'Tab') {
+    const focusable = $$('#online-detail button:not(:disabled), #online-detail [tabindex="0"]');
+    if (focusable.length) {
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (!document.activeElement.closest('#online-detail')) { event.preventDefault(); first.focus(); }
+      else if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    }
+    return;
+  }
+  const studyTab = event.target.closest('.study-tabs .tab');
+  if (studyTab && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+    event.preventDefault();
+    const tabs = $$('.study-tabs .tab');
+    const idx = tabs.indexOf(studyTab);
+    let next = idx;
+    if (event.key === 'ArrowLeft') next = (idx - 1 + tabs.length) % tabs.length;
+    else if (event.key === 'ArrowRight') next = (idx + 1) % tabs.length;
+    else if (event.key === 'Home') next = 0;
+    else next = tabs.length - 1;
+    tabs[next].focus();
+    tabs[next].click();
+    return;
+  }
+  if (event.target.id === 'online-search-input' && event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault();
+    actions['submit-online-search']();
     return;
   }
   if (editable || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -916,6 +1444,10 @@ window.__glowPrototype = {
     staticMode: state.staticMode, space: state.space, completion: state.completion, ticketQuote: state.ticketQuote,
     radioStation: state.radioStation, radioVolume: state.radioVolume, radioReturn: state.radioReturn,
     studyTab: state.studyTab, shelfFilter: state.shelfFilter, moodPick: state.moodPick, draft: state.draft,
+    activeBookId: state.activeBookId, localChapter: state.localChapter, shelfBooks: state.shelfBooks,
+    onlineQuery: state.onlineQuery, onlineSubmittedQuery: state.onlineSubmittedQuery, onlineSourceId: state.onlineSourceId, onlineFilter: state.onlineFilter,
+    onlineSelectedId: state.onlineSelectedId, onlineDownload: state.onlineDownload, onlineDownloaded: state.onlineDownloaded,
+    onlineDownloadDock: state.onlineDownloadDock,
   })),
   getKnownActions: () => Object.keys(actions),
 };

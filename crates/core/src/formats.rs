@@ -334,6 +334,7 @@ pub fn docx_to_epub(bytes: &[u8], fallback_title: &str) -> Result<NormalizedEpub
     let doc = Document::parse(doc_xml).context("DOCX 正文 XML 解析失败")?;
 
     let mut title = fallback_title.trim().to_owned();
+    let mut title_from_meta = false;
     let mut author = "Word 文档".to_owned();
 
     if let Some(core_bytes) = files.get("docProps/core.xml")
@@ -348,6 +349,7 @@ pub fn docx_to_epub(bytes: &[u8], fallback_title: &str) -> Result<NormalizedEpub
             .filter(|s| !s.is_empty())
         {
             title = t.to_owned();
+            title_from_meta = true;
         }
         if let Some(a) = core_doc
             .descendants()
@@ -454,6 +456,12 @@ pub fn docx_to_epub(bytes: &[u8], fallback_title: &str) -> Result<NormalizedEpub
             if !cur_html.trim().is_empty() {
                 chapters.push((cur_heading.clone(), std::mem::take(&mut cur_html)));
                 para_in_chapter = 0;
+            }
+            // Like Markdown/HTML imports, use the document's own first H1 as the
+            // book title when OOXML core properties do not provide one.
+            if !title_from_meta && chapters.is_empty() {
+                title = trimmed.to_owned();
+                title_from_meta = true;
             }
             cur_heading = trimmed.to_owned();
             continue;
@@ -733,6 +741,47 @@ fn decode_utf16be_hex(raw: &[u8]) -> String {
     }
 }
 
+/// Decode a PDF literal string. Type0/Identity-H fonts frequently emit their
+/// 2-byte CIDs as literal strings like `(\x00\x01\x00\x02)` rather than hex.
+/// Prefer a complete CID->Unicode match before falling back to PDFDocEncoding.
+fn decode_literal_with_cmap(raw: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        return decode_pdf_string_bytes(raw);
+    }
+    if !cmap.is_empty() {
+        if raw.len() >= 2 && raw.len().is_multiple_of(2) {
+            let mut out = String::new();
+            let mut matched_all = true;
+            for chunk in raw.chunks_exact(2) {
+                if let Some(s) = cmap.get(chunk) {
+                    out.push_str(s);
+                } else {
+                    matched_all = false;
+                    break;
+                }
+            }
+            if matched_all && !out.is_empty() {
+                return out;
+            }
+        }
+        // Some producers use a 1-byte custom encoding even in literal strings.
+        let mut out = String::new();
+        let mut matched_all = true;
+        for &b in raw {
+            if let Some(s) = cmap.get(&[b][..]) {
+                out.push_str(s);
+            } else {
+                matched_all = false;
+                break;
+            }
+        }
+        if matched_all && !out.is_empty() {
+            return out;
+        }
+    }
+    decode_pdf_string_bytes(raw)
+}
+
 fn decode_hex_with_cmap(raw: &[u8], cmap: &HashMap<Vec<u8>, String>) -> String {
     if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
         return decode_pdf_string_bytes(raw);
@@ -955,7 +1004,8 @@ fn extract_text_from_content_stream(
     let mut spans: Vec<PdfSpan> = Vec::new();
     let mut i = 0usize;
     let mut in_text = false;
-    let mut last_tokens: Vec<Vec<u8>> = Vec::new();
+    // (is_hex_string, raw_bytes): avoid sentinel-byte collisions with CIDs starting in 0x01.
+    let mut last_tokens: Vec<(bool, Vec<u8>)> = Vec::new();
     let mut num_stack: Vec<f32> = Vec::new();
     let mut cur_x = 0.0_f32;
     let mut cur_y = 0.0_f32;
@@ -978,7 +1028,7 @@ fn extract_text_from_content_stream(
             && let Some((lit, next_i)) = parse_pdf_literal(stream, i)
         {
             if in_text {
-                last_tokens.push(lit);
+                last_tokens.push((false, lit));
             }
             i = next_i;
             continue;
@@ -988,10 +1038,7 @@ fn extract_text_from_content_stream(
             && let Some((hex, next_i)) = parse_pdf_hex(stream, i)
         {
             if in_text {
-                let mut tagged = Vec::with_capacity(hex.len() + 1);
-                tagged.push(0x01); // marker for hex string
-                tagged.extend_from_slice(&hex);
-                last_tokens.push(tagged);
+                last_tokens.push((true, hex));
             }
             i = next_i;
             continue;
@@ -1004,7 +1051,7 @@ fn extract_text_from_content_stream(
                 if stream[i] == b'('
                     && let Some((lit, next_i)) = parse_pdf_literal(stream, i)
                 {
-                    joined.push_str(&decode_pdf_string_bytes(&lit));
+                    joined.push_str(&decode_literal_with_cmap(&lit, cmap));
                     i = next_i;
                 } else if stream[i] == b'<'
                     && let Some((hex, next_i)) = parse_pdf_hex(stream, i)
@@ -1131,11 +1178,11 @@ fn extract_text_from_content_stream(
                 if op == b"'" || op == b"\"" {
                     cur_y -= if leading.abs() > 0.1 { leading } else { 14.0 };
                 }
-                if let Some(tok) = last_tokens.pop() {
-                    let s = if tok.first() == Some(&0x01) {
-                        decode_hex_with_cmap(&tok[1..], cmap)
+                if let Some((is_hex, tok)) = last_tokens.pop() {
+                    let s = if is_hex {
+                        decode_hex_with_cmap(&tok, cmap)
                     } else {
-                        decode_pdf_string_bytes(&tok)
+                        decode_literal_with_cmap(&tok, cmap)
                     };
                     push_pdf_span(&mut spans, cur_x, cur_y, s, has_pos);
                 }
@@ -1570,6 +1617,26 @@ fn breathe() {}
     }
 
     #[test]
+    fn docx_without_core_title_uses_first_heading_as_book_title() {
+        let mut docx_files = BTreeMap::new();
+        docx_files.insert(
+            "word/document.xml".into(),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+              <w:body>
+                <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>微光测试 · 第一章</w:t></w:r></w:p>
+                <w:p><w:r><w:t>风从窗边轻轻吹进来。</w:t></w:r></w:p>
+              </w:body>
+            </w:document>"#
+                .as_bytes()
+                .to_vec(),
+        );
+        let docx_bytes = pack(&docx_files).unwrap();
+        let epub = docx_to_epub(&docx_bytes, "test").unwrap();
+        assert_eq!(epub.title, "微光测试 · 第一章");
+    }
+
+    #[test]
     fn reflows_flate_compressed_pdf_with_cmap_and_utf16be_metadata_to_epub() {
         // Build a real compressed PDF with UTF-16BE Chinese title, a ToUnicode CMap, and FlateDecode text stream
         let cmap_stream = b"/CIDInit /ProcSet findresource begin\n1 beginbfchar\n<0001> <5FAE>\n<0002> <5149>\nendbfchar\nend\n";
@@ -1605,6 +1672,35 @@ fn breathe() {}
         // Scanned PDF without text stream should fail gracefully with a friendly message
         let scanned = b"%PDF-1.4\n1 0 obj\n<< /Subtype /Image >>\nstream\n\xFF\xD8\xFF\nendstream\nendobj\n%%EOF";
         assert!(pdf_to_epub(scanned, "scan").is_err());
+    }
+
+    #[test]
+    fn reflows_cid_pdf_whose_literal_strings_contain_two_byte_cmap_codes() {
+        // fpdf2/Type0 Identity-H reports often emit `(\x00\x01\x00\x02) Tj` rather
+        // than hex strings. The CMap must also decode adjacent literal tokens.
+        let cmap_stream = b"/CIDInit /ProcSet findresource begin\n1 beginbfchar\n<0001> <5FAE>\n<0002> <5149>\n<0003> <4E0E>\n<0004> <4E66>\nendbfchar\nend\n";
+        let page_content = b"BT\n/F1 14 Tf\n31 795 Td\n(\x00\x01\x00\x02\x00\x03\x00\x04) Tj\n0 -26 Td\n(\x00\x03\x00\x04) Tj\nET\n";
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n1 0 obj\n<< /Title (CID Sample) >>\nendobj\n");
+        pdf.extend_from_slice(
+            format!("2 0 obj\n<< /Length {} >>\nstream\n", cmap_stream.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(cmap_stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            format!("3 0 obj\n<< /Length {} >>\nstream\n", page_content.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(page_content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+
+        let epub = pdf_to_epub(&pdf, "fallback").unwrap();
+        let files = unpack(&epub.bytes).unwrap();
+        let c0 = std::str::from_utf8(&files["c0.xhtml"]).unwrap();
+        assert!(
+            c0.contains("微光与书"),
+            "literal CID string should decode through ToUnicode: {c0}"
+        );
+        assert!(c0.contains("与书"));
     }
 
     #[test]

@@ -1,0 +1,832 @@
+//! M2「书海」端到端：正向闭环 + 负向矩阵 + 重启恢复 + 硬禁用门禁。
+//!
+//! 全部走 `glow_core::online` 顶层 API 与 `glow_core::netguard` 加固通道；
+//! 上游由 `stub_servers`（回环 HTTP stub）提供，**不访问任何真实外网**。
+//! 负向用例逐条断言 `recorded_requests_for` 的实际请求次数（不重试 / 不跟随）。
+
+mod setup;
+mod stub_servers;
+
+use glow_core::{
+    BookSource, Location, OpdsFeedConfig, Store,
+    netguard::{self, NetworkPolicy},
+    online::{
+        self, AuthState, BookId, DownloadRequest, DownloadResolution, DownloadTicket, FormatOffer,
+        OnlineGate, ProviderContext, ProviderError, ProviderId, ProviderRegistration,
+        ProviderRegistry, SearchRequest, UserOpdsProvider,
+    },
+};
+use setup::GlowTestSetup;
+use std::{io::Write as _, path::Path, sync::Arc};
+use stub_servers::StubServers;
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+/// 固定时钟（2026-09-21 前后），让 provenance / TTL / 冷却判定可复现。
+const CLOCK_NOW: u64 = 1_790_000_000;
+
+const CONTAINER_XML: &str = r#"<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>"#;
+
+const OPF_XML: &str = r#"<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="id"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="id">x</dc:identifier><dc:title>t</dc:title><dc:creator>a</dc:creator><dc:language>zh-CN</dc:language></metadata><manifest><item id="c0" href="c0.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c0"/></spine></package>"#;
+
+// ───────────────────────────── 辅助 ─────────────────────────────
+
+fn user_opds_registry(feeds: Vec<OpdsFeedConfig>) -> ProviderRegistry {
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(ProviderRegistration {
+            id: ProviderId::new("user-opds"),
+            source_name: "自建 OPDS 书源".into(),
+            docs_url: "https://opds-spec.org/opds-1.2".into(),
+            tos_reviewed_at: "2026-12-18".into(),
+            allowed_hosts: vec!["127.0.0.1".into()],
+            auth: AuthState::Basic,
+            rate_limit_per_sec: 4,
+            burst: 8,
+            license: "用户自建书源（由该服务器自行声明）".into(),
+            provider: Arc::new(UserOpdsProvider::new(feeds)),
+        })
+        .expect("登记自建 OPDS 书源");
+    registry
+}
+
+fn ctx_for(setup: &GlowTestSetup, clock_now_secs: u64) -> ProviderContext {
+    ProviderContext::new(
+        online::default_cache_dir(setup.data_dir()),
+        NetworkPolicy::DevLoopback,
+        clock_now_secs,
+    )
+}
+
+fn production_ctx(setup: &GlowTestSetup) -> ProviderContext {
+    ProviderContext::new(
+        online::default_cache_dir(setup.data_dir()),
+        NetworkPolicy::Production,
+        CLOCK_NOW,
+    )
+}
+
+fn feed_config(stub: &StubServers, path: &str, name: &str) -> OpdsFeedConfig {
+    OpdsFeedConfig {
+        id: format!("feed-{name}"),
+        name: name.to_owned(),
+        url: stub.url(path),
+        acknowledged: true,
+    }
+}
+
+fn epub_ticket(url: &str) -> DownloadTicket {
+    DownloadTicket {
+        offer: FormatOffer {
+            format: "epub".into(),
+            mime: "application/epub+zip".into(),
+            size_bytes: None,
+            label: "EPUB".into(),
+            url_hash: online::url_hash(url),
+        },
+        expires_at: None,
+        expected_mime: "application/epub+zip".into(),
+        expected_size: None,
+        url: url.to_owned(),
+    }
+}
+
+fn wikisource_ticket(url: &str) -> DownloadTicket {
+    DownloadTicket {
+        offer: FormatOffer {
+            format: online::FORMAT_WIKISOURCE_JSON.into(),
+            mime: "application/json".into(),
+            size_bytes: None,
+            label: "官方 API 正文（本地转 EPUB）".into(),
+            url_hash: online::url_hash(url),
+        },
+        expires_at: None,
+        expected_mime: "application/json".into(),
+        expected_size: None,
+        url: url.to_owned(),
+    }
+}
+
+fn sample_epub() -> Vec<u8> {
+    glow_core::library::text_epub(
+        "第一章 远行\n火车驶过清晨的田野。\n第二章 归来\n灯火在远处的山坡亮起。",
+        "山坡灯火",
+        "陈风",
+    )
+    .expect("构造示例 EPUB")
+}
+
+fn opds_feed_xml(epub_href: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>微光测试书源</title>
+  <entry>
+    <id>urn:book:demo</id>
+    <title>山坡灯火</title>
+    <author><name>陈风</name></author>
+    <summary>一本适合睡前慢读的小书。</summary>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="{epub_href}"/>
+  </entry>
+  <entry>
+    <id>urn:book:unsafe</id>
+    <title>恶意本地路径</title>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="file:///etc/passwd"/>
+  </entry>
+</feed>"#
+    )
+}
+
+fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, data, deflate) in entries {
+        let method = if *deflate {
+            CompressionMethod::Deflated
+        } else {
+            CompressionMethod::Stored
+        };
+        writer
+            .start_file(
+                (*name).to_owned(),
+                SimpleFileOptions::default().compression_method(method),
+            )
+            .expect("start_file");
+        writer.write_all(data).expect("write zip entry");
+    }
+    writer.finish().expect("finish zip").into_inner()
+}
+
+fn contains_chinese(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+/// 从 `glow.db` 的 `books.book_json` 列读回 `source.kind`（等价于
+/// `json_extract(book_json,'$.source.kind')`：该列由 `SELECT book_json FROM books` 取出后反序列化）。
+fn db_source_kind(data_dir: &Path, book_id: &str) -> Option<String> {
+    let db = glow_core::db::Database::open(&data_dir.join("glow.db")).expect("打开 glow.db");
+    let state = db.load_state().expect("从 glow.db 读取状态")?;
+    state
+        .books
+        .iter()
+        .find(|book| book.id == book_id)
+        .and_then(|book| book.source.as_ref())
+        .map(|source| source.kind.clone())
+}
+
+/// 直接在 SQLite 文件（含 WAL）里找 `book_json` 列的原文片段。
+fn db_file_contains(data_dir: &Path, needle: &str) -> bool {
+    for name in ["glow.db", "glow.db-wal"] {
+        let Ok(bytes) = std::fs::read(data_dir.join(name)) else {
+            continue;
+        };
+        if bytes
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn requests(stub: &StubServers, path: &str) -> usize {
+    stub.recorded_requests_for(path).len()
+}
+
+// ───────────────────────────── 正向闭环 ─────────────────────────────
+
+#[test]
+fn online_search_detail_download_import_registers_provenance() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let epub = sample_epub();
+    stub.register_route(
+        "/opds/books/demo.epub",
+        "application/epub+zip",
+        epub.clone(),
+    );
+    stub.register_route(
+        "/opds/feed.xml",
+        "application/atom+xml; charset=utf-8",
+        opds_feed_xml("/opds/books/demo.epub").into_bytes(),
+    );
+
+    let registry = user_opds_registry(vec![feed_config(stub, "/opds/feed.xml", "微光测试书源")]);
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    // 1. search
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("山坡")).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    let outcome = &outcomes[0];
+    assert_eq!(outcome.provider.as_str(), "user-opds");
+    assert!(outcome.error.is_none(), "检索不应报错：{:?}", outcome.error);
+    let page = outcome.page.as_ref().expect("应有检索结果页");
+    assert_eq!(
+        page.items.len(),
+        1,
+        "file:// 条目必须被过滤，只剩 1 本可下载的书"
+    );
+    let summary = &page.items[0];
+    assert_eq!(summary.title, "山坡灯火");
+    assert_eq!(summary.author, "陈风");
+    assert_eq!(summary.formats.len(), 1);
+    assert_eq!(summary.formats[0].format, "epub");
+
+    // 2. detail
+    let book_ref = BookId {
+        provider: summary.id.provider.clone(),
+        value: summary.id.value.clone(),
+    };
+    let detail = online::detail(&registry, &ctx, &book_ref).unwrap();
+    assert_eq!(detail.summary.title, "山坡灯火");
+    assert_eq!(detail.provenance.source_name, "微光测试书源");
+    assert!(!detail.provenance.fetched_at.is_empty());
+    assert!(contains_chinese(&detail.provenance.license));
+
+    // 3. resolve_download(Ready)
+    let resolution = online::resolve_download(
+        &registry,
+        &ctx,
+        &DownloadRequest {
+            id: book_ref.clone(),
+            format: None,
+        },
+    )
+    .unwrap();
+    let ticket = match resolution {
+        DownloadResolution::Ready(ticket) => ticket,
+        other => panic!("自建 OPDS 应返回 Ready，实际：{other:?}"),
+    };
+    assert_eq!(ticket.expected_mime, "application/epub+zip");
+    assert_eq!(ticket.offer.url_hash, online::url_hash(&ticket.url));
+
+    // 4. fetch_ready_ticket（加固通道：Content-Type + 魔数 + 拒 DRM + 大小上限）
+    let bytes = online::fetch_ready_ticket(&ctx, &ticket).unwrap();
+    assert_eq!(bytes, epub, "取回的字节必须与书源提供的 EPUB 完全一致");
+
+    // 5. import_epub_bytes_with_source（desktop 的 verified 判定：user-opds 视为已核验）
+    let verified = book_ref.provider.as_str() == "user-opds"
+        || (!detail.provenance.sha256.is_empty()
+            && online::sha256_hex(&bytes) == detail.provenance.sha256);
+    let source = BookSource::from_provenance(
+        "online",
+        &detail.provenance,
+        &ticket.offer.url_hash,
+        verified,
+    );
+    let mut store = setup.open_store().unwrap();
+    let book_id = store
+        .import_epub_bytes_with_source(bytes.clone(), "online", &["书海"], source.clone())
+        .unwrap();
+
+    // 6. 落盘断言
+    assert!(
+        setup
+            .data_dir()
+            .join("books")
+            .join(&book_id)
+            .join("book.epub")
+            .exists(),
+        "books/<id>/book.epub 必须存在"
+    );
+
+    // 7. provenance 断言（来源名 / host / fetched_at / url_hash / license / verified）
+    let stored = store
+        .state
+        .books
+        .iter()
+        .find(|book| book.id == book_id)
+        .expect("书应在书架上");
+    let stored_source = stored.source.as_ref().expect("必须带 provenance");
+    assert_eq!(stored_source.kind, "online");
+    assert_eq!(stored_source.name, "微光测试书源");
+    assert_eq!(stored_source.host, "127.0.0.1");
+    assert_eq!(stored_source.fetched_at, detail.provenance.fetched_at);
+    assert_eq!(stored_source.url_hash, ticket.offer.url_hash);
+    assert_eq!(
+        stored_source.license.as_deref(),
+        Some(detail.provenance.license.as_str())
+    );
+    assert!(stored_source.verified, "user-opds 来源应标记为已核验");
+    assert!(stored.tags.iter().any(|tag| tag == "书海"));
+
+    // 8. 旧路径零回归：import_epub_bytes_tagged 不写 provenance
+    let legacy_bytes =
+        glow_core::library::text_epub("旧路径回归\n这一本不带来源。", "旧路径", "测试").unwrap();
+    let legacy_id = store
+        .import_epub_bytes_tagged(legacy_bytes, "digest", &["慢读箱"])
+        .unwrap();
+    let legacy = store
+        .state
+        .books
+        .iter()
+        .find(|book| book.id == legacy_id)
+        .unwrap();
+    assert!(legacy.source.is_none(), "旧入口不得写入 provenance");
+    drop(store);
+
+    // 9. DB 断言：book_json 中的 source.kind 非空
+    assert_eq!(
+        db_source_kind(setup.data_dir(), &book_id).as_deref(),
+        Some("online"),
+        "glow.db 的 book_json 必须带 source.kind"
+    );
+    assert!(
+        db_file_contains(setup.data_dir(), "\"source\":{\"kind\":\"online\""),
+        "books.book_json 原文中必须含 source.kind"
+    );
+    assert!(
+        db_source_kind(setup.data_dir(), &legacy_id).is_none(),
+        "旧路径入库的书不得带 source"
+    );
+
+    assert_eq!(
+        requests(stub, "/opds/books/demo.epub"),
+        1,
+        "EPUB 只应下载 1 次"
+    );
+    println!(
+        "[matrix] 正向闭环：目录请求 {} 次（search / detail / resolve_download 各 1 次），EPUB 下载 1 次",
+        requests(stub, "/opds/feed.xml")
+    );
+}
+
+// ───────────────────────────── 负向矩阵 ─────────────────────────────
+
+#[test]
+fn human_verification_challenge_is_not_retried() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_route_with_status(
+        "/opds/challenge.xml",
+        403,
+        "text/html; charset=utf-8",
+        b"<html><body>Checking your browser before accessing this site.</body></html>".to_vec(),
+    );
+    let registry = user_opds_registry(vec![feed_config(stub, "/opds/challenge.xml", "挑战书源")]);
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("山坡")).unwrap();
+    let err = outcomes[0].error.clone().expect("必须报错");
+    assert_eq!(err, ProviderError::HumanVerificationRequired);
+    assert!(contains_chinese(&err.to_string()));
+    assert_eq!(
+        requests(stub, "/opds/challenge.xml"),
+        1,
+        "403 人机验证只允许发 1 次请求，不得重试"
+    );
+    println!("[matrix] 403 + Checking your browser：1 次请求");
+}
+
+#[test]
+fn rate_limited_respects_retry_after_without_auto_retry() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_route_full(
+        "/opds/rate.xml",
+        429,
+        "text/plain; charset=utf-8",
+        vec![("Retry-After".to_owned(), "2".to_owned())],
+        b"slow down".to_vec(),
+    );
+    let registry = user_opds_registry(vec![feed_config(stub, "/opds/rate.xml", "限流书源")]);
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let first = online::search_all(&registry, &ctx, &SearchRequest::new("山坡")).unwrap();
+    match first[0].error.clone().expect("必须报错") {
+        ProviderError::RateLimited { retry_after_secs } => {
+            assert!(
+                retry_after_secs >= 2,
+                "必须尊重 Retry-After: 2，实际 {retry_after_secs}"
+            );
+        }
+        other => panic!("应为 RateLimited，实际 {other:?}"),
+    }
+    assert_eq!(requests(stub, "/opds/rate.xml"), 1);
+
+    // 冷却期内再次调用：不得发任何请求。
+    let second = online::search_all(&registry, &ctx, &SearchRequest::new("山坡")).unwrap();
+    assert!(matches!(
+        second[0].error,
+        Some(ProviderError::RateLimited { .. })
+    ));
+    assert_eq!(requests(stub, "/opds/rate.xml"), 1, "不得自动重试");
+
+    // 调用方显式退避（时钟 +2s）后才发出第 2 次请求。
+    let later = ctx_for(&setup, CLOCK_NOW + 2);
+    let third = online::search_all(&registry, &later, &SearchRequest::new("山坡")).unwrap();
+    assert!(third[0].error.is_some());
+    assert_eq!(requests(stub, "/opds/rate.xml"), 2, "显式退避后才发第 2 次");
+    println!("[matrix] 429 + Retry-After: 2：首次 1 次；冷却期内 0 次；显式退避后累计 2 次");
+}
+
+#[test]
+fn refuses_redirect_into_private_or_metadata_addresses() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_redirect(
+        "/redir/metadata",
+        302,
+        "http://169.254.169.254/latest/meta-data/",
+    );
+    stub.register_redirect("/redir/lan", 302, "http://10.0.0.1/");
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let metadata = online::fetch_ready_ticket(&ctx, &epub_ticket(&stub.url("/redir/metadata")));
+    let err = metadata.expect_err("跳到云元数据地址必须被拒绝");
+    assert!(
+        err.to_string().contains("内网或保留地址"),
+        "错误文案应说明拒绝原因：{err}"
+    );
+    assert_eq!(requests(stub, "/redir/metadata"), 1, "只允许发出初始请求");
+
+    let lan = online::fetch_ready_ticket(&ctx, &epub_ticket(&stub.url("/redir/lan")));
+    let err = lan.expect_err("跳到私网地址必须被拒绝");
+    assert!(err.to_string().contains("内网或保留地址"), "{err}");
+    assert_eq!(requests(stub, "/redir/lan"), 1);
+
+    assert_eq!(
+        stub.recorded_requests().len(),
+        2,
+        "两次初始请求之外不得有任何其它请求"
+    );
+    println!("[matrix] 302 → 169.254.169.254 / 10.0.0.1：各 1 次请求，目标跳 0 次");
+}
+
+#[test]
+fn refuses_the_fourth_redirect() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_redirect("/h1", 302, "/h2");
+    stub.register_redirect("/h2", 302, "/h3");
+    stub.register_redirect("/h3", 302, "/h4");
+    stub.register_redirect("/h4", 302, "/h5");
+    stub.register_route("/h5", "application/epub+zip", sample_epub());
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let err = online::fetch_ready_ticket(&ctx, &epub_ticket(&stub.url("/h1")))
+        .expect_err("第 4 跳必须被拒绝");
+    assert!(
+        err.to_string().contains("重定向次数超过 3 次"),
+        "错误文案应说明跳数上限：{err}"
+    );
+    for path in ["/h1", "/h2", "/h3", "/h4"] {
+        assert_eq!(requests(stub, path), 1, "{path} 应各请求 1 次");
+    }
+    assert_eq!(requests(stub, "/h5"), 0, "第 4 跳的目标不得被请求");
+    println!("[matrix] 302×4：h1..h4 各 1 次（共 4 次），第 4 跳目标 0 次");
+}
+
+#[test]
+fn rejects_plain_http_and_dangerous_schemes() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let ctx = production_ctx(&setup);
+
+    for url in [
+        "http://example.com/book.epub",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:text/html,<script>1</script>",
+    ] {
+        let err = online::fetch_ready_ticket(&ctx, &epub_ticket(url))
+            .expect_err("非 HTTPS / 危险协议必须被拒绝");
+        assert!(
+            contains_chinese(&err.to_string()),
+            "{url} 错误必须是中文：{err}"
+        );
+    }
+    assert_eq!(
+        stub.recorded_requests().len(),
+        0,
+        "被拒绝的地址不得发出任何请求"
+    );
+
+    // DevLoopback 例外：只有回环 http 允许。
+    assert!(
+        netguard::validate_remote_url("http://127.0.0.1:9/x", &NetworkPolicy::DevLoopback).is_ok()
+    );
+    assert!(
+        netguard::validate_remote_url("http://example.com/x", &NetworkPolicy::DevLoopback).is_err()
+    );
+    println!("[matrix] 非 HTTPS / javascript: / file: / data:：0 次请求");
+}
+
+#[test]
+fn aborts_streaming_download_at_the_first_byte_over_the_limit() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let total = 48 * 1024 * 1024u64;
+    stub.register_stream_route("/big.epub", "application/epub+zip", total, 64 * 1024);
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let err = online::fetch_ready_ticket(&ctx, &epub_ticket(&stub.url("/big.epub")))
+        .expect_err("超过 32 MB 必须被拒绝");
+    assert!(err.to_string().contains("32 MB"), "错误文案：{err}");
+    assert_eq!(requests(stub, "/big.epub"), 1);
+    let written = stub.bytes_written_for("/big.epub");
+    assert!(
+        written < total,
+        "必须在流式读取到第 MAX+1 字节时中止，而不是先缓冲全量（实际写出 {written} / {total}）"
+    );
+    println!(
+        "[matrix] 响应体 48 MB（分块无 Content-Length）：1 次请求，服务端实际写出 {written} / {total} 字节"
+    );
+}
+
+#[test]
+fn rejects_html_disguised_as_epub() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_route(
+        "/fake.epub",
+        "text/html; charset=utf-8",
+        "<html><body>这不是一本书</body></html>".as_bytes().to_vec(),
+    );
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let err = online::fetch_ready_ticket(&ctx, &epub_ticket(&stub.url("/fake.epub")))
+        .expect_err("text/html 冒充 EPUB 必须被拒绝");
+    assert!(err.to_string().contains("text/html"), "错误文案：{err}");
+    assert_eq!(requests(stub, "/fake.epub"), 1);
+    println!("[matrix] Content-Type: text/html 冒充 EPUB：1 次请求");
+}
+
+#[test]
+fn rejects_bad_magic_disguised_as_epub() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_route(
+        "/fake-pdf.epub",
+        "application/epub+zip",
+        b"%PDF-1.7\n%fake".to_vec(),
+    );
+    stub.register_route(
+        "/fake-text.epub",
+        "application/epub+zip",
+        "这只是纯文本，不是 EPUB。".as_bytes().to_vec(),
+    );
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    for path in ["/fake-pdf.epub", "/fake-text.epub"] {
+        let err = online::fetch_ready_ticket(&ctx, &epub_ticket(&stub.url(path))).unwrap_err();
+        assert!(
+            err.to_string().contains("不是有效的 EPUB"),
+            "{path} 错误文案：{err}"
+        );
+        assert_eq!(requests(stub, path), 1);
+    }
+    println!("[matrix] 魔数不符（%PDF- / 纯文本）：各 1 次请求");
+}
+
+#[test]
+fn rejects_drm_encrypted_epub() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let drm = build_zip(&[
+        ("mimetype", b"application/epub+zip", false),
+        ("META-INF/container.xml", CONTAINER_XML.as_bytes(), false),
+        (
+            "META-INF/encryption.xml",
+            b"<encryption><EncryptedData/></encryption>",
+            true,
+        ),
+        ("book.opf", OPF_XML.as_bytes(), true),
+    ]);
+    stub.register_route("/drm.epub", "application/epub+zip", drm);
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let err = online::fetch_ready_ticket(&ctx, &epub_ticket(&stub.url("/drm.epub")))
+        .expect_err("加密 EPUB 必须被拒绝");
+    assert!(err.to_string().contains("DRM"), "错误文案：{err}");
+    assert_eq!(requests(stub, "/drm.epub"), 1);
+    println!("[matrix] 加密 EPUB（META-INF/encryption.xml）：1 次请求");
+}
+
+#[test]
+fn rejects_zip_bomb_over_unpacked_limit() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let payload = vec![0u8; 4 * 1024 * 1024];
+    let mut entries: Vec<(String, &[u8], bool)> = vec![
+        ("mimetype".to_owned(), b"application/epub+zip", false),
+        (
+            "META-INF/container.xml".to_owned(),
+            CONTAINER_XML.as_bytes(),
+            false,
+        ),
+        ("book.opf".to_owned(), OPF_XML.as_bytes(), false),
+    ];
+    let names: Vec<String> = (0..26).map(|i| format!("bomb-{i}.bin")).collect();
+    for name in &names {
+        entries.push((name.clone(), payload.as_slice(), true));
+    }
+    let borrowed: Vec<(&str, &[u8], bool)> = entries
+        .iter()
+        .map(|(name, data, deflate)| (name.as_str(), *data, *deflate))
+        .collect();
+    let bomb = build_zip(&borrowed);
+    assert!(
+        bomb.len() < 8 * 1024 * 1024,
+        "压缩包本身必须远小于解压总量（实际 {} 字节）",
+        bomb.len()
+    );
+    stub.register_route("/bomb.epub", "application/epub+zip", bomb);
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let err = online::fetch_ready_ticket(&ctx, &epub_ticket(&stub.url("/bomb.epub")))
+        .expect_err("解压总量超过 100 MB 必须被拒绝");
+    assert!(
+        err.to_string().contains("解压后总量超过 100 MB"),
+        "错误文案：{err}"
+    );
+    assert_eq!(requests(stub, "/bomb.epub"), 1);
+    println!("[matrix] 解压总量 104 MB 的 zip bomb：1 次请求");
+}
+
+#[test]
+fn upstream_structure_change_returns_chinese_error_without_panic() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    // ① OPDS 目录缺少 <feed> 根节点
+    stub.register_route(
+        "/opds/not-a-feed.xml",
+        "application/atom+xml; charset=utf-8",
+        "<html><body>上游改版了</body></html>".as_bytes().to_vec(),
+    );
+    // ② 官方 JSON 缺少字段（parse / text）
+    stub.register_route(
+        "/w/missing-parse.php",
+        "application/json",
+        br#"{"query":{}}"#.to_vec(),
+    );
+    stub.register_route(
+        "/w/missing-text.php",
+        "application/json",
+        br#"{"parse":{"title":"x"}}"#.to_vec(),
+    );
+    let registry = user_opds_registry(vec![feed_config(stub, "/opds/not-a-feed.xml", "改版书源")]);
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("山坡")).unwrap();
+    let err = outcomes[0].error.clone().expect("上游结构变化必须报错");
+    let text = err.to_string();
+    assert!(contains_chinese(&text), "错误必须是中文：{text}");
+    assert!(
+        text.contains("OPDS"),
+        "错误应点明不是有效 OPDS 目录：{text}"
+    );
+    assert_eq!(requests(stub, "/opds/not-a-feed.xml"), 1);
+
+    for path in ["/w/missing-parse.php", "/w/missing-text.php"] {
+        let err = online::fetch_ready_ticket(&ctx, &wikisource_ticket(&stub.url(path)))
+            .expect_err("JSON 缺字段必须报错");
+        assert_eq!(
+            err,
+            ProviderError::UpstreamChanged,
+            "{path} 应为 UpstreamChanged"
+        );
+        assert!(contains_chinese(&err.to_string()));
+    }
+    assert_eq!(requests(stub, "/w/"), 2);
+    println!("[matrix] 上游结构变化：OPDS 1 次 + JSON 2 次，均为中文错误且不 panic");
+}
+
+// ───────────────────────────── 硬禁用门禁 ─────────────────────────────
+
+#[test]
+fn hard_disable_gate_requires_hardening_and_design_version() {
+    assert_eq!(
+        online::online_gate_for(false, "2.4"),
+        OnlineGate::DisabledHardening
+    );
+    assert_eq!(
+        online::online_gate_for(true, "2.3"),
+        OnlineGate::DisabledDesignVersion
+    );
+    assert_ne!(online::online_gate_for(false, "2.4"), OnlineGate::Enabled);
+    assert_ne!(online::online_gate_for(true, "2.3"), OnlineGate::Enabled);
+
+    // 当前构建的门禁与 online_enabled() 必须一致（加固完成 + 设计规格 v2.4 → 启用）。
+    assert_eq!(
+        online::online_enabled(),
+        matches!(online::online_gate(), OnlineGate::Enabled)
+    );
+
+    let message = online::ONLINE_DISABLED_MESSAGE_ZH;
+    assert!(contains_chinese(message), "禁用文案必须是中文");
+    assert!(!message.contains("即将上线"), "禁用文案不得是「即将上线」");
+    assert!(!message.contains("敬请期待"), "禁用文案不得是「敬请期待」");
+    assert!(
+        message.contains("OPDS 书源") || message.contains("导入"),
+        "禁用文案必须给出可执行的替代路径：{message}"
+    );
+}
+
+// ───────────────────────────── 重启恢复 ─────────────────────────────
+
+#[test]
+fn restart_preserves_online_book_provenance_and_reading_position() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let epub = sample_epub();
+    stub.register_route(
+        "/opds/books/demo.epub",
+        "application/epub+zip",
+        epub.clone(),
+    );
+    stub.register_route(
+        "/opds/feed.xml",
+        "application/atom+xml; charset=utf-8",
+        opds_feed_xml("/opds/books/demo.epub").into_bytes(),
+    );
+
+    // GLOW_DATA_DIR 隔离：把本用例的数据目录登记为应用根目录。
+    // SAFETY：本测试二进制里没有其它用例读取 GLOW_DATA_DIR（其余用例都用显式路径）。
+    unsafe { std::env::set_var("GLOW_DATA_DIR", setup.data_dir()) };
+    assert_eq!(Store::default_root().unwrap(), setup.data_dir());
+
+    let registry = user_opds_registry(vec![feed_config(stub, "/opds/feed.xml", "微光测试书源")]);
+    let ctx = ctx_for(&setup, CLOCK_NOW);
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("山坡")).unwrap();
+    let summary = &outcomes[0].page.as_ref().unwrap().items[0];
+    let book_ref = BookId {
+        provider: summary.id.provider.clone(),
+        value: summary.id.value.clone(),
+    };
+    let detail = online::detail(&registry, &ctx, &book_ref).unwrap();
+    let ticket = match online::resolve_download(
+        &registry,
+        &ctx,
+        &DownloadRequest {
+            id: book_ref.clone(),
+            format: None,
+        },
+    )
+    .unwrap()
+    {
+        DownloadResolution::Ready(ticket) => ticket,
+        other => panic!("应为 Ready，实际 {other:?}"),
+    };
+    let bytes = online::fetch_ready_ticket(&ctx, &ticket).unwrap();
+    let source =
+        BookSource::from_provenance("online", &detail.provenance, &ticket.offer.url_hash, true);
+
+    let book_id = {
+        let mut store = Store::open(setup.data_dir().to_path_buf()).unwrap();
+        let book_id = store
+            .import_epub_bytes_with_source(bytes, "online", &["书海"], source.clone())
+            .unwrap();
+        let cfi = "epubcfi(/6/2!/4/2,/1:0,/1:12)".to_owned();
+        {
+            let book = store
+                .state
+                .books
+                .iter_mut()
+                .find(|book| book.id == book_id)
+                .expect("书应在书架上");
+            book.progress = Some(0.42);
+            book.chapter = Some("第二章 归来".into());
+            book.location = Some(Location {
+                book_id: book_id.clone(),
+                cfi: cfi.clone(),
+            });
+        }
+        store.save().unwrap();
+        book_id
+    };
+
+    // 重启：重新打开同一个 root
+    let reopened = Store::open(Store::default_root().unwrap()).unwrap();
+    let book = reopened
+        .state
+        .books
+        .iter()
+        .find(|book| book.id == book_id)
+        .expect("重启后书仍在");
+    assert_eq!(book.title, "山坡灯火");
+    assert_eq!(book.format, "online");
+    assert_eq!(book.progress, Some(0.42));
+    assert_eq!(book.chapter.as_deref(), Some("第二章 归来"));
+    assert_eq!(
+        book.location.as_ref().map(|loc| loc.cfi.as_str()),
+        Some("epubcfi(/6/2!/4/2,/1:0,/1:12)")
+    );
+    let stored_source = book.source.as_ref().expect("重启后 provenance 仍在");
+    assert_eq!(stored_source, &source);
+    assert!(stored_source.verified);
+    assert!(
+        setup
+            .data_dir()
+            .join("books")
+            .join(&book_id)
+            .join("book.epub")
+            .exists()
+    );
+    drop(reopened);
+
+    assert_eq!(
+        db_source_kind(setup.data_dir(), &book_id).as_deref(),
+        Some("online"),
+        "重启后 glow.db 中的 provenance 仍在"
+    );
+}
