@@ -1124,6 +1124,45 @@ input[type="range"]::-moz-range-thumb {
   transform: translateX(-50%);
 }
 
+/* "A little longer" button that sits under the ending hint. It is positioned from JS so it can
+   never overlap the hint (the hint may wrap on narrow windows). */
+.sleep-hint-extend {
+  position: fixed;
+  inset-block-start: 108px;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  min-block-size: 32px;
+  padding: 5px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-popover);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  letter-spacing: 0.01em;
+  cursor: pointer;
+  box-shadow: 0 12px 30px var(--shadow-ambient);
+  transition: background-color var(--dur-ui) var(--ease-out), border-color var(--dur-ui) var(--ease-out);
+}
+
+.sleep-hint-extend[hidden] {
+  display: none;
+}
+
+.sleep-hint-extend:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.sleep-hint-extend:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+html[data-reduced-motion="true"] .sleep-hint-extend {
+  transition: none;
+}
+
 /* First-focus keyboard cheat-sheet: floats above the FM tick band, out of flow, no pointer. */
 .fm-dial-hint {
   position: absolute;

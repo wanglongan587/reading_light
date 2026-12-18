@@ -44,6 +44,7 @@ const FM_MAX = 108.0;
 
 /** Final-minute window for the sleep-timer ending hint (host refreshes the state every second here). */
 const SLEEP_HINT_WINDOW_SECS = 60;
+const SLEEP_EXTEND_MINUTES = 15;
 /** Coalesces bursts of lyric updates so the polite live region speaks one line, not every tick. */
 const LYRIC_DEBOUNCE_MS = 200;
 /** Matches the CSS fade of the dial cheat-sheet before it leaves the accessibility tree. */
@@ -163,6 +164,7 @@ export class RadioUiController {
   private readonly toastRegion = document.getElementById('toast-region')!;
   private readonly srLive = document.getElementById('sr-live')!;
   private readonly sleepHint = document.getElementById('sleep-hint')!;
+  private readonly sleepHintExtend = document.getElementById('sleep-hint-extend') as HTMLButtonElement;
   private readonly fmRibbon = document.getElementById('fm-ribbon')!;
   private readonly fmDialHint = document.getElementById('fm-dial-hint')!;
 
@@ -218,6 +220,7 @@ export class RadioUiController {
     this.bindPopovers();
     this.bindSliders();
     this.bindFmDial();
+    this.bindSleepHintExtend();
     this.bindDialHint();
     this.bindTopIdle();
     this.bindTextRectObserver();
@@ -652,7 +655,16 @@ export class RadioUiController {
     if (show !== this.sleepHintShown) {
       this.sleepHintShown = show;
       this.sleepHint.dataset.visible = show ? 'true' : 'false';
+      this.sleepHintExtend.hidden = !show;
     }
+    if (show) this.positionSleepHintExtend();
+  }
+
+  /** Keep the extend button just under the hint, whatever height the hint wraps to. */
+  private positionSleepHintExtend(): void {
+    const rect = this.sleepHint.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    this.sleepHintExtend.style.insetBlockStart = `${Math.round(rect.bottom + 8)}px`;
   }
 
   /** The volume readout is a percentage, so the slider must speak a percentage too. */
@@ -670,6 +682,16 @@ export class RadioUiController {
 
   private emitAction(action: RadioUiAction): void {
     this.callbacks.onEmit({ kind: 'action', action });
+  }
+
+  private bindSleepHintExtend(): void {
+    this.sleepHintExtend.addEventListener('click', () => {
+      // Adds time on top of whatever is left; the host never switches the timer off this way.
+      this.callbacks.onEmit({
+        kind: 'action',
+        action: { extend_sleep_timer: { minutes: SLEEP_EXTEND_MINUTES } },
+      });
+    });
   }
 
   private bindActions(): void {

@@ -335,6 +335,28 @@ test.describe('Living Sanctuary Radio Canvas2D Fallback', () => {
     expect(overlapsLyricCard).toBe(false);
     await expect(page.locator('#btn-sleep-timer')).toHaveAttribute('aria-pressed', 'true');
 
+    // The extend button appears with the hint and asks the host for 15 more minutes without
+    // ever cycling (cycling could switch the timer off at the 60-minute step).
+    const extendBtn = page.locator('#sleep-hint-extend');
+    await expect(extendBtn).toBeVisible();
+    await expect(extendBtn).toHaveText('再听 15 分钟');
+    await page.evaluate(() => {
+      if (window.__glowRadioEvents) window.__glowRadioEvents.length = 0;
+    });
+    await extendBtn.click();
+    expect(
+      await page.evaluate(() =>
+        (window.__glowRadioEvents ?? []).some(
+          (ev) =>
+            ev.kind === 'action' &&
+            typeof ev.action === 'object' &&
+            ev.action !== null &&
+            'extend_sleep_timer' in ev.action &&
+            (ev.action as { extend_sleep_timer: { minutes: number } }).extend_sleep_timer.minutes === 15,
+        ),
+      ),
+    ).toBe(true);
+
     // Pause and resume must not touch the timer: no sleep event is emitted and the countdown
     // keeps running (the host keeps sending a shrinking sleep_remaining_secs).
     await page.evaluate(() => {
