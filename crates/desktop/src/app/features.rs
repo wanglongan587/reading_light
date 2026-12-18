@@ -11,6 +11,14 @@ pub(super) struct CompletionUiState {
     pub custom_mode: bool,
 }
 
+/// AI 共读引用条目（UI 侧形状）：点击后发 `Action::Locate(cfi)` 回到原文。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompanionEvidenceRow {
+    pub id: String,
+    pub quote: String,
+    pub cfi: String,
+}
+
 impl ReadingApp {
     pub(super) fn inline_completion_book_id(&self) -> Option<String> {
         self.spoilers
@@ -2777,6 +2785,24 @@ impl ReadingApp {
                     .into()
                 });
             }
+            Action::ToggleBookStyle => {
+                self.store.state.reader_book_style = !self.store.state.reader_book_style;
+                self.configure(cx);
+                self.save();
+                self.notice = Some(if self.store.state.reader_book_style {
+                    self.tr(
+                        "已开启书籍体例：正文首行缩进并两端对齐。",
+                        "Book typography enabled: first-line indent with justified prose.",
+                    )
+                    .into()
+                } else {
+                    self.tr(
+                        "已关闭书籍体例，正文回到主题默认排印。",
+                        "Book typography disabled; prose returns to the theme defaults.",
+                    )
+                    .into()
+                });
+            }
             Action::InspectThemePackage(path) => {
                 let preview = glow_core::theme::inspect_theme_package(&path)?;
                 self.open_modal(
@@ -3961,6 +3987,90 @@ impl ReadingApp {
 
     // ================= UI: Spoiler-Free AI Companion Drawer =================
     #[inline(never)]
+    /// 当前共读缓存里可回原文的引用条目。
+    // TODO(core-evidence): `glow_core::BookCompanionCache` 目前没有任何证据字段
+    // （见 docs/research/round2/R07-ai-companion.md §D 与差距表 #1），因此这里恒返回空列表，
+    // 共读抽屉不渲染引用区——宁可不显示，也不拿模型复述或模板充当引文。
+    // core 落地后需要的字段与形状（全部 `#[serde(default)]`，不破坏现有同步 / 备份契约）：
+    //   `BookCompanionCache { …, evidence: Vec<CompanionEvidence> }`
+    //   `CompanionEvidence { id: String, chapter_index: usize, start_char: usize, end_char: usize, cfi: String, quote: String }`
+    //   - `quote` 必须是本地取回的原文，不得是模型复述；
+    //   - `cfi` 必须落在已读边界内（`cfi_within_parsed_boundary`）。
+    pub(super) fn companion_evidence_rows(&self) -> Vec<CompanionEvidenceRow> {
+        Vec::new()
+    }
+
+    /// 引用条目的点击动作：回到原文（`locate(cfi)`）。
+    pub(super) fn companion_evidence_action(row: &CompanionEvidenceRow) -> Action {
+        Action::Locate(row.cfi.clone())
+    }
+
+    /// 引用区：每条引用一个可点击条目，点击 / Enter / Space 发 `Action::Locate(cfi)`。
+    fn companion_evidence_section(
+        &self,
+        rows: &[CompanionEvidenceRow],
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        let mut section = v_flex()
+            .id("companion-evidence-section")
+            .debug_selector(|| "companion-evidence-section".into())
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(self.tr(
+                        "原文依据 · 点一条就回到那句话",
+                        "Evidence in the text · click one to jump back",
+                    )),
+            );
+        for (idx, row) in rows.iter().enumerate() {
+            let click_row = row.clone();
+            let key_row = row.clone();
+            section = section.child(
+                div()
+                    .id(SharedString::from(format!("companion-evidence-{idx}")))
+                    .debug_selector(move || format!("companion-evidence-{idx}"))
+                    .role(Role::Button)
+                    .aria_label(row.quote.clone())
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_2()
+                    .border_l_2()
+                    .border_color(rgb(hex(&t.accent)).opacity(0.45))
+                    .hover(|style| style.bg(self.hover_surface()))
+                    .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Self::companion_evidence_action(&click_row), window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.act(Self::companion_evidence_action(&key_row), window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.display_font())
+                            .line_height(relative(1.6))
+                            .text_color(rgb(hex(&t.text)))
+                            .child(format!("“{}”", row.quote)),
+                    ),
+            );
+        }
+        section
+    }
+
     pub(super) fn drawer_companion(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let dark = self.is_dark();
@@ -4286,6 +4396,11 @@ impl ReadingApp {
                     );
                 }
                 panel = panel.child(threads_box);
+            }
+            // 引用区：只渲染 core 提供的真实证据条目（当前为空，见 `companion_evidence_rows`）。
+            let evidence_rows = self.companion_evidence_rows();
+            if !evidence_rows.is_empty() {
+                panel = panel.child(self.companion_evidence_section(&evidence_rows, cx));
             }
         } else {
             // ===== Tab 1: Interactive Character Relationship Constellation Graph =====
@@ -5906,6 +6021,67 @@ impl ReadingApp {
                         .disabled(self.ai_test_rx.is_some()),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// 偏好设置 → 阅读空间：书籍体例开关（首行缩进 + 两端对齐）。
+    /// 状态真源是 `State::reader_book_style`，经 `BridgeTheme.book_style` 下发给正文 WebView。
+    pub(super) fn settings_reading_card(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let is_dark = self.is_dark();
+        v_flex()
+            .id("settings-reading-card")
+            .debug_selector(|| "settings-reading-card".into())
+            .p_5()
+            .gap_4()
+            .rounded_2xl()
+            .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.90 } else { 0.94 }))
+            .border_1()
+            .border_color(self.border_subtle())
+            .shadow_sm()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.accent)))
+                            .child(self.tr("正文排印", "Prose typesetting")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_HEADING))
+                            .font_family(self.display_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(self.tr("书籍体例", "Book Typography")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(
+                                "只影响书页正文，不改字号、行距与版心。",
+                                "Applies to book pages only; font size, line height and measure stay unchanged.",
+                            )),
+                    ),
+            )
+            .child(self.render_switch_setting_row(
+                "toggle-book-style",
+                self.tr(
+                    "书籍体例（首行缩进 + 两端对齐）",
+                    "Book typography (first-line indent + justified)",
+                ),
+                self.tr(
+                    "像纸质书一样首行缩进两格并两端对齐，段间不再留空行。",
+                    "Indents the first line and justifies prose like a printed book, without paragraph gaps.",
+                ),
+                self.store.state.reader_book_style,
+                Action::ToggleBookStyle,
+                cx,
+            ))
             .into_any_element()
     }
 

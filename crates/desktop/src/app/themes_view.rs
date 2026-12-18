@@ -636,6 +636,7 @@ impl ReadingApp {
                                 ),
                         ),
                 );
+                inner = inner.child(self.settings_reading_card(cx));
             }
             SettingsTab::Ai => {
                 inner = inner.child(self.settings_ai_card(cx));

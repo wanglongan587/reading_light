@@ -1115,24 +1115,26 @@ impl ReadingApp {
                             )),
                     );
                 } else {
+                    let total = self.search_results.len();
                     content =
                         content.child(
                             h_flex()
+                                .w_full()
                                 .justify_between()
                                 .items_center()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .px_2p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(rgb(hex(&t.accent)).opacity(0.12))
+                                        .id("search-result-count")
+                                        .debug_selector(|| "search-result-count".into())
                                         .text_size(px(TEXT_SM))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.accent)))
+                                        .text_color(rgb(hex(&t.text)))
                                         .child(if self.locale().is_english() {
-                                            format!("{} matches", self.search_results.len())
+                                            format!("{total} results")
                                         } else {
-                                            format!("找到 {} 处", self.search_results.len())
+                                            format!("共 {total} 条")
                                         }),
                                 )
                                 .child(
@@ -1146,36 +1148,98 @@ impl ReadingApp {
                                         )),
                                 ),
                         );
-                    for hit in &self.search_results {
-                        let chapter = if hit.chapter.is_empty() {
+                    let query = self.search_query.clone();
+                    for (group_idx, (chapter, hit_indices)) in
+                        group_search_hits_by_chapter(&self.search_results)
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let chapter_label = if chapter.trim().is_empty() {
                             self.tr("书中位置", "Passage").to_owned()
                         } else {
-                            hit.chapter.clone()
+                            chapter
                         };
-                        let excerpt = hit.excerpt.chars().take(86).collect::<String>();
-                        content = content.child(
-                            v_flex()
+                        let mut group = v_flex()
+                            .id(SharedString::from(format!("search-group-{group_idx}")))
+                            .debug_selector(move || format!("search-group-{group_idx}"))
+                            .w_full()
+                            .min_w_0()
+                            .gap_0()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .pt_2()
+                                    .pb_1()
+                                    .text_size(px(TEXT_SM))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .text_ellipsis()
+                                    .child(chapter_label),
+                            );
+                        for idx in hit_indices {
+                            let hit = &self.search_results[idx];
+                            let excerpt = search_result_excerpt(&hit.excerpt, &query);
+                            let segments = split_excerpt_by_query(&excerpt, &query);
+                            let aria_excerpt = excerpt.clone();
+                            let cfi = hit.cfi.clone();
+                            let cfi_for_key = cfi.clone();
+                            let mut text = div()
                                 .w_full()
-                                .gap_1p5()
-                                .p_3()
-                                .rounded_xl()
-                                .bg(rgb(hex(&t.background)).opacity(0.56))
-                                .border_1()
-                                .border_color(self.border_subtle())
-                                .child(
+                                .min_w_0()
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.display_font())
+                                .line_height(relative(1.6))
+                                .text_color(rgb(hex(&t.text)));
+                            for (piece, matched) in segments {
+                                text = text.child(
                                     div()
-                                        .text_size(px(TEXT_SM))
-                                        .font_family(self.ui_font())
-                                        .text_color(rgb(hex(&t.accent)))
-                                        .child(chapter),
-                                )
-                                .child(self.button_with_icon(
-                                    &excerpt,
-                                    IconName::ChevronRight,
-                                    Action::Locate(hit.cfi.clone()),
-                                    cx,
-                                )),
-                        );
+                                        .when(matched, |el| {
+                                            el.font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(hex(&t.accent)))
+                                        })
+                                        .child(piece),
+                                );
+                            }
+                            group = group.child(
+                                div()
+                                    .id(SharedString::from(format!("search-hit-{idx}")))
+                                    .debug_selector(move || format!("search-hit-{idx}"))
+                                    .role(Role::Button)
+                                    .aria_label(aria_excerpt)
+                                    .tab_index(0)
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_2()
+                                    // 条目之间只用一条 12% 结构线分隔，不做嵌套描边卡片。
+                                    .border_b_1()
+                                    .border_color(self.border_subtle())
+                                    .hover(|style| style.bg(self.hover_surface()))
+                                    .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.act(Action::Locate(cfi.clone()), window, cx);
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &KeyDownEvent, window, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.act(
+                                                    Action::Locate(cfi_for_key.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .child(text),
+                            );
+                        }
+                        content = content.child(group);
                     }
                 }
             }
@@ -3019,4 +3083,95 @@ impl ReadingApp {
 
         panel
     }
+}
+
+/// 搜索结果按章节分组（保持首次出现顺序），返回 `(章节名, 命中下标)`。
+/// 章节名为空的结果归入同一个空组，渲染层再补「书中位置」兜底文案。
+pub(super) fn group_search_hits_by_chapter(hits: &[SearchHit]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (idx, hit) in hits.iter().enumerate() {
+        match groups
+            .iter_mut()
+            .find(|(chapter, _)| *chapter == hit.chapter)
+        {
+            Some((_, indices)) => indices.push(idx),
+            None => groups.push((hit.chapter.clone(), vec![idx])),
+        }
+    }
+    groups
+}
+
+/// 结果条摘录窗口：以首个命中为中心截取，超长时两侧加省略号（不再硬截断到固定前 86 字）。
+pub(super) fn search_result_excerpt(excerpt: &str, query: &str) -> String {
+    const MAX_CHARS: usize = 96;
+    const LEAD_CHARS: usize = 32;
+    let chars: Vec<char> = excerpt.chars().collect();
+    if chars.len() <= MAX_CHARS {
+        return excerpt.to_owned();
+    }
+    let match_start = first_query_match_start(&chars, query).unwrap_or(0);
+    let start = match_start.saturating_sub(LEAD_CHARS);
+    let end = (start + MAX_CHARS).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(chars[start..end].iter());
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// 把摘录切成 `(文本, 是否命中)` 片段，用于命中词高亮；大小写不敏感，无命中时整段返回。
+pub(super) fn split_excerpt_by_query(text: &str, query: &str) -> Vec<(String, bool)> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return vec![(text.to_owned(), false)];
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = chars.iter().map(|c| lowercase_char(*c)).collect();
+    let needle_chars: Vec<char> = needle.chars().map(lowercase_char).collect();
+    let mut segments: Vec<(String, bool)> = Vec::new();
+    let mut cursor = 0usize;
+    let mut from = 0usize;
+    while from + needle_chars.len() <= lower.len() {
+        let Some(start) = (from..=lower.len() - needle_chars.len())
+            .find(|&i| lower[i..i + needle_chars.len()] == needle_chars[..])
+        else {
+            break;
+        };
+        let end = start + needle_chars.len();
+        if start > cursor {
+            segments.push((chars[cursor..start].iter().collect(), false));
+        }
+        segments.push((chars[start..end].iter().collect(), true));
+        cursor = end;
+        from = end;
+    }
+    if cursor < chars.len() {
+        segments.push((chars[cursor..].iter().collect(), false));
+    }
+    if segments.is_empty() {
+        segments.push((text.to_owned(), false));
+    }
+    segments
+}
+
+fn lowercase_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+fn first_query_match_start(chars: &[char], query: &str) -> Option<usize> {
+    let needle = query.trim();
+    if needle.is_empty() || chars.is_empty() {
+        return None;
+    }
+    let lower: Vec<char> = chars.iter().map(|c| lowercase_char(*c)).collect();
+    let needle_chars: Vec<char> = needle.chars().map(lowercase_char).collect();
+    if needle_chars.len() > lower.len() {
+        return None;
+    }
+    (0..=lower.len() - needle_chars.len())
+        .find(|&i| lower[i..i + needle_chars.len()] == needle_chars[..])
 }

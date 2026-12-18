@@ -1149,6 +1149,9 @@ pub struct State {
     pub reader_line_height: Option<f32>,
     #[serde(default)]
     pub reader_width: Option<u32>,
+    /// 书籍体例：首行缩进 + 两端对齐（`BridgeTheme.book_style` 的唯一真源）。
+    #[serde(default)]
+    pub reader_book_style: bool,
     #[serde(default)]
     pub soundscape_preset: Option<String>,
     #[serde(default)]
@@ -1211,6 +1214,7 @@ impl Default for State {
             reader_font_size: None,
             reader_line_height: None,
             reader_width: None,
+            reader_book_style: false,
             soundscape_preset: None,
             warm_filter: false,
             reading_minutes_today: 0,
