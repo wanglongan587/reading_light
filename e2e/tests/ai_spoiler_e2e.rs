@@ -92,7 +92,8 @@ fn ai_companion_strictly_truncates_future_unread_chapters_across_chat_and_respon
         model: "qwen2.5:7b".into(),
     };
     let cache_chat =
-        mood::generate_book_companion(&chat_settings, &LocalSecrets::default(), &ctx).unwrap();
+        mood::generate_book_companion(&chat_settings, &LocalSecrets::default(), &epub, &ctx)
+            .unwrap();
     assert!(cache_chat.is_ai);
     assert_eq!(cache_chat.skipped_future_chapters, 2);
     assert_eq!(cache_chat.characters.len(), 2);
@@ -119,7 +120,8 @@ fn ai_companion_strictly_truncates_future_unread_chapters_across_chat_and_respon
         ai_api_key: "sk-e2e-test-key".into(),
         ..Default::default()
     };
-    let cache_resp = mood::generate_book_companion(&resp_settings, &resp_secrets, &ctx).unwrap();
+    let cache_resp =
+        mood::generate_book_companion(&resp_settings, &resp_secrets, &epub, &ctx).unwrap();
     assert!(cache_resp.is_ai);
     assert_eq!(cache_resp.skipped_future_chapters, 2);
 

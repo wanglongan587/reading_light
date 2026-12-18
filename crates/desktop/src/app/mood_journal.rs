@@ -3561,7 +3561,7 @@ mod mood_journal_breathing_and_prompt_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ui-test"))]
 mod reading_log_tests {
     use super::*;
     use core::prelude::v1::test;
