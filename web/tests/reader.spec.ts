@@ -115,6 +115,39 @@ test('pagination, reflow and position restore keep the same passage',async({page
   return false;
  }).toBe(true);
 });
+test('paged next crosses a chapter boundary after in-place reflow without blank frames',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,reduced_motion:true});
+ const locBefore=await eventCount(page,'location');
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,reduced_motion:true},mode:'paginated'});
+ await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBefore);
+ await waitForSettledAnimations(page);
+ let crossed=false;
+ for(let step=3;step<=62;step++){
+  const locBeforeNext=await eventCount(page,'location');
+  await command(page,{version:1,session:'test',request_id:step,kind:'next'});
+  await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeNext);
+  await waitForSettledAnimations(page);
+  await expect(page.locator('#status')).toHaveText('');
+  const info=await page.evaluate(()=>(window as any).__glowDebug());
+  expect(info.failed).toBe(false);
+  expect(info.iframeCount).toBeGreaterThan(0);
+  let visible='';
+  for(const frame of page.frames().filter(frame=>frame!==page.mainFrame())){
+   visible=await frame.evaluate(()=>{
+    const body=document.body;if(!body)return '';
+    const rect=body.getBoundingClientRect();
+    if(rect.width<=0||rect.height<=0)return '';
+    return (body.textContent||'').trim();
+   }).catch(()=> '');
+   if(visible)break;
+  }
+  expect(visible.length).toBeGreaterThan(0);
+  if(info.href.includes('c1.xhtml')||visible.includes('希望像一粒种子')){crossed=true;break;}
+ }
+ expect(crossed).toBe(true);
+ expect(await page.evaluate(()=>(window as any).__events.filter((event:any)=>event.kind==='error'))).toEqual([]);
+});
+
 test('resizing after a page turn does not jump back to the chapter start',async({page})=>{
  await open(page,'paginated');
  const prevCfi=(await latestLocation(page))?.cfi;
@@ -1793,4 +1826,41 @@ test('stage05 P1-01 WebView resize: narrow bottom-dock shrink and side-by-side r
  expect(frames.removedIframes).toBe(0);
  expect(frames.blankFrameCount).toBe(0);
  expect(frames.lastUids).toContain(initialUid);
+});
+
+test('a chapter with a DOCTYPE internal subset renders and resolves its entities',async({page})=>{
+ // epub.js issue #1420 / PR #1421: a DOCTYPE whose root name runs straight into the internal
+ // subset is well-formed XML that some Chromium XML parsers reject. The fixture keeps the
+ // unspaced form and an entity that only resolves when the subset survives parsing.
+ await open(page,'scrolled','/doctype-subset.epub');
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ await expect(frame.locator('body')).toContainText('雨落在微光的窗上');
+ expect(await frame.evaluate(()=>document.getElementsByTagName('parsererror').length)).toBe(0);
+ expect(await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries.length)).toBe(2);
+});
+
+test('a jump offers a temporary way back to the line the reader left',async({page})=>{
+ await open(page);
+ const entries=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+ const before=await latestLocation(page);
+ expect(before?.cfi).toBeTruthy();
+ await expect(page.locator('#jump-back')).toBeHidden();
+
+ const target=entries.at(-1)!;
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:target.href});
+ await expect(page.locator('#jump-back')).toBeVisible();
+ await expect(page.locator('#jump-back-go')).toContainText(before!.chapter);
+ const after=await latestLocation(page);
+ expect(after?.cfi).not.toBe(before!.cfi);
+
+ await page.locator('#jump-back-go').click();
+ await expect(page.locator('#jump-back')).toBeHidden();
+ await expect.poll(async()=>(await latestLocation(page))?.cfi).toBe(before!.cfi);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+
+ // Paging away clears the offer instead of leaving a stale control on the page.
+ await command(page,{version:1,session:'test',request_id:3,kind:'locate',href:target.href});
+ await expect(page.locator('#jump-back')).toBeVisible();
+ await command(page,{version:1,session:'test',request_id:4,kind:'next'});
+ await expect(page.locator('#jump-back')).toBeHidden();
 });

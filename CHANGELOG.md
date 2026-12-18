@@ -2,7 +2,49 @@
 
 All notable changes to **微光阅读 · Glow Reading** are documented in this file.
 
+## [Unreleased] · M2 书海
+
+### Fixed & Polished (2026-12-18, round-2 research landing)
+
+- **雨窗着色器合规重写（P0）**：`web/src/radio/shaders/rainGlass.ts` 不再包含任何第三方着色器派生代码，改为本项目自研的整数哈希 + 珠粒/细流场（`glowBeads` / `glowRivulets` / `glowDrops`）；原实现自述移植自 Shadertoy「Heartfelt」，其默认许可（CC BY-NC-SA 3.0）与仓库 MIT 冲突。视觉与性能同档（`radio-webgl` 6 项 + `radio-fallback` 1 项全绿）。
+- **epub.js DOCTYPE 内部子集守卫**：`web/build.mjs` 增加 esbuild 插件，按上游 PR #1421 在解析前为 `<!DOCTYPE html[]>` 补空格（锚点消失即构建失败）；新增 `/doctype-subset.epub` 夹具与回归用例。本机 Chromium 159 未复现失败，守卫保留以覆盖不同 WebView2 运行时。
+- **跳转后 15 秒「回到原处」临时条**：目录 / 搜索 / 书签 / 明信片跳转后，页面底部出现可回到原 CFI 的临时条；Esc、翻页或 15 秒后消失，不进入专注模式工具条，不新增常驻控件（Readest 模式）。
+- **阅读面排版纪律**：版心改为 `min(var(--glow-width), 44em)`（clreq 行长上限 48 字）、`text-wrap: pretty`、`overflow-wrap: break-word`（不再腰斩英文单词）。
+- **WebView 无障碍**：`#margin-markers` 补 `role="group"`（ARIA 禁止给 generic 元素命名）；`#footnote-btn` 补 `aria-controls="footnote-card"`。
+- **电台调频盘可访问性**：PageUp/PageDown 跳到上/下一个电台（无电台时回退 ±1.0 MHz），`aria-valuetext` 带上 0.6 MHz 吸附半径内的台名，换台时通过 `aria-live` 播报「已锁定 …」。
+- **第二轮全网研究**：12 份并行增量报告 + 落地总纲见 `docs/research/round2/`；设计 Skills / MCP 的升级与安装结果见 `docs/research/round2/R08-install-report.md`。
+
+### Added & Improved (2026-12-18, online book discovery)
+
+- **书海（在线找书）**：书房 → 找书 → 第 5 个标签「书海」（原 4 个标签的索引与顺序不变，不新增侧栏项、不新增首屏常驻项、不改动移动三底栏，书房首屏预算仍为 ≤ 6）。页面含静态窗景图（`aria-hidden` 装饰，不新增强调色）、搜索表单、常显的范围 / 许可 / 是否联网角标、行式结果（来源 / 许可 / 格式 / 大小常显，每行一个主操作）、覆盖式信笺抽屉（`role="dialog"` + `aria-modal` + 焦点陷阱 + `Esc` 还焦 + 模态内焦点回收，结果区始终单列）、空 / 错 / 加载三态原位静态骨架、来源笺与收书篓底部状态条。
+- **下载只在信笺内发起**：进度增量更新不重建按钮；取消清任务且不产文件；失败给中文原因与重试；完成显式「立即阅读 / 已收入书房 / 再次下载」，**不自动跳转、不抢背景焦点**；`RateLimited{retry_after}` 与 `HumanVerificationRequired` 只提示、不重试、不伪装。
+- **来源透明与 provenance**：书卡 / 信笺 / DB（`book_json`）/ 备份边界全链路；目录快照登记来源、日期、许可、可重算的 SHA-256 与商标；**未核验来源的书不默认进 E2EE 同步与备份**（`source` 为空的既有书照旧同步）。
+- **门禁与加固**：在线搜索 / 下载在网络加固与 `DESIGN.md` v2.4 未同时完成前于命令层硬禁用并返回中文错误（附负向单测）；量化门槛为单文件 ≤ 32MB、解压总量 ≤ 100MB、重定向 ≤ 3 且逐跳重验、仅 HTTPS（dev 回环例外）、连接 ≤ 10s、总 ≤ 45s。Bridge v1 保持零漂移。
+
+### Docs & Compliance (2026-12-18)
+
+- **`DESIGN.md` v2.3 → v2.4**（就地修订，v2.3 条目与编号全部保留）：新增 §1.2「书海入口」、§3.1 标签数量修订与 §3.4「书海 · 在线找书」。
+- **`docs/UI_TRIAGE_CONTRACT.md`**：§1 书房预算表补「找书展开后标签为 5 项、书海不占 6 项预算」；新增 §5「书海（M2）非回归项」S-01…S-13。
+- **`docs/ONLINE_BOOKS_INTEGRATION.md`**：新增 §0「M2 实施修订」（适配器收窄、同步 trait 签名、`netguard` 加固、`BookSource` / `import_epub_bytes_with_source` / 同步默认排除未核验源、硬禁用门禁函数）。
+- **`docs/ONLINE_BOOKS_RESEARCH.md`**：追加「2026-12-18 复核」，记录实测证据并给出「PG OPDS 搜索不可程序化使用」的明确结论与替代方案。
+- **`docs/ROADMAP.md`**：新增第 8 节「M2 书海：进行中 · 门禁清单」。**`README.md`**：功能列表补「书海（在线找书）」、合规边界与门禁说明。
+- **合规收窄（如实记录，未美化）**：Project Gutenberg `robots.txt` 有 `Disallow: /ebooks/search`，`policy/robot_access.html` 声明站点仅供人类、自动化访问会封 IP，例外只有镜像 / `robot/harvest` / 机器可读目录数据。因此生产**不请求** PG 的搜索 OPDS、`/ebooks/{id}.opds` 与单书文件，只用公共领域机器可读目录 `pg_catalog.csv`（本地缓存 + 本地检索），取书一律 `ExternalBrowser`。Open Library 仅元数据，中文维基文库走官方 MediaWiki API，用户自建 OPDS 照旧。**不接入 Z-Library 及其镜像。**
+- **未决项**：Wikimedia 与 Open Library 的 UA 政策要求带联系方式，项目尚无公开仓库地址与联系邮箱，默认 UA 保持诚实且不编造；未核验源同步的 opt-in 粒度待定。
+
 ## [Unreleased]
+
+### Fixed & Polished (2026-12-18, healing reading audit)
+
+- **Paged reading no longer blanks after a page turn**: in-place paged reflow now dispatches `append`/`prepend` to `epub.js`'s default manager, so crossing a chapter boundary keeps the new iframe instead of clearing the stage (`web/src/reader.ts`). Added a Playwright regression covering scrolled→paged→cross-chapter turns.
+- **No permanent horizontal scrollbar under prose**: the continuous stage hides `overflow-x` while still allowing programmatic `scrollLeft` for paged columns; highlights, location and mode switches remain anchored (`web/src/reader.css`, `reader.ts`).
+- **Chinese PDF import restored**: Type0/Identity-H PDFs often emit two-byte CIDs as literal strings, not hex; literal strings now decode through the full ToUnicode CMap, with a byte-marker collision removed and a regression test (`crates/core/src/formats.rs`). DOCX imports without core title metadata now use their first H1 as the book title.
+- **Reading progress semantics & focus mode**: `<progress>` mirrors explicit ARIA numeric values; entering focus mode clears any open drawer and a subsequent Esc exits focus in one step.
+- **Accessibility tree**: reading-tool cards, sidebar ambient capsule/radio/settings triggers, shelf book rows/book menus and companion controls expose button roles and localized names; the reading-tools drawer cards are now reachable by screen readers.
+- **English layout**: shortcuts cheat-sheet rows wrap without collisions, sidebar brand fits ("Glow"), built-in author/format names and radio/TTS engine labels localize in English, and AI/sync guidance points to the real Settings tab names.
+- **Shelf truth & polish**: the resume card shows the real opening of the current chapter when a verified boundary sits at offset 0 (and still refuses conflicting unverified excerpts); scene art reads at 20% light / 13% dark as a soft watercolour window; fallback covers gain a spine and typographic initial.
+- **Reading time, soundscape labels, bookmarks**: ordinary foreground reading now records to `reading_sessions` when leaving the reader, losing focus or closing the window (timer-free, 60-second carry, no double count with the focus timer); mix recipes clear the stale single-track preset and display their localized recipe name; new bookmarks are labeled with chapter and percentage.
+- **Quote card & ticket PNGs**: geometric quotation marks replace a missing decorative glyph, seal glyphs use real CJK UI fonts at 600 weight, short excerpts are vertically balanced, and the note callout hugs its content (verified by re-rendered PNGs and unit tests).
+- **Research & toolchain**: 9 parallel research briefs + synthesis live in `docs/research/`; global Pi skills `frontend-design` and `ui-ux-pro-max` installed; local Playwright MCP and Chrome DevTools MCP configured and verified with `pi-mcp-adapter doctor` (telemetry/CrUX disabled).
 
 ### Added & Improved (2026-12-17, healing radio + UI revamp)
 

@@ -60,15 +60,19 @@ void main() {
 `;
 
 /**
- * Pass 3: Rain on glass, ported from the Shadertoy classic "Heartfelt" (BigWings).
+ * Pass 3: Rain on glass — Glow Reading's own bead + rivulet field.
  *
- * Technique (unchanged in spirit, re-hosted on the Radio stage):
- *  - hfStaticDrops: 40x40 hashed grid of lingering beads that fade in and out
- *  - hfDropLayer:   two scrolling layers of sliding drops; each drop lingers, gathers,
- *                   then slides (Saw timing), leaving a tapered wiped trail and beads
- *  - hfDrops:       sums the height field, smoothsteps it, and returns the wiped trail
+ * Technique (written for this project, no third-party shader code):
+ *  - glowBeads:     one jittered grid of condensation beads that swell, hold and evaporate
+ *  - glowRivulets:  two scrolling layers of sliding drops. Every column cell owns one drop that
+ *                   gathers, lets go (stick-slip easing) and slides, stretching as it falls and
+ *                   leaving a tapered film with beads in it
+ *  - glowDrops:     sums the height field, smoothsteps it, and returns the wiped trail
  *  - The refraction normal is the cheap finite-difference gradient of that height field
  *  - Fog is a mip-LOD blur of the exterior; drops and trails cut clean windows through it
+ *
+ * Randomness comes from an integer mix (PCG-style), so cells stay stable and well spread on
+ * low-precision GPUs instead of banding the way sine hashes do.
  *
  * Stage integration: persistent RG8 wipe mask, interior lamp glint, optical lyric card.
  */
@@ -84,93 +88,104 @@ out vec4 fragColor;
 
 #define HFS(a, b, t) smoothstep(a, b, t)
 
-// --- Heartfelt hash helpers -------------------------------------------------
+// --- Glow rain: integer hash + bead / rivulet fields ------------------------
 
-vec3 hfN13(float p) {
-  vec3 p3 = fract(vec3(p) * vec3(0.1031, 0.11369, 0.13787));
-  p3 += dot(p3, p3.yzx + 19.19);
-  return fract(vec3((p3.x + p3.y) * p3.z, (p3.x + p3.z) * p3.y, (p3.y + p3.z) * p3.x));
+uint glowMix(uint x) {
+  x ^= x >> 16;
+  x *= 0x7feb352dU;
+  x ^= x >> 15;
+  x *= 0x846ca68bU;
+  x ^= x >> 16;
+  return x;
 }
 
-float hfN(float t) {
-  return fract(sin(t * 12345.564) * 7658.76);
+uint glowCell(vec2 cell, float seed) {
+  ivec2 c = ivec2(floor(cell));
+  uint h = glowMix(uint(c.x) * 0x9E3779B1U + glowMix(uint(c.y) * 0x85EBCA77U + uint(seed) * 0xC2B2AE3DU));
+  return h;
 }
 
-// Window that is ~1 for t in [b, 1-b] with soft edges (drop linger / slide timing)
-float hfSaw(float b, float t) {
-  return HFS(0.0, b, t) * HFS(1.0, b, t);
+float glowRand(uint h) {
+  return float(h) * (1.0 / 4294967296.0);
 }
 
-// --- Heartfelt drop fields --------------------------------------------------
+vec3 glowRand3(vec2 cell, float seed) {
+  uint h = glowCell(cell, seed);
+  return vec3(glowRand(h), glowRand(glowMix(h + 0x68E31DA4U)), glowRand(glowMix(h + 0xB5297A4DU)));
+}
+
+// Condensation beads: swell in, hold, evaporate. One bead per jittered cell.
+float glowBeads(vec2 p, float t, float seed) {
+  vec2 q = p * 38.0;
+  vec2 id = floor(q);
+  vec2 f = fract(q) - 0.5;
+  vec3 n = glowRand3(id, seed);
+
+  vec2 c = (n.xy - 0.5) * 0.62;
+  float r = mix(0.20, 0.40, n.z);
+  float d = length(f - c) / r;
+  float life = fract(t * (0.55 + 0.90 * n.z) + n.x);
+  float fade = sin(life * 3.14159265);
+  // Most beads stay faint; a few gather enough water to read as a lens.
+  return HFS(1.0, 0.0, d) * fade * (0.18 + 0.82 * pow(n.y, 1.4));
+}
 
 // One layer of sliding drops. Returns vec2(dropHeight, wipedTrail).
-vec2 hfDropLayer(vec2 uv, float t) {
-  vec2 UV = uv;
+// Cells are twice as tall as they are wide, so a drop travels a long way before it hands over.
+vec2 glowRivulets(vec2 p, float t, float cols, float seed) {
+  vec2 q = p * vec2(cols, cols * 0.5);
+  float cx = floor(q.x);
+  float fx = fract(q.x) - 0.5;
 
-  uv.y += t * 0.75;
-  vec2 a = vec2(6.0, 3.0);
-  vec2 grid = a * 2.0;
-  vec2 id = floor(uv * grid);
+  float col = glowRand(glowCell(vec2(cx, 0.0), seed + 7.0));
+  // The stream scrolls down the pane; every column runs at its own pace.
+  float v = q.y + t * (0.50 + 0.75 * col) + col * 23.0;
+  float cy = floor(v);
+  float fy = fract(v);
+  vec3 n = glowRand3(vec2(cx, cy), seed);
+  // Roughly half of the cells stay dry, so the pane never looks like a grid.
+  float occupied = step(0.45, glowRand(glowMix(glowCell(vec2(cx, cy), seed) + 0x51ED270BU)));
 
-  float colShift = hfN(id.x);
-  uv.y += colShift;
+  // Stick, then slip: the bead gathers for most of its cycle and lets go at the end.
+  float ph = fract(t * (0.60 + 0.65 * n.z) + n.x);
+  float slip = HFS(0.50, 0.94, ph);
+  slip *= slip;
+  float dropV = mix(0.88, 0.10, slip);
 
-  id = floor(uv * grid);
-  vec3 n = hfN13(id.x * 35.2 + id.y * 2376.1);
-  vec2 st = fract(uv * grid) - vec2(0.5, 0.0);
+  // Meander: the path depends on the stream coordinate, so the trail follows the drop.
+  float wob = 0.085 * sin(v * 5.3 + n.y * 6.2831) + 0.040 * sin(v * 11.7 + n.x * 6.2831);
+  float xoff = (n.x - 0.5) * 0.40 + wob * (0.35 + 0.65 * slip);
 
-  float x = n.x - 0.5;
+  float grow = HFS(0.0, 0.45, ph);
+  float rx = mix(0.120, 0.200, n.y) * (0.60 + 0.40 * grow);
+  float stretch = mix(1.0, 1.35, slip);
+  // Cell height is 2 cell-widths on screen, so a round drop needs the vertical radius halved.
+  vec2 dd = vec2((fx - xoff) / rx, (fy - dropV) * 2.0 / (rx * stretch));
+  float body = HFS(1.0, 0.30, length(dd));
 
-  // Sinuous column path
-  float y = UV.y * 20.0;
-  float wiggle = sin(y + sin(y));
-  x += wiggle * (0.5 - abs(x)) * (n.z - 0.5);
-  x *= 0.7;
+  // Film left behind: tapers upward, thins with age, never crosses the cell top.
+  float above = fy - dropV;
+  float trailLen = min(0.05 + slip * 0.80, 1.0 - dropV);
+  float fadeUp = 1.0 - HFS(0.0, trailLen, above);
+  float tw = rx * 0.38 * (0.35 + 0.65 * fadeUp);
+  float inTrail = step(0.0, above) * fadeUp * (1.0 - HFS(0.86, 1.0, fy));
+  float trail = HFS(tw, tw * 0.30, abs(fx - xoff)) * inTrail;
 
-  // Linger, then slide
-  float ti = fract(t + n.z);
-  y = (hfSaw(0.85, ti) - 0.5) * 0.9 + 0.5;
-  vec2 p = vec2(x, y);
+  // Beads stranded inside the film.
+  float by = fract(v * 4.0 + n.y * 3.0) - 0.5;
+  float beadR = max(tw * 0.75, 0.008);
+  float beads = HFS(1.0, 0.0, length(vec2(fx - xoff, by * 0.5)) / beadR) * inTrail;
 
-  float d = length((st - p) * a.yx);
-  float mainDrop = HFS(0.4, 0.0, d);
-
-  // Tapered trail above the drop
-  float r = sqrt(HFS(1.0, y, st.y));
-  float cd = abs(st.x - x);
-  float trail = HFS(0.23 * r, 0.15 * r * r, cd);
-  float trailFront = HFS(-0.02, 0.02, st.y - y);
-  trail *= trailFront * r * r;
-
-  // Beads left behind inside the trail
-  y = fract(UV.y * 10.0) + (st.y - 0.5);
-  float dd = length(st - vec2(x, y));
-  float droplets = HFS(0.3, 0.0, dd);
-  float m = mainDrop + droplets * r * trailFront;
-
-  return vec2(m, trail);
-}
-
-// Lingering beads: fade in, hold, fade out
-float hfStaticDrops(vec2 uv, float t) {
-  uv *= 40.0;
-
-  vec2 id = floor(uv);
-  uv = fract(uv) - 0.5;
-  vec3 n = hfN13(id.x * 107.45 + id.y * 3543.654);
-  vec2 p = (n.xy - 0.5) * 0.7;
-  float d = length(uv - p);
-
-  float fade = hfSaw(0.025, fract(t + n.z));
-  float c = HFS(0.3, 0.0, d) * fract(n.z * 10.0) * fade;
-  return c;
+  float life = HFS(0.0, 0.08, ph) * (1.0 - HFS(0.90, 1.0, ph)) * occupied;
+  float h = max(body, beads * 0.40) * life;
+  return vec2(h, max(trail * 0.85, beads * 0.70) * life);
 }
 
 // Returns vec2(dropHeight, wipedTrail)
-vec2 hfDrops(vec2 uv, float t, float l0, float l1, float l2) {
-  float s = hfStaticDrops(uv, t) * l0;
-  vec2 m1 = hfDropLayer(uv, t) * l1;
-  vec2 m2 = hfDropLayer(uv * 1.85, t) * l2;
+vec2 glowDrops(vec2 p, float t, float l0, float l1, float l2) {
+  float s = glowBeads(p, t, 1.0) * l0;
+  vec2 m1 = glowRivulets(p, t, 13.0, 3.0) * l1;
+  vec2 m2 = glowRivulets(p * 1.85 + vec2(0.37, 0.11), t, 13.0, 5.0) * l2;
 
   float c = HFS(0.3, 1.0, s + m1.x + m2.x);
   float trail = max(m1.y * l1, m2.y * l2);
@@ -210,7 +225,7 @@ void main() {
   float wipe = clamp(mask.r, 0.0, 1.0);
   float wet = clamp(mask.g, 0.0, 1.0);
 
-  // Heartfelt runs its clock at 0.2x so drops linger, gather, then slide
+  // The pane's own clock runs at 0.2x so drops linger, gather, then slide
   float t = uTiming.x * 0.2;
 
   // Rain amount: slider first, audio only nudges it (WCAG 2.3.1: no flashing)
@@ -223,14 +238,14 @@ void main() {
   float l1 = HFS(0.25, 0.75, rainAmount);
   float l2 = HFS(0.0, 0.5, rainAmount);
 
-  vec2 c = hfDrops(p, t, l0, l1, l2);
+  vec2 c = glowDrops(p, t, l0, l1, l2);
   // The gradient only exists on water: bare glass skips the two extra field evaluations
   vec2 g = vec2(0.0);
   if (c.x > 0.0005) {
     // 2px step keeps the normal smooth at the drop rim (normalised to the classic 0.001 units)
     const float e = 0.002;
-    float cx = hfDrops(p + vec2(e, 0.0), t, l0, l1, l2).x;
-    float cy = hfDrops(p + vec2(0.0, e), t, l0, l1, l2).x;
+    float cx = glowDrops(p + vec2(e, 0.0), t, l0, l1, l2).x;
+    float cy = glowDrops(p + vec2(0.0, e), t, l0, l1, l2).x;
     g = vec2(cx - c.x, cy - c.x) * (0.001 / e);
   }
 

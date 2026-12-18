@@ -332,6 +332,35 @@ const brokenChapterZip = await JSZip.loadAsync(frontmatterBook);
 brokenChapterZip.remove('OEBPS/text/chapter1.xhtml');
 const brokenChapterBook = await brokenChapterZip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 
+// Regression fixture for the Chromium XML parser change: a DOCTYPE whose root name runs
+// straight into the internal subset (`<!DOCTYPE html[...]>`) is well-formed XML, but Chromium's
+// Rust parser rejects it and epub.js would render the chapter as a parse-error page.
+const doctypeSubsetBook = await (async () => {
+  const zip = new JSZip();
+  zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+  zip.file(
+    'META-INF/container.xml',
+    '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>',
+  );
+  zip.file(
+    'OEBPS/content.opf',
+    '<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:identifier id="bookid">doctype-subset-test</dc:identifier><dc:title>DOCTYPE 子集测试</dc:title><dc:language>zh-CN</dc:language></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="ch1" href="text/chapter1.xhtml" media-type="application/xhtml+xml"/><item id="ch2" href="text/chapter2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="ch1"/><itemref idref="ch2"/></spine></package>',
+  );
+  zip.file(
+    'OEBPS/nav.xhtml',
+    '<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>目录</title></head><body><nav epub:type="toc"><ol><li><a href="text/chapter1.xhtml">第一章 雨夜</a></li><li><a href="text/chapter2.xhtml">第二章 清晨</a></li></ol></nav></body></html>',
+  );
+  zip.file(
+    'OEBPS/text/chapter1.xhtml',
+    '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html[<!ENTITY glow "微光">]>\n<html xmlns="http://www.w3.org/1999/xhtml"><head><title>第一章</title></head><body><h1>第一章 雨夜</h1><p>雨落在&glow;的窗上，屋里只剩翻页的声音。</p></body></html>',
+  );
+  zip.file(
+    'OEBPS/text/chapter2.xhtml',
+    '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE html>\n<html xmlns="http://www.w3.org/1999/xhtml"><head><title>第二章</title></head><body><h1>第二章 清晨</h1><p>天亮得很慢，光先落在杯沿上。</p></body></html>',
+  );
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE', mimeType: 'application/epub+zip' });
+})();
+
 async function buildTextEpubFromMarkdown(rawText, title, id, extraChapter2Img = false) {
   const zip = new JSZip();
   zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
@@ -877,6 +906,11 @@ http
     if (pathname === '/broken-chapter.epub') {
       res.writeHead(200, { 'Content-Type': 'application/epub+zip' });
       res.end(brokenChapterBook);
+      return;
+    }
+    if (pathname === '/doctype-subset.epub') {
+      res.writeHead(200, { 'Content-Type': 'application/epub+zip' });
+      res.end(doctypeSubsetBook);
       return;
     }
     if (pathname === '/sample-short.epub') {

@@ -49,6 +49,8 @@ export interface RadioCopy {
   statusPaused: string;
   statusFrozen: string;
   noStationSelected: string;
+  dialValueWithStation: (mhz: string, name: string) => string;
+  announcedStationLocked: (mhz: string, name: string) => string;
   defaultLyricLine: string;
   fxTitle: string;
   sceneLabel: string;
@@ -207,6 +209,8 @@ const ZH_COPY: RadioCopy = {
   statusPaused: '已暂停',
   statusFrozen: '画面已定格',
   noStationSelected: '深夜微光频道',
+  dialValueWithStation: (mhz, name) => `${mhz} MHz，${name}`,
+  announcedStationLocked: (mhz, name) => `已锁定 ${mhz} MHz，${name}`,
   defaultLyricLine: '窗外夜色正浓，桌灯留一盏给你。',
   fxTitle: '窗景光影调节',
   sceneLabel: '意境窗景',
@@ -365,6 +369,8 @@ const EN_COPY: RadioCopy = {
   statusPaused: 'Paused',
   statusFrozen: 'Frame frozen',
   noStationSelected: 'Midnight Sanctuary',
+  dialValueWithStation: (mhz, name) => `${mhz} MHz, ${name}`,
+  announcedStationLocked: (mhz, name) => `Locked onto ${mhz} MHz, ${name}`,
   defaultLyricLine: 'Night settles outside the pane while one warm lamp stays lit.',
   fxTitle: 'Window Atmosphere',
   sceneLabel: 'Scene',

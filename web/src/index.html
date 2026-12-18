@@ -19,12 +19,16 @@
  </div>
 </header>
 <main id="reader" aria-label="电子书正文"></main>
-<div id="margin-markers" aria-label="页边色标"></div>
+<div id="margin-markers" role="group" aria-label="页边色标"></div>
 <footer id="zen-bottom-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="专注翻页栏" hidden inert>
  <button class="zen-btn" type="button" data-zen-action="prev">上一页</button>
  <span id="zen-pct">0%</span>
  <button class="zen-btn" type="button" data-zen-action="next">下一页</button>
 </footer>
+<div id="jump-back" role="group" aria-label="跳转回退" hidden>
+ <button id="jump-back-go" type="button">回到原处</button>
+ <button id="jump-back-close" type="button" aria-label="关闭回退条" title="关闭">×</button>
+</div>
 <div id="warm-filter" aria-hidden="true"></div>
 <div id="status" role="status" aria-live="polite">正在铺开这一页…</div>
 <div id="live-feedback" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -37,7 +41,7 @@
   <button class="hl-dot" type="button" data-color="prism" title="暮蓝青石划线" aria-label="暮蓝青石划线"></button>
  </div>
  <span class="pill-sep" role="separator" aria-orientation="vertical"></span>
- <button id="footnote-btn" class="pill-action" type="button" aria-disabled="true" aria-expanded="false" aria-label="离线纸边注脚">
+ <button id="footnote-btn" class="pill-action" type="button" aria-disabled="true" aria-expanded="false" aria-controls="footnote-card" aria-label="离线纸边注脚">
   <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
   <span>注脚</span>
  </button>

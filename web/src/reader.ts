@@ -166,6 +166,12 @@ const zenTitle=document.querySelector<HTMLElement>('#zen-title');
 const zenChapter=document.querySelector<HTMLElement>('#zen-chapter');
 const zenPct=document.querySelector<HTMLElement>('#zen-pct');
 const zenBtns=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-zen-action]'));
+const jumpBackBar=document.querySelector<HTMLElement>('#jump-back')!;
+const jumpBackGo=document.querySelector<HTMLButtonElement>('#jump-back-go')!;
+const jumpBackClose=document.querySelector<HTMLButtonElement>('#jump-back-close')!;
+const JUMP_BACK_MS=15000;
+let jumpBackOrigin:{cfi:string;chapter:string}|null=null;
+let jumpBackTimer:ReturnType<typeof setTimeout>|undefined;
 const supportsPopover='popover' in HTMLElement.prototype&&typeof (pill as {showPopover?:()=>void}).showPopover==='function';
 const supportsFocusgroup='focusGroup' in HTMLElement.prototype;
 let selectionTimer:ReturnType<typeof setTimeout>|undefined;
@@ -251,6 +257,46 @@ function hideEcho(){
  activeSelectionDoc=null;
  activeSelectionContent=null;
 }
+// After a TOC / search / bookmark / postcard jump the reader may want to return to the exact
+// line they were on. A temporary bar offers that for 15 seconds and then leaves, so the
+// reading surface never gains a permanent control (Readest's pattern, kept deliberately quiet).
+function hideJumpBack(){
+ if(jumpBackTimer!==undefined){clearTimeout(jumpBackTimer);jumpBackTimer=undefined;}
+ jumpBackOrigin=null;
+ jumpBackBar.classList.remove('is-visible');
+ jumpBackBar.hidden=true;
+}
+function showJumpBack(origin:{cfi:string;chapter:string}){
+ jumpBackOrigin=origin;
+ const label=origin.chapter
+  ?t(`回到「${origin.chapter}」`,`Back to “${origin.chapter}”`)
+  :t('回到原处','Back to where I was');
+ jumpBackGo.textContent=label;
+ jumpBackGo.setAttribute('aria-label',label);
+ jumpBackBar.hidden=false;
+ requestAnimationFrame(()=>jumpBackBar.classList.add('is-visible'));
+ if(jumpBackTimer!==undefined)clearTimeout(jumpBackTimer);
+ jumpBackTimer=setTimeout(hideJumpBack,JUMP_BACK_MS);
+ announceLive(t('已跳转，15 秒内可回到原处','Jumped. You can return to where you were for 15 seconds.'));
+}
+async function returnToJumpOrigin(){
+ const origin=jumpBackOrigin;
+ hideJumpBack();
+ if(!origin||!rendition)return;
+ triggerPageTransition();
+ relocating=true;
+ try{
+  await displayChapter(origin.cfi);
+  syncScrolledBottomSpacer();
+ }finally{
+  relocating=false;
+ }
+ await captureLocation();
+ recoverNavigation();
+ announceLive(t('已回到原处','Back where you were.'));
+}
+jumpBackGo.addEventListener('click',()=>{void returnToJumpOrigin().catch(failure);});
+jumpBackClose.addEventListener('click',hideJumpBack);
 function isToolbarFocused(target:EventTarget|null){
  const node=target instanceof Node?target:null;
  return Boolean(node&&(zenBar.contains(node)||zenBottomBar.contains(node)||pill.contains(node)||footnoteCard.contains(node)||marginMarkers.contains(node)));
@@ -884,6 +930,9 @@ function updateProgressBar(progress?:number){
  const pct=`${displayPct}%`;
  document.documentElement.style.setProperty('--progress',`${pctNumber.toFixed(2)}%`);
  readingProgress.value=Number(pctNumber.toFixed(2));
+ readingProgress.setAttribute('aria-valuemin','0');
+ readingProgress.setAttribute('aria-valuemax','100');
+ readingProgress.setAttribute('aria-valuenow',String(Number(pctNumber.toFixed(2))));
  readingProgress.setAttribute('aria-valuetext',pct);
  if(zenPct)zenPct.textContent=pct;
 }
@@ -919,7 +968,7 @@ function syncIframeCssVars(doc:Document){
 function styles(){
  const value:Record<string,Record<string,string>>={
   'html':{'background':'var(--glow-paper) !important','scrollbar-color':'var(--glow-sb-thumb) var(--glow-paper)','scrollbar-width':'thin'},
-  'body':{'color':'var(--glow-ink) !important','background':'var(--glow-paper) !important','font-family':'var(--glow-font) !important','font-size':'var(--glow-font-size) !important','line-height':'var(--glow-line-height) !important','padding':'28px 36px !important','max-width':'var(--glow-width)','margin':'0 auto !important','overflow-wrap':'anywhere'},
+  'body':{'color':'var(--glow-ink) !important','background':'var(--glow-paper) !important','font-family':'var(--glow-font) !important','font-size':'var(--glow-font-size) !important','line-height':'var(--glow-line-height) !important','padding':'28px 36px !important','max-width':'min(var(--glow-width), 44em)','margin':'0 auto !important','overflow-wrap':'break-word','text-wrap':'pretty'},
   'body *:not(pre):not(code):not(blockquote)':{'color':'var(--glow-ink) !important','background-color':'transparent !important','font-family':'inherit !important'},
   'p':{'line-height':'var(--glow-line-height) !important','margin-bottom':'0.95em !important'},
   'h1':{'font-size':'1.35em !important','font-weight':'500','margin':'1.6em 0 !important'},
@@ -1291,6 +1340,7 @@ function onKey(e:KeyboardEvent){
    return;
   }
   hideEcho();
+  hideJumpBack();
   send({kind:'escape'});
   return;
  }
@@ -1983,6 +2033,11 @@ function patchViewManager(manager:any){
  }
  manager.name=mode==='paginated'?'default':'continuous';
  manager.onResized=()=>{};
+ // Horizontal scrolling is only used programmatically for paged columns. Leaving
+ // overflow-x:auto on the continuous stage makes WebView2 reserve a permanent
+ // horizontal scrollbar under the prose; hide it without blocking scrollLeft.
+ const stageContainer=manager.container as HTMLElement|undefined;
+ if(stageContainer){ stageContainer.style.overflowX='hidden'; }
  if(manager.stage?.resizeFunc){
   window.removeEventListener('resize',manager.stage.resizeFunc,false);
  }
@@ -2076,6 +2131,19 @@ function patchViewManager(manager:any){
    return;
   }
   ContinuousProto.scrolled.call(this);
+ };
+ // ContinuousViewManager overrides append/prepend as synchronous DOM-only helpers
+ // (DefaultViewManager's versions return view.display(...) promises). Calling
+ // DefaultProto.next/prev across a chapter boundary therefore hits
+ // `this.append(...).then is not a function`, clears every iframe and leaves a blank
+ // page. Dispatch the view lifecycle methods to the matching manager as well.
+ manager.append=function(section:any,forceRight?:boolean){
+  if(mode==='paginated')return DefaultProto.append.call(this,section,forceRight);
+  return ContinuousProto.append.call(this,section,forceRight);
+ };
+ manager.prepend=function(section:any,forceRight?:boolean){
+  if(mode==='paginated')return DefaultProto.prepend.call(this,section,forceRight);
+  return ContinuousProto.prepend.call(this,section,forceRight);
  };
  manager.next=function(){
   if(mode==='paginated')return DefaultProto.next.call(this);
@@ -2409,6 +2477,10 @@ function applyInPlaceViewLayout(manager:any,targetMode:Mode,activeView:any,w:num
  }
  manager.stage.axis(axis);
  manager.stage.overflow(isPaginated?'hidden':'auto');
+ if(manager.container){
+  (manager.container as HTMLElement).style.overflowX='hidden';
+  (manager.container as HTMLElement).style.overflowY=isPaginated?'hidden':'auto';
+ }
  const stageSize=manager.stage.size(w,h);
  manager._stageSize=stageSize;
  manager._bounds=manager.bounds();
@@ -2731,9 +2803,11 @@ window.glowReceive=(cmd)=>{
   if(disposed)return;
   failureContext=`cmd=${cmd.kind}#`+cmd.request_id;
   switch(cmd.kind){
-   case 'open':clearTtsHighlight();await open(cmd);break;
+   case 'open':clearTtsHighlight();hideJumpBack();await open(cmd);break;
    case 'configure':await reflow(cmd);break;
-   case 'locate':
+   case 'locate':{
+    const originCfi=currentCfi;
+    const originChapter=chapterForHref(currentHref);
     hideEcho();
     clearIframeSelections();
     userScrollSeq++;
@@ -2749,10 +2823,13 @@ window.glowReceive=(cmd)=>{
      }
      await captureLocation();
      recoverNavigation();
+     if(originCfi&&originCfi!==currentCfi)showJumpBack({cfi:originCfi,chapter:originChapter});
     }
     break;
+   }
    case 'next':
     hideEcho();
+    hideJumpBack();
     clearIframeSelections();
     userScrollSeq++;
     lastStableAnchor=null;
@@ -2766,6 +2843,7 @@ window.glowReceive=(cmd)=>{
     break;
    case 'prev':
     hideEcho();
+    hideJumpBack();
     clearIframeSelections();
     userScrollSeq++;
     lastStableAnchor=null;

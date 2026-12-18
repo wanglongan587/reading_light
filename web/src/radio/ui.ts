@@ -393,6 +393,9 @@ export class RadioUiController {
 
     if (prevStationId && prevStationId !== state.station_id) {
       this.callbacks.onScatter();
+      this.announce(
+        getCopy(this.locale).announcedStationLocked(state.frequency_mhz.toFixed(1), state.station_name),
+      );
     }
 
     requestAnimationFrame(() => this.reportTextRect());
@@ -1214,7 +1217,38 @@ export class RadioUiController {
     const text = `${mhz.toFixed(1)} MHz`;
     this.fmReadout.textContent = text;
     this.fmDial.setAttribute('aria-valuenow', mhz.toFixed(1));
-    this.fmDial.setAttribute('aria-valuetext', text);
+    // Screen readers get the station name too, otherwise the dial only speaks a number.
+    const near = this.nearestStation(mhz);
+    this.fmDial.setAttribute(
+      'aria-valuetext',
+      near ? getCopy(this.locale).dialValueWithStation(mhz.toFixed(1), near.name) : text,
+    );
+  }
+
+  /** Closest station within the 0.6 MHz snap radius, or undefined when the dial is between stations. */
+  private nearestStation(mhz: number): RadioStationSummary | undefined {
+    let best: RadioStationSummary | undefined;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    for (const station of this.stations) {
+      const distance = Math.abs(station.frequency_mhz - mhz);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = station;
+      }
+    }
+    return bestDistance <= 0.6 ? best : undefined;
+  }
+
+  /** Next station above (dir = 1) or below (dir = -1) the current dial position. */
+  private stepStation(dir: 1 | -1): number | null {
+    if (this.stations.length === 0) return null;
+    const freqs = [...new Set(this.stations.map((s) => s.frequency_mhz))].sort((a, b) => a - b);
+    if (dir > 0) {
+      const next = freqs.find((f) => f > this.previewMhz + 0.05);
+      return next ?? freqs[freqs.length - 1];
+    }
+    const prev = [...freqs].reverse().find((f) => f < this.previewMhz - 0.05);
+    return prev ?? freqs[0];
   }
 
   private mhzFromClientX(clientX: number): number {
@@ -1269,12 +1303,18 @@ export class RadioUiController {
         case 'ArrowUp':
           delta = 0.1;
           break;
-        case 'PageDown':
-          delta = -1.0;
+        case 'PageDown': {
+          const station = this.stepStation(-1);
+          if (station !== null) target = station;
+          else delta = -1.0;
           break;
-        case 'PageUp':
-          delta = 1.0;
+        }
+        case 'PageUp': {
+          const station = this.stepStation(1);
+          if (station !== null) target = station;
+          else delta = 1.0;
           break;
+        }
         case 'Home':
           target = FM_MIN;
           break;
