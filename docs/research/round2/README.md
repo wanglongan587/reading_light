@@ -66,3 +66,26 @@
 ## 5. 一句话结论
 
 第二轮把「治愈、高级、优雅」从形容词变成了**可验收的规格与可执行的合规清单**：本轮清掉了唯一的许可红灯（雨窗着色器）、补上了最有价值的交互空白（跳转后回到原处）、把排版与无障碍的细节钉到 CSS/ARIA，并把设计工具链真正装进了本机 pi agent。剩下的最大缺口集中在**需要动桥接契约或新增依赖**的三件事上：书籍体例偏好、听书引擎、AI 引用回链。
+
+## 6. 第三轮落地（10 个并行 lane）
+
+> 状态一律先写「进行中」；每个 lane 的报告在各自 worktree 的 `docs/lanes/<lane id>.md`，合并进主仓后由主会话更新状态。本节只登记目标与边界，**不代表任何一项已通过实测**。
+
+| lane id | worktree 路径 | 分支 | 一句话目标（交付物） | 不做边界 | 状态 |
+|---|---|---|---|---|---|
+| reader-web | `E:/wt/reader` | `lane/reader` | 阅读面：书籍体例（首行缩进 + 两端对齐）、搜索命中脉冲高亮、选区「摘录」格式化复制、专注模式显示「本章约 N 分钟」，含 Playwright 回归 | 不改 bridge 契约；不新增常驻控件；不动 radio 文件 | 进行中 |
+| radio-web | `E:/wt/radio` | `lane/radio` | 电台舞台：睡眠定时「闭眼续时」提示、调频盘首次聚焦键盘提示、aria 巡检修复、软件光栅帧时间护栏工具 | 不发明新协议（host 缺能力只做骨架并写进报告）；不改已有文案，只新增 i18n key | 进行中 |
+| web-quality | `E:/wt/quality` | `lane/quality` | axe-core 无障碍套件、Playwright 视觉回归基线、设计令牌真源（DTCG）+ WCAG 对比度门禁脚本 | 不把令牌接线进现有主题代码（避免双真源）；本轮不接 CI，只提供工具与数据 | 进行中 |
+| core-ai | `E:/wt/core-ai` | `lane/core-ai` | AI 共读：防剧透三道闸（不发书名 / 随机分隔符 / 输出二次校验）+ 回答的引用证据（可回原文） | 不改 `bridge.rs` / `store.rs` / `model.rs` / `db.rs` | 进行中 |
+| core-data | `E:/wt/core-data` | `lane/core-data` | 阅读会话升级为一等数据（字数 / 速度 / 起止 CFI / 来源 / 类型）+ 向后兼容迁移 + 7/30 天聚合 | 不改 `bridge.rs` / `book_context.rs` / `tts.rs` | 进行中 |
+| desktop-journal | `E:/wt/journal` | `lane/journal` | 呼吸室默认 6 次/分（4-7-8 降为可选）、文案去疗效宣称、表达性写作提示 | 只改 `mood_journal.rs`；不动 `tests.rs` / `mod.rs` / `i18n.rs` | 进行中 |
+| desktop-ui | `E:/wt/desktop` | `lane/desktop` | 书籍体例开关接线、搜索结果高亮与「共 N 条」、书签章节百分比、AI 引用可点击回原文、书架进度可视化 | 不改 `bridge.rs`；core 证据字段未就绪时只做骨架 + TODO 注释 | 进行中 |
+| docs-spec | `E:/wt/docs` | `lane/docs` | DESIGN.md 与实现对齐、UI 契约补可达路径、给 agent 的设计评审 rubric（`docs/DESIGN_REVIEW.md`） | 只改 `DESIGN.md` / `docs/UI_TRIAGE_CONTRACT.md` / `docs/ROADMAP.md` / 新建 `docs/DESIGN_REVIEW.md` / 本 README | 进行中 |
+| core-tts | `E:/wt/core-tts` | `lane/core-tts` | 听书：中英混排分句规划器（引号 / 缩写 / 小数 / 省略号安全，偏移可逐字符还原） | 只改 `tts.rs`；不接线桌面端（调用点建议写进报告） | 进行中 |
+| desktop-ticket | `E:/wt/ticket` | `lane/ticket` | 书摘卡与完读票根的出版级版式、标点禁则、对比度达标 | 只改 `quotecard.rs`；API 不变；票根不得出现编号 / 打卡统计 | 进行中 |
+
+### 6.1 本轮已定的规格动作
+
+- **§4 待裁决 1（暂停是否呼吸）已结清**：docs-spec lane 把 [DESIGN.md](../../DESIGN.md) §6.1 / §6.3 改写为「暂停时舞台以 `AMBIENT_IDLE_TIME_SCALE = 0.45`、帧间隔 ≥ 50ms 慢速呼吸；静帧护眼 / 减少动态 / 页面隐藏 / 停放仍然完全停止」，并如实记录 Canvas2D 回退（`web/src/radio/fallback2d.ts` 的 `isPausedIdle()`）仍为暂停即静止的落差。是否统一回退实现由主会话裁决。
+- **本轮契约扩展已在基线**：`BridgeTheme.book_style?: boolean` 与 `BridgeCommand::Locate.pulse?: string`（均可选、缺省不传，`web/src/bridge.generated.ts` 已重新生成）。规格记录见 DESIGN §2.4 / §7.1，可达路径与非回归条件见 [UI_TRIAGE_CONTRACT §6](../../UI_TRIAGE_CONTRACT.md)。§3「书籍体例不做」一条的前提（v1 契约冻结）已变化，本轮由 reader-web / desktop-ui 接线。
+- **新增面不提高既有预算**：跳转回退条、书籍体例、搜索脉冲、摘录、章节剩余时间、调频盘键盘提示均不得新增常驻项或第二处进度，评审用 [docs/DESIGN_REVIEW.md](../../DESIGN_REVIEW.md)。
