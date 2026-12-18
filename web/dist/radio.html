@@ -54,7 +54,7 @@
           </button>
           <span id="status-badge" hidden></span>
         </div>
-        <p id="lyric-line">窗外夜色正浓，桌灯留一盏给你。</p>
+        <p id="lyric-line" aria-live="polite" aria-atomic="true">窗外夜色正浓，桌灯留一盏给你。</p>
         <div id="lyric-sub">
           <span id="now-playing-title"></span>
           <span id="source-hint"></span>
@@ -110,17 +110,18 @@
     </aside>
 
     <footer id="fm-ribbon" aria-label="调频标尺与音量">
-      <div id="fm-dial" role="slider" tabindex="0" aria-label="调频频率" aria-valuemin="88.0" aria-valuemax="108.0" aria-valuenow="98.6" aria-valuetext="98.6 MHz">
+      <p id="fm-dial-hint" class="fm-dial-hint" data-i18n-text="dialHint" data-visible="false" hidden></p>
+      <div id="fm-dial" role="slider" tabindex="0" aria-label="调频频率" aria-describedby="fm-dial-hint" aria-valuemin="88.0" aria-valuemax="108.0" aria-valuenow="98.6" aria-valuetext="98.6 MHz">
         <div id="fm-ticks" aria-hidden="true"></div>
         <div id="fm-station-dots" aria-hidden="true"></div>
         <div id="fm-needle" aria-hidden="true"></div>
       </div>
       <div id="fm-readout" class="tabular" aria-live="off">98.6 MHz</div>
       <div id="volume-wrap">
-        <label for="volume-slider" class="vol-icon-label" data-i18n-aria="volumeLabel">
+        <label for="volume-slider" class="vol-icon-label">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
         </label>
-        <input id="volume-slider" type="range" min="0.05" max="1" step="0.01" value="0.7" aria-label="电台音量">
+        <input id="volume-slider" type="range" min="0.05" max="1" step="0.01" value="0.7" aria-label="电台音量" aria-valuetext="70%">
         <output id="volume-readout" for="volume-slider" class="tabular">70%</output>
       </div>
     </footer>
@@ -136,8 +137,8 @@
 
     <div class="popover-body">
       <div class="control-block">
-        <span class="control-label" data-i18n-text="sceneLabel">意境窗景</span>
-        <div id="scene-group" class="preset-grid" role="group">
+        <span id="scene-group-label" class="control-label" data-i18n-text="sceneLabel">意境窗景</span>
+        <div id="scene-group" class="preset-grid" role="group" aria-labelledby="scene-group-label">
           <span class="preset-section" data-i18n-text="sceneGroupHealing">治愈窗景</span>
           <button type="button" class="preset-card preset-card-wide" data-scene="auto" aria-pressed="true">
             <span class="pc-name" data-i18n-text="sceneAuto">随台自动</span>
@@ -290,8 +291,8 @@
       </div>
 
       <div class="control-block">
-        <span class="control-label" data-i18n-text="backdropLabel">窗外底景</span>
-        <div id="backdrop-group" class="segmented-group" role="group">
+        <span id="backdrop-group-label" class="control-label" data-i18n-text="backdropLabel">窗外底景</span>
+        <div id="backdrop-group" class="segmented-group" role="group" aria-labelledby="backdrop-group-label">
           <button type="button" class="seg-btn" data-backdrop-mode="pure" aria-pressed="true" data-i18n-text="backdropPure">纯净玻璃</button>
           <button type="button" class="seg-btn" data-backdrop-mode="fluid" aria-pressed="false" data-i18n-text="backdropFluid">渐变流体</button>
           <button type="button" class="seg-btn" data-backdrop-mode="station" aria-pressed="false" data-i18n-text="backdropStation">电台原画</button>
@@ -304,12 +305,12 @@
       </div>
 
       <div class="control-block">
-        <span class="control-label" data-i18n-text="textureLabel">玻璃与粒子</span>
-        <div id="glass-group" class="segmented-group" role="group">
+        <span id="texture-group-label" class="control-label" data-i18n-text="textureLabel">玻璃与粒子</span>
+        <div id="glass-group" class="segmented-group" role="group" aria-labelledby="texture-group-label">
           <button type="button" class="seg-btn" data-glass="dispersion" aria-pressed="true" data-i18n-text="glassDispersion">色散玻璃</button>
           <button type="button" class="seg-btn" data-glass="soft" aria-pressed="false" data-i18n-text="glassSoft">轻量毛玻璃</button>
         </div>
-        <div id="density-group" class="segmented-group" role="group">
+        <div id="density-group" class="segmented-group" role="group" aria-labelledby="texture-group-label">
           <button type="button" class="seg-btn" data-density="fine" aria-pressed="true" data-i18n-text="densityFine">细腻</button>
           <button type="button" class="seg-btn" data-density="balanced" aria-pressed="false" data-i18n-text="densityBalanced">均衡</button>
           <button type="button" class="seg-btn" data-density="eco" aria-pressed="false" data-i18n-text="densityEco">节能</button>
@@ -318,8 +319,8 @@
       </div>
 
       <div class="control-block">
-        <span class="control-label" data-i18n-text="moodLabel">时间张力</span>
-        <div id="mood-group" class="segmented-group" role="group">
+        <span id="mood-group-label" class="control-label" data-i18n-text="moodLabel">时间张力</span>
+        <div id="mood-group" class="segmented-group" role="group" aria-labelledby="mood-group-label">
           <button type="button" class="seg-btn" data-mood="calm" aria-pressed="false" data-i18n-text="moodCalm">微澜</button>
           <button type="button" class="seg-btn" data-mood="balanced" aria-pressed="true" data-i18n-text="moodBalanced">匀息</button>
           <button type="button" class="seg-btn" data-mood="expressive" aria-pressed="false" data-i18n-text="moodExpressive">潮汐</button>
@@ -327,8 +328,8 @@
       </div>
 
       <div class="control-block">
-        <span class="control-label" data-i18n-text="lampColorLabel">灯色气氛</span>
-        <div id="lamp-color-group" class="swatch-group" role="group">
+        <span id="lamp-color-group-label" class="control-label" data-i18n-text="lampColorLabel">灯色气氛</span>
+        <div id="lamp-color-group" class="swatch-group" role="group" aria-labelledby="lamp-color-group-label">
           <button type="button" class="swatch-btn" data-lamp-color="amber" aria-pressed="true" data-i18n-aria="lampAmber" data-i18n-title="lampAmber"></button>
           <button type="button" class="swatch-btn" data-lamp-color="ember" aria-pressed="false" data-i18n-aria="lampEmber" data-i18n-title="lampEmber"></button>
           <button type="button" class="swatch-btn" data-lamp-color="starry" aria-pressed="false" data-i18n-aria="lampStarry" data-i18n-title="lampStarry"></button>
@@ -337,8 +338,8 @@
       </div>
 
       <div class="control-block">
-        <span class="control-label" data-i18n-text="lampModeLabel">灯光律动</span>
-        <div id="lamp-mode-group" class="segmented-group" role="group">
+        <span id="lamp-mode-group-label" class="control-label" data-i18n-text="lampModeLabel">灯光律动</span>
+        <div id="lamp-mode-group" class="segmented-group" role="group" aria-labelledby="lamp-mode-group-label">
           <button type="button" class="seg-btn" data-lamp-mode="audio" aria-pressed="true" data-i18n-text="lampModeAudio">随声微漾</button>
           <button type="button" class="seg-btn" data-lamp-mode="breathe_478" aria-pressed="false" data-i18n-text="lampModeBreathe">四七八呼吸</button>
           <button type="button" class="seg-btn" data-lamp-mode="steady" aria-pressed="false" data-i18n-text="lampModeSteady">恒温长亮</button>
@@ -410,6 +411,7 @@
       <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
     </button>
   </div>
+  <div id="sleep-hint" class="sleep-hint" role="status" aria-live="polite" aria-atomic="true" data-visible="false"></div>
   <div id="toast-region" aria-live="polite"></div>
   <div id="sr-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
