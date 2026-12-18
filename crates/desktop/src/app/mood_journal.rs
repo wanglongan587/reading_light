@@ -312,6 +312,231 @@ fn real_entry_reply(entry: &JournalEntry) -> Option<&str> {
     echo::real_journal_reply(entry)
 }
 
+// ── Reading sessions as a look-back narrative (docs/research/round2/R02 §S1) ──
+// 「阅读记录」除了月历，再给一段可回望的会话叙事：每次会话的起止章节、时长、字数与速度，
+// 外加近 7 天 / 近 30 天的轻量汇总。数值全部取自 core 的 `recent_session_window` 聚合，
+// desktop 侧不重算、不补签，也不产出连续天数、目标、排名或任何催促式文案（R11 §S5 / §S6）。
+
+/// 最近会话列表的条数上限：只做回望，不做流水账。
+pub(super) const READING_LOG_ROW_LIMIT: usize = 20;
+
+/// 列表取自近 30 天窗口，与下方汇总同源同口径。
+pub(super) const READING_LOG_LIST_DAYS: u32 = 30;
+
+/// 两个轻量汇总窗口（天）：近 7 天 / 近 30 天。
+pub(super) const READING_LOG_SUMMARY_DAYS: [u32; 2] = [7, 30];
+
+/// DESIGN §2.3：时长、字数、速度等数字在 GPUI 用等宽数字特性（`tnum`），位数变化不抖动。
+fn tabular_numeral_features() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".to_owned(), 1)]))
+}
+
+/// 汇总块：会话次数 / 累计分钟 / 累计字数，全部来自 core 聚合结果。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReadingLogSummary {
+    pub sessions: usize,
+    pub minutes: u64,
+    pub words: u64,
+}
+
+impl ReadingLogSummary {
+    fn from_window(window: &glow_core::SessionWindow) -> Self {
+        Self {
+            sessions: window.sessions.len(),
+            minutes: window.total_minutes,
+            words: window.total_words,
+        }
+    }
+}
+
+/// 单次会话的行数据。字段保留 core 给出的原值：旧数据没有章节 / 字数时即为 `None` / `0`，
+/// 由渲染层回退，desktop 侧不估算。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ReadingLogRow {
+    pub id: String,
+    pub when: String,
+    pub start_chapter: Option<String>,
+    pub end_chapter: Option<String>,
+    pub minutes: u32,
+    pub words: u32,
+    pub wpm: u32,
+}
+
+/// 「最近的阅读」视图：两个汇总 + 最近会话（时间倒序，最多 20 条）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReadingLogView {
+    pub summaries: [ReadingLogSummary; 2],
+    pub rows: Vec<ReadingLogRow>,
+}
+
+impl ReadingLogView {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+fn empty_session_window(today: &str) -> glow_core::SessionWindow {
+    glow_core::SessionWindow {
+        from: today.to_owned(),
+        to: today.to_owned(),
+        sessions: Vec::new(),
+        daily: Vec::new(),
+        weekly: Vec::new(),
+        total_minutes: 0,
+        total_words: 0,
+        average_wpm: 0,
+    }
+}
+
+/// core 按时间升序给出窗口内的会话；这里倒序即「最近优先」，并截到 20 条。
+pub(super) fn reading_log_rows(window: &glow_core::SessionWindow) -> Vec<ReadingLogRow> {
+    window
+        .sessions
+        .iter()
+        .rev()
+        .take(READING_LOG_ROW_LIMIT)
+        .map(|entry| ReadingLogRow {
+            id: entry.id.clone(),
+            when: session_when(entry),
+            start_chapter: entry.start_chapter.clone(),
+            end_chapter: entry.end_chapter.clone(),
+            minutes: entry.minutes,
+            words: entry.words,
+            wpm: entry.wpm,
+        })
+        .collect()
+}
+
+fn session_when(entry: &glow_core::SessionEntry) -> String {
+    let stamp = entry.recorded_at.trim();
+    if stamp.is_empty() {
+        entry.date.clone()
+    } else {
+        display_time(stamp)
+    }
+}
+
+/// 起止章节。旧数据没有章节时给中性回退，不追问、不留空。
+pub(super) fn reading_log_span(start: Option<&str>, end: Option<&str>, en: bool) -> String {
+    let start = start.map(str::trim).filter(|chapter| !chapter.is_empty());
+    let end = end.map(str::trim).filter(|chapter| !chapter.is_empty());
+    match (start, end) {
+        (Some(from), Some(to)) if from == to => from.to_owned(),
+        (Some(from), Some(to)) => format!("{from} → {to}"),
+        (Some(only), None) | (None, Some(only)) => only.to_owned(),
+        (None, None) => {
+            if en {
+                "Chapters not recorded".to_owned()
+            } else {
+                "章节未记录".to_owned()
+            }
+        }
+    }
+}
+
+/// 时长；0 分钟（导入 / 同步进来的异常行）返回 `None`，不显示、不估算。
+pub(super) fn reading_log_duration(minutes: u64, en: bool) -> Option<String> {
+    if minutes == 0 {
+        return None;
+    }
+    let hours = minutes / 60;
+    let mins = minutes % 60;
+    Some(match (hours, mins) {
+        (0, m) if en => format!("{m} min"),
+        (0, m) => format!("{m} 分钟"),
+        (h, 0) if en => format!("{h} h"),
+        (h, 0) => format!("{h} 小时"),
+        (h, m) if en => format!("{h} h {m} min"),
+        (h, m) => format!("{h} 小时 {m} 分钟"),
+    })
+}
+
+/// 千分位分组，只改排版不改数值。
+fn group_digits(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    grouped
+}
+
+/// 字数；旧数据为 0（未记录），不估算、不显示。
+pub(super) fn reading_log_words(words: u64, en: bool) -> Option<String> {
+    if words == 0 {
+        return None;
+    }
+    let digits = group_digits(words);
+    Some(if en {
+        format!("{digits} words")
+    } else {
+        format!("{digits} 字")
+    })
+}
+
+/// 平均速度（字 / 分钟）；未记录时返回 `None`。
+pub(super) fn reading_log_pace(wpm: u32, en: bool) -> Option<String> {
+    if wpm == 0 {
+        return None;
+    }
+    Some(if en {
+        format!("{wpm} wpm")
+    } else {
+        format!("{wpm} 字/分钟")
+    })
+}
+
+/// 单行度量：时长 · 字数 · 速度；缺哪项就不显示哪项，全部缺失时给出中性占位。
+pub(super) fn reading_log_metrics(row: &ReadingLogRow, en: bool) -> String {
+    let mut parts = Vec::with_capacity(3);
+    parts.extend(reading_log_duration(u64::from(row.minutes), en));
+    parts.extend(reading_log_words(u64::from(row.words), en));
+    parts.extend(reading_log_pace(row.wpm, en));
+    if parts.is_empty() {
+        if en {
+            "Not recorded".to_owned()
+        } else {
+            "未记录".to_owned()
+        }
+    } else {
+        parts.join(" · ")
+    }
+}
+
+/// 汇总行：会话次数 · 累计时长 · 累计字数。旧数据没有字数时只省略字数，不显示「0 字」。
+pub(super) fn reading_log_summary_line(summary: &ReadingLogSummary, en: bool) -> String {
+    let sessions = summary.sessions;
+    let count = if en {
+        if sessions == 1 {
+            "1 session".to_owned()
+        } else {
+            format!("{sessions} sessions")
+        }
+    } else {
+        format!("{sessions} 次会话")
+    };
+    let mut parts = Vec::with_capacity(3);
+    parts.push(count);
+    parts.extend(reading_log_duration(summary.minutes, en));
+    parts.extend(reading_log_words(summary.words, en));
+    parts.join(" · ")
+}
+
+pub(super) fn reading_log_summary_label(days: u32, en: bool) -> String {
+    if en {
+        format!("Last {days} days")
+    } else {
+        format!("近 {days} 天")
+    }
+}
+
+pub(super) fn reading_log_empty_note() -> (&'static str, &'static str) {
+    ("还没有记录，慢慢来", "No sessions yet. Take your time.")
+}
+
 impl ReadingApp {
     pub(super) fn is_journal_entry_pending_delete(&self, entry_id: &str) -> bool {
         self.pending_journal_deletes
@@ -325,6 +550,32 @@ impl ReadingApp {
             .journal
             .iter()
             .any(|entry| !self.is_journal_entry_pending_delete(&entry.id))
+    }
+
+    /// 「阅读记录」里的会话叙事：近 7 天 / 近 30 天汇总 + 最近会话列表。
+    /// DESIGN §5「锁先于渲染和查询」：锁态下直接返回 `None`，不查询、不缓存、不泄露任何计数。
+    pub(super) fn reading_log_view(&self) -> Option<ReadingLogView> {
+        if self.store.state.journal_locked {
+            return None;
+        }
+        let today = today_ymd();
+        let mut summaries = [ReadingLogSummary::default(); 2];
+        for (slot, days) in summaries.iter_mut().zip(READING_LOG_SUMMARY_DAYS) {
+            // 查询失败（日期异常等）时退化为空窗口，不显示假数据。
+            let window = self
+                .store
+                .recent_session_window(days, &today)
+                .unwrap_or_else(|_| empty_session_window(&today));
+            *slot = ReadingLogSummary::from_window(&window);
+        }
+        let list_window = self
+            .store
+            .recent_session_window(READING_LOG_LIST_DAYS, &today)
+            .unwrap_or_else(|_| empty_session_window(&today));
+        Some(ReadingLogView {
+            summaries,
+            rows: reading_log_rows(&list_window),
+        })
     }
 
     fn undo_countdown_snapshot(&self, now: Instant) -> Vec<(String, u64)> {
@@ -717,10 +968,161 @@ impl ReadingApp {
         btn
     }
 
+    /// 「最近的阅读」：两个轻量汇总 + 最近会话（起止章节、时长、字数、速度）。
+    /// 全部取自 core 聚合；锁态下不查询、不构建、不显示任何计数。
+    fn render_journal_reading_log(&self) -> AnyElement {
+        let t = self.theme();
+        let en = self.locale().is_english();
+        let Some(view) = self.reading_log_view() else {
+            return v_flex()
+                .id("journal-reading-log-locked")
+                .debug_selector(|| "journal-reading-log-locked".into())
+                .w_full()
+                .into_any_element();
+        };
+
+        let mut section = v_flex()
+            .id("journal-reading-log")
+            .debug_selector(|| "journal-reading-log".into())
+            .w_full()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(TEXT_HEADING))
+                    .font_family(self.display_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(self.tr("最近的阅读", "Recent Reading")),
+            );
+
+        if view.is_empty() {
+            let (empty_zh, empty_en) = reading_log_empty_note();
+            return section
+                .child(
+                    div()
+                        .id("journal-reading-log-empty")
+                        .debug_selector(|| "journal-reading-log-empty".into())
+                        .w_full()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(self.tr(empty_zh, empty_en)),
+                )
+                .into_any_element();
+        }
+
+        let mut summary_row = h_flex().gap_5().flex_wrap().items_start();
+        for (index, summary) in view.summaries.iter().enumerate() {
+            let selector = format!("journal-reading-log-summary-{index}");
+            summary_row = summary_row.child(
+                v_flex()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .gap_0p5()
+                    .min_w(px(180.))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(reading_log_summary_label(
+                                READING_LOG_SUMMARY_DAYS[index],
+                                en,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BODY))
+                            .font_family(self.ui_font())
+                            .font_features(tabular_numeral_features())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(reading_log_summary_line(summary, en)),
+                    ),
+            );
+        }
+        section = section.child(summary_row);
+
+        let mut list = v_flex()
+            .id("journal-reading-log-list")
+            .debug_selector(|| "journal-reading-log-list".into())
+            .w_full();
+        for (index, row) in view.rows.iter().enumerate() {
+            let selector = format!("journal-session-row-{index}");
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .w_full()
+                    .justify_between()
+                    .items_baseline()
+                    .gap_3()
+                    .py_2()
+                    .when(index > 0, |el| {
+                        el.border_t_1().border_color(self.border_subtle())
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_BODY))
+                                    .font_family(self.editorial_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(reading_log_span(
+                                        row.start_chapter.as_deref(),
+                                        row.end_chapter.as_deref(),
+                                        en,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(row.when.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .font_features(tabular_numeral_features())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(reading_log_metrics(row, en)),
+                    ),
+            );
+        }
+        section = section.child(list);
+
+        section.into_any_element()
+    }
+
     fn render_journal_calendar_drawer(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let is_dark = self.is_dark();
         let en = self.locale().is_english();
+        // DESIGN §5「锁先于渲染和查询」：锁态下不查询会话，也不构建任何汇总。
+        if self.store.state.journal_locked {
+            return v_flex()
+                .id("journal-reading-log-locked")
+                .debug_selector(|| "journal-reading-log-locked".into())
+                .w_full()
+                .p_5()
+                .rounded_lg()
+                .bg(rgb(hex(&t.paper)))
+                .border_1()
+                .border_color(self.border_subtle())
+                .child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(self.tr("手账已上锁", "Journal is Locked")),
+                )
+                .into_any_element();
+        }
         let (ym, year, month) = current_ym();
         let monthly =
             self.store
@@ -873,6 +1275,7 @@ impl ReadingApp {
                         cx,
                     )),
             )
+            .child(self.render_journal_reading_log())
             .child(day_cells)
             .when(!recent_with_mood.is_empty(), |el| {
                 el.child(
@@ -3155,5 +3558,450 @@ mod mood_journal_breathing_and_prompt_tests {
         assert!(en.to_lowercase().contains("handed in"));
         assert!(en.contains("15 minutes"));
         assert!(en.to_lowercase().contains("three times"));
+    }
+}
+
+#[cfg(test)]
+mod reading_log_tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use glow_core::{SessionDraft, SessionEntry, SessionWindow};
+
+    /// R11 §S1 / §S5：会话叙事只做回望，不得出现疗效宣称或任何绩效化、催促式文案。
+    const FORBIDDEN_ZH: [&str; 20] = [
+        "治疗",
+        "疗愈",
+        "治愈",
+        "降压",
+        "血压",
+        "焦虑",
+        "抑郁",
+        "压力",
+        "改善",
+        "缓解",
+        "睡眠",
+        "助眠",
+        "情绪管理",
+        "提高共情",
+        "连续",
+        "打卡",
+        "排行",
+        "徽章",
+        "目标",
+        "坚持",
+    ];
+    const FORBIDDEN_EN: [&str; 20] = [
+        "treat",
+        "heal",
+        "cure",
+        "blood pressure",
+        "anxiety",
+        "depress",
+        "stress",
+        "therapy",
+        "sleep",
+        "insomnia",
+        "calm you",
+        "relax",
+        "mood",
+        "streak",
+        "goal",
+        "rank",
+        "badge",
+        "leaderboard",
+        "keep it up",
+        "don’t miss",
+    ];
+
+    fn assert_quiet_copy(zh: &str, en: &str, what: &str) {
+        assert!(!zh.trim().is_empty(), "{what}: empty zh copy");
+        assert!(!en.trim().is_empty(), "{what}: empty en copy");
+        for word in FORBIDDEN_ZH {
+            assert!(
+                !zh.contains(word),
+                "{what}: zh copy contains `{word}`: {zh}"
+            );
+        }
+        let en_lower = en.to_lowercase();
+        for word in FORBIDDEN_EN {
+            assert!(
+                !en_lower.contains(&word.to_lowercase()),
+                "{what}: en copy contains `{word}`: {en}"
+            );
+        }
+    }
+
+    fn entry(id: &str, date: &str, minutes: u32, words: u32) -> SessionEntry {
+        SessionEntry {
+            id: id.to_owned(),
+            book_id: None,
+            date: date.to_owned(),
+            recorded_at: format!("{date}T10:00:00Z"),
+            minutes,
+            words,
+            wpm: glow_core::words_per_minute(u64::from(words), u64::from(minutes)),
+            start_cfi: None,
+            end_cfi: None,
+            start_chapter: None,
+            end_chapter: None,
+            source: "local".to_owned(),
+            session_kind: "read".to_owned(),
+            theme_id: None,
+        }
+    }
+
+    fn window(sessions: Vec<SessionEntry>) -> SessionWindow {
+        let total_minutes = sessions.iter().map(|s| u64::from(s.minutes)).sum();
+        let total_words = sessions.iter().map(|s| u64::from(s.words)).sum();
+        SessionWindow {
+            from: "2026-12-01".to_owned(),
+            to: "2026-12-19".to_owned(),
+            sessions,
+            daily: Vec::new(),
+            weekly: Vec::new(),
+            total_minutes,
+            total_words,
+            average_wpm: glow_core::words_per_minute(total_words, total_minutes),
+        }
+    }
+
+    fn row(minutes: u32, words: u32, start: Option<&str>, end: Option<&str>) -> ReadingLogRow {
+        ReadingLogRow {
+            id: "session".to_owned(),
+            when: "2026.12.19 21:30".to_owned(),
+            start_chapter: start.map(str::to_owned),
+            end_chapter: end.map(str::to_owned),
+            minutes,
+            words,
+            wpm: glow_core::words_per_minute(u64::from(words), u64::from(minutes)),
+        }
+    }
+
+    #[test]
+    fn rows_are_newest_first_and_capped_at_twenty() {
+        let sessions = (0..25)
+            .map(|index| {
+                entry(
+                    &format!("s{index:02}"),
+                    "2026-12-19",
+                    10 + index,
+                    100 * (index + 1),
+                )
+            })
+            .collect();
+        let rows = reading_log_rows(&window(sessions));
+        assert_eq!(rows.len(), READING_LOG_ROW_LIMIT);
+        assert_eq!(rows[0].id, "s24", "newest session must come first");
+        assert_eq!(rows[READING_LOG_ROW_LIMIT - 1].id, "s05");
+        let minutes: Vec<u32> = rows.iter().map(|r| r.minutes).collect();
+        let mut sorted = minutes.clone();
+        sorted.sort_unstable_by(|a, b| b.cmp(a));
+        assert_eq!(
+            minutes, sorted,
+            "rows must be in reverse chronological order"
+        );
+    }
+
+    #[test]
+    fn legacy_rows_without_chapters_or_words_fall_back_gracefully() {
+        // 旧数据：只有分钟数，没有章节、字数与速度。
+        let legacy = row(25, 0, None, None);
+        assert_eq!(reading_log_span(None, None, false), "章节未记录");
+        assert_eq!(reading_log_span(None, None, true), "Chapters not recorded");
+        let metrics = reading_log_metrics(&legacy, false);
+        assert_eq!(metrics, "25 分钟");
+        assert!(!metrics.contains("字"), "unknown words must not be shown");
+        assert_eq!(reading_log_metrics(&legacy, true), "25 min");
+
+        // 0 分钟 + 0 字（导入 / 同步的异常行）也只给中性占位，不估算。
+        let degenerate = row(0, 0, None, None);
+        assert_eq!(reading_log_metrics(&degenerate, false), "未记录");
+        assert_eq!(reading_log_metrics(&degenerate, true), "Not recorded");
+    }
+
+    #[test]
+    fn span_and_metrics_render_start_end_chapters_words_and_pace() {
+        assert_eq!(
+            reading_log_span(Some("第三章"), Some("第五章"), false),
+            "第三章 → 第五章"
+        );
+        assert_eq!(
+            reading_log_span(Some("第三章"), Some("第三章"), false),
+            "第三章",
+            "same chapter must not be repeated"
+        );
+        assert_eq!(reading_log_span(Some("  第三章  "), None, false), "第三章");
+        assert_eq!(reading_log_span(None, Some("第五章"), false), "第五章");
+        assert_eq!(reading_log_span(Some(""), Some("   "), false), "章节未记录");
+
+        let rich = row(90, 12_345, Some("第三章"), Some("第五章"));
+        assert_eq!(
+            reading_log_metrics(&rich, false),
+            "1 小时 30 分钟 · 12,345 字 · 137 字/分钟"
+        );
+        assert_eq!(
+            reading_log_metrics(&rich, true),
+            "1 h 30 min · 12,345 words · 137 wpm"
+        );
+        assert_eq!(reading_log_duration(0, false), None);
+        assert_eq!(reading_log_duration(45, false).unwrap(), "45 分钟");
+        assert_eq!(reading_log_duration(120, false).unwrap(), "2 小时");
+        assert_eq!(reading_log_words(0, false), None);
+        assert_eq!(reading_log_words(3_200, false).unwrap(), "3,200 字");
+        assert_eq!(reading_log_pace(0, false), None);
+        assert_eq!(reading_log_pace(128, false).unwrap(), "128 字/分钟");
+    }
+
+    #[test]
+    fn summary_line_counts_sessions_minutes_and_words_without_pressure() {
+        let summary = ReadingLogSummary {
+            sessions: 3,
+            minutes: 95,
+            words: 12_345,
+        };
+        assert_eq!(
+            reading_log_summary_line(&summary, false),
+            "3 次会话 · 1 小时 35 分钟 · 12,345 字"
+        );
+        assert_eq!(
+            reading_log_summary_line(&summary, true),
+            "3 sessions · 1 h 35 min · 12,345 words"
+        );
+        let single = ReadingLogSummary {
+            sessions: 1,
+            minutes: 20,
+            words: 0,
+        };
+        assert_eq!(
+            reading_log_summary_line(&single, false),
+            "1 次会话 · 20 分钟",
+            "legacy windows without words must not print `0 字`"
+        );
+        assert_eq!(
+            reading_log_summary_line(&single, true),
+            "1 session · 20 min"
+        );
+    }
+
+    #[test]
+    fn reading_log_copy_is_bilingual_and_free_of_streak_goal_or_treatment_claims() {
+        assert_quiet_copy("最近的阅读", "Recent Reading", "section title");
+        let (empty_zh, empty_en) = reading_log_empty_note();
+        assert_quiet_copy(empty_zh, empty_en, "empty state");
+        assert!(
+            empty_zh.contains("慢慢来"),
+            "empty state must invite without pressure: {empty_zh}"
+        );
+        for days in READING_LOG_SUMMARY_DAYS {
+            let zh = reading_log_summary_label(days, false);
+            let en = reading_log_summary_label(days, true);
+            assert_quiet_copy(&zh, &en, "summary label");
+            assert!(zh.contains(&days.to_string()) && en.contains(&days.to_string()));
+        }
+        assert_quiet_copy(
+            &reading_log_span(None, None, false),
+            &reading_log_span(None, None, true),
+            "chapter fallback",
+        );
+        assert_quiet_copy("未记录", "Not recorded", "metrics fallback");
+    }
+
+    #[test]
+    fn summaries_come_from_core_aggregation_without_desktop_recomputation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        let today = today_ymd();
+        let earlier = glow_core::format_ymd(
+            glow_core::parse_ymd(&today)
+                .unwrap()
+                .checked_sub(time::Duration::days(20))
+                .unwrap(),
+        );
+        store
+            .record_session(SessionDraft {
+                date: today.clone(),
+                minutes: 30,
+                words: 3_000,
+                ..SessionDraft::default()
+            })
+            .unwrap();
+        store
+            .record_session(SessionDraft {
+                date: today.clone(),
+                minutes: 12,
+                words: 600,
+                ..SessionDraft::default()
+            })
+            .unwrap();
+        store
+            .record_session(SessionDraft {
+                date: earlier,
+                minutes: 45,
+                words: 4_500,
+                ..SessionDraft::default()
+            })
+            .unwrap();
+
+        let week = store.recent_session_window(7, &today).unwrap();
+        let month = store.recent_session_window(30, &today).unwrap();
+        let week_summary = ReadingLogSummary::from_window(&week);
+        let month_summary = ReadingLogSummary::from_window(&month);
+        assert_eq!(
+            week_summary,
+            ReadingLogSummary {
+                sessions: week.sessions.len(),
+                minutes: week.total_minutes,
+                words: week.total_words,
+            }
+        );
+        assert_eq!(week_summary.sessions, 2);
+        assert_eq!(week_summary.minutes, 42);
+        assert_eq!(week_summary.words, 3_600);
+        assert_eq!(month_summary.sessions, 3);
+        assert_eq!(month_summary.minutes, 87);
+        assert_eq!(month_summary.words, 8_100);
+
+        let rows = reading_log_rows(&month);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].minutes, 12, "newest session first");
+        assert_eq!(rows[1].minutes, 30);
+        assert_eq!(rows[2].minutes, 45);
+    }
+
+    #[gpui::test]
+    fn reading_log_renders_rows_and_summaries_when_unlocked(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        let today = today_ymd();
+        store
+            .record_session(SessionDraft {
+                date: today.clone(),
+                minutes: 30,
+                words: 3_000,
+                start_chapter: Some("第三章".into()),
+                end_chapter: Some("第五章".into()),
+                ..SessionDraft::default()
+            })
+            .unwrap();
+        store
+            .record_session(SessionDraft {
+                date: today.clone(),
+                minutes: 12,
+                words: 600,
+                start_chapter: Some("第一章".into()),
+                end_chapter: Some("第一章".into()),
+                ..SessionDraft::default()
+            })
+            .unwrap();
+        // Legacy-shaped row: minutes only, no chapters / words / pace.
+        store
+            .record_reading_session(None, 25, &today, None)
+            .unwrap();
+
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Journal), window, cx);
+            app.spoilers.insert("__journal_drawer_calendar".into());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("monthly-glow-calendar").is_some());
+        assert!(cx.debug_bounds("journal-reading-log").is_some());
+        assert!(cx.debug_bounds("journal-reading-log-list").is_some());
+        assert!(cx.debug_bounds("journal-reading-log-summary-0").is_some());
+        assert!(cx.debug_bounds("journal-reading-log-summary-1").is_some());
+        assert!(cx.debug_bounds("journal-session-row-0").is_some());
+        assert!(cx.debug_bounds("journal-session-row-1").is_some());
+        assert!(cx.debug_bounds("journal-session-row-2").is_some());
+        assert!(cx.debug_bounds("journal-session-row-3").is_none());
+        assert!(cx.debug_bounds("journal-reading-log-empty").is_none());
+
+        app.read_with(cx, |app, _| {
+            let view = app
+                .reading_log_view()
+                .expect("unlocked journal must expose the reading log");
+            assert_eq!(view.rows.len(), 3);
+            assert_eq!(view.rows[0].minutes, 25);
+            assert_eq!(view.rows[0].start_chapter, None);
+            assert_eq!(view.rows[1].start_chapter.as_deref(), Some("第一章"));
+            assert_eq!(view.rows[2].end_chapter.as_deref(), Some("第五章"));
+            assert_eq!(
+                view.summaries[0],
+                ReadingLogSummary {
+                    sessions: 3,
+                    minutes: 67,
+                    words: 3_600,
+                }
+            );
+            assert_eq!(view.summaries[1], view.summaries[0]);
+        });
+    }
+
+    #[gpui::test]
+    fn reading_log_shows_empty_state_without_numbers_when_there_are_no_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Journal), window, cx);
+            app.spoilers.insert("__journal_drawer_calendar".into());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("journal-reading-log-empty").is_some());
+        assert!(cx.debug_bounds("journal-reading-log-list").is_none());
+        assert!(cx.debug_bounds("journal-reading-log-summary-0").is_none());
+        assert!(cx.debug_bounds("journal-reading-log-summary-1").is_none());
+    }
+
+    #[gpui::test]
+    fn reading_log_is_concealed_while_the_journal_lock_is_on(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        let today = today_ymd();
+        store
+            .record_session(SessionDraft {
+                date: today.clone(),
+                minutes: 30,
+                words: 3_000,
+                start_chapter: Some("第三章".into()),
+                end_chapter: Some("第五章".into()),
+                ..SessionDraft::default()
+            })
+            .unwrap();
+
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Journal), window, cx);
+            app.spoilers.insert("__journal_drawer_calendar".into());
+            app.store.state.journal_locked = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // 锁态下不查询、不渲染：汇总与列表都不出现，连计数也不泄露。
+        assert!(cx.debug_bounds("journal-locked-veil-bar").is_some());
+        assert!(cx.debug_bounds("journal-reading-log").is_none());
+        assert!(cx.debug_bounds("journal-reading-log-list").is_none());
+        assert!(cx.debug_bounds("journal-reading-log-summary-0").is_none());
+        assert!(cx.debug_bounds("journal-reading-log-summary-1").is_none());
+        assert!(cx.debug_bounds("journal-session-row-0").is_none());
+        assert!(cx.debug_bounds("monthly-glow-calendar").is_none());
+        app.read_with(cx, |app, _| {
+            assert!(
+                app.reading_log_view().is_none(),
+                "locked journal must not query or expose sessions"
+            );
+        });
     }
 }
