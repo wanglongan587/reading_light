@@ -9,10 +9,11 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 - **书籍体例**：偏好设置 → 阅读空间新增开关（`reader_book_style` 持久化，旧状态零回归）；开启后正文首行缩进 2em、两端对齐、段距归零，标题 / 居中段 / 块引用 / 列表 / 首段保持齐头，`configure` 可热切换。契约新增可选字段 `BridgeTheme.book_style?: boolean`。
 - **跳转命中脉冲（能力已就绪，尚未接线）**：正文已能消费 `Locate.pulse`——带脉冲的跳转在目标章节用 CSS Custom Highlight 做一次性高亮（1.5s 淡出并清注册表；减少动态下静态 2s 后移除），零 DOM 残留；但桌面 `crates/desktop/src/app/actions.rs` 三处 `Locate` 仍固定 `pulse: None`，搜索 / 书签跳转暂不产生脉冲。
 - **跳转回退条**补齐：容器与关闭钮 aria-label / title 双语、关闭钮命中区 32×32；翻页 / Esc / 15 秒后消失。
-- **选区「摘录」**：微墨条动作组新增「摘录」（仍是三组结构），通过现有 `copy` 事件回传带书名出处的格式化引文。
+- **选区「摘录」**：微墨条动作组新增「摘录」（仍是三组结构），通过现有 `copy` 事件回传带书名出处的格式化引文；宿主对已格式化引文原样复制，不再二次包装。
 - **专注模式「本章约 N 分钟」**：CJK 300 字/分、西文 220 词/分估算，`tabular-nums`，非专注模式隐藏。
-- **阅读面可访问性**：`.epub-container` 获得 `tabindex=0` + `role="region"` + 双语可访问名称（方向键翻页 / F6 / Ctrl+F 契约不变）；滚动停稳后主动重读视口，进度不再因 epub.js 的 `relocated` 节流而滞后。
-- **电台**：睡眠定时到期前 60 秒温和提示 + **「再听 15 分钟」按钮**（新增 `RadioUiAction::ExtendSleepTimer { minutes }`，在剩余时间上累加、绝不关闭定时）；调频盘首次聚焦键盘提示；歌词行 `aria-live` 去抖；`#sr-live` 去重；纯享模式 chrome `inert`；控制分组补 `aria-labelledby`；`<label>` 违规 aria-label 移除。
+- **阅读面可访问性**：`.epub-container` 获得 `tabindex=0` + `role="region"` + 双语可访问名称（方向键翻页 / F6 / Ctrl+F 契约不变）；滚动停稳后主动重读视口，进度不再因 epub.js 的 `relocated` 节流而滞后；`html,body` 与微墨条补齐 UI 字体栈（拉丁不再落到 Times New Roman）；注脚卡关闭钮与调频盘命中区提到 32px。
+- **阅读面静帧纪律**：`#ambient-light` 由 54s 无限循环改为**有限呼吸**（交互后 3 个周期即静止，减少动态下始终静态），符合 §6.3「静止态 0 FPS」；blockquote 增加 12% 结构线；选区底色改 12% 墨色（彩色标记只留给四色墨）；页边色标改为贴页边而非窗口边。
+- **电台**：睡眠定时到期前 60 秒温和提示 + **「再听 15 分钟」按钮**（新增 `RadioUiAction::ExtendSleepTimer { minutes }`，在剩余时间上累加、绝不关闭定时）；调频盘首次聚焦键盘提示；歌词行 `aria-live` 去抖；`#sr-live` 去重；纯享模式 chrome `inert`；控制分组补 `aria-labelledby`；`<label>` 违规 aria-label 移除；玻璃白色内发光 34%→20%；心形收藏钮换成线性书签图标；落雪密度上限 0.6 并按屏高分层速度（不再像星空）。
 - **呼吸室**：默认 6 次/分（吸 4s / 呼 6s），4-7-8 降为可选并标注「证据较弱」；文案只承诺「帮你把呼吸放慢」，删除疗效宣称，新增头晕安全出口与「要不要把屏幕放下？」结束提示。
 - **手账**：空白态改为「具体问题或例子」式提示（一次一条、可关闭、不引导创伤）+ 机制参数行（不上交 / 一次 15 分钟 / 至少三次）。
 - **AI 共读三道闸（已落地，已接线）**：防剧透三道闸（不向模型发送书名与作者、随机 nonce 包裹正文、输出未读独有词二次校验）+ 引用证据（`[§n]` → 段落 / 章节 href / CFI 锚点）已接入真实共读调用链（`crates/core/src/mood.rs::finalize_companion_reply`；桌面 `crates/desktop/src/app/features.rs` 的 `RefreshCompanion` / `companion_error_text` / `companion_evidence_rows`）。
