@@ -73,10 +73,13 @@ impl ReadingApp {
             if finished {
                 self.breathing_started = None;
                 self.last_breathing_sec = None;
-                self.set_notice(self.tr(
-                    "已完成 1 分钟 4-7-8 呼吸放松，愿此刻慢下来。",
-                    "Completed 1-minute 4-7-8 breathing. Take a quiet moment.",
-                ));
+                // 只承诺「帮你把呼吸放慢」，不写节奏名、不做疗效宣称（R11 §S2）。
+                let (ending_zh, ending_en) = mood_journal::breath_room_ending();
+                self.set_notice(if self.locale().is_english() {
+                    format!("1-minute breathing complete. {ending_en}")
+                } else {
+                    format!("已完成 1 分钟呼吸。{ending_zh}")
+                });
                 cx.notify();
             } else if self.page == Page::Journal
                 && self.breathing_visible()
@@ -277,6 +280,7 @@ impl ReadingApp {
         };
         self.error = None;
         self.notice = Some("书页连接较慢，正在重新打开一次…".into());
+        self.pending_locate_pulse = None;
         match self.open(&book_id, window, cx) {
             Ok(()) => {
                 self.reader_retry_used = true;
@@ -358,6 +362,7 @@ impl ReadingApp {
                 self.reader_retry_used = false;
                 self.record_perf_open("opened", self.active_book.as_deref());
                 self.begin_reader_session();
+                self.flush_pending_locate_pulse(cx);
                 let current = (
                     self.bridge_theme(),
                     ReaderMode::from_state_str(&self.store.state.mode),
@@ -530,11 +535,7 @@ impl ReadingApp {
                     .find(|b| Some(&b.id) == self.active_book.as_ref())
                     .map(|b| b.title.as_str())
                     .unwrap_or_else(|| self.tr("微光藏书", "Glow Book"));
-                let excerpt = if en {
-                    format!("\"{}\"\n· {}", text.trim(), title)
-                } else {
-                    format!("“{}”\n· 《{}》", text.trim(), title)
-                };
+                let excerpt = copy_excerpt_payload(&text, title, en);
                 cx.write_to_clipboard(ClipboardItem::new_string(excerpt));
                 self.notice = Some(
                     self.tr(
@@ -808,6 +809,7 @@ impl ReadingApp {
                         .filter(|id| self.store.state.books.iter().any(|b| &b.id == id))
                         .or_else(|| self.store.state.books.first().map(|b| b.id.clone()));
                     if let Some(book_id) = target {
+                        self.pending_locate_pulse = None;
                         self.open(&book_id, window, cx)?;
                         return Ok(());
                     }
@@ -961,18 +963,28 @@ impl ReadingApp {
                         self.configure(cx);
                     }
                 } else {
+                    self.pending_locate_pulse = None;
                     self.open(&id, window, cx)?;
                 }
             }
             Action::OpenAt(target) => {
                 let (id, cfi) = *target;
+                // 重逢明信片跳转：先记住卡片摘录，书页就绪后补发一次带 pulse 的 locate。
+                self.pending_locate_pulse = self.postcard_pulse_for(&id, &cfi);
                 if let Some(book) = self.store.state.books.iter_mut().find(|b| b.id == id) {
                     book.location = Some(Location {
                         book_id: id.clone(),
                         cfi,
                     });
                 }
-                self.open(&id, window, cx)?;
+                if let Err(error) = self.open(&id, window, cx) {
+                    self.pending_locate_pulse = None;
+                    return Err(error);
+                }
+                // 预热会话已经就绪时不会再有 Opened 事件，这里直接补发。
+                if self.opened {
+                    self.flush_pending_locate_pulse(cx);
+                }
             }
             Action::Remove(id) => {
                 self.open_modal(
@@ -1822,25 +1834,7 @@ impl ReadingApp {
                     self.notice = Some(self.tr("已移除这条书签。", "Bookmark removed.").into());
                 }
             }
-            Action::Locate(target) => {
-                self.send(
-                    if target.starts_with("epubcfi(") {
-                        BridgeCommand::Locate {
-                            cfi: Some(target),
-                            href: None,
-                            pulse: None,
-                        }
-                    } else {
-                        BridgeCommand::Locate {
-                            cfi: None,
-                            href: Some(target),
-                            pulse: None,
-                        }
-                    },
-                    cx,
-                );
-                self.drawer.clear();
-            }
+            Action::Locate(target) => self.locate_with_pulse(target, None, cx),
             Action::CloseEcho => {
                 self.highlight_note_target = None;
                 self.echo_ai_preview = None;
@@ -1948,13 +1942,18 @@ impl ReadingApp {
                     self.journal_breathing_open = true;
                     self.breathing_started = Some(Instant::now());
                     self.schedule_motion_frame(window, cx);
-                    self.notice = Some(
-                        self.tr(
-                            "已开启 4-7-8 呼吸光环：吸气 4 秒 · 屏息 7 秒 · 呼气 8 秒。",
-                            "4-7-8 breathing started: Inhale 4s · Hold 7s · Exhale 8s.",
-                        )
-                        .into(),
+                    // 节奏随所选模式生成（默认每分钟 6 次），只承诺「帮你把呼吸放慢」。
+                    let pattern = mood_journal::breath_pattern_from_flags(
+                        self.spoilers.iter().map(String::as_str),
                     );
+                    let (cadence_zh, cadence_en) = mood_journal::breath_pattern_cadence(&pattern);
+                    self.notice = Some(if self.locale().is_english() {
+                        format!(
+                            "Breathing started: {cadence_en}. It only helps you slow your breathing down."
+                        )
+                    } else {
+                        format!("已开始呼吸：{cadence_zh}。只帮你把呼吸放慢。")
+                    });
                 }
             }
             Action::ToggleTimerPicker => {
@@ -2745,6 +2744,7 @@ impl ReadingApp {
                     {
                         b.title = title;
                     }
+                    self.pending_locate_pulse = None;
                     self.open(&id, window, cx)?;
                 }
             }
@@ -3458,4 +3458,138 @@ impl ReadingApp {
         .detach();
         cx.notify();
     }
+}
+
+impl ReadingApp {
+    /// 跳转到 `target`（CFI 或 href），并让书页在到达处把 `pulse` 文本脉冲一次。
+    pub(super) fn locate_with_pulse(
+        &mut self,
+        target: String,
+        pulse: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let pulse = pulse
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        self.send(
+            if target.starts_with("epubcfi(") {
+                BridgeCommand::Locate {
+                    cfi: Some(target),
+                    href: None,
+                    pulse,
+                }
+            } else {
+                BridgeCommand::Locate {
+                    cfi: None,
+                    href: Some(target),
+                    pulse,
+                }
+            },
+            cx,
+        );
+        self.drawer.clear();
+    }
+
+    /// 与 `act(Action::Locate(..))` 同构的跳转，但可以带上脉冲文本（搜索命中 / 书签）。
+    pub(super) fn act_locate_with_pulse(
+        &mut self,
+        target: String,
+        pulse: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.error = None;
+        self.modal_error = None;
+        self.notice = None;
+        self.notice_set_at = None;
+        self.locate_with_pulse(target, pulse, cx);
+        self.schedule_next_deadline_wakeup(window, cx);
+        cx.notify();
+    }
+
+    /// 重逢明信片跳转的脉冲文本：只有目标正好是当前明信片的（书, CFI）时才返回卡片摘录。
+    pub(super) fn postcard_pulse_for(&self, book_id: &str, cfi: &str) -> Option<String> {
+        if !glow_core::model::valid_cfi(cfi) {
+            return None;
+        }
+        let (quote, _, target, _) = self.daily_rediscovery()?;
+        let (target_book, target_cfi) = target?;
+        (target_book == book_id && target_cfi == cfi)
+            .then(|| quote.trim().to_owned())
+            .filter(|quote| !quote.is_empty())
+    }
+
+    /// 书页就绪后补发一次带脉冲的 `locate`；无论是否发出都清空待发脉冲。
+    fn flush_pending_locate_pulse(&mut self, cx: &mut Context<Self>) {
+        let Some(pulse) = self.pending_locate_pulse.take() else {
+            return;
+        };
+        let Some(book_id) = self.active_book.clone() else {
+            return;
+        };
+        let Some(cfi) = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|b| b.id == book_id)
+            .and_then(|b| b.location.as_ref())
+            .map(|location| location.cfi.clone())
+        else {
+            return;
+        };
+        // 仍是同一封明信片才脉冲：其它 open 路径不会被残留脉冲污染。
+        if self.postcard_pulse_for(&book_id, &cfi).as_deref() != Some(pulse.as_str()) {
+            return;
+        }
+        self.send(
+            BridgeCommand::Locate {
+                cfi: Some(cfi),
+                href: None,
+                pulse: Some(pulse),
+            },
+            cx,
+        );
+    }
+}
+
+/// 已格式化的引文以 `「` 或 `“` 开头（`web/src/reader.ts::formatExcerpt` 的产物）。
+fn is_formatted_quote(text: &str) -> bool {
+    text.starts_with('「') || text.starts_with('\u{201C}')
+}
+
+/// 剪贴板文本：Web 侧已格式化的引文原样复制，裸摘录才补一层引号与书名出处。
+pub(super) fn copy_excerpt_payload(text: &str, title: &str, en: bool) -> String {
+    let body = text.trim();
+    if is_formatted_quote(body) {
+        return body.to_owned();
+    }
+    if en {
+        format!("\"{body}\"\n· {title}")
+    } else {
+        format!("“{body}”\n· 《{title}》")
+    }
+}
+
+/// CFI 所在段落的键：范围 CFI 取第一个逗号之前的父路径，点 CFI 取最后一个 `/` 之前的父路径。
+fn cfi_paragraph_key(cfi: &str) -> &str {
+    let head = cfi.split(',').next().unwrap_or(cfi).trim();
+    let head = head.strip_suffix(')').unwrap_or(head);
+    match head.rfind('/') {
+        Some(idx) if head[idx + 1..].contains(':') => &head[..idx],
+        _ => head,
+    }
+}
+
+/// 书签跳转的脉冲文本：书签只存标签与位置，所以取落在同一位置上的划线原文。
+pub(super) fn bookmark_pulse_text(book: &glow_core::Book, cfi: &str) -> Option<String> {
+    let key = cfi_paragraph_key(cfi);
+    book.highlights
+        .iter()
+        .find(|highlight| highlight.cfi == cfi || cfi_paragraph_key(&highlight.cfi) == key)
+        .map(|highlight| highlight.text.trim().to_owned())
+        .filter(|text| !text.is_empty())
 }

@@ -3169,12 +3169,12 @@ impl ReadingApp {
             let bp = prism::breathing_phase_for(breathe_elapsed, en);
             if en {
                 format!(
-                    "4-7-8 Breathing · {} {}s · {}",
+                    "Breathing Lamp · {} {}s · {}",
                     bp.label, bp.seconds_left, bp.cue
                 )
             } else {
                 format!(
-                    "4-7-8 助眠呼吸 · {} {}s · {}",
+                    "呼吸氛围灯 · {} {}s · {}",
                     bp.label, bp.seconds_left, bp.cue
                 )
             }
@@ -3493,7 +3493,7 @@ impl ReadingApp {
                     }),
             )
             .child(
-                // Fixed-height badge + subtitle / 4-7-8 cadence slot (26px)
+                // Fixed-height badge + subtitle / breathing cadence slot (26px)
                 h_flex()
                     .w_full()
                     .h(px(26.))
@@ -3727,7 +3727,7 @@ impl ReadingApp {
             let mid = m.id().to_owned();
             let short_label = match m {
                 RadioLampMode::Audio => self.tr("声波", "Pulse"),
-                RadioLampMode::Breathe478 => "4-7-8",
+                RadioLampMode::Breathe478 => self.tr("呼吸", "Breath"),
                 RadioLampMode::Steady => self.tr("暖灯", "Steady"),
             };
             mode_pills = mode_pills.child(
