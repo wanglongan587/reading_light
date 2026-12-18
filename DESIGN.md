@@ -13,7 +13,7 @@
 | Kinfolk 的无涂布书页 | 书房续读切片与书页共用正文排印、单侧浅书脊和静态台灯光晕 | 书名下直接读到原文。切片只有一条阅读路径，页面没有问候横幅、封面墙或推荐栏 |
 | Readwise Reader / iA Writer 的无框阅读 | 正文占满可读区域，边缘工具和页边纸条由读者召回 | 停手后只留正文、淡章节名和一处进度，选一句不会把书推开 |
 | Linear 的键盘调度 | 菜单、快捷键、`Ctrl+K` 共享命令、宿主页及可用性判断 | 用键盘能从任一页进入目标并原路返回，输入焦点不丢失 |
-| Heartfelt 雨窗与 Mineradio 黑场 | 深夜电台独立全屏，纯黑点云舞台与色散玻璃仅在电台内 | 左下角一键切入，`Esc` 可回到原句或未写完的一行 |
+| 雨窗玻璃与 Mineradio 黑场 | 深夜电台独立全屏，纯黑点云舞台与色散玻璃仅在电台内（雨窗为本项目自研的珠粒/细流场，不含第三方着色器代码） | 左下角一键切入，`Esc` 可回到原句或未写完的一行 |
 
 ### 1.1　组件树与所有权
 
@@ -322,7 +322,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 
 ### 6.2　舞台限定在 `web/src/radio/`
 
-- Heartfelt `rain_glass` 保留珠滴、双层滑落、擦雾轨迹、折射与灯缘，控制雨势、雾气、折射率。Mineradio **纯黑**底仅限电台点云画布，36,864 点，保留音频响应、切场形变、避让歌词区。预设为 `dust_particles`、`cover_mosaic`、`star_river`、`eclipse_halo`、`neon_drizzle`、`prism_flock`、`abyssal_bloom`、`sonic_topography`、`vinyl_orbit`、`tunnel_drum`、`planet`。另有 `pure_glass`、`hearth_ember`、`moonlit_caustics`，共 15 场景加 `auto`，不启用 `liquid_vinyl`。
+- `rain_glass`（本项目自研珠粒/细流场，不含第三方着色器代码）保留珠滴、双层滑落、擦雾轨迹、折射与灯缘，控制雨势、雾气、折射率。Mineradio **纯黑**底仅限电台点云画布，36,864 点，保留音频响应、切场形变、避让歌词区。预设为 `dust_particles`、`cover_mosaic`、`star_river`、`eclipse_halo`、`neon_drizzle`、`prism_flock`、`abyssal_bloom`、`sonic_topography`、`vinyl_orbit`、`tunnel_drum`、`planet`。另有 `pure_glass`、`hearth_ember`、`moonlit_caustics`，共 15 场景加 `auto`，不启用 `liquid_vinyl`。
 - 背景 `pure` 默认，另有 `fluid`、`station`、`custom` 图片或 H.264 MP4（2 MiB Range）。灯色 `amber`、`ember`、`starry`、`rose`。电台专属胡桃底 `#16110E`、灯琥珀 `#D9944E`、纸字 `#F4EBDD`，只由电台令牌提供。歌词、调频带和控制台用玻璃表面。`uTextRect` 避开歌词，纯享置零。支持时开启 SVG 色散，软件渲染、减动、`renderScale < 0.8` 或用户关闭时回退普通磨砂并准确呈现开关状态。WebGL2 不可用降到电台内 Canvas2D，再失败由 GPUI 提供静态可操作电台，不复刻特效。
 - 顶栏可静帧或纯享，空闲 4s 后收敛，焦点或悬停恢复。右侧控制台含双列场景、三级密度、`calm / balanced / expressive` 时间倍率 0.55 / 1 / 1.35、三个独立预设槽。`[` / `]` 换场，`G` 切色散。底部 FM 支持拖动、滚轮与键盘，松开提交，音量为真滑块。严格 CSP，不用 `unsafe-inline` 或裸 `serif`。全场亮度调制 ≤ 0.7Hz、振幅 ≤ 12%，瞬态提亮 ≤ 20% 且面积 < 25%。
 
@@ -369,7 +369,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 
 `BridgeTheme` 必含 `paper,text,accent,font,font_size,line_height,width,reduced_motion`，可带 `id,font_url,warm_filter,locale,focus_mode,book_title`。正文缺少的 `muted` 和语义色按 §2 同源令牌与极性在本地解析，自定义主题按对比门槛派生。`BridgeHighlight` 为 `id,cfi,text?,color?`，无批注字段。模式仅 `scrolled / paginated`。`ZenAction` 仅 `exit_focus,toc,typography,prev,next,search`。正文 `Ctrl/Cmd+K` 转 `palette`，全书搜索转 `zen_action(search)`，`Esc` 先处理本地层再转 `escape`。其他宿主快捷键在原生窗口快捷键路由处理，同一按键只执行一次。不得编造听书、菜单或图谱的 Zen 动作。
 
-**v2.4 就地补充：两个可选附加字段（如实记录）**　基线已在 `crates/core/src/bridge.rs` 加入两个**可选**字段并重新生成 `web/src/bridge.generated.ts`：`BridgeTheme.book_style?: boolean`（§2.4 的书籍体例开关）与 `BridgeCommand::Locate.pulse?: string`（跳转目标处要脉冲高亮的文本，用于搜索命中、书签摘录等）。二者缺省不传，不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`，旧宿主与旧正文忽略即可。本节「不扩展字段或变体」的字面表述与已经发生的字段级附加不一致：是否改写本节措辞或按 §7.3 升版由主会话裁决；在此之前实现不得再增加第三个字段。桌面 `mod.rs::bridge_theme` 与 `actions.rs` 目前固定发送 `book_style: None` / `pulse: None`，正文尚未消费这两个字段。
+**v2.4 就地补充：两个可选附加字段（如实记录）**　基线已在 `crates/core/src/bridge.rs` 加入两个**可选**字段并重新生成 `web/src/bridge.generated.ts`：`BridgeTheme.book_style?: boolean`（§2.4 的书籍体例开关）与 `BridgeCommand::Locate.pulse?: string`（跳转目标处要脉冲高亮的文本，用于搜索命中、书签摘录等）。二者缺省不传，不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`，旧宿主与旧正文忽略即可。**裁决（2026-12-19）**：本节「不扩展字段或变体」按**「不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`」**执行；**允许在既有结构/变体上追加可选字段**，条件是：① 缺省不传、旧宿主与旧正文可安全忽略；② 同步重新生成 `web/src/bridge.generated.ts` 并通过 `task check:contracts`；③ 在本节如实登记字段名与用途。**第三个字段**必须走 §7.3 的升版流程，不得再以「就地附加」的方式加入。桌面 `mod.rs::bridge_theme` 与 `actions.rs` 目前固定发送 `book_style: None` / `pulse: None`，正文尚未消费这两个字段。
 
 ### 7.2　跨边界交互的落点
 
