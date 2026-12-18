@@ -728,7 +728,7 @@ pub fn verify_epub_bytes(bytes: &[u8]) -> Result<()> {
     );
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
         .map_err(|_| anyhow!("下载到的文件不是有效的 EPUB（压缩包结构损坏），已拒绝入库。"))?;
-    ensure!(zip.len() > 0, "下载到的 EPUB 是空压缩包，已拒绝入库。");
+    ensure!(!zip.is_empty(), "下载到的 EPUB 是空压缩包，已拒绝入库。");
     {
         let first = zip
             .by_index(0)

@@ -1440,7 +1440,7 @@ impl Provider for WikisourceProvider {
                 "{}?action=query&meta=siteinfo&format=json&formatversion=2",
                 self.base
             );
-            let report = match netguard::guarded_get(
+            match netguard::guarded_get(
                 &url,
                 &ctx.network,
                 &ctx.guarded(ExpectKind::Json, Some("application/json")),
@@ -1465,8 +1465,7 @@ impl Provider for WikisourceProvider {
                     detail: err.to_string(),
                     checked_at: ctx.clock_now_secs,
                 },
-            };
-            report
+            }
         }
         #[cfg(not(feature = "network"))]
         {
@@ -3234,12 +3233,14 @@ mod tests {
 
     #[test]
     fn sync_snapshot_excludes_unverified_sources_by_default() {
-        let mut state = crate::model::State::default();
-        state.books = vec![
-            sample_book("plain", None),
-            sample_book("verified", Some(source(true))),
-            sample_book("unverified", Some(source(false))),
-        ];
+        let state = crate::model::State {
+            books: vec![
+                sample_book("plain", None),
+                sample_book("verified", Some(source(true))),
+                sample_book("unverified", Some(source(false))),
+            ],
+            ..Default::default()
+        };
         let snapshot = crate::sync::SyncSnapshot::from_state(&state, "dev".into());
         let ids: Vec<&str> = snapshot.books.iter().map(|book| book.id.as_str()).collect();
         assert_eq!(ids, vec!["plain", "verified"], "未核验源默认不同步");

@@ -2349,6 +2349,7 @@ impl ReadingApp {
     }
 
     /// 书海里的按钮（可传入任意点击行为；复制等一次性动作用它）。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn online_click_button(
         &self,
         id: &'static str,
@@ -2383,6 +2384,7 @@ impl ReadingApp {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn online_button(
         &self,
         id: &'static str,

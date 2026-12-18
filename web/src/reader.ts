@@ -256,6 +256,17 @@ function closeFootnoteCard(){
  delete footnoteCard.dataset.state;
  footnoteBtn.setAttribute('aria-expanded','false');
 }
+// epub.js reports `relocated` on its own throttle, and a jump from the very end back to the top
+// can land inside that window and never produce a location. After a user scroll settles we
+// re-read the viewport ourselves so progress always matches what the reader sees.
+let scrollSettleTimer:ReturnType<typeof setTimeout>|undefined;
+function scheduleScrollSettleCapture(){
+ if(scrollSettleTimer!==undefined)clearTimeout(scrollSettleTimer);
+ scrollSettleTimer=setTimeout(()=>{
+  scrollSettleTimer=undefined;
+  void captureLocation().catch(()=>{});
+ },320);
+}
 function hideEcho(){
  if(selectionTimer!==undefined){clearTimeout(selectionTimer);selectionTimer=undefined;}
  closeFootnoteCard();
@@ -2388,6 +2399,7 @@ function mountRendition(){
      }
     }
     scheduleMarginMarkersSync();
+    scheduleScrollSettleCapture();
    },{passive:true});
   }
   scheduleMarginMarkersSync();

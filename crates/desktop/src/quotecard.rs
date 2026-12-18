@@ -1034,6 +1034,7 @@ fn fit_text(ctx: &mut TextCtx<'_>, text: &str, rect: BoxRect, style: &TextStyle<
 }
 
 /// 逐行逐段绘制，段间补 1/4 字宽间隙，并记录真实墨迹包围盒。
+#[allow(clippy::too_many_arguments)]
 fn paint_line(
     canvas: &mut Canvas,
     ctx: &mut TextCtx<'_>,

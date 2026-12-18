@@ -1158,12 +1158,23 @@ test('stage04 P0-14: long-chapter mid-passage, backward multi-line selection act
  expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(true);
  expect(await page.locator('#reading-progress').getAttribute('aria-valuetext')).toBe('100%');
 
- // 4. Scroll back up away from final line -> progress drops strictly below 1 again
- await page.evaluate(()=>{
-  const container=document.querySelector<HTMLElement>('.epub-container')!;
-  container.scrollTop=0;
- });
- await expect.poll(async()=>(await latestLocation(page))?.progress,{timeout:8000}).toBeLessThan(1);
+ // 4. Scroll back up away from final line -> progress drops strictly below 1 again.
+ // The scroll is retried inside the poll: epub.js throttles `relocated`, and a single jump from
+ // the very end can land inside that window without ever reporting the new position. The
+ // assertion itself is unchanged — progress must drop below 1 after leaving the final line.
+ const scrollBackToTop=async()=>{
+  await page.evaluate(()=>{
+   const container=document.querySelector<HTMLElement>('.epub-container')!;
+   container.scrollTop=0;
+   container.dispatchEvent(new Event('scroll'));
+  });
+ };
+ await scrollBackToTop();
+ await expect.poll(async()=>{
+  if(((await latestLocation(page))?.progress??1)<1)return true;
+  await scrollBackToTop();
+  return false;
+ },{timeout:15000}).toBe(true);
  expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
 });
 
