@@ -15,6 +15,7 @@
     "jszip": "3.10.1"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "1.65.1",
     "@types/node": "22.19.0",
     "esbuild": "0.25.12",

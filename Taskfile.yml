@@ -93,6 +93,11 @@ tasks:
     cmds:
       - npx tsc --noEmit
 
+  check:contrast:
+    desc: WCAG 2.2 contrast gate over the design-token foreground/background pairs
+    cmds:
+      - node scripts/check-contrast.mjs
+
   ###################################################
   ############## Tests ##############################
   ###################################################
@@ -116,6 +121,22 @@ tasks:
       - task: fixtures
       - task: build:web
       - npx playwright test
+
+  test:a11y:
+    desc: axe-core WCAG gate for the reading surface and the radio page (honors GLOW_E2E_PORT)
+    dir: web
+    cmds:
+      - task: fixtures
+      - task: build:web
+      - npx playwright test --project=a11y
+
+  test:visual:
+    desc: Visual regression baselines for the reading surface and the radio stage (honors GLOW_E2E_PORT)
+    dir: web
+    cmds:
+      - task: fixtures
+      - task: build:web
+      - npx playwright test --project=visual
 
   test:e2e:
     desc: glow-e2e loopback-stub and restart integration suites (builds glow-reading first)
