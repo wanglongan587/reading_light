@@ -12,6 +12,285 @@ pub(super) struct PendingJournalDelete {
 
 pub(super) const JOURNAL_UNDO_WINDOW: Duration = Duration::from_secs(5);
 
+// ── Breathing room cadence (docs/research/round2/R11-healing-psychology.md §D3 / §S2) ──
+// Default is 6 breaths per minute (4 s in, 6 s out, no hold); 4-7-8 stays available as an
+// option labelled with weaker evidence. Copy may only promise "helps you slow your breathing
+// down" — no blood-pressure, mood, or treatment claims.
+
+/// One guided session is exactly 60 s; `app::next_deadline_wakeup` schedules the completion
+/// deadline from the same 60 s, so the visible countdown must not drift away from it.
+pub(super) const BREATH_SESSION_SECS: f32 = 60.0;
+
+/// Spoiler-flag prefix holding the reader's chosen cadence.
+pub(super) const BREATH_PATTERN_FLAG_PREFIX: &str = "__journal_breath_pattern:";
+/// Set once a session has run and cleared when the room is closed, so the idle card can tell
+/// "not started yet" from "just finished".
+pub(super) const BREATH_SESSION_RAN_FLAG: &str = "__journal_breath_session_ran";
+/// Set when the reader dismisses the blank-state writing prompt.
+pub(super) const WRITER_PROMPT_HIDDEN_FLAG: &str = "__journal_writer_prompt_hidden";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BreathPatternId {
+    SixBpm,
+    FourSevenEight,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BreathPattern {
+    pub id: BreathPatternId,
+    pub inhale_secs: f32,
+    pub hold_secs: f32,
+    pub exhale_secs: f32,
+}
+
+impl BreathPattern {
+    pub(super) fn cycle_secs(&self) -> f32 {
+        self.inhale_secs + self.hold_secs + self.exhale_secs
+    }
+
+    pub(super) fn stage_secs(&self, stage: BreathStage) -> f32 {
+        match stage {
+            BreathStage::Inhale => self.inhale_secs,
+            BreathStage::Hold => self.hold_secs,
+            BreathStage::Exhale => self.exhale_secs,
+        }
+    }
+}
+
+pub(super) const BREATH_PATTERN_SIX_BPM: BreathPattern = BreathPattern {
+    id: BreathPatternId::SixBpm,
+    inhale_secs: 4.0,
+    hold_secs: 0.0,
+    exhale_secs: 6.0,
+};
+
+pub(super) const BREATH_PATTERN_FOUR_SEVEN_EIGHT: BreathPattern = BreathPattern {
+    id: BreathPatternId::FourSevenEight,
+    inhale_secs: 4.0,
+    hold_secs: 7.0,
+    exhale_secs: 8.0,
+};
+
+pub(super) const BREATH_PATTERNS: [BreathPattern; 2] =
+    [BREATH_PATTERN_SIX_BPM, BREATH_PATTERN_FOUR_SEVEN_EIGHT];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BreathStage {
+    Inhale,
+    Hold,
+    Exhale,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BreathTick {
+    pub stage: BreathStage,
+    /// `0.0..=1.0` progress inside the current stage.
+    pub progress: f32,
+    /// Visible whole seconds left in the current stage; never 0 while a stage is running.
+    pub seconds_left: u32,
+}
+
+pub(super) fn breath_pattern_key(id: BreathPatternId) -> &'static str {
+    match id {
+        BreathPatternId::SixBpm => "six_bpm",
+        BreathPatternId::FourSevenEight => "four_seven_eight",
+    }
+}
+
+pub(super) fn breath_pattern_flag(id: BreathPatternId) -> String {
+    format!("{BREATH_PATTERN_FLAG_PREFIX}{}", breath_pattern_key(id))
+}
+
+pub(super) fn breath_pattern_id_from_flag(flag: &str) -> Option<BreathPatternId> {
+    let key = flag.strip_prefix(BREATH_PATTERN_FLAG_PREFIX)?;
+    BREATH_PATTERNS
+        .iter()
+        .map(|pattern| pattern.id)
+        .find(|id| breath_pattern_key(*id) == key)
+}
+
+/// Unknown or missing flags fall back to the 6 breaths/min default.
+pub(super) fn breath_pattern_from_flags<'a>(
+    flags: impl IntoIterator<Item = &'a str>,
+) -> BreathPattern {
+    for flag in flags {
+        if let Some(id) = breath_pattern_id_from_flag(flag) {
+            return BREATH_PATTERNS
+                .iter()
+                .copied()
+                .find(|pattern| pattern.id == id)
+                .unwrap_or(BREATH_PATTERN_SIX_BPM);
+        }
+    }
+    BREATH_PATTERN_SIX_BPM
+}
+
+/// Resolves the stage, in-stage progress, and visible countdown for an elapsed session time.
+pub(super) fn breath_tick(pattern: &BreathPattern, elapsed_secs: f32) -> BreathTick {
+    let in_cycle = elapsed_secs.max(0.0) % pattern.cycle_secs();
+    let (stage, into_stage) = if in_cycle < pattern.inhale_secs {
+        (BreathStage::Inhale, in_cycle)
+    } else if in_cycle < pattern.inhale_secs + pattern.hold_secs {
+        (BreathStage::Hold, in_cycle - pattern.inhale_secs)
+    } else {
+        (
+            BreathStage::Exhale,
+            in_cycle - pattern.inhale_secs - pattern.hold_secs,
+        )
+    };
+    let stage_secs = pattern.stage_secs(stage);
+    let progress = if stage_secs > 0.0 {
+        (into_stage / stage_secs).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let seconds_left = (stage_secs - into_stage)
+        .ceil()
+        .clamp(1.0, stage_secs.max(1.0)) as u32;
+    BreathTick {
+        stage,
+        progress,
+        seconds_left,
+    }
+}
+
+/// Visible seconds left in the 60 s session; reaches 0 exactly when the session is over.
+pub(super) fn breath_session_secs_left(elapsed_secs: f32) -> u32 {
+    (BREATH_SESSION_SECS - elapsed_secs.max(0.0))
+        .max(0.0)
+        .ceil() as u32
+}
+
+pub(super) fn breath_session_ratio(elapsed_secs: f32) -> f32 {
+    (elapsed_secs.max(0.0) / BREATH_SESSION_SECS).clamp(0.0, 1.0)
+}
+
+/// `prism::breathing_orb_canvas` only knows the fixed 4/7/8 radius curve, so a stage is
+/// re-expressed as the equivalent position on that curve (inhale 0–4 s, hold 4–11 s, exhale 11–19 s).
+pub(super) fn breath_orb_elapsed(tick: &BreathTick) -> f32 {
+    match tick.stage {
+        BreathStage::Inhale => tick.progress * 4.0,
+        BreathStage::Hold => 4.0 + tick.progress * 7.0,
+        BreathStage::Exhale => 11.0 + tick.progress * 8.0,
+    }
+}
+
+pub(super) fn breath_stage_label(stage: BreathStage) -> (&'static str, &'static str) {
+    match stage {
+        BreathStage::Inhale => ("慢慢吸气", "Breathe In"),
+        BreathStage::Hold => ("轻轻屏息", "Hold Gently"),
+        BreathStage::Exhale => ("缓缓呼出", "Breathe Out"),
+    }
+}
+
+pub(super) fn breath_stage_cue(pattern: &BreathPattern, stage: BreathStage) -> (String, String) {
+    let secs = pattern.stage_secs(stage).round() as u32;
+    match stage {
+        BreathStage::Inhale => (
+            format!("吸气 · {secs} 秒 · 让呼吸慢下来"),
+            format!("Inhale · {secs}s · Let your breath slow down"),
+        ),
+        BreathStage::Hold => (
+            format!("屏息 · {secs} 秒 · 停一停就好"),
+            format!("Hold · {secs}s · Just pause here"),
+        ),
+        BreathStage::Exhale => (
+            format!("呼气 · {secs} 秒 · 把气慢慢吐尽"),
+            format!("Exhale · {secs}s · Breathe out slowly"),
+        ),
+    }
+}
+
+pub(super) fn breath_pattern_label(id: BreathPatternId) -> (&'static str, &'static str) {
+    match id {
+        BreathPatternId::SixBpm => ("放慢呼吸 · 每分钟 6 次", "Slow breathing · 6 per minute"),
+        BreathPatternId::FourSevenEight => ("4-7-8 · 证据较弱", "4-7-8 · weaker evidence"),
+    }
+}
+
+pub(super) fn breath_pattern_evidence(id: BreathPatternId) -> (&'static str, &'static str) {
+    match id {
+        BreathPatternId::SixBpm => (
+            "研究中验证最多的频率（约每分钟 6 次）",
+            "The most-studied rate in the research (about 6 breaths per minute)",
+        ),
+        BreathPatternId::FourSevenEight => (
+            "证据较弱：对照研究里，它的效果弱于每分钟 6 次",
+            "Weaker evidence: in comparative studies it worked less well than 6 breaths per minute",
+        ),
+    }
+}
+
+pub(super) fn breath_pattern_cadence(pattern: &BreathPattern) -> (String, String) {
+    let inhale = pattern.inhale_secs.round() as u32;
+    let exhale = pattern.exhale_secs.round() as u32;
+    if pattern.hold_secs > 0.0 {
+        let hold = pattern.hold_secs.round() as u32;
+        (
+            format!("吸气 {inhale} 秒 · 屏息 {hold} 秒 · 呼气 {exhale} 秒"),
+            format!("Inhale {inhale}s · Hold {hold}s · Exhale {exhale}s"),
+        )
+    } else {
+        (
+            format!("吸气 {inhale} 秒 · 呼气 {exhale} 秒"),
+            format!("Inhale {inhale}s · Exhale {exhale}s"),
+        )
+    }
+}
+
+pub(super) fn breath_room_intro() -> (&'static str, &'static str) {
+    (
+        "坐下来一分钟，只帮你把呼吸放慢。",
+        "Sit for a minute. It only helps you slow your breathing down.",
+    )
+}
+
+pub(super) fn breath_room_ending() -> (&'static str, &'static str) {
+    (
+        "呼吸放慢了。要不要把屏幕放下？",
+        "Your breathing has slowed. Want to put the screen down?",
+    )
+}
+
+pub(super) fn breath_room_safety_note() -> (&'static str, &'static str) {
+    (
+        "如果头晕或不舒服，请停下来，正常呼吸。",
+        "If you feel dizzy or unwell, stop and breathe normally.",
+    )
+}
+
+// ── Blank-state writing prompts (R11 §S3 / §D1) ──
+
+/// Concrete question-or-example prompts, shown one at a time on the blank page. Never steers
+/// toward trauma or distant memories, never pre-writes comfort, never scores a mood tag.
+pub(super) const WRITER_PROMPTS: [(&str, &str); 3] = [
+    (
+        "今天哪一句话让你停了一下？它在哪一页？",
+        "Which line made you pause today? On which page?",
+    ),
+    (
+        "今天有哪一刻你想慢一点？当时你正在做什么？",
+        "When today did you want to slow down? What were you doing?",
+    ),
+    (
+        "今天读到的一个具体例子，和你的哪件事有点像？",
+        "Which concrete example you read today resembles something in your own life?",
+    ),
+];
+
+pub(super) fn writer_prompt(index: usize) -> (&'static str, &'static str) {
+    WRITER_PROMPTS[index % WRITER_PROMPTS.len()]
+}
+
+/// Mechanism parameters from Frattaroli 2006 (R11 §D1): kept private / never handed in,
+/// 15 minutes or more per session, at least three sessions.
+pub(super) fn writer_mechanism_note() -> (&'static str, &'static str) {
+    (
+        "只保存在本机，不上传、不上交。研究里的做法是：一次写满 15 分钟，至少写三次。",
+        "Saved on this device only — never uploaded or handed in. In the research, sessions ran 15 minutes or more, at least three times.",
+    )
+}
+
 /// Returns visible countdown seconds `1..=5` while `now < deadline`, or `None` once expired.
 /// Uses ceiling milliseconds so t=0..999ms displays 5, t=1000..1999ms displays 4, ..., t=4999ms displays 1.
 pub(super) fn pending_delete_visible_secs(deadline: Instant, now: Instant) -> Option<u64> {
@@ -362,10 +641,53 @@ impl ReadingApp {
                     | "__journal_drawer_postcard"
                     | "__journal_more_open"
                     | "__journal_mood_picker_open"
+                    | BREATH_SESSION_RAN_FLAG
             ) && !flag.starts_with("__journal_entry_expanded:")
         });
         self.journal_breathing_open = false;
         self.breathing_started = None;
+    }
+
+    fn breath_pattern(&self) -> BreathPattern {
+        breath_pattern_from_flags(self.spoilers.iter().map(String::as_str))
+    }
+
+    fn set_breath_pattern(&mut self, id: BreathPatternId, cx: &mut Context<Self>) {
+        // Cadence is fixed for a whole session; switching mid-session would desync the countdown.
+        if self.breathing_started.is_some() {
+            return;
+        }
+        self.spoilers
+            .retain(|flag| !flag.starts_with(BREATH_PATTERN_FLAG_PREFIX));
+        self.spoilers.insert(breath_pattern_flag(id));
+        cx.notify();
+    }
+
+    fn start_breathing_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (cadence_zh, cadence_en) = breath_pattern_cadence(&self.breath_pattern());
+        self.journal_breathing_open = true;
+        self.breathing_started = Some(Instant::now());
+        self.last_breathing_sec = None;
+        self.spoilers.insert(BREATH_SESSION_RAN_FLAG.to_owned());
+        self.schedule_motion_frame(window, cx);
+        let notice = if self.locale().is_english() {
+            format!("Breathing started: {cadence_en}. It only helps you slow your breathing down.")
+        } else {
+            format!("已开始呼吸：{cadence_zh}。只帮你把呼吸放慢。")
+        };
+        self.set_notice(notice);
+        cx.notify();
+    }
+
+    fn end_breathing_session(&mut self, cx: &mut Context<Self>) {
+        self.breathing_started = None;
+        self.last_breathing_sec = None;
+        self.spoilers.insert(BREATH_SESSION_RAN_FLAG.to_owned());
+        self.set_notice(self.tr(
+            "已结束呼吸引导，随时可以再坐一会儿。",
+            "Breathing guide ended. Return whenever you need a pause.",
+        ));
+        cx.notify();
     }
 
     fn journal_inline_button(
@@ -588,11 +910,17 @@ impl ReadingApp {
         let t = self.theme();
         let en = self.locale().is_english();
         let snap = self.motion_snapshot();
+        let pattern = self.breath_pattern();
+        let (safety_zh, safety_en) = breath_room_safety_note();
+
         if let Some(started) = self.breathing_started {
             let elapsed = started.elapsed().as_secs_f32();
-            let bp = prism::breathing_phase_for(elapsed, en);
-            let session_left = (60.0 - elapsed).max(0.0).ceil() as u32;
-            let session_ratio = (elapsed / 60.0).clamp(0.0, 1.0);
+            let tick = breath_tick(&pattern, elapsed);
+            let (label_zh, label_en) = breath_stage_label(tick.stage);
+            let (cue_zh, cue_en) = breath_stage_cue(&pattern, tick.stage);
+            let (title_zh, title_en) = breath_pattern_label(pattern.id);
+            let session_left = breath_session_secs_left(elapsed);
+            let session_ratio = breath_session_ratio(elapsed);
             Some(
                 v_flex()
                     .id("journal-breathing-card")
@@ -614,13 +942,14 @@ impl ReadingApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.accent)))
-                                    .child(self.tr("4-7-8 呼吸室", "4-7-8 Breathing Room")),
+                                    .child(self.tr(title_zh, title_en)),
                             )
-                            .child(self.button_with_icon_id(
+                            .child(self.journal_inline_button(
                                 "journal-breathing-card-end",
+                                "结束呼吸",
                                 self.tr("结束呼吸", "End Breathing"),
-                                IconName::X,
-                                Action::ToggleBreathing,
+                                Some(IconName::X),
+                                |this, _, _, cx| this.end_breathing_session(cx),
                                 cx,
                             )),
                     )
@@ -629,7 +958,10 @@ impl ReadingApp {
                             .gap_5()
                             .items_center()
                             .when(!t.reduced_motion, |el| {
-                                el.child(prism::breathing_orb_canvas(snap.clone(), elapsed))
+                                el.child(prism::breathing_orb_canvas(
+                                    snap.clone(),
+                                    breath_orb_elapsed(&tick),
+                                ))
                             })
                             .child(
                                 v_flex()
@@ -644,14 +976,14 @@ impl ReadingApp {
                                                     .text_size(px(TEXT_DISPLAY))
                                                     .font_family(self.display_font())
                                                     .text_color(rgb(hex(&t.text)))
-                                                    .child(bp.label),
+                                                    .child(self.tr(label_zh, label_en)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(TEXT_HEADING))
                                                     .font_family(self.ui_font())
                                                     .text_color(rgb(hex(&t.accent)))
-                                                    .child(format!("{} s", bp.seconds_left)),
+                                                    .child(format!("{} s", tick.seconds_left)),
                                             ),
                                     )
                                     .child(
@@ -659,7 +991,7 @@ impl ReadingApp {
                                             .text_size(px(TEXT_SM))
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&t.muted)))
-                                            .child(bp.cue),
+                                            .child(if en { cue_en } else { cue_zh }),
                                     )
                                     .child(
                                         h_flex()
@@ -695,59 +1027,62 @@ impl ReadingApp {
                                     ),
                             ),
                     )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(safety_zh, safety_en)),
+                    )
                     .into_any_element(),
             )
         } else if self.journal_breathing_open {
+            let (intro_zh, intro_en) = if self.spoilers.contains(BREATH_SESSION_RAN_FLAG) {
+                breath_room_ending()
+            } else {
+                breath_room_intro()
+            };
+            let (cadence_zh, cadence_en) = breath_pattern_cadence(&pattern);
+            let (evidence_zh, evidence_en) = breath_pattern_evidence(pattern.id);
+            let mut pattern_row = h_flex().gap_2().items_center().flex_wrap();
+            for option in BREATH_PATTERNS {
+                let option_id = option.id;
+                let key = breath_pattern_key(option_id);
+                let (option_zh, option_en) = breath_pattern_label(option_id);
+                pattern_row = pattern_row.child(
+                    self.journal_inline_button(
+                        format!("journal-breathing-pattern-{key}"),
+                        format!("journal-breathing-pattern-{key}"),
+                        self.tr(option_zh, option_en),
+                        None,
+                        move |this, _, _, cx| this.set_breath_pattern(option_id, cx),
+                        cx,
+                    )
+                    .toggled(pattern.id == option_id),
+                );
+            }
             Some(
-                h_flex()
+                v_flex()
                     .id("journal-breathing-card")
                     .debug_selector(|| "journal-breathing-card".into())
                     .w_full()
                     .p_5()
-                    .justify_between()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_4()
+                    .gap_3()
                     .rounded_lg()
                     .bg(rgb(hex(&t.paper)))
                     .border_1()
                     .border_color(self.border_subtle())
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(220.))
-                            .gap_1()
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_3()
                             .child(
                                 div()
                                     .text_size(px(TEXT_HEADING))
                                     .font_family(self.display_font())
                                     .text_color(rgb(hex(&t.text)))
-                                    .child(self.tr("4-7-8 呼吸室", "4-7-8 Breathing Room")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(self.tr(
-                                        "吸气 4 秒 · 屏息 7 秒 · 呼气 8 秒，坐下来放慢一分钟。",
-                                        "Inhale 4s · Hold 7s · Exhale 8s for a calm one-minute pause.",
-                                    )),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                self.button_with_icon_id(
-                                    "journal-breathing-card-start",
-                                    self.tr("开始 1 分钟呼吸", "Start 1-Min Breathe"),
-                                    IconName::Wind,
-                                    Action::ToggleBreathing,
-                                    cx,
-                                )
-                                .primary(),
+                                    .child(self.tr("呼吸室", "Breathing Room")),
                             )
                             .child(self.journal_inline_button(
                                 "journal-breathing-card-close",
@@ -755,11 +1090,56 @@ impl ReadingApp {
                                 self.tr("收起", "Close"),
                                 Some(IconName::X),
                                 |this, _, _, cx| {
-                                    this.journal_breathing_open = false;
+                                    this.close_journal_secondary_layers();
                                     cx.notify();
                                 },
                                 cx,
                             )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.text)).opacity(0.86))
+                            .child(self.tr(intro_zh, intro_en)),
+                    )
+                    .child(pattern_row)
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(if en {
+                                format!("{cadence_en} · {evidence_en}")
+                            } else {
+                                format!("{cadence_zh} · {evidence_zh}")
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                self.journal_inline_button(
+                                    "journal-breathing-card-start",
+                                    "journal-breathing-card-start",
+                                    self.tr("开始 1 分钟呼吸", "Start 1-Min Breathe"),
+                                    Some(IconName::Wind),
+                                    |this, _, window, cx| this.start_breathing_session(window, cx),
+                                    cx,
+                                )
+                                .primary(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(200.))
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(self.tr(safety_zh, safety_en)),
+                            ),
                     )
                     .into_any_element(),
             )
@@ -907,7 +1287,7 @@ impl ReadingApp {
             })
             .or_else(|| self.store.state.books.first().map(|b| b.id.clone()));
 
-        // D135 Row 1: Strictly two labeled linear-icon entries (Reading Log / Calendar & 4-7-8 Breathing)
+        // D135 Row 1: Strictly two labeled linear-icon entries (Reading Log / Calendar & Breathing Room)
         let primary_drawers_row = h_flex()
             .id("journal-more-primary-row")
             .debug_selector(|| "journal-more-primary-row".into())
@@ -944,16 +1324,17 @@ impl ReadingApp {
                         self.tr("呼吸室", "Breathing Room")
                     },
                     Some(IconName::Wind),
-                    |this, _, window, cx| {
+                    |this, _, _, cx| {
                         this.spoilers.remove("__journal_more_open");
                         if this.breathing_started.is_some() {
-                            this.act(Action::ToggleBreathing, window, cx);
+                            this.end_breathing_session(cx);
                         } else if this.journal_breathing_open {
-                            this.journal_breathing_open = false;
+                            this.close_journal_secondary_layers();
                             cx.notify();
                         } else {
                             this.spoilers.remove("__journal_drawer_calendar");
                             this.spoilers.remove("__journal_drawer_postcard");
+                            this.spoilers.remove(BREATH_SESSION_RAN_FLAG);
                             this.journal_breathing_open = true;
                             cx.notify();
                         }
@@ -1249,6 +1630,9 @@ impl ReadingApp {
         let trimmed_draft = raw_draft.trim();
         let input_count = trimmed_draft.chars().count();
         let is_editing = input_count > 0;
+        let (mechanism_zh, mechanism_en) = writer_mechanism_note();
+        let (prompt_zh, prompt_en) = writer_prompt(self.store.state.journal.len());
+        let writer_prompt_hidden = self.spoilers.contains(WRITER_PROMPT_HIDDEN_FLAG);
         let mood_picker_open = self.spoilers.contains("__journal_mood_picker_open");
         let mood_chosen = !self.mood.trim().is_empty();
         let retry_pending = self
@@ -1282,11 +1666,37 @@ impl ReadingApp {
                             .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
-                            .child(self.tr(
-                                "在素纸上直接落笔，仅保存在本机。",
-                                "Write directly on paper. Saved privately on this device.",
-                            )),
+                            .child(self.tr(mechanism_zh, mechanism_en)),
                     )
+                    .when(!is_editing && !writer_prompt_hidden, |el| {
+                        el.child(
+                            h_flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.editorial_font())
+                                        .text_color(rgb(hex(&t.text)).opacity(0.86))
+                                        .child(self.tr(prompt_zh, prompt_en)),
+                                )
+                                .child(self.journal_inline_button(
+                                    "journal-writer-prompt-hide",
+                                    "journal-writer-prompt-hide",
+                                    self.tr("不再提示", "Hide"),
+                                    None,
+                                    |this, _, _, cx| {
+                                        this.spoilers
+                                            .insert(WRITER_PROMPT_HIDDEN_FLAG.to_owned());
+                                        cx.notify();
+                                    },
+                                    cx,
+                                )),
+                        )
+                    })
                     .child(
                         Textarea::new(&self.mood_input)
                             .aria_label(self.tr("手账随笔", "Journal note"))
@@ -2495,5 +2905,255 @@ impl ReadingApp {
             .py_6()
             .child(content)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod mood_journal_breathing_and_prompt_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    /// R11 §S1 negative list: no treatment / blood-pressure / mood / sleep claims in any copy.
+    const FORBIDDEN_ZH: [&str; 14] = [
+        "治疗",
+        "疗愈",
+        "治愈",
+        "降压",
+        "血压",
+        "焦虑",
+        "抑郁",
+        "压力",
+        "改善",
+        "缓解",
+        "睡眠",
+        "助眠",
+        "情绪管理",
+        "提高共情",
+    ];
+    const FORBIDDEN_EN: [&str; 13] = [
+        "treat",
+        "heal",
+        "cure",
+        "blood pressure",
+        "anxiety",
+        "depress",
+        "stress",
+        "therapy",
+        "sleep",
+        "insomnia",
+        "calm you",
+        "relax",
+        "mood",
+    ];
+
+    fn assert_clean_bilingual(zh: &str, en: &str, what: &str) {
+        assert!(!zh.trim().is_empty(), "{what}: empty zh copy");
+        assert!(!en.trim().is_empty(), "{what}: empty en copy");
+        for word in FORBIDDEN_ZH {
+            assert!(
+                !zh.contains(word),
+                "{what}: zh copy contains `{word}`: {zh}"
+            );
+        }
+        let en_lower = en.to_lowercase();
+        for word in FORBIDDEN_EN {
+            assert!(
+                !en_lower.contains(word),
+                "{what}: en copy contains `{word}`: {en}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_breath_pattern_is_six_breaths_per_minute() {
+        let pattern = breath_pattern_from_flags(std::iter::empty());
+        assert_eq!(pattern.id, BreathPatternId::SixBpm);
+        assert_eq!(pattern.inhale_secs, 4.0);
+        assert_eq!(pattern.hold_secs, 0.0, "default must not hold its breath");
+        assert_eq!(pattern.exhale_secs, 6.0);
+        assert_eq!(pattern.cycle_secs(), 10.0);
+        assert!((60.0 / pattern.cycle_secs() - 6.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn four_seven_eight_stays_an_option_labelled_weaker_evidence() {
+        let (zh, en) = breath_pattern_label(BreathPatternId::FourSevenEight);
+        assert!(zh.contains("证据较弱"), "zh option label: {zh}");
+        assert!(
+            en.to_lowercase().contains("weaker evidence"),
+            "en label: {en}"
+        );
+        let (note_zh, note_en) = breath_pattern_evidence(BreathPatternId::FourSevenEight);
+        assert!(note_zh.contains("证据较弱"), "zh evidence note: {note_zh}");
+        assert!(note_en.to_lowercase().contains("weaker evidence"));
+        assert_eq!(
+            BREATH_PATTERNS.len(),
+            2,
+            "4-7-8 is an option, not the default"
+        );
+    }
+
+    #[test]
+    fn breath_pattern_switches_through_spoiler_flags_and_falls_back_to_default() {
+        let six = breath_pattern_flag(BreathPatternId::SixBpm);
+        let four = breath_pattern_flag(BreathPatternId::FourSevenEight);
+        assert_ne!(six, four);
+        assert_eq!(
+            breath_pattern_from_flags([four.as_str()]).id,
+            BreathPatternId::FourSevenEight
+        );
+        assert_eq!(
+            breath_pattern_from_flags([six.as_str(), four.as_str()]).id,
+            BreathPatternId::SixBpm
+        );
+        assert_eq!(
+            breath_pattern_from_flags(["__journal_mood_picker_open"]).id,
+            BreathPatternId::SixBpm
+        );
+        assert!(breath_pattern_id_from_flag("__journal_breath_pattern:nope").is_none());
+    }
+
+    #[test]
+    fn six_bpm_stage_progression_has_no_hold_and_wraps_every_ten_seconds() {
+        let pattern = BREATH_PATTERN_SIX_BPM;
+        assert_eq!(breath_tick(&pattern, 0.0).stage, BreathStage::Inhale);
+        assert_eq!(breath_tick(&pattern, 3.9).stage, BreathStage::Inhale);
+        assert_eq!(breath_tick(&pattern, 4.0).stage, BreathStage::Exhale);
+        assert_eq!(breath_tick(&pattern, 9.9).stage, BreathStage::Exhale);
+        assert_eq!(breath_tick(&pattern, 10.0).stage, BreathStage::Inhale);
+        assert_eq!(breath_tick(&pattern, 59.0).stage, BreathStage::Exhale);
+        for step in 0..600 {
+            let elapsed = step as f32 * 0.1;
+            assert_ne!(
+                breath_tick(&pattern, elapsed).stage,
+                BreathStage::Hold,
+                "default cadence must never hold at {elapsed}s"
+            );
+        }
+    }
+
+    #[test]
+    fn four_seven_eight_stage_progression_keeps_hold() {
+        let pattern = BREATH_PATTERN_FOUR_SEVEN_EIGHT;
+        assert_eq!(pattern.cycle_secs(), 19.0);
+        assert_eq!(breath_tick(&pattern, 0.0).stage, BreathStage::Inhale);
+        assert_eq!(breath_tick(&pattern, 4.0).stage, BreathStage::Hold);
+        assert_eq!(breath_tick(&pattern, 10.9).stage, BreathStage::Hold);
+        assert_eq!(breath_tick(&pattern, 11.0).stage, BreathStage::Exhale);
+        assert_eq!(breath_tick(&pattern, 18.9).stage, BreathStage::Exhale);
+        assert_eq!(breath_tick(&pattern, 19.0).stage, BreathStage::Inhale);
+    }
+
+    #[test]
+    fn stage_countdown_never_shows_zero_and_session_countdown_reaches_zero() {
+        for pattern in BREATH_PATTERNS {
+            for step in 0..1200 {
+                let tick = breath_tick(&pattern, step as f32 * 0.05);
+                assert!(
+                    tick.seconds_left >= 1,
+                    "stage countdown must stay visible at {}s",
+                    step as f32 * 0.05
+                );
+                assert!((0.0..=1.0).contains(&tick.progress));
+            }
+        }
+        assert_eq!(breath_tick(&BREATH_PATTERN_SIX_BPM, 0.0).seconds_left, 4);
+        assert_eq!(breath_tick(&BREATH_PATTERN_SIX_BPM, 3.99).seconds_left, 1);
+        assert_eq!(breath_tick(&BREATH_PATTERN_SIX_BPM, 4.0).seconds_left, 6);
+
+        assert_eq!(breath_session_secs_left(0.0), 60);
+        assert_eq!(breath_session_secs_left(59.5), 1);
+        assert_eq!(breath_session_secs_left(60.0), 0);
+        assert_eq!(breath_session_secs_left(75.0), 0);
+        assert!((breath_session_ratio(30.0) - 0.5).abs() < f32::EPSILON);
+        assert_eq!(breath_session_ratio(90.0), 1.0);
+    }
+
+    #[test]
+    fn orb_elapsed_mapping_stays_on_the_prism_curve() {
+        for pattern in BREATH_PATTERNS {
+            for step in 0..400 {
+                let tick = breath_tick(&pattern, step as f32 * 0.05);
+                let orb = breath_orb_elapsed(&tick);
+                let expected = match tick.stage {
+                    BreathStage::Inhale => (0.0..4.0).contains(&orb),
+                    BreathStage::Hold => (4.0..11.0).contains(&orb),
+                    BreathStage::Exhale => (11.0..19.0).contains(&orb),
+                };
+                assert!(expected, "orb position {orb} out of stage range");
+            }
+        }
+    }
+
+    #[test]
+    fn breathing_copy_is_bilingual_and_free_of_therapeutic_claims() {
+        for pattern in BREATH_PATTERNS {
+            let (label_zh, label_en) = breath_pattern_label(pattern.id);
+            assert_clean_bilingual(label_zh, label_en, "pattern label");
+            let (evidence_zh, evidence_en) = breath_pattern_evidence(pattern.id);
+            assert_clean_bilingual(evidence_zh, evidence_en, "pattern evidence");
+            let (cadence_zh, cadence_en) = breath_pattern_cadence(&pattern);
+            assert_clean_bilingual(&cadence_zh, &cadence_en, "pattern cadence");
+            for stage in [BreathStage::Inhale, BreathStage::Hold, BreathStage::Exhale] {
+                let (stage_zh, stage_en) = breath_stage_label(stage);
+                assert_clean_bilingual(stage_zh, stage_en, "stage label");
+                let (cue_zh, cue_en) = breath_stage_cue(&pattern, stage);
+                assert_clean_bilingual(&cue_zh, &cue_en, "stage cue");
+            }
+        }
+        let (intro_zh, intro_en) = breath_room_intro();
+        assert_clean_bilingual(intro_zh, intro_en, "intro");
+        assert!(
+            intro_zh.contains("放慢"),
+            "intro may only promise slowing down"
+        );
+        assert!(intro_en.to_lowercase().contains("slow"));
+        let (ending_zh, ending_en) = breath_room_ending();
+        assert_clean_bilingual(ending_zh, ending_en, "ending");
+        let (safety_zh, safety_en) = breath_room_safety_note();
+        assert_clean_bilingual(safety_zh, safety_en, "safety note");
+        assert!(safety_zh.contains("头晕") && safety_en.to_lowercase().contains("dizzy"));
+    }
+
+    #[test]
+    fn writer_prompts_are_concrete_bilingual_and_never_steer_to_trauma() {
+        assert!(WRITER_PROMPTS.len() >= 2);
+        for (index, (zh, en)) in WRITER_PROMPTS.iter().enumerate() {
+            assert_clean_bilingual(zh, en, "writer prompt");
+            assert!(
+                zh.contains('？'),
+                "prompt {index} must ask a concrete question"
+            );
+            assert!(
+                en.contains('?'),
+                "prompt {index} must ask a concrete question"
+            );
+            for word in ["童年", "很久以前", "创伤", "痛苦", "伤害"] {
+                assert!(!zh.contains(word), "prompt {index} steers toward `{word}`");
+            }
+            for word in ["childhood", "long ago", "trauma", "pain"] {
+                assert!(!en.to_lowercase().contains(word), "prompt {index}: {en}");
+            }
+        }
+        assert_eq!(writer_prompt(0), WRITER_PROMPTS[0]);
+        assert_eq!(writer_prompt(WRITER_PROMPTS.len()), WRITER_PROMPTS[0]);
+    }
+
+    #[test]
+    fn writer_mechanism_note_states_private_fifteen_minutes_and_three_sessions() {
+        let (zh, en) = writer_mechanism_note();
+        assert_clean_bilingual(zh, en, "writer mechanism note");
+        assert!(
+            zh.contains("不上交"),
+            "must state the work is never handed in"
+        );
+        assert!(
+            zh.contains("15 分钟"),
+            "must state the >=15 min session parameter"
+        );
+        assert!(zh.contains("三次"), "must state the >=3 sessions parameter");
+        assert!(en.to_lowercase().contains("handed in"));
+        assert!(en.contains("15 minutes"));
+        assert!(en.to_lowercase().contains("three times"));
     }
 }
