@@ -120,6 +120,7 @@ tasks:
     cmds:
       - task: fixtures
       - task: build:web
+      # 与 CI 一致：只跑功能项目，visual 基线由 `task test:visual` 单独跑，避免被视觉项目污染。
       - npx playwright test --project=reader --project=radio-webgl --project=radio-fallback
 
   test:a11y:

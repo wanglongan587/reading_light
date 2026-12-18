@@ -1202,6 +1202,8 @@ pub struct ReadingApp {
     rss_fetch_rx: Option<mpsc::Receiver<anyhow::Result<rss::RssFeed>>>,
     onboarding_step: u8,
     reunion_dismissed: bool,
+    /// 重逢明信片跳转待发的脉冲文本：书页就绪后发出一次带 `pulse` 的 `locate`，随后清空。
+    pending_locate_pulse: Option<String>,
     footnote_term: String,
     footnote_cfi: String,
     footnote_selection_gen: u64,
@@ -1949,6 +1951,7 @@ impl ReadingApp {
             rss_fetch_rx: None,
             onboarding_step: 0,
             reunion_dismissed: false,
+            pending_locate_pulse: None,
             footnote_term: String::new(),
             footnote_cfi: String::new(),
             footnote_selection_gen: 0,

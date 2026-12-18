@@ -1148,18 +1148,18 @@ impl ReadingApp {
             },
             PaletteItem {
                 zh_title: if self.breathing_started.is_some() {
-                    "仪式 · 结束 4-7-8 呼吸放松"
+                    "仪式 · 结束呼吸引导"
                 } else {
-                    "仪式 · 启动 4-7-8 呼吸放松（1 分钟）"
+                    "仪式 · 启动呼吸引导（1 分钟）"
                 },
                 en_title: if self.breathing_started.is_some() {
-                    "Ritual · Stop 4-7-8 Breathing"
+                    "Ritual · Stop Breathing Guide"
                 } else {
-                    "Ritual · Start 4-7-8 Breathing (1 min)"
+                    "Ritual · Start Breathing Guide (1 min)"
                 },
-                zh_desc: "前往手账页体验呼吸引导光环",
-                en_desc: "Calm guided breathing orb inside your Journal",
-                keywords: "breathing relax 4-7-8 mood ritual",
+                zh_desc: "前往手账页，只帮你把呼吸放慢",
+                en_desc: "In your Journal. It only helps you slow your breathing down",
+                keywords: "breathing slow calm mood ritual",
                 icon: IconName::Wind,
                 action: Action::ToggleBreathing,
             },
@@ -1218,11 +1218,11 @@ impl ReadingApp {
                 action: Action::Page(Page::Shelf),
             },
             PaletteItem {
-                zh_title: "手账 · 打开 4-7-8 呼吸与此刻心情",
-                en_title: "Journal · Open 4-7-8 Breathing & Mood",
+                zh_title: "手账 · 打开呼吸室与此刻心情",
+                en_title: "Journal · Open Breathing Room & Mood",
                 zh_desc: "在手账页写下此刻心绪或进入呼吸引导",
                 en_desc: "Capture a reflection or begin calm breathing in Journal",
-                keywords: "mood journal breathing relax",
+                keywords: "mood journal breathing slow calm",
                 icon: IconName::MessageCircleHeart,
                 action: Action::OpenBreathingRoom,
             },
@@ -2880,8 +2880,8 @@ impl ReadingApp {
                 (
                     format!("{mod_key} + K → {}", self.tr("呼吸", "Breathing")),
                     self.tr(
-                        "启动 4-7-8 呼吸放松或静读光瓶",
-                        "Start 4-7-8 Breathing or Focus Jar",
+                        "启动呼吸引导或静读光瓶",
+                        "Start the Breathing Guide or Focus Jar",
                     )
                     .into(),
                 ),

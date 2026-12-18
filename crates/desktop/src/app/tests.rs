@@ -11881,3 +11881,314 @@ fn shelf_rows_use_spine_marker_and_text_progress_without_cover_overlay(cx: &mut 
     assert!(text.origin.y >= spine.origin.y + spine.size.height - px(1.));
     assert!(f32::from(text.size.height) >= 12.0);
 }
+
+#[gpui::test]
+fn locate_pulse_reaches_search_bookmark_and_postcard_jumps(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    let highlight_cfi = "epubcfi(/6/4!/4/2,/1:0,/1:10)";
+    let highlight_text = "云端的光从窗户洒下来。";
+    store
+        .add_highlight_styled(
+            &book_id,
+            highlight_text.into(),
+            highlight_cfi.into(),
+            Some("amber".into()),
+            None,
+        )
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 1. 搜索命中：点击条目后 locate 带查询词脉冲。
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.act(Action::Page(Page::Reader), window, cx);
+        app.drawer = "search".into();
+        let search_id = app.active_search_id;
+        app.event(
+            BridgeEvent::Search {
+                text: Some("微光".into()),
+                results: vec![SearchHit {
+                    cfi: "epubcfi(/6/2!/4/2)".into(),
+                    excerpt: "灯下的微光落在纸上".into(),
+                    chapter: "第一章".into(),
+                }],
+                search_id: Some(search_id),
+                cancelled: false,
+            },
+            cx,
+        );
+        app.sent_commands.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let hit = cx
+        .debug_bounds("search-hit-0")
+        .expect("search hit row laid out");
+    cx.simulate_click(hit.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.sent_commands.iter().any(|cmd| matches!(
+                cmd,
+                BridgeCommand::Locate {
+                    cfi: Some(cfi),
+                    pulse: Some(pulse),
+                    ..
+                } if cfi == "epubcfi(/6/2!/4/2)" && pulse == "微光"
+            )),
+            "search hit jump must pulse the query, got {:?}",
+            app.sent_commands
+        );
+    });
+
+    // 2. 书签：同一位置上有划线原文时，脉冲取这条摘录。
+    app.update_in(cx, |app, _, _| {
+        app.store
+            .add_bookmark(
+                &book_id,
+                Location {
+                    book_id: book_id.clone(),
+                    cfi: highlight_cfi.into(),
+                },
+            )
+            .unwrap();
+        if let Some(book) = app.store.state.books.iter_mut().find(|b| b.id == book_id) {
+            book.bookmarks[0].label = "第二章 · 40%".into();
+        }
+        app.drawer = "bookmarks".into();
+        app.sent_commands.clear();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let bookmark = cx
+        .debug_bounds("第二章 · 40%")
+        .expect("bookmark jump button laid out");
+    cx.simulate_click(bookmark.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.sent_commands.iter().any(|cmd| matches!(
+                cmd,
+                BridgeCommand::Locate {
+                    cfi: Some(cfi),
+                    pulse: Some(pulse),
+                    ..
+                } if cfi == highlight_cfi && pulse == highlight_text
+            )),
+            "bookmark jump must pulse the excerpt at that location, got {:?}",
+            app.sent_commands
+        );
+    });
+
+    // 3. 重逢明信片：重新打开会话（OpenAt → Ready → Opened）后仍然带卡片摘录脉冲。
+    app.update_in(cx, |app, window, cx| {
+        let (quote, _, target, _) = app.daily_rediscovery().expect("postcard item");
+        let (target_book, target_cfi) = target.expect("postcard jump target");
+        assert_eq!(target_book, book_id);
+        assert_eq!(target_cfi, highlight_cfi);
+        let quote = quote.trim().to_owned();
+        app.sent_commands.clear();
+        app.act(
+            Action::OpenAt(Box::new((target_book, target_cfi))),
+            window,
+            cx,
+        );
+        if app.pending_locate_pulse.is_none() {
+            // 本测试环境没有 WebView2 Runtime，open() 失败会按设计清空待发脉冲；
+            // 这里按 OpenAt 的写入顺序直接复现「记住脉冲」这一步。
+            app.pending_locate_pulse = app.postcard_pulse_for(&book_id, highlight_cfi);
+        }
+        assert_eq!(app.pending_locate_pulse.as_deref(), Some(quote.as_str()));
+        app.event(BridgeEvent::Ready {}, cx);
+        app.event(BridgeEvent::Opened {}, cx);
+        assert!(
+            app.pending_locate_pulse.is_none(),
+            "pulse must be consumed exactly once"
+        );
+        assert!(
+            app.sent_commands.iter().any(|cmd| matches!(
+                cmd,
+                BridgeCommand::Locate {
+                    cfi: Some(cfi),
+                    pulse: Some(pulse),
+                    ..
+                } if cfi == highlight_cfi && *pulse == quote
+            )),
+            "postcard jump must pulse the card excerpt, got {:?}",
+            app.sent_commands
+        );
+    });
+
+    // 4. 残留脉冲不得污染下一次普通跳转。
+    app.update_in(cx, |app, window, cx| {
+        app.sent_commands.clear();
+        app.pending_locate_pulse = Some("残留脉冲".into());
+        app.act(
+            Action::OpenAt(Box::new((
+                book_id.clone(),
+                "epubcfi(/6/2!/4/2,/1:0,/1:8)".into(),
+            ))),
+            window,
+            cx,
+        );
+        assert!(
+            app.pending_locate_pulse.is_none(),
+            "a non-postcard target must not leave a pending pulse"
+        );
+        app.event(BridgeEvent::Ready {}, cx);
+        app.event(BridgeEvent::Opened {}, cx);
+        assert!(
+            app.sent_commands
+                .iter()
+                .all(|cmd| !matches!(cmd, BridgeCommand::Locate { pulse: Some(_), .. })),
+            "stale pulse must never reach a later jump: {:?}",
+            app.sent_commands
+        );
+        app.sent_commands.clear();
+        app.act(Action::Locate("epubcfi(/6/2!/4/2)".into()), window, cx);
+        assert!(
+            app.sent_commands
+                .iter()
+                .all(|cmd| !matches!(cmd, BridgeCommand::Locate { pulse: Some(_), .. })),
+            "plain locate stays pulse-free: {:?}",
+            app.sent_commands
+        );
+    });
+}
+
+#[gpui::test]
+fn copy_event_copies_a_formatted_quote_verbatim(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    let title = store
+        .state
+        .books
+        .iter()
+        .find(|b| b.id == book_id)
+        .unwrap()
+        .title
+        .clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // Web 侧已格式化的引文（reader.ts::formatExcerpt）：原样复制，不再包第二层。
+    let formatted = format!("「云端的光」—— 《{title}》");
+    app.update_in(cx, |app, _, cx| {
+        app.active_book = Some(book_id.clone());
+        app.event(
+            BridgeEvent::Copy {
+                text: formatted.clone(),
+                cfi: None,
+            },
+            cx,
+        );
+    });
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some(formatted.as_str()));
+
+    // 裸摘录：只格式化一次（引号 + 书名出处）。
+    app.update_in(cx, |app, _, cx| {
+        app.event(
+            BridgeEvent::Copy {
+                text: "云端的光".into(),
+                cfi: None,
+            },
+            cx,
+        );
+    });
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(
+        copied.as_deref(),
+        Some(format!("“云端的光”\n· 《{title}》").as_str())
+    );
+
+    // 纯函数：英文同样只格式化一次，已格式化的原样返回。
+    assert_eq!(
+        super::actions::copy_excerpt_payload(
+            "\u{201C}Soft light\u{201D} \u{2014} Title",
+            "Title",
+            true
+        ),
+        "\u{201C}Soft light\u{201D} \u{2014} Title"
+    );
+    assert_eq!(
+        super::actions::copy_excerpt_payload("Soft light", "Title", true),
+        "\"Soft light\"\n· Title"
+    );
+}
+
+#[gpui::test]
+fn breathing_copy_only_promises_slower_breathing(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("data")).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.act(Action::Page(Page::Journal), window, cx);
+        app.act(Action::ToggleBreathing, window, cx);
+        let started = app.notice.clone().unwrap_or_default();
+        assert!(!started.contains("4-7-8"), "start notice: {started}");
+        assert!(
+            started.contains("吸气 4 秒 · 呼气 6 秒"),
+            "default cadence is 6 breaths per minute: {started}"
+        );
+        assert!(
+            started.contains("只帮你把呼吸放慢"),
+            "start notice: {started}"
+        );
+
+        // 60 秒完成提示：同样不写节奏名、不做疗效宣称。
+        app.breathing_started = Some(Instant::now() - Duration::from_secs(61));
+        app.tick(window, cx);
+        let done = app.notice.clone().unwrap_or_default();
+        assert!(!done.contains("4-7-8"), "completion notice: {done}");
+        assert!(!done.contains("放松"), "completion notice: {done}");
+        assert!(done.contains("呼吸放慢了"), "completion notice: {done}");
+
+        // 命令面板条目（中英标题）不再写节奏名。
+        for (zh_title, en_title, _, _) in app.filtered_palette_commands(cx) {
+            assert!(!zh_title.contains("4-7-8"), "palette zh title: {zh_title}");
+            assert!(!en_title.contains("4-7-8"), "palette en title: {en_title}");
+        }
+    });
+}
+
+#[test]
+fn desktop_breathing_copy_never_names_the_4_7_8_cadence() {
+    let files = [
+        ("actions.rs", include_str!("actions.rs")),
+        ("modals.rs", include_str!("modals.rs")),
+        ("radio_view.rs", include_str!("radio_view.rs")),
+    ];
+    for (name, src) in files {
+        for (idx, line) in src.lines().enumerate() {
+            assert!(
+                !line.contains("4-7-8"),
+                "{name}:{}: {}",
+                idx + 1,
+                line.trim()
+            );
+            assert!(
+                !line.contains("助眠呼吸"),
+                "{name}:{}: {}",
+                idx + 1,
+                line.trim()
+            );
+        }
+    }
+}

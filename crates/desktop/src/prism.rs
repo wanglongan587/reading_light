@@ -826,10 +826,10 @@ impl RadioLampMode {
     pub fn label_for(self, en: bool) -> &'static str {
         match (self, en) {
             (Self::Audio, false) => "声波轻漾",
-            (Self::Breathe478, false) => "4-7-8 助眠呼吸",
+            (Self::Breathe478, false) => "呼吸律动",
             (Self::Steady, false) => "恒定暖灯",
             (Self::Audio, true) => "Sound Pulse",
-            (Self::Breathe478, true) => "4-7-8 Breathing",
+            (Self::Breathe478, true) => "Breathing Rhythm",
             (Self::Steady, true) => "Steady Glow",
         }
     }

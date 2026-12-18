@@ -1184,6 +1184,8 @@ impl ReadingApp {
                             let aria_excerpt = excerpt.clone();
                             let cfi = hit.cfi.clone();
                             let cfi_for_key = cfi.clone();
+                            let pulse_query = query.clone();
+                            let pulse_query_for_key = query.clone();
                             let mut text = div()
                                 .w_full()
                                 .min_w_0()
@@ -1219,7 +1221,12 @@ impl ReadingApp {
                                     .hover(|style| style.bg(self.hover_surface()))
                                     .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.act(Action::Locate(cfi.clone()), window, cx);
+                                        this.act_locate_with_pulse(
+                                            cfi.clone(),
+                                            Some(pulse_query.clone()),
+                                            window,
+                                            cx,
+                                        );
                                     }))
                                     .on_key_down(cx.listener(
                                         move |this, event: &KeyDownEvent, window, cx| {
@@ -1227,8 +1234,9 @@ impl ReadingApp {
                                                 event.keystroke.key.as_str(),
                                                 "enter" | "space"
                                             ) {
-                                                this.act(
-                                                    Action::Locate(cfi_for_key.clone()),
+                                                this.act_locate_with_pulse(
+                                                    cfi_for_key.clone(),
+                                                    Some(pulse_query_for_key.clone()),
                                                     window,
                                                     cx,
                                                 );
@@ -1294,6 +1302,31 @@ impl ReadingApp {
                     }
                     for (idx, mark) in b.bookmarks.iter().enumerate() {
                         let cfi = mark.location.cfi.clone();
+                        // 书签只存标签与位置：脉冲取落在同一位置上的划线原文，没有则不带脉冲。
+                        let jump_cfi = mark.location.cfi.clone();
+                        let jump_pulse = actions::bookmark_pulse_text(b, &mark.location.cfi);
+                        let jump_id = SharedString::from(format!("bookmark-jump-{idx}"));
+                        #[cfg(all(test, feature = "ui-test"))]
+                        self.record_rendered_button_id(jump_id.as_ref());
+                        let jump_button = Button::new(jump_id)
+                            .label(mark.label.clone())
+                            .icon(IconName::Bookmark)
+                            .ghost()
+                            .font_family(self.ui_font())
+                            .text_size(px(TEXT_BODY))
+                            .disabled(self.busy)
+                            .debug_selector({
+                                let label = mark.label.clone();
+                                move || label.clone()
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.act_locate_with_pulse(
+                                    jump_cfi.clone(),
+                                    jump_pulse.clone(),
+                                    window,
+                                    cx,
+                                )
+                            }));
                         content = content.child(
                             h_flex()
                                 .w_full()
@@ -1303,12 +1336,7 @@ impl ReadingApp {
                                 .justify_between()
                                 .border_b_1()
                                 .border_color(self.border_subtle())
-                                .child(div().flex_1().min_w_0().child(self.button_with_icon(
-                                    &mark.label,
-                                    IconName::Bookmark,
-                                    Action::Locate(mark.location.cfi.clone()),
-                                    cx,
-                                )))
+                                .child(div().flex_1().min_w_0().child(jump_button))
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "bookmark-delete-{idx}"
