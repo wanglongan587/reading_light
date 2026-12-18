@@ -156,6 +156,7 @@ const marginMarkers=document.querySelector<HTMLElement>('#margin-markers')!;
 const readingProgress=document.querySelector<HTMLProgressElement>('#reading-progress')!;
 const status=document.querySelector<HTMLElement>('#status')!;
 const liveFeedback=document.querySelector<HTMLElement>('#live-feedback');
+const ambientLight=document.querySelector<HTMLElement>('#ambient-light');
 const footnoteMissDesc=document.querySelector<HTMLElement>('#footnote-miss-desc');
 const pill=document.querySelector<HTMLElement>('#selection-pill')!;
 const hlPalette=document.querySelector<HTMLElement>('.hl-palette');
@@ -207,6 +208,47 @@ function announceLive(message:string){
  liveFeedback.textContent='';
  void liveFeedback.offsetWidth;
  liveFeedback.textContent=message;
+}
+// Finite ambient breathing (WCAG 2.2 SC 2.2.2 / DESIGN §6.3). The paper-edge light drifts for a
+// bounded number of cycles after the book opens or the reader scrolls / turns a page, then the
+// animation is cancelled and the layer rests as a static gradient until the next interaction.
+// Reduced motion, a hidden window and the system reduce-motion setting keep it static always.
+const AMBIENT_CYCLE_MS=54000;
+const AMBIENT_CYCLES=3;
+const AMBIENT_KEYFRAMES:Keyframe[]=[
+ {transform:'translate3d(-1.5%,-1%,0) scale(1.02)'},
+ {transform:'translate3d(1.5%,1%,0) scale(1.08)'},
+];
+let ambientBreath:Animation|undefined;
+function ambientMotionAllowed(){
+ if(!ambientLight||document.hidden||theme?.reduced_motion)return false;
+ return !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+}
+function stopAmbientBreath(){
+ if(ambientBreath){
+  ambientBreath.onfinish=null;
+  try{ambientBreath.cancel();}catch{}
+  ambientBreath=undefined;
+ }
+ ambientLight?.classList.remove('is-breathing');
+}
+function wakeAmbientBreath(){
+ if(!ambientLight)return;
+ if(!ambientMotionAllowed()){stopAmbientBreath();return;}
+ // A running breath keeps its remaining cycles; only a finished one is woken again.
+ if(ambientBreath&&ambientBreath.playState==='running')return;
+ stopAmbientBreath();
+ ambientLight.classList.add('is-breathing');
+ ambientBreath=ambientLight.animate(AMBIENT_KEYFRAMES,{
+  duration:AMBIENT_CYCLE_MS,
+  iterations:AMBIENT_CYCLES,
+  direction:'alternate',
+  easing:'ease-in-out',
+ });
+ ambientBreath.onfinish=()=>{
+  ambientBreath=undefined;
+  ambientLight.classList.remove('is-breathing');
+ };
 }
 function toolbarItems(toolbar:HTMLElement){
  return Array.from(toolbar.querySelectorAll<HTMLButtonElement>('button')).filter(btn=>!btn.hidden&&!btn.disabled);
@@ -351,10 +393,29 @@ function scrollbarThumbColor(paperHex?:string,accentHex?:string,textHex?:string)
  }
  return textHex||'#497aa8';
 }
-function mutedInkColor(paperHex?:string,textHex?:string){
+// Built-in Glow Space muted tones (source: crates/core/src/model.rs `themes()`). The bridge does
+// not carry `muted`, so the reading surface mirrors the native shell's tone for known theme ids
+// and only derives one for custom themes.
+const THEME_MUTED:Record<string,string>={
+ forest:'#425F7D',
+ paper:'#5C554D',
+ night:'#9FB8AF',
+ prism:'#9BA9BC',
+ totoro:'#405C48',
+ spirited:'#634549',
+ howl:'#514B6D',
+ kiki:'#634C3A',
+ lantern:'#C4B09D',
+};
+function mutedInkColor(paperHex?:string,textHex?:string,themeId?:string){
  const paper=hexChannels(paperHex);
  const text=hexChannels(textHex);
  if(!paper||!text)return textHex||'#4a627a';
+ const known=themeId?THEME_MUTED[themeId]:undefined;
+ const knownRgb=hexChannels(known);
+ // A known tone that no longer clears the AA floor against the actual paper (legacy state that
+ // kept a built-in id but changed its colours) falls back to the derived tone.
+ if(known&&knownRgb&&contrastRatio(knownRgb,paper)>=4.5)return known;
  // Choose a noticeably softer secondary tone while strictly staying >= 5.0:1 against paper (DESIGN §2)
  for(const weightPaper of [0.34,0.28,0.22,0.16,0.10,0]){
   const candidateHex=mixRgb(text,paper,weightPaper);
@@ -385,9 +446,50 @@ type SelectionGeometry={
  lines:BoxRect[];
  union:BoxRect;
  activeLine:BoxRect;
+ lineAbove:BoxRect|null;
  frameOffset:{left:number;top:number};
  clip:BoxRect;
 };
+// The nearest rendered text line strictly above the selection. The micro-ink bar avoids it just
+// like the selected lines, so it can never cover the previous line and settles into a paragraph
+// gap when there is room (visual audit A3).
+function nearestTextLineAbove(doc:Document,frame:DOMRect,scaleX:number,scaleY:number,clip:BoxRect,union:BoxRect):BoxRect|null{
+ if(!doc.body)return null;
+ const candidates:BoxRect[]=[];
+ const walker=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT);
+ let node:Node|null;
+ while((node=walker.nextNode())){
+  if(!/\S/.test(node.nodeValue||''))continue;
+  let rects:DOMRect[];
+  try{
+   const range=doc.createRange();
+   range.selectNodeContents(node);
+   rects=Array.from(range.getClientRects());
+  }catch{continue;}
+  for(const r of rects){
+   if(r.width<=0.5||r.height<=0.5)continue;
+   const bottom=frame.top+r.bottom*scaleY;
+   if(bottom>union.top-1||bottom<=clip.top)continue;
+   const top=Math.max(clip.top,frame.top+r.top*scaleY);
+   const left=Math.max(clip.left,frame.left+r.left*scaleX);
+   const right=Math.min(clip.right,frame.left+r.right*scaleX);
+   if(right-left<=0.5||bottom-top<=0.5)continue;
+   candidates.push(makeBox(left,top,right,bottom));
+  }
+ }
+ if(!candidates.length)return null;
+ let lineBottom=-Infinity;
+ for(const c of candidates)if(c.bottom>lineBottom)lineBottom=c.bottom;
+ let uL=Infinity,uT=Infinity,uR=-Infinity,uB=-Infinity;
+ for(const c of candidates){
+  if(Math.abs(c.bottom-lineBottom)>3)continue;
+  if(c.left<uL)uL=c.left;
+  if(c.top<uT)uT=c.top;
+  if(c.right>uR)uR=c.right;
+  if(c.bottom>uB)uB=c.bottom;
+ }
+ return makeBox(uL,uT,uR,uB);
+}
 function getVisibleSelectionGeometry(doc:Document|null,content:any):SelectionGeometry|null{
  if(!doc||!content)return null;
  const sel=doc.getSelection?.();
@@ -463,7 +565,7 @@ function getVisibleSelectionGeometry(doc:Document|null,content:any):SelectionGeo
    }
   }
  }
- return {lines,union,activeLine,frameOffset:{left:frame.left,top:frame.top},clip};
+ return {lines,union,activeLine,lineAbove:nearestTextLineAbove(doc,frame,scaleX,scaleY,clip,union),frameOffset:{left:frame.left,top:frame.top},clip};
 }
 function nudgeScrolledContainerForOverlay(deltaScrollY:number):boolean{
  if(mode!=='scrolled'||!rendition?.manager?.container||Math.abs(deltaScrollY)<1)return false;
@@ -491,9 +593,10 @@ function positionSelectionPill(geom:SelectionGeometry,allowScrollNudge=true):Sel
   const pillW=pill.offsetWidth||280;
   const pillH=pill.offsetHeight||44;
   const centerX=Math.max(margin,Math.min(vw-pillW-margin,(g.union.left+g.union.right)/2-pillW/2));
+  const obstacles=g.lineAbove?[...g.lines,g.lineAbove]:g.lines;
   const fitsClean=(b:BoxRect)=>
    b.left>=margin-0.5&&b.top>=margin-0.5&&b.right<=vw-margin+0.5&&b.bottom<=vh-margin+0.5
-   &&g.lines.every(line=>boxIntersectionArea(b,line)<=0.01);
+   &&obstacles.every(line=>boxIntersectionArea(b,line)<=0.01);
   // 1. Preferred above the selected sentence (DESIGN §4.1)
   const above=makeBox(centerX,g.union.top-pillH-gap,centerX+pillW,g.union.top-gap);
   if(fitsClean(above))return above;
@@ -1050,8 +1153,8 @@ function styles(){
   'img':{'max-width':'100% !important','height':'auto !important'},
   'a':{'color':'var(--glow-accent) !important'},
   'code, pre, kbd, samp':{'font-family':'Consolas, "Courier New", monospace !important','color':'var(--glow-ink) !important'},
-  'blockquote':{'color':'var(--glow-ink) !important'},
-  '::selection':{'background':'color-mix(in oklab, var(--glow-accent) 28%, transparent)'},
+  'blockquote':{'color':'var(--glow-ink) !important','border-inline-start':'1px solid color-mix(in oklab, var(--glow-ink) 12%, transparent)','padding-inline-start':'1em'},
+  '::selection':{'background':'color-mix(in oklab, var(--glow-ink) 12%, transparent)'},
   'html[data-reduced-motion="yes"] *':{'animation':'none !important','transition':'none !important'},
   // Book body style (DESIGN §2.3 / clreq): 2em first-line indent, justified, zero paragraph gap.
   // Headings, centred paragraphs, block quotes, list items and the opening paragraph stay flush.
@@ -1285,6 +1388,7 @@ async function applyTheme(inPlaceOnly=false){
  document.documentElement.dataset.dark=dark?'yes':'no';
  document.documentElement.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
  document.documentElement.dataset.warmFilter=theme.warm_filter?'yes':'no';
+ if(!ambientMotionAllowed())stopAmbientBreath();
  const focus=Boolean(theme.focus_mode);
  document.documentElement.dataset.focus=focus?'yes':'no';
  zenBar.hidden=!focus;
@@ -1304,7 +1408,7 @@ async function applyTheme(inPlaceOnly=false){
  if(zenTitle&&theme.book_title)zenTitle.textContent=theme.book_title;
  updateChapterRemaining();
  const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
- const mutedInk=mutedInkColor(theme.paper,theme.text);
+ const mutedInk=mutedInkColor(theme.paper,theme.text,theme.id);
  document.documentElement.style.setProperty('--paper',theme.paper);
  document.documentElement.style.setProperty('--ink',theme.text);
  document.documentElement.style.setProperty('--muted-ink',mutedInk);
@@ -1314,6 +1418,7 @@ async function applyTheme(inPlaceOnly=false){
  document.documentElement.style.setProperty('--size',`${theme.font_size}px`);
  document.documentElement.style.setProperty('--leading',`${theme.line_height}`);
  document.documentElement.style.setProperty('--width',`${theme.width}px`);
+ document.documentElement.style.setProperty('--glow-width',`${theme.width}px`);
  if(rendition&&!isReaderHidden()&&!pendingReflow&&!pendingModeRemount){
   for(const content of rendition.getContents()){
    if(inPlaceOnly&&content?.document?.documentElement?.dataset?.glowStyled==='yes'){
@@ -2397,6 +2502,7 @@ function mountRendition(){
       if(isManualPopoverOpen(pill)||!echo.hidden)hideEcho();
       captureStableAnchorFromViewport();
      }
+     wakeAmbientBreath();
     }
     scheduleMarginMarkersSync();
     scheduleScrollSettleCapture();
@@ -2477,6 +2583,7 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
   lastStableState={cfi:currentCfi,endCfi:currentEndCfi,href:currentHref,theme:{...theme},mode};
  }
  setStatus('');clearOpenWatchdog();phase('open:opened');send({kind:'opened'});
+ wakeAmbientBreath();
  void generateLocations(own);
 }
 async function captureLocation(preserveStableAnchor=false){
@@ -2511,9 +2618,9 @@ async function generateLocations(own:number){
   if(error instanceof Error)console.error(`[GLOW_READER] ${error.message}`);
  }
 }
-function textNodes(doc:Document){
+function textNodes(doc:Document,root:Node=doc.body){
  const nodes:{node:Text;start:number;end:number}[]=[];
- const walker=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT);
+ const walker=doc.createTreeWalker(root,NodeFilter.SHOW_TEXT);
  let text='';
  while(walker.nextNode()){
   const node=walker.currentNode as Text;
@@ -2744,13 +2851,14 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
     document.documentElement.dataset.dark=dark?'yes':'no';
     document.documentElement.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
     document.documentElement.dataset.warmFilter=theme.warm_filter?'yes':'no';
+    if(!ambientMotionAllowed())stopAmbientBreath();
     const focus=Boolean(theme.focus_mode);
     document.documentElement.dataset.focus=focus?'yes':'no';
     zenBar.hidden=!focus;zenBar.inert=!focus;zenBottomBar.hidden=!focus;zenBottomBar.inert=!focus;
     if(zenTitle&&theme.book_title)zenTitle.textContent=theme.book_title;
     updateChapterRemaining();
     const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
-    const mutedInk=mutedInkColor(theme.paper,theme.text);
+    const mutedInk=mutedInkColor(theme.paper,theme.text,theme.id);
     document.documentElement.style.setProperty('--paper',theme.paper);
     document.documentElement.style.setProperty('--ink',theme.text);
     document.documentElement.style.setProperty('--muted-ink',mutedInk);
@@ -2760,6 +2868,7 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
     document.documentElement.style.setProperty('--size',`${theme.font_size}px`);
     document.documentElement.style.setProperty('--leading',`${theme.line_height}`);
     document.documentElement.style.setProperty('--width',`${theme.width}px`);
+    document.documentElement.style.setProperty('--glow-width',`${theme.width}px`);
 
     applyInPlaceViewLayout(manager,effectiveMode,activeView,w,h);
     syncScrolledBottomSpacer();
@@ -2938,10 +3047,10 @@ function clearLocatePulse(){
  }catch{}
  try{doc.documentElement?.removeAttribute('data-glow-pulse');}catch{}
 }
-function findPulseRange(doc:Document,needleRaw:string):Range|null{
+function findPulseRange(doc:Document,needleRaw:string,root:Node=doc.body):Range|null{
  const clean=needleRaw.replace(/\s+/g,' ').trim();
  if(!clean)return null;
- const {nodes,text}=textNodes(doc);
+ const {nodes,text}=textNodes(doc,root);
  if(!nodes.length||!text)return null;
  const needle=clean.toLocaleLowerCase();
  const direct=text.toLocaleLowerCase().indexOf(needle);
@@ -2971,6 +3080,21 @@ function pulseFallbackRange(doc:Document,content:any,cfi?:string):Range|null{
   return range;
  }catch{return null;}
 }
+// The node and block element the locate target CFI points into. A pulse text that occurs several
+// times in the chapter must mark the occurrence at the locate target, not the first one in the
+// chapter (visual/code review F8).
+function locatePulseScope(content:any,cfi?:string):{node:Element|null;block:Element|null}{
+ if(!cfi)return {node:null,block:null};
+ try{
+  const range=content.range(cfi);
+  const start=range?.startContainer as Node|undefined;
+  const node=start?(start.nodeType===Node.ELEMENT_NODE?(start as Element):start.parentElement):null;
+  if(!node)return {node:null,block:null};
+  return {node,block:node.closest('p,li,dd,dt,blockquote,h1,h2,h3,h4,h5,h6,div')};
+ }catch{
+  return {node:null,block:null};
+ }
+}
 function applyLocatePulse(text:string,cfi?:string){
  clearLocatePulse();
  if(!rendition||!text.trim())return;
@@ -2984,7 +3108,19 @@ function applyLocatePulse(text:string,cfi?:string){
   if(!doc?.body)continue;
   const view=doc.defaultView as unknown as PulseWindow|null;
   if(!view?.CSS?.highlights||typeof view.Highlight!=='function')return;
-  const range=findPulseRange(doc,text)||pulseFallbackRange(doc,content,cfi);
+  const {node,block}=locatePulseScope(content,cfi);
+  // 1. inside the locate target's own node, 2. the whole paragraph the target sits in,
+  // 3. only then the whole chapter.
+  let range:Range|null=null;
+  if(node)range=findPulseRange(doc,text,node);
+  if(!range&&block){
+   try{
+    const whole=doc.createRange();
+    whole.selectNodeContents(block);
+    range=whole;
+   }catch{}
+  }
+  if(!range)range=findPulseRange(doc,text)||pulseFallbackRange(doc,content,cfi);
   if(!range)continue;
   try{
    view.CSS.highlights.set(PULSE_HIGHLIGHT,new view.Highlight(range));
@@ -2993,6 +3129,7 @@ function applyLocatePulse(text:string,cfi?:string){
   const reduced=Boolean(theme?.reduced_motion);
   doc.documentElement.setAttribute('data-glow-pulse',reduced?'static':'fade');
   pulseTimer=setTimeout(clearLocatePulse,reduced?PULSE_STATIC_MS:PULSE_REMOVE_MS);
+  announceLive(t('已定位到这一句','Located this line'));
   return;
  }
 }
@@ -3044,6 +3181,7 @@ window.glowReceive=(cmd)=>{
      recoverNavigation();
      if(originCfi&&originCfi!==currentCfi)showJumpBack({cfi:originCfi,chapter:originChapter});
      if(cmd.pulse)applyLocatePulse(cmd.pulse,cmd.cfi);
+     wakeAmbientBreath();
     }
     break;
    }
@@ -3051,6 +3189,7 @@ window.glowReceive=(cmd)=>{
     hideEcho();
     hideJumpBack();
     clearIframeSelections();
+    clearLocatePulse();
     userScrollSeq++;
     lastStableAnchor=null;
     if(rendition){
@@ -3059,12 +3198,14 @@ window.glowReceive=(cmd)=>{
      try{await rendition.next();}finally{relocating=false;}
      await captureLocation();
      recoverNavigation();
+     wakeAmbientBreath();
     }
     break;
    case 'prev':
     hideEcho();
     hideJumpBack();
     clearIframeSelections();
+    clearLocatePulse();
     userScrollSeq++;
     lastStableAnchor=null;
     if(rendition){
@@ -3073,6 +3214,7 @@ window.glowReceive=(cmd)=>{
      try{await rendition.prev();}finally{relocating=false;}
      await captureLocation();
      recoverNavigation();
+     wakeAmbientBreath();
     }
     break;
    case 'restore':await reflow(cmd);break;
@@ -3211,6 +3353,7 @@ function checkRestoreState(preCfi:string,expectedMode:string){
   iframeOffset:geom?geom.frameOffset:null,
   selectionLines:lines,
   activeLine:geom?geom.activeLine:null,
+  lineAbove:geom?geom.lineAbove:null,
   activeEndSelectionCfi,
   activeSelectionReversed,
   pillOpen,
@@ -3219,6 +3362,7 @@ function checkRestoreState(preCfi:string,expectedMode:string){
   footnoteState:footnoteCard.dataset.state||null,
   footnoteRect:cardBox,
   overlapPillVsLines:sumOverlap(pillBox),
+  overlapPillVsLineAbove:pillBox&&geom?.lineAbove?boxIntersectionArea(pillBox,geom.lineAbove):0,
   overlapCardVsLines:sumOverlap(cardBox),
   overlapCardVsPill:pillBox&&cardBox?boxIntersectionArea(pillBox,cardBox):0,
  };
@@ -3246,7 +3390,8 @@ new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{
  queue=queue.then(()=>{failureContext='cmd=resize-restore';return reflow({version:1,session,request_id:0,kind:'restore'});}).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 },24);}).observe(reader);
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden||!rendition)return;
+ if(document.hidden){stopAmbientBreath();return;}
+ if(!rendition)return;
  if(pendingReflow||pendingModeRemount){
   queue=queue.then(()=>{failureContext='cmd=visibility-restore';return reflow({version:1,session,request_id:0,kind:'restore'});}).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
  }else if(pendingLocationSync){

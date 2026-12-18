@@ -2107,3 +2107,262 @@ test('the scrollable EPUB region is keyboard focusable, named, and still pages w
  await expect(container).toHaveAttribute('aria-label','Book content');
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
 });
+
+test('a locate pulse marks the occurrence at the locate target, announces once, and clears on page turns',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,reduced_motion:true});
+ const findPulse=async()=>{
+  for(const frame of page.frames().filter(f=>f.parentFrame()!==null)){
+   const probe=await frame.evaluate(()=>{
+    const registry=(window as any).CSS?.highlights;
+    const highlight=registry?.get?.('glow-locate-pulse');
+    const range=highlight?Array.from(highlight as any)[0] as Range|undefined:undefined;
+    const start=range?.startContainer;
+    const el=start?(start.nodeType===1?(start as Element):start.parentElement):null;
+    return {
+     registered:Boolean(highlight),
+     text:range?range.toString():'',
+     paragraphId:el?.closest('p')?.id??'',
+    };
+   }).catch(()=>null);
+   if(probe?.registered)return probe;
+  }
+  return null;
+ };
+ // The phrase repeats in every paragraph of chapter 1, so a whole-chapter indexOf would always
+ // mark the first occurrence instead of the line the locate command jumped to.
+ await command(page,{version:1,session:'test',request_id:2,kind:'search',query:'一个人也可以慢慢读书',search_id:7});
+ await expect.poll(()=>page.evaluate(()=>((window as any).__events??[]).some((e:any)=>e.kind==='search'&&e.search_id===7))).toBe(true);
+ const results=await page.evaluate(()=>((window as any).__events??[]).filter((e:any)=>e.kind==='search'&&e.search_id===7).at(-1).results);
+ expect(results.length).toBeGreaterThan(20);
+ const target=results[20];
+ const targetId=[...target.cfi.matchAll(/\[(p\d+)\]/g)].map(m=>m[1]).at(-1)!;
+ expect(targetId).toBeTruthy();
+ expect(targetId).not.toBe('p1');
+
+ await command(page,{version:1,session:'test',request_id:3,kind:'locate',cfi:target.cfi,pulse:'一个人也可以慢慢读书'});
+ await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
+ const live=(await findPulse())!;
+ expect(live.text).toBe('一个人也可以慢慢读书');
+ expect(live.paragraphId).toBe(targetId);
+ await expect(page.locator('#live-feedback')).toHaveText('已定位到这一句');
+
+ // A pulse text that is absent from the target paragraph degrades to that whole paragraph, not
+ // to some other occurrence elsewhere in the chapter.
+ await command(page,{version:1,session:'test',request_id:4,kind:'locate',cfi:target.cfi,pulse:'今天有些疲惫'});
+ await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
+ const degraded=(await findPulse())!;
+ expect(degraded.paragraphId).toBe(targetId);
+ expect(degraded.text).not.toContain('今天有些疲惫');
+
+ // next clears the pulse immediately
+ await command(page,{version:1,session:'test',request_id:5,kind:'locate',cfi:target.cfi,pulse:'一个人也可以慢慢读书'});
+ await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
+ const beforeNext=await findPulse();
+ expect(beforeNext?.registered).toBe(true);
+ const nextSentAt=Date.now();
+ await command(page,{version:1,session:'test',request_id:6,kind:'next'});
+ await expect.poll(async()=>Boolean(await findPulse()),{timeout:1000,intervals:[30]}).toBe(false);
+ expect(Date.now()-nextSentAt).toBeLessThan(1000);
+
+ // prev clears the pulse immediately
+ await command(page,{version:1,session:'test',request_id:7,kind:'locate',cfi:target.cfi,pulse:'一个人也可以慢慢读书'});
+ await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
+ const prevSentAt=Date.now();
+ await command(page,{version:1,session:'test',request_id:8,kind:'prev'});
+ await expect.poll(async()=>Boolean(await findPulse()),{timeout:1000,intervals:[30]}).toBe(false);
+ expect(Date.now()-prevSentAt).toBeLessThan(1000);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('the ambient light breathes for a bounded number of cycles, then rests static until the next interaction',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,reduced_motion:false});
+ const ambient=()=>page.evaluate(()=>{
+  const el=document.querySelector('#ambient-light')!;
+  const anims=document.getAnimations().filter(a=>(a.effect as any)?.target===el);
+  const cs=getComputedStyle(el);
+  return {
+   count:anims.length,
+   playStates:anims.map(a=>a.playState),
+   iterations:anims.map(a=>a.effect!.getComputedTiming().iterations),
+   durations:anims.map(a=>a.effect!.getComputedTiming().duration),
+   cssAnimationName:cs.animationName,
+   willChange:cs.willChange,
+   transform:cs.transform,
+   background:cs.backgroundImage,
+   breathing:el.classList.contains('is-breathing'),
+  };
+ });
+
+ // Open: one bounded breath, never an infinite CSS animation
+ await expect.poll(async()=>(await ambient()).count).toBe(1);
+ const running=await ambient();
+ expect(running.playStates[0]).toBe('running');
+ expect(running.iterations[0]).toBe(3);
+ expect(running.durations[0]).toBe(54000);
+ expect(running.cssAnimationName).toBe('none');
+ expect(running.willChange).toBe('transform');
+ expect(running.background).toContain('radial-gradient');
+
+ // After the last cycle the layer is static: no animation, no will-change, gradient unchanged
+ await page.evaluate(()=>{
+  for(const a of document.getAnimations()){
+   if((a.effect as any)?.target?.id==='ambient-light')a.finish();
+  }
+ });
+ await expect.poll(async()=>(await ambient()).count).toBe(0);
+ const resting=await ambient();
+ expect(resting.breathing).toBe(false);
+ expect(resting.willChange).toBe('auto');
+ expect(resting.transform).toBe('none');
+ expect(resting.background).toBe(running.background);
+
+ // A page turn wakes a new bounded breath
+ await command(page,{version:1,session:'test',request_id:2,kind:'next'});
+ await expect.poll(async()=>(await ambient()).count).toBe(1);
+ expect((await ambient()).iterations[0]).toBe(3);
+
+ // Reduced motion keeps it static
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,reduced_motion:true},mode:'scrolled'});
+ await expect.poll(async()=>(await ambient()).count).toBe(0);
+ expect((await ambient()).breathing).toBe(false);
+
+ // A hidden window stops the running breath
+ await command(page,{version:1,session:'test',request_id:4,kind:'configure',theme:{...theme,reduced_motion:false},mode:'scrolled'});
+ await command(page,{version:1,session:'test',request_id:5,kind:'next'});
+ await expect.poll(async()=>(await ambient()).count).toBe(1);
+ await page.evaluate(()=>{
+  Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
+  document.dispatchEvent(new Event('visibilitychange'));
+ });
+ await expect.poll(async()=>(await ambient()).count).toBe(0);
+ expect((await ambient()).breathing).toBe(false);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('reading chrome uses the UI font stack, a 32px footnote close button, and page-margin highlight markers',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,id:'forest',reduced_motion:true});
+ const fonts=await page.evaluate(()=>{
+  const cs=getComputedStyle(document.querySelector('#selection-pill')!);
+  return {
+   html:getComputedStyle(document.documentElement).fontFamily,
+   body:getComputedStyle(document.body).fontFamily,
+   pill:cs.fontFamily,
+   pillSize:cs.fontSize,
+   pillWeight:cs.fontWeight,
+   pillLine:cs.lineHeight,
+   glowWidth:document.documentElement.style.getPropertyValue('--glow-width'),
+  };
+ });
+ for(const family of [fonts.html,fonts.body,fonts.pill]){
+  expect(family).toContain('Microsoft YaHei UI');
+  expect(family).toContain('PingFang SC');
+  expect(family).toContain('Noto Sans CJK SC');
+  expect(family).toContain('system-ui');
+  expect(family).not.toContain('Times New Roman');
+ }
+ expect(fonts.pillSize).toBe('13px');
+ expect(fonts.pillWeight).toBe('500');
+ expect(fonts.pillLine).toBe('15.6px');
+ expect(fonts.glowWidth).toBe('720px');
+
+ // Footnote close button meets the 32x32 desktop hit target
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ await frame.evaluate(()=>{document.body.innerHTML='<p id="p-hit">复行数十步，豁然开朗。</p>';});
+ await frame.evaluate(()=>{
+  const p=document.getElementById('p-hit')!;
+  const range=document.createRange();range.selectNodeContents(p);
+  const selection=getSelection()!;selection.removeAllRanges();selection.addRange(range);
+  p.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+ });
+ await expect(page.locator('#footnote-btn')).toHaveAttribute('aria-disabled','false');
+ await page.locator('#footnote-btn').click();
+ await expect(page.locator('#footnote-card')).toBeVisible();
+ const closeBox=(await page.locator('#fn-close').boundingBox())!;
+ expect(closeBox.width).toBeGreaterThanOrEqual(32);
+ expect(closeBox.height).toBeGreaterThanOrEqual(32);
+ await page.locator('#fn-close').click();
+ await expect(page.locator('#footnote-card')).toBeHidden();
+
+ // Margin colour marks sit in the page margin, not against the window edge
+ await page.locator('.hl-dot[data-color="amber"]').click();
+ await expect(page.locator('#margin-markers .margin-mark')).toHaveCount(1);
+ // Read through the live DOM: the marker layer is re-rendered while a resize settles.
+ const rightGap=()=>page.evaluate(()=>{
+  const mark=document.querySelector<HTMLElement>('#margin-markers .margin-mark');
+  if(!mark)return -1;
+  return Math.round(innerWidth-mark.getBoundingClientRect().right);
+ });
+ await expect.poll(rightGap).toBe(50);
+ await page.setViewportSize({width:420,height:680});
+ await expect.poll(rightGap).toBe(2);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('quoted text carries a 12% structural ink line, selection uses ink, and known themes keep their muted tone',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,id:'forest',paper:'#F8FCFF',text:'#1A324C',accent:'#1F66A6',reduced_motion:true});
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ const quote=await frame.evaluate(()=>{
+  const el=document.createElement('blockquote');
+  el.id='probe-quote';
+  el.textContent='引用的一行';
+  document.body.appendChild(el);
+  const cs=getComputedStyle(el);
+  return {
+   borderWidth:cs.borderInlineStartWidth,
+   borderStyle:cs.borderInlineStartStyle,
+   borderColor:cs.borderInlineStartColor,
+   paddingStart:cs.paddingInlineStart,
+   fontSize:cs.fontSize,
+   background:cs.backgroundColor,
+   selection:getComputedStyle(document.body,'::selection').backgroundColor,
+   accent:getComputedStyle(document.body).getPropertyValue('--glow-accent').trim(),
+  };
+ });
+ expect(quote.borderWidth).toBe('1px');
+ expect(quote.borderStyle).toBe('solid');
+ expect(parseFloat(quote.paddingStart)).toBeCloseTo(parseFloat(quote.fontSize),1);
+ expect(quote.background).toBe('rgba(0, 0, 0, 0)');
+ // The quote line is the 12% structural ink line (DESIGN §2.2), with no background added
+ expect(quote.borderColor).toMatch(/\/ 0\.12\)$/);
+ // Selection is the same 12% ink wash, so the only coloured marks on the page are the four inks
+ expect(quote.selection).toBe(quote.borderColor);
+ expect(quote.selection).not.toContain(quote.accent);
+
+ // Known theme id keeps the theme's own muted tone
+ const mutedFor=()=>page.evaluate(()=>document.documentElement.style.getPropertyValue('--muted-ink').toLowerCase());
+ expect(await mutedFor()).toBe('#425f7d');
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,id:'night',paper:'#192825',text:'#E8EFEA',accent:'#6BC29E',reduced_motion:true},mode:'scrolled'});
+ await expect.poll(mutedFor).toBe('#9fb8af');
+ // Custom theme id still derives its own tone above the 5:1 floor
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,id:'custom-9f2',paper:'#F8FCFF',text:'#1A324C',accent:'#1F66A6',reduced_motion:true},mode:'scrolled'});
+ await expect.poll(mutedFor).not.toBe('#425f7d');
+ const derived=await page.evaluate(()=>{
+  const hex=(value:string)=>{const clean=value.replace('#','');return [0,2,4].map(i=>parseInt(clean.slice(i,i+2),16));};
+  const lum=(c:number[])=>{const lin=(v:number)=>{const s=v/255;return s<=0.04045?s/12.92:Math.pow((s+0.055)/1.055,2.4);};return 0.2126*lin(c[0])+0.7152*lin(c[1])+0.0722*lin(c[2]);};
+  const a=hex(document.documentElement.style.getPropertyValue('--muted-ink'));
+  const b=hex(document.documentElement.style.getPropertyValue('--paper'));
+  return (Math.max(lum(a),lum(b))+0.05)/(Math.min(lum(a),lum(b))+0.05);
+ });
+ expect(derived).toBeGreaterThanOrEqual(5);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('the micro-ink bar never covers the text line above the selection',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,reduced_motion:true});
+ const frame=page.frames().find(f=>f.parentFrame()!==null)!;
+ await frame.evaluate(()=>{
+  const p=document.getElementById('p1')!;
+  const text=p.firstChild!;
+  const range=document.createRange();
+  range.setStart(text,0);
+  range.setEnd(text,12);
+  const selection=getSelection()!;selection.removeAllRanges();selection.addRange(range);
+  p.dispatchEvent(new MouseEvent('mouseup',{bubbles:true}));
+ });
+ await expect(page.locator('#selection-pill')).toBeVisible();
+ const probe=await page.evaluate(()=>(window as any).__glowLayoutProbe());
+ expect(probe.lineAbove).not.toBeNull();
+ expect(probe.overlapPillVsLines).toBeLessThanOrEqual(0.01);
+ expect(probe.overlapPillVsLineAbove).toBeLessThanOrEqual(0.01);
+ expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
