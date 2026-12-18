@@ -1,0 +1,1310 @@
+{
+  "$description": "微光阅读 Glow Reading 设计令牌真源（DTCG 2025.10）。数值与 DESIGN.md §2.1/§2.2/§2.3/§6.2/§6.3 一致；由 scripts/tokens-build.mjs 生成 web/src/tokens.generated.css 与 crates/core/src/tokens.generated.rs，由 scripts/check-contrast.mjs 做 WCAG 2.2 门禁。",
+  "$extensions": {
+    "com.glow.contrast": {
+      "$description": "对比度门禁规格：thresholds 对应 DESIGN.md §2.2 的正文 ≥7.0、辅助/强调 ≥4.5、焦点/边界 ≥3.0；pairs 列出必须逐一验算的前景/背景组合。",
+      "thresholds": {
+        "body": 7,
+        "auxiliary": 4.5,
+        "boundary": 3
+      },
+      "pairs": [
+        {
+          "id": "body-text-on-paper",
+          "threshold": "body",
+          "forEachSpace": true,
+          "fg": {
+            "slot": "ink"
+          },
+          "bg": {
+            "slot": "paper"
+          }
+        },
+        {
+          "id": "body-text-on-backdrop",
+          "threshold": "body",
+          "forEachSpace": true,
+          "fg": {
+            "slot": "ink"
+          },
+          "bg": {
+            "slot": "backdrop"
+          }
+        },
+        {
+          "id": "aux-text-on-paper",
+          "threshold": "auxiliary",
+          "forEachSpace": true,
+          "fg": {
+            "slot": "muted"
+          },
+          "bg": {
+            "slot": "paper"
+          }
+        },
+        {
+          "id": "aux-text-on-backdrop",
+          "threshold": "auxiliary",
+          "forEachSpace": true,
+          "fg": {
+            "slot": "muted"
+          },
+          "bg": {
+            "slot": "backdrop"
+          }
+        },
+        {
+          "id": "accent-on-paper",
+          "threshold": "auxiliary",
+          "forEachSpace": true,
+          "fg": {
+            "slot": "accent"
+          },
+          "bg": {
+            "slot": "paper"
+          }
+        },
+        {
+          "id": "accent-on-backdrop",
+          "threshold": "auxiliary",
+          "forEachSpace": true,
+          "fg": {
+            "slot": "accent"
+          },
+          "bg": {
+            "slot": "backdrop"
+          }
+        },
+        {
+          "id": "solid-primary-label",
+          "threshold": "auxiliary",
+          "forEachSpace": true,
+          "fg": {
+            "slot": "paper"
+          },
+          "bg": {
+            "slot": "accent"
+          }
+        },
+        {
+          "id": "focus-ring-on-paper",
+          "threshold": "boundary",
+          "forEachSpace": true,
+          "fg": {
+            "slot": "accent"
+          },
+          "bg": {
+            "slot": "paper"
+          }
+        },
+        {
+          "id": "input-border-on-paper",
+          "threshold": "boundary",
+          "forEachSpace": true,
+          "fg": {
+            "borderVariant": true
+          },
+          "bg": {
+            "slot": "paper"
+          }
+        },
+        {
+          "id": "input-border-on-backdrop",
+          "threshold": "boundary",
+          "forEachSpace": true,
+          "fg": {
+            "borderVariant": true
+          },
+          "bg": {
+            "slot": "backdrop"
+          }
+        },
+        {
+          "id": "highlight-ink-on-paper",
+          "threshold": "auxiliary",
+          "forEachSpace": true,
+          "forEach": [
+            "amber",
+            "sage",
+            "rose",
+            "prism"
+          ],
+          "fg": {
+            "bipolar": "color.highlight.{ink}"
+          },
+          "bg": {
+            "slot": "paper"
+          }
+        },
+        {
+          "id": "body-text-on-highlight-fill",
+          "threshold": "body",
+          "forEachSpace": true,
+          "forEach": [
+            "amber",
+            "sage",
+            "rose",
+            "prism"
+          ],
+          "fg": {
+            "slot": "ink"
+          },
+          "bg": {
+            "composite": {
+              "base": {
+                "slot": "paper"
+              },
+              "overlay": {
+                "bipolar": "color.highlight.{ink}"
+              },
+              "alpha": {
+                "bipolar": "number.highlight-fill-opacity"
+              }
+            }
+          }
+        },
+        {
+          "id": "semantic-on-paper",
+          "threshold": "auxiliary",
+          "forEachSpace": true,
+          "forEach": [
+            "danger",
+            "success",
+            "warning"
+          ],
+          "fg": {
+            "bipolar": "color.semantic.{role}"
+          },
+          "bg": {
+            "slot": "paper"
+          }
+        },
+        {
+          "id": "semantic-on-backdrop",
+          "threshold": "auxiliary",
+          "forEachSpace": true,
+          "forEach": [
+            "danger",
+            "success",
+            "warning"
+          ],
+          "fg": {
+            "bipolar": "color.semantic.{role}"
+          },
+          "bg": {
+            "slot": "backdrop"
+          }
+        },
+        {
+          "id": "radio-body-text",
+          "threshold": "body",
+          "fg": {
+            "token": "color.radio.paper-text"
+          },
+          "bg": {
+            "token": "color.radio.walnut"
+          }
+        },
+        {
+          "id": "radio-lamp-accent",
+          "threshold": "auxiliary",
+          "fg": {
+            "token": "color.radio.lamp-amber"
+          },
+          "bg": {
+            "token": "color.radio.walnut"
+          }
+        }
+      ]
+    }
+  },
+  "color": {
+    "$type": "color",
+    "space": {
+      "$description": "DESIGN.md §2.1 九套微光空间。backdrop/paper/ink/muted/accent 五个色槽。",
+      "forest": {
+        "$description": "晴空旧书房 · Sunlit Study",
+        "$extensions": {
+          "com.glow.polarity": "light",
+          "com.glow.borderVariant": "cool"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.8627450980392157,
+              0.9215686274509803,
+              0.9725490196078431
+            ],
+            "hex": "#dcebf8"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9725490196078431,
+              0.9882352941176471,
+              1
+            ],
+            "hex": "#f8fcff"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.10196078431372549,
+              0.19607843137254902,
+              0.2980392156862745
+            ],
+            "hex": "#1a324c"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.25882352941176473,
+              0.37254901960784315,
+              0.49019607843137253
+            ],
+            "hex": "#425f7d"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.12156862745098039,
+              0.4,
+              0.6509803921568628
+            ],
+            "hex": "#1f66a6"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      },
+      "paper": {
+        "$description": "素纸晨光 · Morning Paper",
+        "$extensions": {
+          "com.glow.polarity": "light",
+          "com.glow.borderVariant": "warm"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9254901960784314,
+              0.9176470588235294,
+              0.8941176470588236
+            ],
+            "hex": "#eceae4"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              1,
+              0.9882352941176471,
+              0.9647058823529412
+            ],
+            "hex": "#fffcf6"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.1803921568627451,
+              0.16862745098039217,
+              0.15294117647058825
+            ],
+            "hex": "#2e2b27"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.3607843137254902,
+              0.3333333333333333,
+              0.30196078431372547
+            ],
+            "hex": "#5c554d"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.5411764705882353,
+              0.3686274509803922,
+              0.23137254901960785
+            ],
+            "hex": "#8a5e3b"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      },
+      "totoro": {
+        "$description": "夏风樟树下 · Camphor Shade",
+        "$extensions": {
+          "com.glow.polarity": "light",
+          "com.glow.borderVariant": "cool"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.8823529411764706,
+              0.9254901960784314,
+              0.8745098039215686
+            ],
+            "hex": "#e1ecdf"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9764705882352941,
+              0.9882352941176471,
+              0.9647058823529412
+            ],
+            "hex": "#f9fcf6"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.12156862745098039,
+              0.21176470588235294,
+              0.14901960784313725
+            ],
+            "hex": "#1f3626"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.25098039215686274,
+              0.3607843137254902,
+              0.2823529411764706
+            ],
+            "hex": "#405c48"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.2,
+              0.43137254901960786,
+              0.2784313725490196
+            ],
+            "hex": "#336e47"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      },
+      "spirited": {
+        "$description": "浅海晚风号 · Evening Tide",
+        "$extensions": {
+          "com.glow.polarity": "light",
+          "com.glow.borderVariant": "warm"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9529411764705882,
+              0.8941176470588236,
+              0.8705882352941177
+            ],
+            "hex": "#f3e4de"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              1,
+              0.9764705882352941,
+              0.9607843137254902
+            ],
+            "hex": "#fff9f5"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.23137254901960785,
+              0.1411764705882353,
+              0.15294117647058825
+            ],
+            "hex": "#3b2427"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.38823529411764707,
+              0.27058823529411763,
+              0.28627450980392155
+            ],
+            "hex": "#634549"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.6588235294117647,
+              0.26666666666666666,
+              0.23529411764705882
+            ],
+            "hex": "#a8443c"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      },
+      "howl": {
+        "$description": "山谷秘密花园 · Meadow Breeze",
+        "$extensions": {
+          "com.glow.polarity": "light",
+          "com.glow.borderVariant": "cool"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9176470588235294,
+              0.9019607843137255,
+              0.9607843137254902
+            ],
+            "hex": "#eae6f5"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9882352941176471,
+              0.984313725490196,
+              0.9686274509803922
+            ],
+            "hex": "#fcfbf7"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.16862745098039217,
+              0.15294117647058825,
+              0.25098039215686274
+            ],
+            "hex": "#2b2740"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.3176470588235294,
+              0.29411764705882354,
+              0.42745098039215684
+            ],
+            "hex": "#514b6d"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.37254901960784315,
+              0.3176470588235294,
+              0.5882352941176471
+            ],
+            "hex": "#5f5196"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      },
+      "kiki": {
+        "$description": "海港烘焙屋 · Harbor Bakery",
+        "$extensions": {
+          "com.glow.polarity": "light",
+          "com.glow.borderVariant": "warm"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9568627450980393,
+              0.9137254901960784,
+              0.8470588235294118
+            ],
+            "hex": "#f4e9d8"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              1,
+              0.9921568627450981,
+              0.9686274509803922
+            ],
+            "hex": "#fffdf7"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.23137254901960785,
+              0.16470588235294117,
+              0.11764705882352941
+            ],
+            "hex": "#3b2a1e"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.38823529411764707,
+              0.2980392156862745,
+              0.22745098039215686
+            ],
+            "hex": "#634c3a"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.6235294117647059,
+              0.3137254901960784,
+              0.15294117647058825
+            ],
+            "hex": "#9f5027"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      },
+      "night": {
+        "$description": "静夜台灯 · Night Lamp",
+        "$extensions": {
+          "com.glow.polarity": "dark",
+          "com.glow.borderVariant": "slate"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.06666666666666667,
+              0.10980392156862745,
+              0.10196078431372549
+            ],
+            "hex": "#111c1a"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.09803921568627451,
+              0.1568627450980392,
+              0.1450980392156863
+            ],
+            "hex": "#192825"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9098039215686274,
+              0.9372549019607843,
+              0.9176470588235294
+            ],
+            "hex": "#e8efea"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.6235294117647059,
+              0.7215686274509804,
+              0.6862745098039216
+            ],
+            "hex": "#9fb8af"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.4196078431372549,
+              0.7607843137254902,
+              0.6196078431372549
+            ],
+            "hex": "#6bc29e"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      },
+      "lantern": {
+        "$description": "雨夜灯笼巷 · Lantern Alley",
+        "$extensions": {
+          "com.glow.polarity": "dark",
+          "com.glow.borderVariant": "slate"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.08235294117647059,
+              0.07058823529411765,
+              0.11372549019607843
+            ],
+            "hex": "#15121d"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.12549019607843137,
+              0.10588235294117647,
+              0.14901960784313725
+            ],
+            "hex": "#201b26"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9607843137254902,
+              0.9137254901960784,
+              0.8392156862745098
+            ],
+            "hex": "#f5e9d6"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.7686274509803922,
+              0.6901960784313725,
+              0.615686274509804
+            ],
+            "hex": "#c4b09d"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.8509803921568627,
+              0.596078431372549,
+              0.3215686274509804
+            ],
+            "hex": "#d99852"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      },
+      "prism": {
+        "$description": "月夜星砂 · Moonlit Slate",
+        "$extensions": {
+          "com.glow.polarity": "dark",
+          "com.glow.borderVariant": "slate"
+        },
+        "backdrop": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.058823529411764705,
+              0.08235294117647059,
+              0.11764705882352941
+            ],
+            "hex": "#0f151e"
+          },
+          "$description": "宿主背景（书房/抽屉外层）"
+        },
+        "paper": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.08627450980392157,
+              0.12156862745098039,
+              0.16862745098039217
+            ],
+            "hex": "#161f2b"
+          },
+          "$description": "书页与抽屉纸面"
+        },
+        "ink": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9058823529411765,
+              0.9294117647058824,
+              0.9607843137254902
+            ],
+            "hex": "#e7edf5"
+          },
+          "$description": "正文墨色"
+        },
+        "muted": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.6078431372549019,
+              0.6627450980392157,
+              0.7372549019607844
+            ],
+            "hex": "#9ba9bc"
+          },
+          "$description": "辅助字、淡页眉页脚"
+        },
+        "accent": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.4980392156862745,
+              0.6627450980392157,
+              0.807843137254902
+            ],
+            "hex": "#7fa9ce"
+          },
+          "$description": "每套唯一的功能强调色（HSL 饱和度 < 80%）"
+        }
+      }
+    },
+    "border": {
+      "$description": "DESIGN.md §2.2 输入边界色，按空间冷暖与极性取用。",
+      "cool": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.4196078431372549,
+            0.4980392156862745,
+            0.5803921568627451
+          ],
+          "hex": "#6b7f94"
+        },
+        "$description": "冷调空间的输入边界"
+      },
+      "warm": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.4823529411764706,
+            0.45098039215686275,
+            0.41568627450980394
+          ],
+          "hex": "#7b736a"
+        },
+        "$description": "暖调空间的输入边界"
+      },
+      "slate": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.39215686274509803,
+            0.47058823529411764,
+            0.5568627450980392
+          ],
+          "hex": "#64788e"
+        },
+        "$description": "暗色空间的输入边界"
+      }
+    },
+    "semantic": {
+      "$description": "DESIGN.md §2.2 双极性语义色，只表达状态。",
+      "danger": {
+        "light": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.7058823529411765,
+              0.23921568627450981,
+              0.17254901960784313
+            ],
+            "hex": "#b43d2c"
+          },
+          "$description": "Brick Terracotta：删除确认/校验错误/失败态"
+        },
+        "dark": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.9019607843137255,
+              0.5411764705882353,
+              0.5098039215686274
+            ],
+            "hex": "#e68a82"
+          },
+          "$description": "Soft Coral Clay"
+        }
+      },
+      "success": {
+        "light": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.16862745098039217,
+              0.4196078431372549,
+              0.2901960784313726
+            ],
+            "hex": "#2b6b4a"
+          },
+          "$description": "Moss Pine：WCAG 通过/同步健康/备份完成"
+        },
+        "dark": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.47058823529411764,
+              0.7607843137254902,
+              0.6078431372549019
+            ],
+            "hex": "#78c29b"
+          },
+          "$description": "Celadon Leaf"
+        }
+      },
+      "warning": {
+        "light": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.5529411764705883,
+              0.3333333333333333,
+              0.10196078431372549
+            ],
+            "hex": "#8d551a"
+          },
+          "$description": "Ochre Umber：未保存/接近上限/非致命提示"
+        },
+        "dark": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.8745098039215686,
+              0.6745098039215687,
+              0.3764705882352941
+            ],
+            "hex": "#dfac60"
+          },
+          "$description": "Warm Honey"
+        }
+      }
+    },
+    "highlight": {
+      "$description": "DESIGN.md §2.2 四色墨痕，填充不透明度见 number.highlight-fill-opacity。",
+      "amber": {
+        "light": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.6196078431372549,
+              0.3686274509803922,
+              0.08627450980392157
+            ],
+            "hex": "#9e5e16"
+          },
+          "$description": "Warm Ochre：暖意文学批注"
+        },
+        "dark": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.8784313725490196,
+              0.6588235294117647,
+              0.32941176470588235
+            ],
+            "hex": "#e0a854"
+          },
+          "$description": "Candle Gold"
+        }
+      },
+      "sage": {
+        "light": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.17254901960784313,
+              0.45098039215686275,
+              0.3215686274509804
+            ],
+            "hex": "#2c7352"
+          },
+          "$description": "Forest Sage：平静洞察"
+        },
+        "dark": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.4235294117647059,
+              0.7529411764705882,
+              0.5882352941176471
+            ],
+            "hex": "#6cc096"
+          },
+          "$description": "Dew Mint"
+        }
+      },
+      "rose": {
+        "light": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.6862745098039216,
+              0.27058823529411763,
+              0.33725490196078434
+            ],
+            "hex": "#af4556"
+          },
+          "$description": "Dried Rose：情绪共鸣"
+        },
+        "dark": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.8745098039215686,
+              0.5411764705882353,
+              0.592156862745098
+            ],
+            "hex": "#df8a97"
+          },
+          "$description": "Blush Clay"
+        }
+      },
+      "prism": {
+        "light": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.30196078431372547,
+              0.3686274509803922,
+              0.5686274509803921
+            ],
+            "hex": "#4d5e91"
+          },
+          "$description": "Indigo Slate：保留历史 prism 键"
+        },
+        "dark": {
+          "$value": {
+            "colorSpace": "srgb",
+            "components": [
+              0.5725490196078431,
+              0.6588235294117647,
+              0.8392156862745098
+            ],
+            "hex": "#92a8d6"
+          },
+          "$description": "Periwinkle Mist"
+        }
+      }
+    },
+    "radio": {
+      "$description": "DESIGN.md §6.2 电台专属令牌，只由电台使用。",
+      "walnut": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.08627450980392157,
+            0.06666666666666667,
+            0.054901960784313725
+          ],
+          "hex": "#16110e"
+        },
+        "$description": "电台胡桃底"
+      },
+      "lamp-amber": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.8509803921568627,
+            0.5803921568627451,
+            0.3058823529411765
+          ],
+          "hex": "#d9944e"
+        },
+        "$description": "灯琥珀"
+      },
+      "paper-text": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.9568627450980393,
+            0.9215686274509803,
+            0.8666666666666667
+          ],
+          "hex": "#f4ebdd"
+        },
+        "$description": "电台纸字"
+      }
+    }
+  },
+  "dimension": {
+    "$type": "dimension",
+    "typography": {
+      "$description": "DESIGN.md §2.3 排版与控件尺寸。",
+      "body-size": {
+        "$value": {
+          "value": 19,
+          "unit": "px"
+        },
+        "$description": "正文默认字号"
+      },
+      "body-size-min": {
+        "$value": {
+          "value": 16,
+          "unit": "px"
+        },
+        "$description": "正文字号下限"
+      },
+      "body-size-max": {
+        "$value": {
+          "value": 32,
+          "unit": "px"
+        },
+        "$description": "正文字号上限"
+      },
+      "column-width": {
+        "$value": {
+          "value": 680,
+          "unit": "px"
+        },
+        "$description": "版心默认宽度"
+      },
+      "column-width-min": {
+        "$value": {
+          "value": 540,
+          "unit": "px"
+        },
+        "$description": "版心下限"
+      },
+      "column-width-max": {
+        "$value": {
+          "value": 820,
+          "unit": "px"
+        },
+        "$description": "版心上限"
+      },
+      "page-title": {
+        "$value": {
+          "value": 24,
+          "unit": "px"
+        },
+        "$description": "页题"
+      },
+      "section-title": {
+        "$value": {
+          "value": 17,
+          "unit": "px"
+        },
+        "$description": "分题"
+      },
+      "ui-body": {
+        "$value": {
+          "value": 14,
+          "unit": "px"
+        },
+        "$description": "导航/表单/标签正文"
+      },
+      "ui-aux": {
+        "$value": {
+          "value": 13,
+          "unit": "px"
+        },
+        "$description": "辅助字"
+      },
+      "ui-min": {
+        "$value": {
+          "value": 12,
+          "unit": "px"
+        },
+        "$description": "非首屏最小字号"
+      }
+    },
+    "radius": {
+      "paper-min": {
+        "$value": {
+          "value": 6,
+          "unit": "px"
+        },
+        "$description": "纸面圆角下限"
+      },
+      "paper-max": {
+        "$value": {
+          "value": 8,
+          "unit": "px"
+        },
+        "$description": "纸面圆角上限"
+      }
+    },
+    "spacing": {
+      "block": {
+        "$value": {
+          "value": 16,
+          "unit": "px"
+        },
+        "$description": "块间距"
+      }
+    },
+    "target": {
+      "desktop": {
+        "$value": {
+          "value": 32,
+          "unit": "px"
+        },
+        "$description": "桌面命中区下限"
+      },
+      "touch": {
+        "$value": {
+          "value": 44,
+          "unit": "px"
+        },
+        "$description": "触控命中区下限"
+      }
+    },
+    "stroke": {
+      "focus-ring": {
+        "$value": {
+          "value": 2,
+          "unit": "px"
+        },
+        "$description": "焦点环宽度，不改变布局"
+      },
+      "divider": {
+        "$value": {
+          "value": 1,
+          "unit": "px"
+        },
+        "$description": "结构分隔线宽度（text 的 12% 不透明度，不能代替交互边界）"
+      }
+    }
+  },
+  "number": {
+    "$type": "number",
+    "leading": {
+      "body": {
+        "$value": 1.85,
+        "$description": "正文默认行距"
+      },
+      "min": {
+        "$value": 1.5,
+        "$description": "行距下限"
+      },
+      "max": {
+        "$value": 2.2,
+        "$description": "行距上限"
+      }
+    },
+    "highlight-fill-opacity": {
+      "light": {
+        "$value": 0.24,
+        "$description": "亮色空间墨痕填充起点"
+      },
+      "dark": {
+        "$value": 0.3,
+        "$description": "暗色空间墨痕填充起点"
+      }
+    },
+    "divider-ink-opacity": {
+      "$value": 0.12,
+      "$description": "分隔线取 text 的不透明度"
+    }
+  },
+  "duration": {
+    "$type": "duration",
+    "state-change": {
+      "$value": {
+        "value": 140,
+        "unit": "ms"
+      },
+      "$description": "一般状态转场（DESIGN.md §6.3 140–200ms）"
+    },
+    "surface-enter": {
+      "$value": {
+        "value": 200,
+        "unit": "ms"
+      },
+      "$description": "浮层进入"
+    },
+    "surface-exit": {
+      "$value": {
+        "value": 160,
+        "unit": "ms"
+      },
+      "$description": "浮层退出"
+    },
+    "reduced": {
+      "$value": {
+        "value": 100,
+        "unit": "ms"
+      },
+      "$description": "减动时仅允许的淡入上限"
+    }
+  },
+  "easing": {
+    "$type": "cubicBezier",
+    "standard": {
+      "$value": [
+        0.22,
+        1,
+        0.36,
+        1
+      ],
+      "$description": "统一时间线曲线（DESIGN.md §6.3）；只允许作用于 transform / opacity / clip-path"
+    }
+  }
+}

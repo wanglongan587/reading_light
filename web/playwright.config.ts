@@ -23,6 +23,9 @@ export default defineConfig({
   workers: 1,
   forbidOnly: !!process.env.CI,
   reporter: process.env.CI ? 'github' : 'list',
+  // Visual baselines live under web/tests/__screenshots__/<project>/<name>-<platform>.png so a
+  // baseline is only ever compared against the platform that produced it.
+  snapshotPathTemplate: '{testDir}/__screenshots__/{projectName}/{arg}-{platform}{ext}',
   use: {
     channel: chromiumPath ? undefined : process.env.PLAYWRIGHT_CHANNEL || undefined,
     launchOptions: launchWithArgs(),
@@ -63,6 +66,41 @@ export default defineConfig({
       use: {
         viewport: { width: 1280, height: 800 },
         launchOptions: launchWithArgs(['--disable-webgl', '--disable-webgl2']),
+      },
+    },
+    {
+      // axe-core WCAG gate over the reading surface and the radio page (see tests/a11y.spec.ts).
+      name: 'a11y',
+      testMatch: /a11y\.spec\.ts/,
+      timeout: 90000,
+      use: {
+        viewport: { width: 1280, height: 800 },
+        launchOptions: launchWithArgs([
+          '--use-gl=angle',
+          '--use-angle=swiftshader',
+          '--enable-webgl',
+          '--enable-unsafe-swiftshader',
+          '--ignore-gpu-blocklist',
+        ]),
+      },
+    },
+    {
+      // Screenshot baselines under web/tests/__screenshots__ (see tests/visual.spec.ts).
+      // Viewport, deviceScaleFactor and the software-GL flags are pinned so a baseline only
+      // compares against the same rendering environment that produced it.
+      name: 'visual',
+      testMatch: /visual\.spec\.ts/,
+      timeout: 180000,
+      use: {
+        viewport: { width: 1024, height: 720 },
+        deviceScaleFactor: 1,
+        launchOptions: launchWithArgs([
+          '--use-gl=angle',
+          '--use-angle=swiftshader',
+          '--enable-webgl',
+          '--enable-unsafe-swiftshader',
+          '--ignore-gpu-blocklist',
+        ]),
       },
     },
   ],
