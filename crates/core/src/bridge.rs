@@ -433,6 +433,8 @@ pub enum RadioUiAction {
     NextStation,
     NextSegment,
     CycleSleepTimer,
+    // Adds `minutes` on top of whatever is left; never switches the timer off.
+    ExtendSleepTimer { minutes: u32 },
     TogglePureGlow,
     ToggleSidebar,
     SaveLineToJournal,

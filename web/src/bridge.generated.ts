@@ -35,7 +35,7 @@ export type RadioBridgeCommand = { "kind": "sync_stations", stations: Array<Radi
 
 export type RadioBridgeCommandEnvelope = { version: number, session: string, request_id: number, } & ({ "kind": "sync_stations", stations: Array<RadioStationSummary>, } | { "kind": "sync_state", state_rev: number, state: RadioBridgeState, } | { "kind": "set_active", active: boolean, } | { "kind": "toast", message: string, is_error: boolean, });
 
-export type RadioUiAction = "ready" | "toggle_play" | "prev_station" | "next_station" | "next_segment" | "cycle_sleep_timer" | "toggle_pure_glow" | "toggle_sidebar" | "save_line_to_journal" | "open_explore_drawer" | "back_to_shelf" | "back_to_reader" | "open_palette" | "escape" | "pick_custom_backdrop" | "clear_custom_backdrop";
+export type RadioUiAction = "ready" | "toggle_play" | "prev_station" | "next_station" | "next_segment" | "cycle_sleep_timer" | { "extend_sleep_timer": { minutes: number, } } | "toggle_pure_glow" | "toggle_sidebar" | "save_line_to_journal" | "open_explore_drawer" | "back_to_shelf" | "back_to_reader" | "open_palette" | "escape" | "pick_custom_backdrop" | "clear_custom_backdrop";
 
 export type RadioBridgeEvent = { "kind": "action", action: RadioUiAction, } | { "kind": "tune_station", station_id: string, } | { "kind": "tune_mhz", mhz: number, } | { "kind": "toggle_favorite", station_id: string, } | { "kind": "set_volume", volume: number, } | { "kind": "set_lamp", color?: string, mode?: string, } | { "kind": "update_visual", params: RadioVisualParams, } | { "kind": "save_visual_slot", index: number, name: string, } | { "kind": "apply_visual_slot", index: number, } | { "kind": "backdrop_error", reason: string, };
 

@@ -124,6 +124,39 @@ impl ReadingApp {
         }
     }
 
+    /// Extend the radio sleep timer by `minutes` on top of whatever is left. The preset cycle
+    /// cannot express "a little longer" (and 60 min would switch the timer off), so the
+    /// bedside hint uses this instead of cycling.
+    pub(super) fn extend_radio_sleep_timer(&mut self, minutes: u32, cx: &mut Context<Self>) {
+        let minutes = minutes.clamp(1, 120);
+        let add_secs = minutes * 60;
+        let remaining = self.radio_sleep_started.map(|started| {
+            self.radio_sleep_total_secs
+                .saturating_sub(started.elapsed().as_secs() as u32)
+        });
+        let total = match remaining {
+            Some(left) => left + add_secs,
+            None => add_secs,
+        };
+        self.radio_sleep_total_secs = total;
+        self.radio_sleep_started = Some(Instant::now());
+        self.last_radio_sleep_sec = None;
+        self.last_radio_sleep_min = None;
+        if let Some(player) = &self.radio_player {
+            player.set_fade_multiplier(1.0);
+        }
+        let mins = (total / 60).max(1);
+        self.set_radio_toast(
+            if self.locale().is_english() {
+                format!("Sleep timer extended: {mins} min left, fading gently in the final minute.")
+            } else {
+                format!("伴眠定时已延长：还剩 {mins} 分钟，最后 1 分钟音量与氛围灯将同步渐暗。")
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     pub(super) fn radio_sleep_remaining_and_dim(&self) -> (Option<u32>, f32) {
         let Some(started) = self.radio_sleep_started else {
             return (None, 1.0);
@@ -1250,6 +1283,9 @@ impl ReadingApp {
                     RadioUiAction::NextSegment => self.act(Action::RadioNextSegment, window, cx),
                     RadioUiAction::CycleSleepTimer => {
                         self.act(Action::RadioCycleSleepTimer, window, cx);
+                    }
+                    RadioUiAction::ExtendSleepTimer { minutes } => {
+                        self.extend_radio_sleep_timer(minutes, cx);
                     }
                     RadioUiAction::TogglePureGlow => {
                         self.act(Action::RadioTogglePureGlow, window, cx);
