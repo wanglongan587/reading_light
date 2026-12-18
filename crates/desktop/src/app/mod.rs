@@ -2695,6 +2695,7 @@ impl ReadingApp {
             locale: Some(self.locale().code().into()),
             focus_mode: Some(self.focus_mode),
             book_title,
+            book_style: None,
         }
     }
     /// Begin counting ordinary reading time once the book is actually visible.

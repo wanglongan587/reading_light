@@ -93,6 +93,10 @@ pub struct BridgeTheme {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub book_title: Option<String>,
+    // Book typography: 2em first-line indent, justified prose, no paragraph gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub book_style: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -153,6 +157,10 @@ pub enum BridgeCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         href: Option<String>,
+        // Text to pulse at the destination (search hit, bookmark excerpt, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pulse: Option<String>,
     },
     Prev {},
     Next {},
@@ -833,6 +841,7 @@ mod tests {
             locale: Some("zh-CN".into()),
             focus_mode: Some(false),
             book_title: Some("在林间，慢慢来".into()),
+            book_style: Some(false),
         }
     }
 
@@ -1048,6 +1057,7 @@ mod tests {
             BridgeCommand::Locate {
                 cfi: Some("epubcfi(/6/4!/4/2)".into()),
                 href: None,
+                pulse: None,
             },
             BridgeCommand::Prev {},
             BridgeCommand::Next {},

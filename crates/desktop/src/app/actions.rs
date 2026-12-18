@@ -1826,11 +1826,13 @@ impl ReadingApp {
                         BridgeCommand::Locate {
                             cfi: Some(target),
                             href: None,
+                            pulse: None,
                         }
                     } else {
                         BridgeCommand::Locate {
                             cfi: None,
                             href: Some(target),
+                            pulse: None,
                         }
                     },
                     cx,
@@ -2900,6 +2902,7 @@ impl ReadingApp {
                                         BridgeCommand::Locate {
                                             cfi: Some(cfi),
                                             href: None,
+                                            pulse: None,
                                         },
                                         cx,
                                     );
