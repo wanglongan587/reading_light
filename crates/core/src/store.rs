@@ -97,6 +97,9 @@ impl Store {
             *slot = slot.sanitized();
         }
         state.radio.visual_slots.truncate(3);
+        for session in &mut state.reading_sessions {
+            *session = session.normalized();
+        }
         if state.version == 1 {
             state.version = CURRENT_STATE_VERSION;
         }
@@ -368,6 +371,26 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
         db.monthly_reading_summary(year_month)
+    }
+
+    /// 闭区间 `[from_date, to_date]` 的会话聚合（逐次会话 + 日/周汇总）。
+    pub fn session_window(&self, from_date: &str, to_date: &str) -> Result<SessionWindow> {
+        let db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("本地数据库锁已损坏"))?;
+        db.session_window(from_date, to_date)
+    }
+
+    /// 近 `days` 天（含 `today`）的会话聚合，供「会话即叙事」呈现。
+    /// 只汇总已发生的会话，不补签、不合并、不产出连续天数。
+    pub fn recent_session_window(&self, days: u32, today: &str) -> Result<SessionWindow> {
+        let today_date = parse_ymd(today).context("日期格式无效（需为 YYYY-MM-DD）")?;
+        let span = i64::from(days.clamp(1, 365)) - 1;
+        let from_date = today_date
+            .checked_sub(time::Duration::days(span))
+            .context("日期超出可计算范围")?;
+        self.session_window(&format_ymd(from_date), today)
     }
 
     #[doc(hidden)]
@@ -740,23 +763,37 @@ impl Store {
         today: &str,
         theme_id: Option<String>,
     ) -> Result<u32> {
+        self.record_session(SessionDraft {
+            book_id,
+            date: today.to_owned(),
+            minutes,
+            theme_id,
+            ..SessionDraft::default()
+        })
+    }
+
+    /// 写入一条完整会话（字数、起止位置/章节、来源、形态）。
+    /// 速度由字数与时长计算，不估算；0 分钟不入库（与既有分钟级语义一致）。
+    pub fn record_session(&mut self, draft: SessionDraft) -> Result<u32> {
         let prev_mins = self.state.reading_minutes_today;
         let prev_date = self.state.reading_minutes_date.clone();
         let prev_sessions_len = self.state.reading_sessions.len();
-        let prev_book_minutes = book_id.as_deref().and_then(|id| {
+        let prev_book_minutes = draft.book_id.as_deref().and_then(|id| {
             self.state
                 .books
                 .iter()
                 .find(|b| b.id == id)
                 .map(|b| (id.to_owned(), b.total_reading_minutes))
         });
+        let minutes = draft.minutes;
+        let today = draft.date.as_str();
         if self.state.reading_minutes_date.as_deref() != Some(today) {
             self.state.reading_minutes_today = 0;
             self.state.reading_minutes_date = Some(today.to_owned());
         }
         self.state.reading_minutes_today = self.state.reading_minutes_today.saturating_add(minutes);
         if minutes > 0 {
-            if let Some(ref bid) = book_id
+            if let Some(ref bid) = draft.book_id
                 && let Some(book) = self.state.books.iter_mut().find(|b| &b.id == bid)
             {
                 book.total_reading_minutes = book.total_reading_minutes.saturating_add(minutes);
@@ -764,14 +801,9 @@ impl Store {
                     book.shelf_status = Some("reading".into());
                 }
             }
-            self.state.reading_sessions.push(ReadingSession {
-                id: uuid::Uuid::new_v4().to_string(),
-                book_id,
-                date: today.to_owned(),
-                minutes,
-                recorded_at: now(),
-                theme_id,
-            });
+            self.state
+                .reading_sessions
+                .push(ReadingSession::from_draft(draft));
         }
         if let Err(error) = self.save() {
             self.state.reading_minutes_today = prev_mins;
@@ -2844,5 +2876,136 @@ mod tests {
                 .reply,
             other_before
         );
+    }
+    #[test]
+    fn record_session_persists_rich_fields_and_recent_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let mut store = Store::open(root.clone()).unwrap();
+        let book_id = store.install_catalog_book("wangwei-autumn").unwrap();
+
+        store
+            .record_session(SessionDraft {
+                book_id: Some(book_id.clone()),
+                date: "2026-12-18".into(),
+                minutes: 40,
+                words: 4400,
+                start_cfi: Some("epubcfi(/6/2!/4/2/1:0)".into()),
+                end_cfi: Some("epubcfi(/6/4!/4/2/1:0)".into()),
+                start_chapter: Some("山居秋暝".into()),
+                end_chapter: Some("终南别业".into()),
+                source: "local".into(),
+                session_kind: "read".into(),
+                theme_id: Some("forest".into()),
+            })
+            .unwrap();
+        // 0 分钟不入库（与既有分钟级语义一致），也不产生除零。
+        store
+            .record_session(SessionDraft {
+                book_id: Some(book_id.clone()),
+                date: "2026-12-18".into(),
+                ..SessionDraft::default()
+            })
+            .unwrap();
+        assert_eq!(store.state.reading_sessions.len(), 1);
+        // 旧入口保持可用，新字段取默认值。
+        store
+            .record_reading_session(Some(book_id.clone()), 20, "2026-12-19", None)
+            .unwrap();
+        // 8 天前的会话：只在 30 天窗口内。
+        store
+            .record_reading_session(Some(book_id.clone()), 10, "2026-12-11", None)
+            .unwrap();
+
+        let reopened = Store::open(root).unwrap();
+        assert_eq!(reopened.state.reading_sessions.len(), 3);
+        let first = &reopened.state.reading_sessions[0];
+        assert_eq!(first.words, 4400);
+        assert_eq!(first.wpm, 110);
+        assert_eq!(first.start_cfi.as_deref(), Some("epubcfi(/6/2!/4/2/1:0)"));
+        assert_eq!(first.end_cfi.as_deref(), Some("epubcfi(/6/4!/4/2/1:0)"));
+        assert_eq!(first.start_chapter.as_deref(), Some("山居秋暝"));
+        assert_eq!(first.end_chapter.as_deref(), Some("终南别业"));
+        assert_eq!(first.source, "local");
+        assert_eq!(first.session_kind, "read");
+        let legacy = &reopened.state.reading_sessions[1];
+        assert_eq!((legacy.words, legacy.wpm), (0, 0));
+        assert_eq!(legacy.source, "local");
+        assert_eq!(legacy.session_kind, "read");
+
+        // 近 7 天（含今天）：2026-12-13..=2026-12-19。
+        let week = reopened.recent_session_window(7, "2026-12-19").unwrap();
+        assert_eq!(
+            (week.from.as_str(), week.to.as_str()),
+            ("2026-12-13", "2026-12-19")
+        );
+        assert_eq!(week.sessions.len(), 2);
+        assert_eq!(week.total_minutes, 60);
+        assert_eq!(week.total_words, 4400);
+        assert_eq!(week.average_wpm, 73);
+        assert_eq!(week.daily.len(), 2);
+        assert_eq!(week.daily[0].key, "2026-12-18");
+        assert_eq!(week.daily[0].average_wpm, 110);
+        assert_eq!(week.daily[1].key, "2026-12-19");
+        assert_eq!(week.daily[1].words, 0);
+        assert_eq!(week.weekly.len(), 1);
+        assert_eq!(week.weekly[0].key, "2026-12-14");
+
+        // 近 30 天把更早的会话一并纳入；周桶按周一归档。
+        let month = reopened.recent_session_window(30, "2026-12-19").unwrap();
+        assert_eq!(month.from, "2026-11-20");
+        assert_eq!(month.sessions.len(), 3);
+        assert_eq!(month.total_minutes, 70);
+        assert_eq!(
+            month
+                .weekly
+                .iter()
+                .map(|b| b.key.as_str())
+                .collect::<Vec<_>>(),
+            vec!["2026-12-07", "2026-12-14"]
+        );
+
+        // 非法日期不静默返回空窗口。
+        assert!(reopened.recent_session_window(7, "2026-13-01").is_err());
+        assert!(reopened.recent_session_window(7, "not-a-date").is_err());
+    }
+
+    #[test]
+    fn legacy_session_rows_without_new_fields_load_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        fs::create_dir_all(&root).unwrap();
+        let legacy = serde_json::json!({
+            "version": 2,
+            "reading_sessions": [{
+                "id": "legacy-1",
+                "book_id": null,
+                "date": "2026-12-14",
+                "minutes": 25,
+                "recorded_at": "2026-12-14T21:00:00Z"
+            }]
+        });
+        fs::write(
+            root.join("state.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let store = Store::open(root).unwrap();
+        let session = &store.state.reading_sessions[0];
+        assert_eq!((session.words, session.wpm), (0, 0));
+        assert_eq!(session.start_cfi, None);
+        assert_eq!(session.end_chapter, None);
+        assert_eq!(session.source, "local");
+        assert_eq!(session.session_kind, "read");
+
+        let window = store.session_window("2026-12-01", "2026-12-31").unwrap();
+        assert_eq!(window.sessions.len(), 1);
+        assert_eq!(window.sessions[0].minutes, 25);
+        assert_eq!(window.sessions[0].source, "local");
+        // 月度静读日历（契约 24）口径不变。
+        let monthly = store.monthly_reading_summary("2026-12").unwrap();
+        assert_eq!(monthly.total_minutes, 25);
+        assert_eq!(monthly.active_days, 1);
     }
 }

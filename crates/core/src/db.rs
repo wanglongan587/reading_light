@@ -1,9 +1,12 @@
-use crate::model::{Book, Highlight, JournalEntry, ReadingSession, State};
+use crate::model::{
+    Book, Highlight, JournalEntry, ReadingSession, SessionBucket, SessionEntry, SessionWindow,
+    State, format_ymd, parse_ymd, week_start, words_per_minute,
+};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{collections::BTreeMap, path::Path};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemoryHit {
@@ -104,7 +107,15 @@ impl Database {
                 date TEXT NOT NULL,
                 minutes INTEGER NOT NULL,
                 recorded_at TEXT NOT NULL,
-                theme_id TEXT
+                theme_id TEXT,
+                words INTEGER NOT NULL DEFAULT 0,
+                wpm INTEGER NOT NULL DEFAULT 0,
+                start_cfi TEXT,
+                end_cfi TEXT,
+                start_chapter TEXT,
+                end_chapter TEXT,
+                source TEXT NOT NULL DEFAULT 'local',
+                session_kind TEXT NOT NULL DEFAULT 'read'
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_date ON reading_sessions(date);
 
@@ -122,9 +133,49 @@ impl Database {
             ",
         )?;
 
+        self.migrate_reading_sessions()?;
+
         self.conn.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// 旧库（schema v1）升级：为 `reading_sessions` 逐列补齐会话字段。
+    /// 旧行靠 `DEFAULT` 取得默认值（字数/速度 0、来源 local、形态 read、位置为空），不丢行、不报错。
+    fn migrate_reading_sessions(&self) -> Result<()> {
+        let mut existing = std::collections::HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(reading_sessions)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for row in rows {
+                existing.insert(row?);
+            }
+        }
+        const ADDITIONS: &[(&str, &str)] = &[
+            ("words", "INTEGER NOT NULL DEFAULT 0"),
+            ("wpm", "INTEGER NOT NULL DEFAULT 0"),
+            ("start_cfi", "TEXT"),
+            ("end_cfi", "TEXT"),
+            ("start_chapter", "TEXT"),
+            ("end_chapter", "TEXT"),
+            ("source", "TEXT NOT NULL DEFAULT 'local'"),
+            ("session_kind", "TEXT NOT NULL DEFAULT 'read'"),
+        ];
+        for (name, decl) in ADDITIONS {
+            if !existing.contains(*name) {
+                self.conn.execute_batch(&format!(
+                    "ALTER TABLE reading_sessions ADD COLUMN {name} {decl};"
+                ))?;
+            }
+        }
+        // 兼容手工改库或半途中断的升级：新列若存在 NULL，统一回落到默认值。
+        self.conn.execute_batch(
+            "UPDATE reading_sessions SET words = 0 WHERE words IS NULL;
+             UPDATE reading_sessions SET wpm = 0 WHERE wpm IS NULL;
+             UPDATE reading_sessions SET source = 'local' WHERE source IS NULL OR source = '';
+             UPDATE reading_sessions SET session_kind = 'read' WHERE session_kind IS NULL OR session_kind = '';",
         )?;
         Ok(())
     }
@@ -229,22 +280,14 @@ impl Database {
 
         // Load reading sessions history
         let mut s_stmt = self.conn.prepare(
-            "SELECT id, book_id, date, minutes, recorded_at, theme_id
+            "SELECT id, book_id, date, minutes, recorded_at, theme_id, words, wpm,
+                    start_cfi, end_cfi, start_chapter, end_chapter, source, session_kind
              FROM reading_sessions
              ORDER BY recorded_at ASC, id ASC",
         )?;
         let mut sessions = Vec::new();
-        for row in s_stmt.query_map([], |row| {
-            Ok(ReadingSession {
-                id: row.get(0)?,
-                book_id: row.get(1)?,
-                date: row.get(2)?,
-                minutes: row.get::<_, u32>(3)?,
-                recorded_at: row.get(4)?,
-                theme_id: row.get(5)?,
-            })
-        })? {
-            sessions.push(row?);
+        for row in s_stmt.query_map([], session_from_row)? {
+            sessions.push(row?.normalized());
         }
         state.reading_sessions = sessions;
 
@@ -374,10 +417,13 @@ impl Database {
             }
 
             let mut s_ins = tx.prepare(
-                "INSERT INTO reading_sessions (id, book_id, date, minutes, recorded_at, theme_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO reading_sessions (id, book_id, date, minutes, recorded_at, theme_id,
+                                               words, wpm, start_cfi, end_cfi, start_chapter, end_chapter,
+                                               source, session_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             for session in &state.reading_sessions {
+                let session = session.normalized();
                 s_ins.execute(params![
                     session.id,
                     session.book_id,
@@ -385,6 +431,14 @@ impl Database {
                     session.minutes,
                     session.recorded_at,
                     session.theme_id,
+                    session.words,
+                    session.wpm,
+                    session.start_cfi,
+                    session.end_cfi,
+                    session.start_chapter,
+                    session.end_chapter,
+                    session.source,
+                    session.session_kind,
                 ])?;
             }
         }
@@ -557,6 +611,68 @@ impl Database {
         })
     }
 
+    /// 闭区间 `[from_date, to_date]`（`YYYY-MM-DD`，按会话的本地日历日）内的会话聚合：
+    /// 逐次会话（起止章节/位置、时长、字数、速度）与日/周汇总。
+    /// 不产出连续天数、目标或排名；`from_date > to_date` 时返回空窗口。
+    pub fn session_window(&self, from_date: &str, to_date: &str) -> Result<SessionWindow> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, book_id, date, minutes, recorded_at, theme_id, words, wpm,
+                    start_cfi, end_cfi, start_chapter, end_chapter, source, session_kind
+             FROM reading_sessions
+             WHERE date >= ?1 AND date <= ?2
+             ORDER BY date ASC, recorded_at ASC, id ASC",
+        )?;
+        let mut sessions = Vec::new();
+        let mut daily: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+        let mut weekly: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+        let mut total_minutes = 0u64;
+        let mut total_words = 0u64;
+        for row in stmt.query_map(params![from_date, to_date], session_from_row)? {
+            let session = row?.normalized();
+            let entry = SessionEntry::from(&session);
+            let minutes = u64::from(entry.minutes);
+            let words = u64::from(entry.words);
+            total_minutes = total_minutes.saturating_add(minutes);
+            total_words = total_words.saturating_add(words);
+            for (map, key) in [
+                (&mut daily, entry.date.clone()),
+                (
+                    &mut weekly,
+                    parse_ymd(&entry.date)
+                        .map(|date| format_ymd(week_start(date)))
+                        .unwrap_or_else(|| entry.date.clone()),
+                ),
+            ] {
+                let bucket = map.entry(key).or_insert((0, 0, 0));
+                bucket.0 += 1;
+                bucket.1 = bucket.1.saturating_add(minutes);
+                bucket.2 = bucket.2.saturating_add(words);
+            }
+            sessions.push(entry);
+        }
+        let into_buckets = |map: BTreeMap<String, (usize, u64, u64)>| -> Vec<SessionBucket> {
+            map.into_iter()
+                .map(|(key, (count, minutes, words))| SessionBucket {
+                    key,
+                    sessions: count,
+                    minutes,
+                    words,
+                    average_wpm: words_per_minute(words, minutes),
+                })
+                .collect()
+        };
+        Ok(SessionWindow {
+            from: from_date.to_owned(),
+            to: to_date.to_owned(),
+            sessions,
+            daily: into_buckets(daily),
+            weekly: into_buckets(weekly),
+            total_minutes,
+            total_words,
+            average_wpm: words_per_minute(total_words, total_minutes),
+        })
+    }
+
     pub fn integrity_check(&self) -> Result<bool> {
         let result: String = self
             .conn
@@ -610,6 +726,32 @@ impl Database {
             .execute_batch("DROP TABLE IF EXISTS memory_fts;")?;
         Ok(())
     }
+}
+
+/// 读取会话的整数字段：NULL / 负值 / 超界值都回落到安全范围，不让脏行阻断整库读取。
+fn session_u32(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u32> {
+    let value: Option<i64> = row.get(index)?;
+    Ok(value.unwrap_or(0).clamp(0, i64::from(u32::MAX)) as u32)
+}
+
+/// 统一的会话行映射（`load_state` 与 `session_window` 共用同一列序）。
+fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReadingSession> {
+    Ok(ReadingSession {
+        id: row.get(0)?,
+        book_id: row.get(1)?,
+        date: row.get(2)?,
+        minutes: session_u32(row, 3)?,
+        recorded_at: row.get(4)?,
+        theme_id: row.get(5)?,
+        words: session_u32(row, 6)?,
+        wpm: session_u32(row, 7)?,
+        start_cfi: row.get(8)?,
+        end_cfi: row.get(9)?,
+        start_chapter: row.get(10)?,
+        end_chapter: row.get(11)?,
+        source: row.get::<_, Option<String>>(12)?.unwrap_or_default(),
+        session_kind: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+    })
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -737,5 +879,261 @@ fn build_related_fts_query(passage: &str) -> Option<String> {
         build_fts_query(passage)
     } else {
         Some(clauses.join(" OR "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str, date: &str, minutes: u32, words: u32, kind: &str) -> ReadingSession {
+        ReadingSession {
+            id: id.into(),
+            book_id: Some("book-1".into()),
+            date: date.into(),
+            minutes,
+            recorded_at: format!("{date}T21:00:00Z"),
+            theme_id: None,
+            words,
+            wpm: words_per_minute(u64::from(words), u64::from(minutes)),
+            start_cfi: Some("epubcfi(/6/2!/4/2/1:0)".into()),
+            end_cfi: Some("epubcfi(/6/4!/4/2/1:0)".into()),
+            start_chapter: Some("第一章".into()),
+            end_chapter: Some("第二章".into()),
+            source: "local".into(),
+            session_kind: kind.into(),
+        }
+    }
+
+    /// 建一个 schema v1 的旧库：`reading_sessions` 只有分钟级六列。
+    fn legacy_v1_db(path: &Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1');
+             CREATE TABLE reading_sessions (
+                id TEXT PRIMARY KEY,
+                book_id TEXT,
+                date TEXT NOT NULL,
+                minutes INTEGER NOT NULL,
+                recorded_at TEXT NOT NULL,
+                theme_id TEXT
+             );
+             INSERT INTO reading_sessions VALUES ('legacy-a', 'book-1', '2026-12-14', 25, '2026-12-14T21:00:00Z', 'forest');
+             INSERT INTO reading_sessions VALUES ('legacy-b', NULL, '2026-12-20', 40, '2026-12-20T22:30:00Z', NULL);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn legacy_v1_reading_sessions_upgrade_to_v2_without_losing_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("glow.db");
+        legacy_v1_db(&path);
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), "2");
+
+        let window = db.session_window("2026-12-01", "2026-12-31").unwrap();
+        assert_eq!(window.sessions.len(), 2);
+        let first = &window.sessions[0];
+        assert_eq!(first.id, "legacy-a");
+        assert_eq!(first.book_id.as_deref(), Some("book-1"));
+        assert_eq!(first.date, "2026-12-14");
+        assert_eq!(first.minutes, 25);
+        assert_eq!(first.recorded_at, "2026-12-14T21:00:00Z");
+        assert_eq!(first.theme_id.as_deref(), Some("forest"));
+        // 旧行补默认值：字数/速度为 0，位置为空，来源 local、形态 read。
+        assert_eq!((first.words, first.wpm), (0, 0));
+        assert_eq!(first.start_cfi, None);
+        assert_eq!(first.end_cfi, None);
+        assert_eq!(first.start_chapter, None);
+        assert_eq!(first.end_chapter, None);
+        assert_eq!(first.source, "local");
+        assert_eq!(first.session_kind, "read");
+        assert_eq!(window.sessions[1].book_id, None);
+        assert_eq!(window.total_minutes, 65);
+        assert_eq!(window.total_words, 0);
+        assert_eq!(window.average_wpm, 0);
+
+        // 迁移幂等：重复打开不报错、不丢行。
+        drop(db);
+        let reopened = Database::open(&path).unwrap();
+        let again = reopened.session_window("2026-12-01", "2026-12-31").unwrap();
+        assert_eq!(again.sessions.len(), 2);
+        assert_eq!(again.sessions[1].minutes, 40);
+    }
+
+    #[test]
+    fn session_window_aggregates_sessions_daily_and_weekly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("glow.db")).unwrap();
+        let state = State {
+            reading_sessions: vec![
+                session("s1", "2026-12-14", 30, 3000, "read"),
+                session("s2", "2026-12-14", 15, 900, "listen"),
+                session("s3", "2026-12-20", 45, 4500, "focus"),
+                session("s4", "2026-12-21", 20, 2000, "read"),
+                session("outside", "2026-12-05", 60, 6000, "read"),
+            ],
+            ..State::default()
+        };
+        db.save_state(&state).unwrap();
+
+        // 2026-12-14 是周一，2026-12-20 是同周周日，2026-12-21 属下一周。
+        let window = db.session_window("2026-12-14", "2026-12-20").unwrap();
+        assert_eq!(
+            window
+                .sessions
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s1", "s2", "s3"]
+        );
+        assert_eq!(window.sessions[0].start_chapter.as_deref(), Some("第一章"));
+        assert_eq!(window.sessions[0].end_chapter.as_deref(), Some("第二章"));
+        assert_eq!(
+            window.sessions[0].start_cfi.as_deref(),
+            Some("epubcfi(/6/2!/4/2/1:0)")
+        );
+        assert_eq!(window.sessions[0].wpm, 100);
+        assert_eq!(window.sessions[1].session_kind, "listen");
+        assert_eq!(window.sessions[2].session_kind, "focus");
+
+        assert_eq!(
+            window.daily,
+            vec![
+                SessionBucket {
+                    key: "2026-12-14".into(),
+                    sessions: 2,
+                    minutes: 45,
+                    words: 3900,
+                    average_wpm: 86,
+                },
+                SessionBucket {
+                    key: "2026-12-20".into(),
+                    sessions: 1,
+                    minutes: 45,
+                    words: 4500,
+                    average_wpm: 100,
+                },
+            ]
+        );
+        assert_eq!(
+            window.weekly,
+            vec![SessionBucket {
+                key: "2026-12-14".into(),
+                sessions: 3,
+                minutes: 90,
+                words: 8400,
+                average_wpm: 93,
+            }]
+        );
+        assert_eq!(window.total_minutes, 90);
+        assert_eq!(window.total_words, 8400);
+        assert_eq!(window.average_wpm, 93);
+
+        // 窗口边界是闭区间：2026-12-21 起属下一周，不再计入。
+        let next_week = db.session_window("2026-12-21", "2026-12-27").unwrap();
+        assert_eq!(next_week.sessions.len(), 1);
+        assert_eq!(next_week.weekly[0].key, "2026-12-21");
+        assert_eq!(next_week.total_minutes, 20);
+    }
+
+    #[test]
+    fn session_window_handles_empty_db_and_boundary_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("glow.db")).unwrap();
+
+        // 空库：空窗口、零汇总，不报错。
+        let empty = db.session_window("2026-12-01", "2026-12-31").unwrap();
+        assert!(empty.sessions.is_empty());
+        assert!(empty.daily.is_empty());
+        assert!(empty.weekly.is_empty());
+        assert_eq!(
+            (empty.total_minutes, empty.total_words, empty.average_wpm),
+            (0, 0, 0)
+        );
+
+        let state = State {
+            reading_sessions: vec![
+                // 跨天：23:50 开始、次日 00:20 结束，整段计入开始日，不拆分、不惩罚。
+                ReadingSession {
+                    recorded_at: "2026-12-15T00:20:00Z".into(),
+                    ..session("cross-midnight", "2026-12-14", 30, 3000, "read")
+                },
+                // 0 字：速度为 0，不除零。
+                session("zero-words", "2026-12-14", 10, 0, "listen"),
+                // 超长会话：分钟与字数都顶到 u32 上限，汇总不溢出。
+                session("marathon", "2026-12-15", u32::MAX, u32::MAX, "focus"),
+                // 窗口外：边界日之前不入窗。
+                session("before", "2026-12-13", 5, 500, "read"),
+            ],
+            ..State::default()
+        };
+        db.save_state(&state).unwrap();
+
+        let window = db.session_window("2026-12-14", "2026-12-15").unwrap();
+        // 同日按 recorded_at 排序：跨天会话的记录时间落在次日 UTC，因此排在 0 字会话之后。
+        assert_eq!(
+            window
+                .sessions
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zero-words", "cross-midnight", "marathon"]
+        );
+        assert_eq!(window.sessions[0].words, 0);
+        assert_eq!(window.sessions[0].wpm, 0);
+        assert_eq!(window.sessions[1].date, "2026-12-14");
+        assert_eq!(window.sessions[1].recorded_at, "2026-12-15T00:20:00Z");
+        assert_eq!(window.sessions[1].wpm, 100);
+        assert_eq!(window.sessions[2].wpm, 1);
+
+        assert_eq!(window.daily.len(), 2);
+        assert_eq!(window.daily[0].key, "2026-12-14");
+        assert_eq!(window.daily[0].sessions, 2);
+        assert_eq!(window.daily[0].minutes, 40);
+        assert_eq!(window.daily[0].words, 3000);
+        assert_eq!(window.daily[0].average_wpm, 75);
+        assert_eq!(window.daily[1].key, "2026-12-15");
+        assert_eq!(window.daily[1].minutes, u64::from(u32::MAX));
+        assert_eq!(window.daily[1].words, u64::from(u32::MAX));
+        assert_eq!(window.total_minutes, u64::from(u32::MAX) + 40);
+        assert_eq!(window.total_words, u64::from(u32::MAX) + 3000);
+
+        // 起止倒置：空窗口而非报错。
+        let inverted = db.session_window("2026-12-16", "2026-12-14").unwrap();
+        assert!(inverted.sessions.is_empty());
+        assert_eq!(inverted.total_minutes, 0);
+    }
+
+    #[test]
+    fn unknown_session_source_and_kind_fall_back_to_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("glow.db")).unwrap();
+        let state = State {
+            reading_sessions: vec![ReadingSession {
+                source: "wechat".into(),
+                session_kind: "skim".into(),
+                start_cfi: Some("not-a-cfi".into()),
+                end_chapter: Some("章".repeat(400)),
+                ..session("imported", "2026-12-14", 12, 1200, "read")
+            }],
+            ..State::default()
+        };
+        db.save_state(&state).unwrap();
+
+        let window = db.session_window("2026-12-01", "2026-12-31").unwrap();
+        let entry = &window.sessions[0];
+        assert_eq!(entry.source, "local");
+        assert_eq!(entry.session_kind, "read");
+        assert_eq!(entry.start_cfi, None);
+        assert_eq!(
+            entry.end_chapter.as_deref().map(|c| c.chars().count()),
+            Some(crate::model::MAX_CHAPTER_CHARS)
+        );
+        // 归一化不动字数、速度与日期。
+        assert_eq!((entry.words, entry.wpm, entry.minutes), (1200, 100, 12));
     }
 }
