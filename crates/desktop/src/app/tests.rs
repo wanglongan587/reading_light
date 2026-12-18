@@ -4295,7 +4295,7 @@ fn palette_navigation_does_not_reenter_app_borrow(cx: &mut TestAppContext) {
         ("Navigate · Late-Night Radio", Page::Radio),
         ("Navigate · Preferences & Spaces", Page::Themes),
         ("Navigate · Library", Page::Shelf),
-        ("4-7-8", Page::Journal),
+        ("呼吸室", Page::Journal),
     ];
 
     for round in 0..20 {
