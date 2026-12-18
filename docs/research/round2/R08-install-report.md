@@ -7,6 +7,14 @@
 
 ---
 
+## 后续调整（2026-12-18，安装完成后由主会话复核）
+
+- **`ux-ui-gates` MCP 已从 `~/.pi/agent/mcp-adapter.json` 移除**（备份保留为 `mcp-adapter.json.bak-*-with-ux-ui-gates`）。原因：实测 25 个门禁**全部无法产出结果**（本机无 `python3`、套件解析不到 `playwright`），一个「doctor 显示 ok 但一用就失败」的 server 会误导后续会话。启用条件见下文「风险与后续人工确认项」§4（需要 `python3` 别名 + 把套件装到固定用户级目录并 `npm i playwright`）。
+- 复核后 `pi-mcp-adapter doctor`：**magpie-memory ok(4) / playwright ok(25, 0.0.88) / chrome-devtools ok(38, 1.17.0)**，三 server 全绿。
+- 其余安装（8 个 chrome-devtools skills、`impeccable` 仅 markdown、`oil-motion-effect`）保持不变；「不推荐 / 未执行二进制」的边界不变。
+
+---
+
 ## 已安装
 
 | 名称 | 类型 | 来源 URL | 许可证 | 精确安装命令 | 验证结果 |
