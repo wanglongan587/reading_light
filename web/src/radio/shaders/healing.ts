@@ -228,22 +228,59 @@ void main() {
 
 /* --------------------------------------------------------------- snowfall_hush */
 
+/**
+ * One flake tier of `snowfall_hush`.
+ *
+ * `cells` is the jittered grid density per pane height (fewer cells means bigger flakes), `fall`
+ * the fall speed in pane heights per second and `radius` the flake radius range in cell units.
+ * Tiers are ordered near to far: near flakes are large and fall fast, far flakes are small and
+ * slow, so the pane reads as falling snow instead of a static star field.
+ */
+export interface SnowfallTier {
+  readonly cells: number;
+  readonly fall: number;
+  readonly radius: readonly [number, number];
+  readonly weight: number;
+  readonly seed: number;
+}
+
+/**
+ * Default density ceiling of `snowfall_hush`: the share of grid cells that carry a flake. The
+ * stage never draws more than this, whatever the density tier or the ?fullDensity=1 override.
+ */
+export const SNOWFALL_DENSITY_CAP = 0.6;
+
+export const SNOWFALL_TIERS: readonly SnowfallTier[] = [
+  { cells: 12, fall: 0.085, radius: [0.05, 0.16], weight: 0.64, seed: 1.3 },
+  { cells: 22, fall: 0.052, radius: [0.07, 0.14], weight: 0.40, seed: 5.1 },
+  { cells: 40, fall: 0.030, radius: [0.08, 0.16], weight: 0.20, seed: 9.7 },
+];
+
+function snowfallTierCall(tier: SnowfallTier): string {
+  return `${tier.weight.toFixed(2)} * hzSnowLayer(p, t, ${tier.cells.toFixed(1)}, ${tier.fall.toFixed(3)}, ${tier.seed.toFixed(1)}, vec2(${tier.radius[0].toFixed(3)}, ${tier.radius[1].toFixed(3)}))`;
+}
+
 export const SNOWFALL_HUSH_FRAG_SHADER = healingShader(`
 uniform sampler2D uMaskTex; // R = wiped clarity, G = wet rim (shared with the rain pane)
 
-float hzSnowLayer(vec2 p, float t, float scale, float speed, float seed) {
-  vec2 g = p * scale;
-  g.y += t * speed;
+const float HZ_SNOW_DENSITY_CAP = ${SNOWFALL_DENSITY_CAP.toFixed(2)};
+
+float hzSnowLayer(vec2 p, float t, float cells, float fall, float seed, vec2 radius) {
+  vec2 g = p * cells;
+  g.y += t * fall * cells;
   g.x += sin(g.y * 0.6 + seed) * 0.35;
   vec2 id = floor(g);
   vec2 f = fract(g) - 0.5;
   vec2 h = hash22(id + seed);
-  vec2 c = (h - 0.5) * 0.6;
+  // Only HZ_SNOW_DENSITY_CAP of the cells carry a flake (the default density ceiling).
+  float keep = step(hash12(id + seed * 3.7), HZ_SNOW_DENSITY_CAP);
+  vec2 c = (h - 0.5) * 0.4;
   float d = length(f - c);
-  float size = mix(0.07, 0.15, h.x);
+  float size = mix(radius.x, radius.y, h.x);
   float flake = smoothstep(size, size * 0.2, d);
-  float halo = smoothstep(size * 2.2, size * 0.4, d) * 0.20;
-  return (flake + halo) * (0.75 + 0.25 * sin(t * 0.4 + h.y * 30.0));
+  // The halo stays inside the cell so a flake is never cut off at a cell edge.
+  float halo = smoothstep(size * 1.6, size * 0.4, d) * 0.16;
+  return (flake + halo) * keep * (0.75 + 0.25 * sin(t * 0.4 + h.y * 30.0));
 }
 
 void main() {
@@ -266,9 +303,9 @@ void main() {
   vec3 bg = hzBackdrop(vUv, mix(0.0, 2.2, mist) + frost * 3.4);
   bg = mix(bg, bg * 1.10 + 0.030, frost * frost);
 
-  float flakes = 0.55 * hzSnowLayer(p, t, 22.0, 0.055, 1.3);
-  flakes += 0.40 * hzSnowLayer(p, t, 40.0, 0.085, 5.1);
-  if (lowSpec < 0.5) flakes += 0.28 * hzSnowLayer(p, t, 70.0, 0.120, 9.7);
+  float flakes = ${snowfallTierCall(SNOWFALL_TIERS[0])} + ${snowfallTierCall(SNOWFALL_TIERS[1])};
+  // The finest tier is the first thing a low-spec stage drops.
+  if (lowSpec < 0.5) flakes += ${snowfallTierCall(SNOWFALL_TIERS[2])};
   flakes *= 1.0 + 0.15 * bass * reactivity;
 
   vec3 light = mix(vec3(0.82, 0.90, 1.0), uLampCore.rgb, 0.30) * flakes * (0.22 + 0.18 * intensity);

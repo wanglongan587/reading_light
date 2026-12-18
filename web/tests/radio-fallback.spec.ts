@@ -5,6 +5,11 @@ import type {
   RadioBridgeState,
   RadioStationSummary,
 } from '../src/bridge.generated';
+import {
+  SNOWFALL_DENSITY_CAP,
+  SNOWFALL_HUSH_FRAG_SHADER,
+  SNOWFALL_TIERS,
+} from '../src/radio/shaders/healing';
 
 const SESSION = 'pw-radio-fallback';
 
@@ -506,6 +511,105 @@ test.describe('Living Sanctuary Radio Canvas2D Fallback', () => {
     await page.locator('#btn-exit-pure-glow').click();
     await expect(page.locator('#btn-pure-glow')).toHaveAttribute('aria-pressed', 'false');
     expect(await page.evaluate(() => document.getElementById('top-bar')!.hasAttribute('inert'))).toBe(false);
+
+    // Zero CSP violations
+    const violations = await page.evaluate(
+      () => (window as unknown as { __cspViolations?: string[] }).__cspViolations ?? [],
+    );
+    expect(violations).toEqual([]);
+  });
+
+  test('visual review: dial hit area >= 32px, glass rim <= 22% white, bookmark favourite, snowfall density ceiling', async ({
+    page,
+    baseURL,
+  }) => {
+    const resolvedBase = baseURL || 'http://127.0.0.1:4178';
+    await installHarness(page);
+    await page.goto(`/radio.html?session=${SESSION}`);
+
+    // ---- M5: the dial is the only frequency entry (DESIGN §6.4) and must meet §2.3 (32x32) ----
+    const dialBox = await page.locator('#fm-dial').boundingBox();
+    expect(dialBox).not.toBeNull();
+    expect(dialBox!.height).toBeGreaterThanOrEqual(32);
+    expect(dialBox!.width).toBeGreaterThanOrEqual(32);
+    // The whole box takes the pointer: 1px inside the top and bottom edge still lands on the dial.
+    expect(
+      await page.evaluate(() => {
+        const dial = document.getElementById('fm-dial')!;
+        const rect = dial.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        return [rect.top + 1, rect.bottom - 1].every((y) => dial.contains(document.elementFromPoint(cx, y)));
+      }),
+    ).toBe(true);
+
+    // ---- A7: the white inner glow is the brightest layer on a dark stage -------------------
+    // The token itself and a surface that paints it (the lyric card swaps its shadow on the
+    // Canvas2D stage, the toolbar keeps the shared glass recipe on both stages).
+    const rim = await page.evaluate(() => ({
+      token: getComputedStyle(document.documentElement).getPropertyValue('--glass-rim'),
+      toolbar: getComputedStyle(document.getElementById('right-toolbar')!).boxShadow,
+    }));
+    const whiteAlphas = (value: string) =>
+      [...value.matchAll(/rgba\(255, 255, 255, ([\d.]+)\)/g)].map((m) => Number(m[1]));
+    for (const [name, value] of Object.entries(rim)) {
+      const alphas = whiteAlphas(value);
+      expect(alphas, `${name} white rim layers`).toHaveLength(2);
+      expect(Math.max(...alphas), `${name} brightest rim layer`).toBeLessThanOrEqual(0.22);
+      expect(Math.min(...alphas), `${name} softest rim layer`).toBeGreaterThanOrEqual(0.08);
+    }
+
+    // ---- A9: the favourite control is a linear bookmark, never a heart (§3.4.3) ------------
+    const favPaths = await page
+      .locator('#btn-favorite svg path')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('d') ?? ''));
+    expect(favPaths).toEqual(['m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z']);
+    expect(await page.evaluate(() => document.querySelectorAll('svg path[d^="M19 14c1.49"]').length)).toBe(0);
+
+    // aria-pressed and the existing i18n keys keep their meaning with the new icon
+    const favStations = makeStations(resolvedBase);
+    await page.evaluate(
+      ({ session, stations, state }) => {
+        window.glowRadioReceive?.({ version: 1, session, request_id: 1, kind: 'sync_stations', stations });
+        window.glowRadioReceive?.({ version: 1, session, request_id: 2, kind: 'sync_state', state_rev: 1, state });
+      },
+      { session: SESSION, stations: favStations, state: makeState() },
+    );
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('aria-label', '收藏电台');
+    favStations[0] = { ...favStations[0], is_favorite: true };
+    await page.evaluate(
+      ({ session, stations, state }) => {
+        window.glowRadioReceive?.({ version: 1, session, request_id: 3, kind: 'sync_stations', stations });
+        window.glowRadioReceive?.({ version: 1, session, request_id: 4, kind: 'sync_state', state_rev: 2, state });
+      },
+      { session: SESSION, stations: favStations, state: makeState() },
+    );
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#btn-favorite')).toHaveAttribute('aria-label', '取消收藏');
+
+    // ---- A10: snowfall_hush default density ceiling and size / speed tiers ------------------
+    expect(SNOWFALL_DENSITY_CAP).toBe(0.6);
+    expect(SNOWFALL_HUSH_FRAG_SHADER).toContain(
+      `const float HZ_SNOW_DENSITY_CAP = ${SNOWFALL_DENSITY_CAP.toFixed(2)};`,
+    );
+    expect(SNOWFALL_TIERS).toHaveLength(3);
+    // Largest on-screen radius per tier (cell units / cells per pane height) and fall speed
+    const sizes = SNOWFALL_TIERS.map((tier) => tier.radius[1] / tier.cells);
+    const speeds = SNOWFALL_TIERS.map((tier) => tier.fall);
+    for (let i = 1; i < SNOWFALL_TIERS.length; i++) {
+      expect(sizes[i], `tier ${i} is smaller than tier ${i - 1}`).toBeLessThan(sizes[i - 1]);
+      expect(speeds[i], `tier ${i} is slower than tier ${i - 1}`).toBeLessThan(speeds[i - 1]);
+    }
+    // The spread has to be visible: the nearest flake is at least twice the farthest one and
+    // falls at least twice as fast.
+    expect(sizes[0]).toBeGreaterThanOrEqual(sizes[2] * 2);
+    expect(speeds[0]).toBeGreaterThanOrEqual(speeds[2] * 2);
+    // Every tier is wired into the fragment program
+    for (const tier of SNOWFALL_TIERS) {
+      expect(SNOWFALL_HUSH_FRAG_SHADER).toContain(
+        `hzSnowLayer(p, t, ${tier.cells.toFixed(1)}, ${tier.fall.toFixed(3)}`,
+      );
+    }
 
     // Zero CSP violations
     const violations = await page.evaluate(
