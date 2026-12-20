@@ -98,6 +98,11 @@ tasks:
     cmds:
       - node scripts/check-contrast.mjs
 
+  check:tokens:
+    desc: Fail when hand-written Rust color constants drift from design/tokens/glow.tokens.json
+    cmds:
+      - node scripts/check-token-drift.mjs
+
   ###################################################
   ############## Tests ##############################
   ###################################################
@@ -168,6 +173,7 @@ tasks:
       - task: test:e2e
       - task: test:ui
       - task: test:web
+      - task: check:tokens
 
   ci:
     desc: Same gate as CI on Linux (everything except the Windows-only native smoke)

@@ -133,3 +133,25 @@ cd web && GLOW_E2E_PORT=<任务指定端口> npx playwright test --project=reade
 
 - Playwright 必须用任务指定的 `GLOW_E2E_PORT`；`web/node_modules` 为共享目录，**禁止** `npm install` / `npm ci`。
 - 规格条款 → 代码锚点：对比度与主题校验 `crates/core/src/theme.rs`；桥接契约 `crates/core/src/bridge.rs`；阅读面 `web/src/reader.ts` / `web/src/reader.css` / `web/src/index.html`；电台舞台 `web/src/radio/engine.ts`、调频盘 `web/src/radio/ui.ts` / `web/src/radio/index.html`；帧计数 `crates/desktop/src/app/mod.rs`；留存契约锚点见 `docs/UI_TRIAGE_CONTRACT.md` 各表的「锚点」列。
+
+## 6　令牌漂移门禁
+
+**什么时候跑**
+
+- 改动了 `design/tokens/glow.tokens.json` 的任何颜色令牌之后。
+- 改动了任何手写 Rust 颜色常量之后：九套空间配色 `crates/core/src/model.rs`（`impl Default for Theme` + `pub fn themes()`）、输入边界色 / 语义色 / 墨痕色 `crates/desktop/src/app/theme_meta.rs`、电台内联色 `crates/desktop/src/app/radio_view.rs`。
+- 本地一键：`task check:tokens`（已追加在 `task test:all` 末尾）；单跑：`node scripts/check-token-drift.mjs [--quiet]`。
+
+**失败意味着什么**
+
+- 退出码 `1`：手写常量与令牌真源对不上，或某个颜色令牌既没被校验也没登记豁免。输出里的对照表逐行给出「令牌值 vs 代码值 + 文件:行」，**以哪一边为准由主会话裁决**；门禁本身不改任何主题代码，也不允许为了变绿去改主题代码迎合令牌。
+- 退出码 `2`：Rust 侧结构与门禁登记的锚点不符（函数改名、分支形状变了、被检查的表达式里出现 0 个或多个颜色字面量）。这是「门禁需要重新登记」的信号，不是数值漂移；修法是同步更新 `scripts/check-token-drift.mjs` 顶部的登记处，不要靠放宽解析蒙混过去。
+- 门禁只覆盖 Rust 侧；`web/src/reader.css` / `reader.ts` / `radio/radio.css` 里的手写副本仍由 `docs/lanes/web-quality.md` 的令牌迁移清单负责，迁移完成前不在本门禁范围内。
+
+**派生色的例外口径**
+
+- 只校验「令牌里声明了、且 Rust 侧确有对应常量」的槽位；其余必须在脚本的 `EXEMPT` 里逐条登记并写清原因，登记指向不存在的令牌路径会直接失败（防止豁免腐烂）。
+- 当前唯一豁免：`color.radio.lamp-amber`——原生舞台灯色由 `crates/desktop/src/prism.rs` 的 `RadioLampColor::palette()` 按灯色档位派生，DESIGN §6.2 的灯琥珀只用于 WebView 电台页。
+- 运行时派生色不属于令牌槽位，因此不校验、也不需要登记：输入边界的兜底（`derive_functional_border` 在 `preferred` 不足 3:1 时向 ink 混合）、主题封面调色板、书脊阴影等。门禁只保证喂给派生函数的**输入常量**与令牌一致，派生结果的对比度由 `check-contrast` 的 `input-border-on-*` 等组合兜底。
+- 门禁校验的是 `input_border_hex()` 里的 `preferred` 常量与 `com.glow.borderVariant` 的**分配关系**：某套空间落到哪个分支（极性分支 / id 集合分支 / else 兜底）也必须与令牌声明一致，不只是颜色相等。
+
