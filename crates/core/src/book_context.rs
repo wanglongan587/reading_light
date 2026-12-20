@@ -1163,8 +1163,8 @@ pub fn cfi_within_parsed_boundary(
     }
 }
 
-/// Split chapter text into crisp speakable segments (~80-220 chars each) starting at the user's
-/// current chapter so audiobook narration starts speaking quickly and smoothly.
+/// Split chapter text into sentence-level speakable segments starting at the user's current
+/// chapter so audiobook narration starts speaking quickly and sentence highlighting stays exact.
 pub fn extract_tts_segments(
     epub_bytes: &[u8],
     current_cfi: Option<&str>,
@@ -1199,12 +1199,12 @@ pub fn extract_tts_segments(
             start_segment_idx = segments.len();
         }
         for para in &ch.paragraphs {
-            for piece in split_into_tts_chunks(para, 200) {
-                if piece.chars().count() >= 2 {
+            for planned in crate::segment::plan_segments(para, 200) {
+                if planned.text.chars().count() >= 2 {
                     segments.push(TtsSegment {
                         chapter_index: ci,
                         chapter_title: ch.title.clone(),
-                        text: piece,
+                        text: planned.text,
                     });
                 }
             }
@@ -1213,47 +1213,6 @@ pub fn extract_tts_segments(
     ensure!(!segments.is_empty(), "本书没有可供朗读的正文段落");
     let start_idx = start_segment_idx.min(segments.len() - 1);
     Ok((segments, start_idx))
-}
-
-fn split_into_tts_chunks(paragraph: &str, max_chars: usize) -> Vec<String> {
-    let clean = paragraph.trim();
-    if clean.is_empty() {
-        return vec![];
-    }
-    if clean.chars().count() <= max_chars {
-        return vec![clean.to_owned()];
-    }
-    let mut chunks = Vec::new();
-    let mut buf = String::new();
-    let mut count = 0usize;
-    for ch in clean.chars() {
-        buf.push(ch);
-        count += 1;
-        let is_sentence_end = matches!(ch, '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';');
-        let is_soft_pause = matches!(ch, '，' | ',' | '：' | ':' | '、');
-        if (is_sentence_end && count >= 40)
-            || (is_soft_pause && count >= max_chars.saturating_sub(30))
-            || count >= max_chars
-        {
-            let trimmed = buf.trim();
-            if !trimmed.is_empty() {
-                chunks.push(trimmed.to_owned());
-            }
-            buf.clear();
-            count = 0;
-        }
-    }
-    let rest = buf.trim();
-    if !rest.is_empty() {
-        if rest.chars().count() < 16
-            && let Some(last) = chunks.last_mut()
-        {
-            last.push_str(rest);
-        } else {
-            chunks.push(rest.to_owned());
-        }
-    }
-    chunks
 }
 
 /// Offline zero-API-key preview builder so users can immediately inspect the Spoiler-Free Recap
@@ -2331,6 +2290,82 @@ mod tests {
                 .iter()
                 .any(|s| s.text.contains("新的旅程"))
         );
+    }
+
+    #[test]
+    fn tts_segments_split_a_paragraph_into_restorable_sentences() {
+        let body = "第一句话慢慢铺开。第二句话继续温柔流淌。第三句话在这里收束。";
+        let epub = text_epub(&format!("# 第一章\n{body}"), "测试书", "作者").unwrap();
+        let (segments, start_idx) = extract_tts_segments(&epub, None, None, None).unwrap();
+        assert_eq!(start_idx, 0);
+        let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "第一章",
+                "第一句话慢慢铺开。",
+                "第二句话继续温柔流淌。",
+                "第三句话在这里收束。",
+            ]
+        );
+        // 拼接逐字符还原原文（章节标题段 + 正文段）。
+        let joined: String = segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined, format!("第一章{body}"));
+    }
+
+    #[test]
+    fn tts_segments_keep_quotes_abbreviations_and_decimals_whole() {
+        let epub = text_epub(
+            "# 第一章\n他轻轻地说：“晚安。”然后关上了灯。\nMr. Smith paid 3.14 dollars in the U.S. He bought milk, eggs, etc. He waited... then left…… finally.",
+            "测试书",
+            "作者",
+        )
+        .unwrap();
+        let (segments, _) = extract_tts_segments(&epub, None, None, None).unwrap();
+        let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "第一章",
+                "他轻轻地说：“晚安。”然后关上了灯。",
+                "Mr. Smith paid 3.14 dollars in the U.S. He bought milk, eggs, etc. \
+                 He waited... then left…… finally.",
+            ]
+        );
+    }
+
+    #[test]
+    fn tts_segments_split_an_overlong_sentence_at_commas() {
+        let clause = "他慢慢地走在回家的路上，";
+        let long = format!("{}{}", clause.repeat(40), "远处的狗叫了两声。");
+        let epub = text_epub(&format!("# 第一章\n{long}"), "测试书", "作者").unwrap();
+        let (segments, _) = extract_tts_segments(&epub, None, None, None).unwrap();
+        let texts: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(texts.len(), 4, "标题段 + 3 个逗号分句：{texts:?}");
+        assert!(texts[1].ends_with('，'));
+        assert!(texts[2].ends_with('，'));
+        assert!(texts[3].ends_with('。'));
+        let joined: String = texts[1..].concat();
+        assert_eq!(joined, long);
+    }
+
+    #[test]
+    fn tts_start_index_points_at_first_segment_of_current_chapter() {
+        let epub = text_epub(
+            "# 第一章\n第一句话慢慢铺开。第二句话继续温柔流淌。\n# 第二章\n这里开启了新的旅程。夜里很安静。\n# 第三章\n第三章的第一句话在这里。",
+            "测试书",
+            "作者",
+        )
+        .unwrap();
+        let (segments, start_idx) =
+            extract_tts_segments(&epub, None, Some("第二章"), Some(0.6)).unwrap();
+        assert_eq!(
+            segments.iter().position(|s| s.chapter_index == 1),
+            Some(start_idx)
+        );
+        assert_eq!(segments[start_idx].chapter_title, "第二章");
+        assert!(segments[..start_idx].iter().all(|s| s.chapter_index < 1));
+        assert!(segments[start_idx..].iter().all(|s| s.chapter_index >= 1));
     }
 
     #[test]
