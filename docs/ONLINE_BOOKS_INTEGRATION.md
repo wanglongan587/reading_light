@@ -17,7 +17,7 @@
 
 - **禁止**任何代码请求 `https://www.gutenberg.org/ebooks/search*`、`/ebooks/{id}.opds`、`/ebooks/{id}.epub*`、`/cache/epub/{id}/*`；**禁止** z-lib / 镜像 / HTML 抓取 / Cookie / 验证码分支 / DRM 破解。
 - Standard Ebooks 完整 OPDS 需 Patrons Circle 令牌，M2 **不接**（保留为后续候选）。
-- **未决项**：Wikimedia 与 Open Library 的 UA 政策要求带联系方式；本项目无公开仓库地址与联系邮箱，默认 UA 用 `GlowReading/2.1 (+local desktop client)`，**不得编造**地址或邮箱。
+- **UA 联系方式（可选设置项，默认留空）**：Wikimedia 与 Open Library 的 UA 政策要求带联系方式；设置里可填联系邮箱或 `https://` URL，非空且合法时拼进 UA（`GlowReading/2.1 (+local desktop client; contact: <…>)`），留空或非法时保持默认 UA `GlowReading/2.1 (+local desktop client)`，**不得编造**地址或邮箱。**未决项**：项目方尚未提供公开仓库地址与联系邮箱，因此默认留空。
 
 ### 0.2 `online.rs` 的同步 trait 签名
 
@@ -53,6 +53,8 @@ pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(45);
 - 仅 HTTPS（`NetworkPolicy::DevLoopback` 允许 `http://127.0.0.1｜localhost`，仅测试 / dev）；拒 `javascript:` / `file:` / `data:`；长度 ≤ 2048、无控制字符与空白；拒私网 / 环回 / 链路本地 / 元数据地址（`169.254.169.254`、`fd00::/8`、`fe80::/10`、`10/8`、`172.16/12`、`192.168/16`、`127/8`、`::1`）。
 - **代理 fake-IP 放宽（`system_proxy_configured()` + `ip_is_fake_ip`）**：已配置出网代理（环境变量或 Windows 注册表 `ProxyEnable=1` / `AutoConfigURL`）时，**仅**当解析结果落在 fake-IP 段 `198.18.0.0/15` 才放行；私网 / 环回 / 链路本地 / 元数据在开代理时仍无条件拒绝（`ip_is_always_blocked`）。字面量 IP、协议、逐跳重验全部保留。
 - **运行时主机白名单**：`resolve_download` 对 `Ready(ticket)` 强制校验 `ProviderRegistration.allowed_hosts`（此前仅注册期校验非空），白名单外主机直接 `ProviderError::Invalid` 且不取数。
+- **自建 OPDS 的额外下载主机**：目录与 EPUB 文件不在同一主机（反向代理 + NAS 等）时，用户可在「OPDS 书源」里额外登记下载主机；`resolve_download` 的主机白名单 = 书源主机 ∪ 额外下载主机；未登记的主机一律拒绝。
+- **代理 DNS 信任开关（默认关）**：环境变量 `GLOW_TRUST_PROXY_DNS=1` 且系统已配置代理时，跳过「解析结果 IP」这道校验；**字面量 IP、协议、逐跳重验、主机白名单、自建书源主机钉住全部保留**。默认（关）时只放行 fake-IP 段 `198.18.0.0/15`。
 - **自建书源放宽（`NetworkPolicy::UserFeed { allowed_host }`）**：仅对用户在「OPDS 书源」里显式确认条款后添加的那一台主机生效——允许明文 http 与该主机的私网 / 环回 / CGNAT 地址（`ip_is_private_network`），但 `ip_is_always_blocked`（链路本地、含 `169.254.169.254` 与 `fe80::/10` 的元数据段、未指定、广播、组播、保留段）**始终拒绝**，且任何跳到其它主机的重定向一律拒绝。`NetworkPolicy::for_user_feed(url)` 由地址推导；`ProviderContext::with_user_feed_hosts(...)` + `ProviderContext::policy_for(url)` 让书海里的 `user-opds` provider 只对已确认主机放宽，在线 provider 仍走 `Production`。
 - `opds.rs::fetch_feed` / `download_epub`、`clipper.rs::fetch_and_extract` / `fetch_to_epub` 全部改为流式 `take(MAX+1)`（即时判限，不先全量缓冲），并校验 Content-Type 与魔数（EPUB = ZIP `PK\x03\x04` 且 mimetype 首项 `application/epub+zip`；PDF = `%PDF-`），拒加密 EPUB（`META-INF/encryption.xml`），错误为中文可执行文案。
 - `store.rs::add_opds_feed` 增加合规确认标记与可达性探测（走加固通道；失败可选择仍保存但标记不可达）。
@@ -72,6 +74,8 @@ pub struct BookSource {
 
 - **新增** `Store::import_epub_bytes_with_source(bytes, format_label, tags, source: BookSource)`；旧 `import_epub_bytes_tagged` 签名不变，零回归。
 - `SyncSnapshot::from_state` 与备份：**默认排除** `source.is_some() && !source.verified` 的书；`source: None` 的既有书照旧同步。
+- **未核验来源参与同步 / 备份的 opt-in（默认关）**：设置 → 同步与备份新增开关；默认排除 `source.is_some() && !source.verified` 的书，打开后纳入；`source` 为空的既有书行为零变化。
+- provenance 的展示文案（来源名 / 许可等）按 locale 双语提供，界面只显示当前语言。
 - DB 断言用 `json_extract(book_json,'$.source.kind')`（不改表、不升 `SCHEMA_VERSION`）。
 - desktop 已有同名 `resume::BookSource`（表示书文件来源），core 的类型**必须**用全路径 `glow_core::BookSource` 引用，不得改 desktop 的 `use`。
 
@@ -89,6 +93,11 @@ pub const ONLINE_DISABLED_MESSAGE_ZH: &str = "在线找书尚未启用：网络�
 
 - core 单测：① `online_gate_for(false,"2.4")` 与 `online_gate_for(true,"2.3")` 均非 `Enabled`；② 读 `../../DESIGN.md` 首行版本必须等于 `DESIGN_SSOT_VERSION`；③ 加固常量必须等于上表量化门槛。
 - desktop：`Action::OnlineSearchSubmit` / `OnlineImportEntry` 在 `!online_enabled()` 时直接返回上述中文错误，不建通道、不发网络，并有 ui-test 负向断言。
+
+### 0.6 取数纵深防御与检索降噪（2026-12-18）
+
+- **取数纵深防御**：`fetch_ready_ticket_in(registry, ctx, ticket)` 是 `fetch_ready_ticket` 的纵深防御变体，**先做主机白名单校验再取数**（白名单 = 该 provider 登记的书源主机 ∪ 用户额外登记的下载主机）。`fetch_ready_ticket` 自身**不做**白名单校验，因此**票据必须来自 `resolve_download`**（那里已强制校验主机白名单），不得从其它路径构造票据后直接取数。
+- **维基文库检索降噪**：稳定排序把「像书」的条目排前，判据为是否含 `作者：`、是否具典籍特征标题、正文长度；**不像书的条目不丢弃**，只在摘要前加「（可能非书籍条目）」标记（来源透明，由用户自行判断）。
 
 
 ## 1. 核心层 `crates/core/src/online.rs`

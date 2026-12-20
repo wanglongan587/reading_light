@@ -868,8 +868,8 @@ impl ReadingApp {
                                             .line_height(relative(1.65))
                                             .text_color(rgb(hex(&t.muted)))
                                             .child(self.tr(
-                                                "导出为 960×1240 高清 PNG 图片，100% 本地绘制、不上传任何内容。",
-                                                "Exported locally at 960×1240 PNG. Zero network uploads.",
+                                                "导出为高清 PNG 图片（短摘录 960×960，长摘录 960×1240），100% 本地绘制、不上传任何内容。",
+                                                "Exported locally as a high-resolution PNG (960×960 for short excerpts, 960×1240 for long ones). Zero network uploads.",
                                             )),
                                     )
                                     .child(

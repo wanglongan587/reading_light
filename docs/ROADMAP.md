@@ -373,7 +373,9 @@ flowchart LR
 
 - **自建书源的唯一放宽**：用户在「OPDS 书源」里显式确认条款后添加的那一台主机允许明文 http 与私网 / 环回 / CGNAT 地址（`NetworkPolicy::UserFeed`），但只限该主机：跳到其它主机一律拒绝，链路本地与云元数据地址始终拒绝；书海的在线 provider 永远走 `Production`。
 - **代理 fake-IP 的唯一放宽**：已配置出网代理时，**仅**放行解析结果落在 fake-IP 段 `198.18.0.0/15` 的地址（Clash / Surge 默认 `fake-ip-range`；开代理时本机 DNS 结果不是实际连接地址）；私网 / 环回 / 链路本地 / 元数据在开代理时仍无条件拒绝。字面量 IP、协议、逐跳重验全部保留。
-- **运行时主机白名单**：`resolve_download` 对 `Ready(ticket)` 强制校验 `ProviderRegistration.allowed_hosts`，白名单外主机直接 `ProviderError::Invalid` 且不取数。
+- **运行时主机白名单**：`resolve_download` 对 `Ready(ticket)` 强制校验 `ProviderRegistration.allowed_hosts`，白名单外主机直接 `ProviderError::Invalid` 且不取数。**自建 OPDS 的额外下载主机**：目录与 EPUB 不在同一主机（反向代理 + NAS 等）时，用户可在「OPDS 书源」里额外登记下载主机；白名单 = 书源主机 ∪ 额外下载主机；未登记的主机一律拒绝。
+- **代理 DNS 信任开关（默认关）**：环境变量 `GLOW_TRUST_PROXY_DNS=1` 且系统已配置代理时，跳过「解析结果 IP」这道校验；字面量 IP、协议、逐跳重验、主机白名单、自建书源主机钉住全部保留。默认（关）时仍只放行 fake-IP 段 `198.18.0.0/15`。
+- **UA 联系方式（可选设置项，默认留空）**：设置里可填联系邮箱或 `https://` URL，非空且合法时拼进 User-Agent（`GlowReading/2.1 (+local desktop client; contact: <…>)`）；留空或非法时保持默认诚实 UA，不编造。Wikimedia / Open Library 的 UA 政策要求联系方式，而项目方尚未提供公开仓库 / 邮箱，因此默认留空。
 - **硬禁用**：网络加固未全部完成 **且** DESIGN 未升 v2.4 之前，在线搜索 / 下载在命令层硬禁用并返回中文错误，且有负向单测；不得用「即将上线」之类文案掩盖。
 - **Bridge v1 零漂移**：书海不向冻结的 Rust ↔ WebView 协议新增任何字段或变体。
 
@@ -385,8 +387,16 @@ flowchart LR
 
 ### 8.3 未决项
 
-1. **Wikimedia UA 联系方式**：UA 政策要求带可联系到人的方式；项目尚无公开仓库地址与联系邮箱。默认 UA 保持诚实（`GlowReading/2.1 (+local desktop client)`），**不得编造**地址或邮箱。
-2. **Open Library 联系方式**：同上，需项目方提供后才可更新 UA；限速按 1 req/s。
-3. **未核验源同步 opt-in**：provenance 中 `verified == false` 的书默认不进 E2EE 同步与备份；是否提供显式 opt-in、opt-in 的粒度（单书 / 全局）与界面文案尚未定案。
-4. **Standard Ebooks**：完整 OPDS 需 Patrons Circle 令牌，M2 不接，保留为后续候选。
-5. **证据缺口**：真机 CUA 走查与回环 stub / 仿真视口的证据需分开记录；未在真机取得的结论一律记为「未验」。
+**已解决（2026-12-18）**
+
+1. **Wikimedia / Open Library UA 联系方式** — 已解决（2026-12-18）：改为**可选设置项**（设置里填联系邮箱或 `https://` URL，非空且合法时拼进 UA `GlowReading/2.1 (+local desktop client; contact: <…>)`；留空或非法时保持默认诚实 UA，不编造）；Open Library 限速仍按 1 req/s。落点：DESIGN §3.4.11、`docs/ONLINE_BOOKS_INTEGRATION.md` §0.1。
+2. **自建 OPDS 额外下载主机** — 已解决（2026-12-18）：已加字段，用户可在「OPDS 书源」里额外登记下载主机；`resolve_download` 的主机白名单 = 书源主机 ∪ 额外下载主机，未登记的主机一律拒绝。落点：DESIGN §3.4.10、INTEGRATION §0.3。
+3. **代理 fake-IP 私网段** — 已解决（2026-12-18）：已加**显式信任开关**（默认关）；`GLOW_TRUST_PROXY_DNS=1` 且系统已配置代理时跳过「解析结果 IP」校验，字面量 IP、协议、逐跳重验、主机白名单、自建书源主机钉住全部保留；默认（关）时只放行 `198.18.0.0/15`。落点：DESIGN §3.4.10、INTEGRATION §0.3。
+4. **未核验源同步 opt-in** — 已解决（2026-12-18）：已加开关（设置 → 同步与备份，默认关）；默认排除 `source.is_some() && !source.verified` 的书，打开后纳入；`source` 为空的既有书零变化。落点：DESIGN §3.4.8、INTEGRATION §0.4。
+5. **i18n 双语** — 已解决（2026-12-18）：core provenance 已按 locale 双语（来源名 / 许可等展示文案按当前语言取词，界面只显示当前语言）。落点：DESIGN §3.4.8。
+
+**仍需项目方决策 / 保留**
+
+1. **项目方公开仓库 / 邮箱**：尚未提供，UA 联系方式设置项**默认值仍为空**；待项目方给出后再更新默认值。
+2. **Standard Ebooks**：完整 OPDS 需 Patrons Circle 令牌，M2 不接，保留为后续候选。
+3. **证据缺口**：真机 CUA 走查与回环 stub / 仿真视口的证据需分开记录；未在真机取得的结论一律记为「未验」。

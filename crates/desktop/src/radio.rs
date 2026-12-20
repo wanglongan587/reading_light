@@ -399,7 +399,9 @@ pub fn station_scene_asset(station_id: &str) -> &'static str {
         "glow-night-talk" => "scene-spirited.png",
         "classical-nocturne" => "scene-howl.png",
         "book-echo-fm" => "scene-kiki.png",
-        "deep-space-sleep" => "scene-prism.png",
+        // 视觉评审 A8：scene-prism 的紫蓝渐变 + 彩虹光束是全套里唯一命中「AI-slop 判据」的
+        // 资产，深空星眠改用夜景。
+        "deep-space-sleep" => "scene-night.png",
         "offline-piano-rain" => "scene-totoro.png",
         "local-tape-fm" => "scene.png",
         other => {
