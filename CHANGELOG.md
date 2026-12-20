@@ -4,10 +4,16 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 
 ## [Unreleased] · M2 书海
 
+### Fixed & Improved (2026-12-20, 听书续播按 CFI 锚点)
+
+- **换音色续播不再跳句**：`Action::TtsVoice` 原本把旧片段下标（`TtsStatus.segment_index`）直接套到重新分句的结果上，分句方式一变下标就失真（真实书库实测一本 22 章的书：旧分句 3701 段 → 新分句 5478 段，按旧下标续播 3688/3701 = 99.6% 的片段会跳到别的句子）。现在 `book_context::TtsSegment` 携带章节内字符偏移（`char_start` / `char_end`，与 `VerifiedCfiSpan` 同一坐标系），续播先用当前片段生成**可反向解析的 CFI 锚点**（`tts_position_cfi`），再严格解析回新片段表（`tts_segment_index_for_cfi`）；锚点不可生成时退回与分句无关的偏移匹配（`tts_segment_index_at`），最后才钳制旧下标。新增 `extract_tts_segments_in` / `tts_position_cfi_in` / `tts_segment_index_for_cfi_in`，换音色只需 `parse_epub_book` 一次。
+- **真实书库验证**：`crates/core/examples/tts_resume_probe.rs`（开发期工具，不参与门禁）在真实书库的一本 22 章 EPUB 上：按 CFI 续播抽样 41 段全部回到同一句，锚点 0 失败，单次续播最慢 29 ms。
+- **文档同步**：`docs/lanes/core-tts.md` 里「`plan_segments` 只在启用 `network` 时存在」「`extract_tts_segments` 仍用 `split_into_tts_chunks`」等表述已过期，本次按真实接线状态更新；`docs/lanes/handoff-items.md` 记录本轮改动、验证与风险。
+
 ### Added & Improved (2026-12-19, 第三轮：10 个并行 lane 落地)
 
 - **书籍体例**：偏好设置 → 阅读空间新增开关（`reader_book_style` 持久化，旧状态零回归）；开启后正文首行缩进 2em、两端对齐、段距归零，标题 / 居中段 / 块引用 / 列表 / 首段保持齐头，`configure` 可热切换。契约新增可选字段 `BridgeTheme.book_style?: boolean`。
-- **跳转命中脉冲（能力已就绪，尚未接线）**：正文已能消费 `Locate.pulse`——带脉冲的跳转在目标章节用 CSS Custom Highlight 做一次性高亮（1.5s 淡出并清注册表；减少动态下静态 2s 后移除），零 DOM 残留；但桌面 `crates/desktop/src/app/actions.rs` 三处 `Locate` 仍固定 `pulse: None`，搜索 / 书签跳转暂不产生脉冲。
+- **跳转命中脉冲（已接线）**：正文消费 `Locate.pulse`——带脉冲的跳转在目标章节用 CSS Custom Highlight 做一次性高亮（1.5s 淡出并清注册表；减少动态下静态 2s 后移除），零 DOM 残留；桌面搜索命中、书签跳转、明信片跳转均已带脉冲（`actions.rs` 的 `act_locate_with_pulse` / `pending_locate_pulse`），普通 `Action::Locate` 与「续读回到上次位置」不带脉冲（`pulse: None`）。（此前写「能力已就绪，尚未接线」已过期。）
 - **跳转回退条**补齐：容器与关闭钮 aria-label / title 双语、关闭钮命中区 32×32；翻页 / Esc / 15 秒后消失。
 - **选区「摘录」**：微墨条动作组新增「摘录」（仍是三组结构），通过现有 `copy` 事件回传带书名出处的格式化引文；宿主对已格式化引文原样复制，不再二次包装。
 - **专注模式「本章约 N 分钟」**：CJK 300 字/分、西文 220 词/分估算，`tabular-nums`，非专注模式隐藏。
@@ -18,10 +24,10 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 - **手账**：空白态改为「具体问题或例子」式提示（一次一条、可关闭、不引导创伤）+ 机制参数行（不上交 / 一次 15 分钟 / 至少三次）。
 - **AI 共读三道闸（已落地，已接线）**：防剧透三道闸（不向模型发送书名与作者、随机 nonce 包裹正文、输出未读独有词二次校验）+ 引用证据（`[§n]` → 段落 / 章节 href / CFI 锚点）已接入真实共读调用链（`crates/core/src/mood.rs::finalize_companion_reply`；桌面 `crates/desktop/src/app/features.rs` 的 `RefreshCompanion` / `companion_error_text` / `companion_evidence_rows`）。
 - **阅读会话**：`words / wpm / start_cfi / end_cfi / start_chapter / end_chapter / source / session_kind` + schema 1→2 幂等迁移 + 7/30 天聚合查询。
-- **听书分句（能力已就绪，尚未接线）**：`crates/core/src/tts.rs` 的 `plan_segments(text, max_chars) -> Vec<TtsSegment>` 中英混排分句（引号 / 括号 / 缩写 / 小数 / 省略号安全，过短片段合并，超长句按逗号切），拼接可逐字符还原原文；目前只有 core 单测调用，听书仍走 `book_context::extract_tts_segments`。
+- **听书分句（已接线）**：`crates/core/src/segment.rs` 的 `plan_segments(text, max_chars) -> Vec<TtsSegment>` 中英混排分句（引号 / 括号 / 缩写 / 小数 / 省略号安全，过短片段合并，超长句按逗号切），拼接可逐字符还原原文；`book_context::extract_tts_segments` 已按句切分（`max_chars = 200`），听书逐句合成与逐句高亮走的就是它。（此前写「能力已就绪，尚未接线」已过期。）
 - **书摘卡与完读票根**：出版级版式（光学边距、垂直节奏、26 全角字/行上限、短摘录垂直居中、长摘录缩字号截断）、中文标点禁则、按合成后真实表面对比度校验（正文 ≥7:1 / 辅助 ≥4.5:1）、零绩效（无编号 / 打卡 / 时长统计）。
 - **书房**：搜索结果按章节分组、命中词高亮、顶部「共 N 条」、条目可点击回原文；书签显示章节与百分比；书架进度改为封面旁书脊色标 + 封面下方文字行（封面零覆盖）。
-- **质量门禁**：新增 `@axe-core/playwright` 无障碍套件（阅读面 + 电台，critical/serious 零违规）、Playwright 视觉回归基线（8 张）、设计令牌真源 `design/tokens/glow.tokens.json`（DTCG）+ `scripts/tokens-build.mjs` + `scripts/check-contrast.mjs`（218 组前景/背景组合 0 不达标）与 Taskfile 的 `check:contrast` / `test:a11y` / `test:visual`。
+- **质量门禁**：新增 `@axe-core/playwright` 无障碍套件（阅读面 + 电台，critical/serious 零违规）、Playwright 视觉回归基线（8 张）、设计令牌真源 `design/tokens/glow.tokens.json`（DTCG）+ `scripts/tokens-build.mjs` + `scripts/check-contrast.mjs`（218 组前景/背景组合 0 不达标）与 Taskfile 的 `check:contrast` / `test:a11y` / `test:visual`；新增**令牌漂移门禁** `scripts/check-token-drift.mjs`（手写 Rust 颜色常量 vs 令牌真源：70 个槽位逐一比对、0 漂移，65 个颜色令牌 0 未覆盖；退出码 0 一致 / 1 漂移 / 2 解析失败）与 Taskfile 的 `check:tokens`。
 - **规格**：`DESIGN.md` 与实现对齐（暂停呼吸、排版体例、回退条、调频盘可访问性契约、§7.1 可选字段裁决）；`docs/UI_TRIAGE_CONTRACT.md` 新增 N-01…N-06 可达路径；新建 `docs/DESIGN_REVIEW.md`（给 agent 的设计评审 rubric）。
 - **门禁修复**：`cargo clippy --workspace --all-targets -- -D warnings` 恢复全绿；阅读器「从末行滚回顶部」用例改为可重试（断言不变），消除偶发失败。
 

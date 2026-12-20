@@ -1307,6 +1307,8 @@ pub struct ReadingApp {
     companion_rx: Option<mpsc::Receiver<CompanionAsyncResult>>,
     tts_player: Option<tts::TtsPlayer>,
     tts_status: tts::TtsStatus,
+    /// 最近一次交给播放器的片段表（带章节内字符偏移），换音色重新分句时用它生成 CFI 锚点。
+    tts_segments: Vec<glow_core::book_context::TtsSegment>,
     tts_ducking_applied: bool,
     tts_last_synced_segment: Option<usize>,
     tts_api_base_input: Entity<InputState>,
@@ -2058,6 +2060,7 @@ impl ReadingApp {
             companion_rx: None,
             tts_player: None,
             tts_status: tts::TtsStatus::default(),
+            tts_segments: Vec::new(),
             tts_ducking_applied: false,
             tts_last_synced_segment: None,
             tts_api_base_input,

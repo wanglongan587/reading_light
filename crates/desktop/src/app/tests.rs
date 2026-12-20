@@ -1978,6 +1978,89 @@ fn phase1_polish_theme_preview_tts_controls_catalog_filter_and_journal_postcard_
     cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
+/// 听书换音色：重新分句后必须按 CFI 锚点续播，不能把旧片段下标套到新分句结果上。
+#[test]
+fn tts_voice_switch_resumes_by_cfi_instead_of_stale_segment_index() {
+    use glow_core::book_context::{
+        TtsSegment, extract_epub_chapters, extract_tts_segments_in, parse_epub_book,
+        tts_position_cfi_in,
+    };
+
+    // 旧分句：按固定字数硬切（模拟接线前的 `split_into_tts_chunks`）。
+    fn legacy_segments(epub: &[u8], max_chars: usize) -> Vec<TtsSegment> {
+        let chapters = extract_epub_chapters(epub).unwrap();
+        let mut out = Vec::new();
+        for ch in &chapters {
+            let mut base = 0usize;
+            for para in &ch.paragraphs {
+                let chars: Vec<char> = para.chars().collect();
+                let mut start = 0usize;
+                while start < chars.len() {
+                    let end = (start + max_chars).min(chars.len());
+                    let text: String = chars[start..end].iter().collect();
+                    if text.chars().count() >= 2 {
+                        out.push(TtsSegment {
+                            chapter_index: ch.index,
+                            chapter_title: ch.title.clone(),
+                            text,
+                            char_start: base + start,
+                            char_end: base + end,
+                        });
+                    }
+                    start = end;
+                }
+                base += para.chars().count() + 1;
+            }
+        }
+        out
+    }
+
+    let epub = glow_core::library::text_epub(
+        "# 第一章\n第一句话慢慢铺开，像夜里的一盏灯。第二句话继续温柔流淌，落在窗台上。第三句话在这里收束，留下一室安静。第四句话又轻轻响起，像远处的风。\n第二段接着往下说，字数足够多，可以撑起更多的片段。",
+        "测试书",
+        "作者",
+    )
+    .unwrap();
+    let parsed = parse_epub_book(&epub).unwrap();
+    let (replanned, _) = extract_tts_segments_in(&parsed, None, None, None).unwrap();
+    let legacy = legacy_segments(&epub, 12);
+    assert_ne!(legacy.len(), replanned.len(), "两套分句的片段数必须不同");
+
+    let mut anchored = 0usize;
+    let mut drifted = 0usize;
+    for (previous_index, current) in legacy.iter().enumerate() {
+        let expected = replanned
+            .iter()
+            .position(|s| {
+                s.chapter_index == current.chapter_index
+                    && s.char_start <= current.char_start
+                    && current.char_start < s.char_end
+            })
+            .expect("旧片段起点必须落在某个新片段里");
+        if tts_position_cfi_in(&parsed, current.chapter_index, current.char_start).is_ok() {
+            anchored += 1;
+        }
+        let resumed = super::features::tts_resume_index_in(
+            &parsed,
+            Some(current),
+            previous_index,
+            &replanned,
+        );
+        assert_eq!(resumed, expected, "按 CFI 续播必须落回包含原位置的那一句");
+        if previous_index.min(replanned.len() - 1) != expected {
+            drifted += 1;
+        }
+    }
+    assert!(anchored > 0, "至少要有一个片段走真实的 CFI 锚点路径");
+    assert!(drifted > 0, "旧下标续播必须被证明会跳句");
+
+    // 没有当前片段信息时保守钳制旧下标，不越界。
+    assert_eq!(
+        super::features::tts_resume_index_in(&parsed, None, usize::MAX, &replanned),
+        replanned.len() - 1
+    );
+}
+
 #[gpui::test]
 fn phase2_multiformat_slow_read_rss_digest_obsidian_export_and_bilingual_locale_work(
     cx: &mut TestAppContext,
