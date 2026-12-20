@@ -18,6 +18,7 @@ pub mod netguard;
 pub mod online;
 pub mod opds;
 pub mod rss;
+pub mod segment;
 pub mod store;
 pub mod sync;
 #[cfg(feature = "network")]
