@@ -186,6 +186,43 @@ async function waitForVideoBackdrop(page: Page, stateRev: number) {
     .toContain('settled=true');
 }
 
+type MediaResponseLog = Array<{
+  url: string;
+  status: number;
+  range: string | null;
+  contentRange: string | null;
+  bytes: number;
+}>;
+
+// The PNG backdrop is only displayed once its request is served, decoded to an ImageBitmap and
+// uploaded as a texture; the commit is what flips backdropKind to custom_image. Those three stages
+// fail for different reasons, so wait for each one in order instead of polling the derived field:
+// the response proves the fetch was issued and served, stateRev proves the command was applied, and
+// the commit covers decode plus the CPU-side texture upload that software GL shares with the stage.
+// Measured commit latency for /custom-bg/mock.png (1.2 MB scene-lantern.png): 0.2-0.6 s idle,
+// 0.9 s at 4x CPU throttle, 4.4 s at 8x CPU throttle, 0.2-1.5 s with three suites plus CPU load
+// running. The commit bound is therefore far above the measured decode/upload chain; it only absorbs
+// a stalled shared GPU process (watchdog scale), and a product state that never commits still fails
+// with the stateRev/kind pair in the message.
+async function waitForCustomImageBackdrop(page: Page, stateRev: number, mediaLog: MediaResponseLog) {
+  await expect
+    .poll(
+      () => mediaLog.some((m) => m.url.includes('/custom-bg/mock.png') && m.status === 200 && m.bytes > 0),
+      { timeout: 20000 },
+    )
+    .toBe(true);
+  await expect
+    .poll(
+      async () => {
+        const dbg = await page.evaluate(() => window.__glowRadioDebug!());
+        const settled = dbg.stateRev === stateRev && dbg.backdropKind === 'custom_image';
+        return `stateRev=${dbg.stateRev}/${stateRev} kind=${dbg.backdropKind} settled=${settled}`;
+      },
+      { timeout: 60000 },
+    )
+    .toContain('settled=true');
+}
+
 test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
   test('launch skips placeholder GPU passes and coalesces paused state updates', async ({ page, baseURL }) => {
     await installHarness(page);
@@ -837,7 +874,7 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     baseURL,
   }) => {
     const resolvedBase = baseURL || 'http://127.0.0.1:4178';
-    const mediaLog: Array<{ url: string; status: number; range: string | null; contentRange: string | null; bytes: number }> = [];
+    const mediaLog: MediaResponseLog = [];
     page.on('response', async (resp) => {
       const url = resp.url();
       if (url.includes('/custom-bg/')) {
@@ -870,9 +907,10 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     let req = 1;
     let rev = 1;
     await sendCommand(page, req++, { kind: 'sync_stations', stations: makeStations(resolvedBase) });
+    const imageRev = rev++;
     await sendCommand(page, req++, {
       kind: 'sync_state',
-      state_rev: rev++,
+      state_rev: imageRev,
       state: makeState({
         dim_factor: 1.0,
         custom_bg_url: `${resolvedBase}/custom-bg/mock.png`,
@@ -893,12 +931,10 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     await sendCommand(page, req++, { kind: 'set_active', active: true });
 
     // Step 1: Custom image ready
-    // Software GL shares the browser's GPU process with the scene-cycling test that runs just
-    // before this one, and Playwright is still encoding that test's video. The decode is
-    // correct but can take well over 6s here, so this poll gets an environment-sized budget.
-    await expect
-      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 20000 })
-      .toBe('custom_image');
+    await waitForCustomImageBackdrop(page, imageRev, mediaLog);
+    const imageDbg = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(imageDbg.backdropKind).toBe('custom_image');
+    expect(imageDbg.stateRev).toBe(imageRev);
 
     // Step 2: Custom image -> H.264 MP4 video #1
     const rev1 = rev++;
