@@ -70,20 +70,32 @@
 5. **只在真实书库上用探针验证，未做真机 CUA 走查**（换音色需要可用的 TTS 后端与音频设备）。
 6. `crates/core/examples/tts_resume_probe.rs` 是开发期工具，已随 lane 提交；如不需要可在合并后删除。
 
-## 合并到 main 的前置条件与已验证结论
+## 合并到 main（已完成，2026-12-21）
 
-主工作区仍有另一会话的**未提交** M2 改动（含 `CHANGELOG.md`、`features.rs`、`mod.rs`、`tests.rs`），交接文档明确要求「不要替它提交，也不要 `git stash`」，因此本 lane **未改动主工作区**，只交付分支 `lane/handoff-items`（1 个提交 `97a6cef`）。
+本 lane 已在用户指示下**直接提交到 main**：
 
-已在临时 worktree（`E:/wt/merge-check`，已删除）里**模拟**了合并：把主工作区当前未提交 diff 落成一个提交后 `git merge --no-ff lane/handoff-items` → **无冲突**（`CHANGELOG.md` / `features.rs` / `mod.rs` 自动合并；`tests.rs` 最初因两边都在文件末尾追加而冲突，已把本 lane 的桌面用例挪到文件中部后复验通过）。
+| main 提交 | 内容 |
+|---|---|
+| `128ae68` | `feat(online)`：主工作区里另一会话完成但未提交的 M2 书海收尾（按用户指示直接提交，含 `docs/M2_HANDOFF.md`） |
+| `ad44eb6` | `merge: lane/handoff-items` —— 本 lane（`2b8c26c`）合入 main，**无冲突** |
+| `5559e9a` | `fix(clippy)`：M2 新增用例里的 `assert_eq!(bool, false)` 触发仓库门禁 `clippy::bool_assert_comparison`，改为 `assert!(!..)` |
 
-落地命令（等主工作区 M2 改动提交后）：
+合并前已在临时 worktree（`E:/wt/merge-check`，已删除）模拟过一次：无冲突（`tests.rs` 最初因两边都在文件末尾追加而冲突，已把本 lane 的桌面用例挪到文件中部后复验通过）。
 
-```bash
-cd E:/reading_light
-git merge --no-ff lane/handoff-items
-```
+### 合并后在 main 上的全量门禁（已实跑）
+
+| 命令 | 结果 |
+|---|---|
+| `cargo fmt --all -- --check` | 干净 |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | 干净（修 `5559e9a` 之后） |
+| `cargo test -p glow-core --all-features --locked` | **193 passed / 0 failed**（M2 的 189 + 本 lane 新增 4） |
+| `cargo test -p glow-reading --features ui-test --locked` | **166 passed / 0 failed**（M2 的 165 + 本 lane 新增 1） |
+| `cargo test -p glow-mobile-ffi --locked` | 5 passed / 0 failed |
+| `cargo test -p glow-e2e --locked` | **34 passed / 0 failed**（含 `online_e2e` 14）——交接文档 §2 / 未决项 6 的「e2e 需要一次干净复跑」到此**已解决** |
+
+**未推送**（`main` 领先 `origin/main`，推送需用户明确指示）。
 
 ## 需要主会话裁决的事项
 
-1. 主工作区 M2 未提交改动何时由谁提交（提交后即可一条命令合入本 lane）。
+1. 是否推送 `main` 到 `origin`（目前未推）。
 2. 是否把 `--features ui-test` 纳入 clippy 门禁（需先修 4 条既有告警）。

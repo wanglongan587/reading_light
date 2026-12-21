@@ -1452,13 +1452,33 @@ impl WikisourceProvider {
         }
     }
 
+    /// 仅供单测 / e2e 指向**回环** stub；非回环主机一律拒绝，
+    /// 因此生产构建无法借此把官方端点改写成任何外部地址（不做镜像发现）。
+    #[doc(hidden)]
+    pub fn with_loopback_base(base: &str) -> Result<Self, ProviderError> {
+        let parsed = netguard::parse_remote_url(base)
+            .map_err(|err| ProviderError::Invalid(format!("回环端点无效：{err}")))?;
+        let host = parsed.host.to_ascii_lowercase();
+        let is_loopback = host == "localhost"
+            || host.ends_with(".localhost")
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+        if !is_loopback {
+            return Err(ProviderError::Invalid(format!(
+                "只允许回环地址（127.0.0.1 / ::1 / localhost），已拒绝「{host}」。"
+            )));
+        }
+        Ok(Self {
+            id: ProviderId::new("wikisource"),
+            base: base.to_owned(),
+        })
+    }
+
     /// 仅供单测指向回环 stub；生产构建无法改写官方端点（不做镜像发现）。
     #[cfg(test)]
     pub(crate) fn with_base(base: &str) -> Self {
-        Self {
-            id: ProviderId::new("wikisource"),
-            base: base.to_owned(),
-        }
+        Self::with_loopback_base(base).expect("单测 stub 必须使用回环地址")
     }
 
     fn parse_url(&self, pageid: &str) -> String {
