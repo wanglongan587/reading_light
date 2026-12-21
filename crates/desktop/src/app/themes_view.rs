@@ -636,7 +636,9 @@ impl ReadingApp {
                                 ),
                         ),
                 );
-                inner = inner.child(self.settings_reading_card(cx));
+                inner = inner
+                    .child(self.settings_reading_card(cx))
+                    .child(self.settings_comfort_card(cx));
             }
             SettingsTab::Ai => {
                 inner = inner.child(self.settings_ai_card(cx));
@@ -699,8 +701,8 @@ impl ReadingApp {
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&active_theme.muted)))
                                     .child(self.tr(
-                                        "界面语言、护眼与动效偏好、键盘快捷速查及静默更新检查。",
-                                        "Interface language, eye-comfort switches, keyboard cheat-sheet, and manual update checks.",
+                                        "界面语言、键盘快捷速查及静默更新检查。",
+                                        "Interface language, keyboard cheat-sheet, and manual update checks.",
                                     )),
                             ),
                     )
@@ -777,79 +779,6 @@ impl ReadingApp {
                                     }))
                                     .child("English"),
                             ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_2p5()
-                    .child(self.render_switch_setting_row(
-                        "toggle-daylight-auto",
-                        self.tr("昼夜节律自动换纸", "Daylight Auto Palette"),
-                        self.tr(
-                            "在清晨至日落与夜晚之间柔和切换明暗空间，减少刺眼反差。",
-                            "Automatically shifts between day and evening reading spaces around dusk.",
-                        ),
-                        self.store.state.daylight_auto,
-                        Action::ToggleDaylightAuto,
-                        cx,
-                    ))
-                    .child(self.render_switch_setting_row(
-                        "toggle-warm-filter",
-                        self.tr("护眼暖光滤镜", "Warm Eye-Care Tint"),
-                        self.tr(
-                            "在阅读页与全屏模式下叠加低饱和琥珀柔光，夜间久读更舒适。",
-                            "Adds a soft low-glare amber veil across the reading stage at night.",
-                        ),
-                        self.store.state.warm_filter,
-                        Action::ToggleWarmFilter,
-                        cx,
-                    ))
-                    .child(self.render_switch_setting_row(
-                        "toggle-reduced-motion",
-                        self.tr("减少动态与粒子", "Reduced Motion"),
-                        self.tr(
-                            "关闭呼吸光环与微光动效，所有页面静止零帧率消耗。",
-                            "Disables animated breathing rings and motion effects for pure still-paper focus.",
-                        ),
-                        active_theme.reduced_motion,
-                        Action::ToggleFlow,
-                        cx,
-                    )),
-            )
-            // 在线书源 UA 联系方式（可选）：仅存本机专用文件，不进 state.json / 同步 / 备份。
-            .child(
-                v_flex()
-                    .id("settings-online-contact")
-                    .debug_selector(|| "settings-online-contact".into())
-                    .gap_2()
-                    .pt_1()
-                    .child(self.render_labeled_field(
-                        "online-contact-label",
-                        self.tr(
-                            "在线书源联系邮箱或网址（可选，用于 User-Agent）",
-                            "Online source contact email or URL (optional, used in the User-Agent)",
-                        ),
-                        Input::new(&self.online_contact_input).w_full().into_any_element(),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(hex(&active_theme.muted)))
-                            .child(self.tr(
-                                "Wikimedia / Open Library 的 UA 政策要求可联系方式；留空或格式无效时使用默认 UA，应用不会编造联系方式。",
-                                "Wikimedia / Open Library UA policies ask for a reachable contact; when left blank or invalid the default UA is used, and the app never invents a contact.",
-                            )),
-                    )
-                    .child(
-                        h_flex().gap_2().items_center().child(
-                            self.button_with_icon(
-                                self.tr("保存联系方式", "Save contact"),
-                                IconName::Check,
-                                Action::SaveOnlineContact,
-                                cx,
-                            ),
-                        ),
                     ),
             )
             .child(
@@ -966,6 +895,127 @@ impl ReadingApp {
                                 .child(note.clone()),
                         )
                     }),
+            )
+            .into_any_element()
+    }
+
+    /// 偏好设置 → 阅读空间：护眼与动效开关 + 在线书源 UA 联系方式。
+    ///
+    /// 与 `settings_reading_card` 同属「阅读空间」流程，排在它之后，保证滚动到底即可触达。
+    fn settings_comfort_card(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let is_dark = self.is_dark();
+        v_flex()
+            .id("settings-comfort-card")
+            .debug_selector(|| "settings-comfort-card".into())
+            .p_5()
+            .gap_4()
+            .rounded_2xl()
+            .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.90 } else { 0.94 }))
+            .border_1()
+            .border_color(self.border_subtle())
+            .shadow_sm()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.accent)))
+                            .child(self.tr("护眼与动效", "Eye comfort & motion")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_HEADING))
+                            .font_family(self.display_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(self.tr("阅读舒适度", "Reading Comfort")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(
+                                "昼夜节律、暖光滤镜与动效开关，以及在线书源 UA 联系方式。",
+                                "Daylight rhythm, warm tint and motion switches, plus the online source UA contact.",
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2p5()
+                    .child(self.render_switch_setting_row(
+                        "toggle-daylight-auto",
+                        self.tr("昼夜节律自动换纸", "Daylight Auto Palette"),
+                        self.tr(
+                            "在清晨至日落与夜晚之间柔和切换明暗空间，减少刺眼反差。",
+                            "Automatically shifts between day and evening reading spaces around dusk.",
+                        ),
+                        self.store.state.daylight_auto,
+                        Action::ToggleDaylightAuto,
+                        cx,
+                    ))
+                    .child(self.render_switch_setting_row(
+                        "toggle-warm-filter",
+                        self.tr("护眼暖光滤镜", "Warm Eye-Care Tint"),
+                        self.tr(
+                            "在阅读页与全屏模式下叠加低饱和琥珀柔光，夜间久读更舒适。",
+                            "Adds a soft low-glare amber veil across the reading stage at night.",
+                        ),
+                        self.store.state.warm_filter,
+                        Action::ToggleWarmFilter,
+                        cx,
+                    ))
+                    .child(self.render_switch_setting_row(
+                        "toggle-reduced-motion",
+                        self.tr("减少动态与粒子", "Reduced Motion"),
+                        self.tr(
+                            "关闭呼吸光环与微光动效，所有页面静止零帧率消耗。",
+                            "Disables animated breathing rings and motion effects for pure still-paper focus.",
+                        ),
+                        t.reduced_motion,
+                        Action::ToggleFlow,
+                        cx,
+                    )),
+            )
+            // 在线书源 UA 联系方式（可选）：仅存本机专用文件，不进 state.json / 同步 / 备份。
+            .child(
+                v_flex()
+                    .id("settings-online-contact")
+                    .debug_selector(|| "settings-online-contact".into())
+                    .gap_2()
+                    .pt_1()
+                    .child(self.render_labeled_field(
+                        "online-contact-label",
+                        self.tr(
+                            "在线书源联系邮箱或网址（可选，用于 User-Agent）",
+                            "Online source contact email or URL (optional, used in the User-Agent)",
+                        ),
+                        Input::new(&self.online_contact_input).w_full().into_any_element(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(
+                                "Wikimedia / Open Library 的 UA 政策要求可联系方式；留空或格式无效时使用默认 UA，应用不会编造联系方式。",
+                                "Wikimedia / Open Library UA policies ask for a reachable contact; when left blank or invalid the default UA is used, and the app never invents a contact.",
+                            )),
+                    )
+                    .child(
+                        h_flex().gap_2().items_center().child(
+                            self.button_with_icon(
+                                self.tr("保存联系方式", "Save contact"),
+                                IconName::Check,
+                                Action::SaveOnlineContact,
+                                cx,
+                            ),
+                        ),
+                    ),
             )
             .into_any_element()
     }
