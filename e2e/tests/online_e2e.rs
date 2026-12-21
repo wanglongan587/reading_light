@@ -9,11 +9,12 @@ mod stub_servers;
 
 use glow_core::{
     BookSource, Location, OpdsFeedConfig, Store,
+    i18n::Locale,
     netguard::{self, NetworkPolicy},
     online::{
         self, AuthState, BookId, DownloadRequest, DownloadResolution, DownloadTicket, FormatOffer,
         OnlineGate, ProviderContext, ProviderError, ProviderId, ProviderRegistration,
-        ProviderRegistry, SearchRequest, UserOpdsProvider,
+        ProviderRegistry, SearchRequest, UserOpdsProvider, WikisourceProvider,
     },
 };
 use setup::GlowTestSetup;
@@ -830,4 +831,248 @@ fn restart_preserves_online_book_provenance_and_reading_position() {
         Some("online"),
         "重启后 glow.db 中的 provenance 仍在"
     );
+}
+
+// ───────────────────── 维基文库检索（官方 MediaWiki list=search） ─────────────────────
+
+/// 官方 `action=query&list=search` 响应：`size` / `snippet` / 标题决定「像书」判定，
+/// 故意把「不像书」的条目放在前面，检验降噪排序。
+const WIKISOURCE_SEARCH_JSON: &str = r#"{"query":{"searchinfo":{"totalhits":3},"search":[
+{"pageid":11,"title":"判决书","snippet":"<span class=\"searchmatch\">某案判决全文</span>","size":300},
+{"pageid":22,"title":"桃花源記","snippet":"<span class=\"searchmatch\">晋太元中，武陵人捕鱼为业。</span>","size":4200},
+{"pageid":33,"title":"合同","snippet":"<span>甲方与乙方</span>","size":200}
+]}}"#;
+
+/// 登记一个指向回环 stub 的维基文库书源（端点只能回环，见 `with_loopback_base`）。
+fn wikisource_registry(stub: &StubServers) -> ProviderRegistry {
+    let mut registry = ProviderRegistry::new();
+    registry
+        .register(ProviderRegistration {
+            id: ProviderId::new("wikisource"),
+            source_name: "中文维基文库".into(),
+            docs_url: online::WIKISOURCE_DOCS_URL.into(),
+            tos_reviewed_at: "2026-12-18".into(),
+            allowed_hosts: vec!["127.0.0.1".into()],
+            auth: AuthState::Anonymous,
+            rate_limit_per_sec: 10,
+            burst: 10,
+            license: "CC BY-SA 4.0（需署名：维基文库贡献者）".into(),
+            provider: Arc::new(
+                WikisourceProvider::with_loopback_base(&stub.url("/w/api.php"))
+                    .expect("回环 stub 端点应被接受"),
+            ),
+        })
+        .expect("登记维基文库书源");
+    registry
+}
+
+#[test]
+fn wikisource_search_uses_official_list_search_and_ranks_book_like_entries_first() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_route(
+        "/w/api.php",
+        "application/json",
+        WIKISOURCE_SEARCH_JSON.as_bytes(),
+    );
+    let registry = wikisource_registry(stub);
+
+    // 1. 中文：只打一次官方 API，且是 list=search（不抓 HTML、不做镜像发现）。
+    let ctx = ProviderContext::new(
+        setup.data_dir().join("online-cache-wikisource-zh"),
+        NetworkPolicy::DevLoopback,
+        CLOCK_NOW,
+    );
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("桃花源")).unwrap();
+    assert_eq!(outcomes.len(), 1);
+    let outcome = &outcomes[0];
+    assert_eq!(outcome.provider.as_str(), "wikisource");
+    assert!(outcome.error.is_none(), "检索不应报错：{:?}", outcome.error);
+    assert!(!outcome.cached, "首次检索不应命中缓存");
+
+    let recorded = stub.recorded_requests_for("/w/api.php");
+    assert_eq!(recorded.len(), 1, "一次检索只允许一次官方 API 请求");
+    let request = &recorded[0];
+    assert_eq!(request.method, "GET");
+    assert!(request.body.is_empty(), "官方 API 是只读 GET，不带请求体");
+    let query = request.query.as_deref().unwrap_or_default();
+    for needle in [
+        "action=query",
+        "list=search",
+        "srsearch=%E6%A1%83%E8%8A%B1%E6%BA%90",
+        "srlimit=20",
+        "sroffset=0",
+        "format=json",
+        "formatversion=2",
+        "utf8=1",
+    ] {
+        assert!(query.contains(needle), "请求必须带 {needle}，实际：{query}");
+    }
+    assert_eq!(
+        request.header("user-agent").unwrap_or_default(),
+        netguard::DEFAULT_USER_AGENT,
+        "默认必须是诚实 UA（不编造联系方式）"
+    );
+
+    // 2. 降噪：像书排前、其余保持原相对顺序、不过滤。
+    let page = outcome.page.as_ref().expect("应有检索结果页");
+    assert_eq!(page.provider.as_str(), "wikisource");
+    assert_eq!(page.query, "桃花源");
+    assert_eq!(page.page, 1);
+    assert_eq!(page.total, Some(3), "searchinfo.totalhits 必须透出");
+    let titles: Vec<&str> = page.items.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec!["桃花源記", "判决书", "合同"],
+        "像书的排前，其余保持原相对顺序"
+    );
+    assert_eq!(page.items.len(), 3, "不像书的条目不得被丢弃");
+
+    let book = &page.items[0];
+    assert_eq!(
+        book.summary, "晋太元中，武陵人捕鱼为业。",
+        "HTML 标签必须剥离，且像书的条目不加标记"
+    );
+    assert_eq!(book.id.value, "22");
+    assert_eq!(book.author, "维基文库贡献者");
+    assert_eq!(book.language, "zh");
+    assert_eq!(book.source_name, "中文维基文库");
+    assert_eq!(
+        book.license.as_deref(),
+        Some("CC BY-SA 4.0（需署名：维基文库贡献者）")
+    );
+    assert_eq!(book.formats.len(), 1);
+    assert_eq!(book.formats[0].format, online::FORMAT_WIKISOURCE_JSON);
+    assert_eq!(book.formats[0].mime, "application/json");
+    assert_eq!(
+        book.formats[0].url_hash,
+        online::url_hash(&format!(
+            "{}?action=parse&pageid={}&prop=text&format=json&formatversion=2",
+            stub.url("/w/api.php"),
+            book.id.value
+        )),
+        "票据地址必须是同一官方 API 的 action=parse；只留哈希，不落真实 URL"
+    );
+    assert!(
+        page.items[1].summary.starts_with("（可能非书籍条目）"),
+        "{}",
+        page.items[1].summary
+    );
+    assert!(page.items[1].summary.contains("某案判决全文"));
+    assert!(page.items[2].summary.starts_with("（可能非书籍条目）"));
+
+    // 3. 同参再检索命中 TTL 缓存，不再打上游。
+    let again = online::search_all(&registry, &ctx, &SearchRequest::new("桃花源")).unwrap();
+    assert!(again[0].cached, "同参检索应命中 TTL 缓存");
+    assert_eq!(
+        stub.recorded_requests_for("/w/api.php").len(),
+        1,
+        "缓存命中不得再请求上游"
+    );
+
+    // 4. 第 2 页：sroffset = PAGE_SIZE。
+    let page2 = SearchRequest {
+        query: "桃花源".into(),
+        page: 2,
+        lang_hint: None,
+    };
+    let outcomes = online::search_all(&registry, &ctx, &page2).unwrap();
+    assert!(outcomes[0].error.is_none(), "{:?}", outcomes[0].error);
+    let recorded = stub.recorded_requests_for("/w/api.php");
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[1]
+            .query
+            .as_deref()
+            .unwrap_or_default()
+            .contains("sroffset=20"),
+        "第 2 页必须带 sroffset=20：{:?}",
+        recorded[1].query
+    );
+
+    // 5. 英文：独立缓存目录（缓存键不含 locale），标记与 provenance 走英文。
+    let en_ctx = ProviderContext::new(
+        setup.data_dir().join("online-cache-wikisource-en"),
+        NetworkPolicy::DevLoopback,
+        CLOCK_NOW,
+    )
+    .with_locale(Locale::EnUs)
+    .with_contact("glow@example.org");
+    let outcomes = online::search_all(&registry, &en_ctx, &SearchRequest::new("桃花源")).unwrap();
+    let page = outcomes[0].page.as_ref().expect("应有检索结果页");
+    assert_eq!(page.items[0].title, "桃花源記");
+    assert!(
+        page.items[1].summary.starts_with("(may not be a book)"),
+        "{}",
+        page.items[1].summary
+    );
+    assert_eq!(page.items[0].author, "Wikisource contributors");
+    assert_eq!(page.items[0].source_name, "Chinese Wikisource");
+    assert_eq!(
+        page.items[0].license.as_deref(),
+        Some("CC BY-SA 4.0 (attribution required: Wikisource contributors)")
+    );
+    let ua = stub.recorded_requests_for("/w/api.php")[2]
+        .header("user-agent")
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        ua.contains("contact: glow@example.org"),
+        "用户自己填的联系方式才拼进 UA：{ua}"
+    );
+}
+
+#[test]
+fn wikisource_search_rejects_empty_query_and_upstream_change_without_scraping() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_route(
+        "/w/api.php",
+        "application/json",
+        WIKISOURCE_SEARCH_JSON.as_bytes(),
+    );
+    let registry = wikisource_registry(stub);
+    let ctx = ProviderContext::new(
+        setup.data_dir().join("online-cache-wikisource-neg"),
+        NetworkPolicy::DevLoopback,
+        CLOCK_NOW,
+    );
+
+    // 空查询：直接拒绝，不发任何请求。
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("   ")).unwrap();
+    assert!(outcomes[0].page.is_none());
+    match outcomes[0].error.as_ref() {
+        Some(ProviderError::Invalid(message)) => {
+            assert!(contains_chinese(message), "必须是中文错误：{message}")
+        }
+        other => panic!("空查询应返回 Invalid，实际：{other:?}"),
+    }
+    assert_eq!(requests(stub, "/w/api.php"), 0, "空查询不得打上游");
+
+    // 上游结构变化（缺 query.search）：UpstreamChanged，不 panic、不重试。
+    stub.register_route(
+        "/w/api.php",
+        "application/json",
+        r#"{"query":{"searchinfo":{"totalhits":0}}}"#.as_bytes(),
+    );
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("桃花源")).unwrap();
+    assert_eq!(outcomes[0].error, Some(ProviderError::UpstreamChanged));
+    assert!(outcomes[0].page.is_none());
+    assert_eq!(requests(stub, "/w/api.php"), 1, "失败不得重试");
+
+    // 端点钉死：非回环地址构造不出 provider（生产改写不了官方端点，不做镜像发现）。
+    for base in [
+        online::WIKISOURCE_API,
+        "https://zh.wikisource.org.evil.example/w/api.php",
+        "http://192.168.1.10/w/api.php",
+    ] {
+        let err = WikisourceProvider::with_loopback_base(base)
+            .err()
+            .unwrap_or_else(|| panic!("非回环端点必须被拒绝：{base}"));
+        assert!(
+            matches!(err, ProviderError::Invalid(_)),
+            "应为 Invalid，实际：{err:?}"
+        );
+    }
+    assert_eq!(requests(stub, "/w/api.php"), 1, "端点校验不得发出任何请求");
 }

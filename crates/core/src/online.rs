@@ -4489,4 +4489,39 @@ mod tests {
         assert!(!wikisource_looks_like_a_book("合同", "甲方与乙方", None));
         assert_eq!(WIKISOURCE_BOOK_MIN_SIZE, 2000);
     }
+
+    #[test]
+    fn wikisource_loopback_seam_never_leaves_loopback() {
+        // 回环端点可用（单测 / e2e stub）。
+        for base in [
+            "http://127.0.0.1:9/w/api.php",
+            "http://localhost:9/w/api.php",
+            "http://[::1]:9/w/api.php",
+        ] {
+            let provider = WikisourceProvider::with_loopback_base(base)
+                .unwrap_or_else(|err| panic!("回环端点应被接受：{base}（{err}）"));
+            assert_eq!(provider.id.as_str(), "wikisource");
+        }
+        // 任何外部地址一律拒绝：生产构建改写不了官方端点（不做镜像发现）。
+        for base in [
+            WIKISOURCE_API,
+            "https://zh.wikisource.org.evil.example/w/api.php",
+            "http://192.168.1.10/w/api.php",
+            "http://198.18.0.7/w/api.php",
+            "ftp://127.0.0.1/w/api.php",
+        ] {
+            let err = WikisourceProvider::with_loopback_base(base)
+                .err()
+                .unwrap_or_else(|| panic!("非回环端点必须被拒绝：{base}"));
+            assert!(
+                matches!(err, ProviderError::Invalid(_)),
+                "应为 Invalid，实际：{err:?}"
+            );
+        }
+        // 生产构造器仍然钉死官方端点。
+        assert_eq!(
+            WikisourceProvider::new().parse_url("1"),
+            format!("{WIKISOURCE_API}?action=parse&pageid=1&prop=text&format=json&formatversion=2")
+        );
+    }
 }
