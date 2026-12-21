@@ -137,6 +137,9 @@ const pulseTimeline={
  removedAt:null as number|null,
  removedAtWall:null as number|null,
  reason:'',
+ // Frame callbacks that watched this pulse. A release with no frame callback at all means the
+ // wall-clock backstop did the work, which is the path this pulse must not depend on.
+ ticks:0,
 };
 
 type AnchorSnapshot={
@@ -3153,11 +3156,14 @@ function applyLocatePulse(text:string,cfi?:string){
   pulseTimeline.removedAt=null;
   pulseTimeline.removedAtWall=null;
   pulseTimeline.reason='';
+  pulseTimeline.ticks=0;
   doc.documentElement.setAttribute('data-glow-pulse',reduced?'static':'fade');
-  // The fade is a 1500ms time-driven animation, so the cleanup follows the same clock: a frame
-  // callback compares product timestamps and clears as soon as the fade has actually finished.
-  // A wall-clock timer stays behind it as the last resort (hidden tab, animation disabled,
-  // suspended frame callbacks), so the pulse can never outlive the contract.
+  // The fade is a 1500ms time-driven animation, so the cleanup follows the same clock instead of a
+  // wall-clock timer that can be delayed by whatever the main thread is doing. The CSS animation
+  // starts on the first frame after the attribute lands, so the frame callback below releases the
+  // highlight on the first frame at or after 1500ms - that can be a frame early relative to the
+  // paint, never late. A wall-clock timer stays behind it as the last resort (hidden tab, animation
+  // disabled, suspended frame callbacks) so the pulse can never outlive the contract.
   if(reduced){
    pulseTimer=setTimeout(()=>clearLocatePulse('static-timeout'),PULSE_STATIC_MS);
   }else{
@@ -3165,6 +3171,7 @@ function applyLocatePulse(text:string,cfi?:string){
    const tick=()=>{
     pulseRaf=0;
     if(pulseDoc!==doc)return;
+    pulseTimeline.ticks+=1;
     if(performance.now()-startedAt>=PULSE_FADE_MS){clearLocatePulse('animation-end');return;}
     pulseRaf=requestAnimationFrame(tick);
    };
