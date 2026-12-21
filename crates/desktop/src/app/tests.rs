@@ -11236,8 +11236,14 @@ fn online_classics_only_filter_is_default_off_hides_only_wikisource_non_classics
         );
         // 会话态：保存状态也不得写入筛选字段。
         app.save();
+        assert!(app.error.is_none(), "保存不得报错：{:?}", app.error);
     });
-    let saved = fs::read_to_string(root.join("state.json")).unwrap_or_default();
+    let saved = fs::read_to_string(root.join("state.json"))
+        .expect("app.save() 之后 state.json 必须存在，不能让「不持久化」断言空过");
+    assert!(
+        saved.contains("\"version\""),
+        "state.json 必须是真实状态快照（至少含 version）：{saved}"
+    );
     assert!(
         !saved.contains("online_classics_only") && !saved.contains("classics_only"),
         "筛选必须仅会话保存，不得写进 state.json"
@@ -11284,6 +11290,248 @@ fn online_classics_only_filter_is_default_off_hides_only_wikisource_non_classics
             "重置后必须恢复全部条目：{sel}"
         );
     }
+
+    // 英文界面分支：隐藏提示与开关文案必须走 EN，不能只测中文。
+    app.update_in(cx, |app, _, _| {
+        app.store.state.locale = i18n::Locale::EnUs.code().to_owned();
+        assert_eq!(app.locale(), i18n::Locale::EnUs);
+        assert_eq!(
+            app.online_hidden_notice_label(2),
+            "Hidden 2 non-classic entries · Show all"
+        );
+        // 与 `online_results_header` 里的开关 aria 文案同源。
+        assert_eq!(
+            app.tr("只看典籍（维基文库）", "Classics only (Wikisource)"),
+            "Classics only (Wikisource)"
+        );
+        app.store.state.locale = i18n::Locale::ZhCn.code().to_owned();
+        assert_eq!(app.locale(), i18n::Locale::ZhCn);
+    });
+}
+
+/// 纯键盘：Tab 到「只看典籍（维基文库）」开关 → Space/Enter 切换，
+/// Tab 到隐藏提示 → Enter/Space 一键恢复，且重置后焦点回到仍在的开关、Tab 继续前进。
+#[gpui::test]
+fn online_classics_filter_and_hidden_notice_are_keyboard_operable(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (window, app) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| test_app(store, window, cx))
+            })
+        })
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window, cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(1280.), px(1600.)));
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_results = vec![
+            online_classified_test_row(
+                "wikisource",
+                "22",
+                "山坡羊·潼關懷古",
+                "峰巒如聚，波濤如怒。",
+                Some(true),
+            ),
+            online_classified_test_row(
+                "wikisource",
+                "55",
+                "合同",
+                "（可能非书籍条目） 甲方与乙方",
+                Some(false),
+            ),
+            online_classified_test_row(
+                "wikisource",
+                "11",
+                "某市中级人民法院民事判决书",
+                "本院认为，被告人……",
+                Some(false),
+            ),
+            online_classified_test_row("openlibrary", "OL1", "Walden", "主题：Essays", None),
+            online_classified_test_row(
+                "wikisource",
+                "66",
+                "桃花源記",
+                "晋太元中，武陵人捕鱼为业。",
+                Some(true),
+            ),
+            online_classified_test_row(
+                "wikisource",
+                "88",
+                "静夜思",
+                "（可能非书籍条目） 床前明月光",
+                Some(true),
+            ),
+        ];
+        app.online_focus.rows = (0..6).map(|_| cx.focus_handle()).collect();
+        app.online_notice_state = OnlineNoticeState::Ready;
+        assert!(!app.online_classics_only, "筛选默认必须为关");
+    });
+    let chip_focus = app.read_with(&mut cx, |app, _| app.online_focus.source_chip.clone());
+    let row_focus = app.read_with(&mut cx, |app, _| app.online_focus.rows.clone());
+    let toggle_handle = app.read_with(&mut cx, |app, _| app.online_focus.classics_toggle.clone());
+
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+    };
+    // 键盘激活必须成对派发 KeyDown + KeyUp（只发 KeyDown 不会触发点击）。
+    let press = |cx: &mut VisualTestContext, key: &str| {
+        let keystroke =
+            cx.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        draw(cx);
+    };
+    let focused = |cx: &mut VisualTestContext| cx.update(|window, cx| window.focused(cx));
+    let tab_until = |cx: &mut VisualTestContext, target: &FocusHandle, label: &str| {
+        let mut steps = 0usize;
+        while cx.update(|window, cx| window.focused(cx)).as_ref() != Some(target) {
+            assert!(
+                steps < 64,
+                "{label}: Tab 未能到达该控件，焦点停在 {:?}",
+                cx.update(|window, cx| window.focused(cx))
+            );
+            cx.simulate_keystrokes("tab");
+            draw(cx);
+            steps += 1;
+        }
+    };
+    let assert_all_rows_visible = |cx: &mut VisualTestContext, label: &str| {
+        for sel in [
+            "online-row-0",
+            "online-row-1",
+            "online-row-2",
+            "online-row-3",
+            "online-row-4",
+            "online-row-5",
+        ] {
+            assert!(cx.debug_bounds(sel).is_some(), "{label}：{sel} 必须显示");
+        }
+        assert!(
+            cx.debug_bounds("online-hidden-notice").is_none(),
+            "{label}：隐藏提示必须卸载"
+        );
+    };
+    let assert_non_classic_rows_hidden = |cx: &mut VisualTestContext, label: &str| {
+        for sel in ["online-row-1", "online-row-2"] {
+            assert!(cx.debug_bounds(sel).is_none(), "{label}：{sel} 必须隐藏");
+        }
+        for sel in [
+            "online-row-0",
+            "online-row-3",
+            "online-row-4",
+            "online-row-5",
+        ] {
+            assert!(cx.debug_bounds(sel).is_some(), "{label}：{sel} 不得隐藏");
+        }
+        assert!(
+            cx.debug_bounds("online-hidden-notice").is_some(),
+            "{label}：隐藏提示必须挂载"
+        );
+    };
+
+    draw(&mut cx);
+    assert!(cx.debug_bounds("online-classics-toggle").is_some());
+    assert_all_rows_visible(&mut cx, "默认关");
+
+    // 锚点：书源角标紧挨在结果头之前，先 Tab 到角标，再 Tab 一格就是筛选开关。
+    tab_until(&mut cx, &chip_focus, "书源与许可角标");
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    let toggle_focus = focused(&mut cx).expect("Tab 必须把焦点交给「只看典籍（维基文库）」开关");
+    assert_eq!(
+        toggle_focus, toggle_handle,
+        "Tab 必须落在开关自己的焦点句柄上"
+    );
+    assert_ne!(toggle_focus, chip_focus);
+    assert!(
+        !row_focus.contains(&toggle_focus),
+        "开关不得借用结果行的焦点句柄"
+    );
+
+    // Space 打开筛选：状态翻转 + 非典籍行隐藏 + 提示挂载。
+    press(&mut cx, "space");
+    app.read_with(&mut cx, |app, _| {
+        assert!(app.online_classics_only, "Space 必须打开筛选");
+    });
+    assert_non_classic_rows_hidden(&mut cx, "Space 打开后");
+    assert_eq!(focused(&mut cx).as_ref(), Some(&toggle_handle));
+
+    // Tab 下一站是隐藏提示，Enter 一键恢复；提示卸载后焦点必须回到仍在的开关。
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    let notice_focus = focused(&mut cx).expect("Tab 必须把焦点交给隐藏提示");
+    assert_ne!(notice_focus, toggle_focus);
+    assert!(!row_focus.contains(&notice_focus));
+    press(&mut cx, "enter");
+    app.read_with(&mut cx, |app, _| {
+        assert!(!app.online_classics_only, "Enter 必须一键恢复");
+    });
+    assert_all_rows_visible(&mut cx, "Enter 重置后");
+    assert_eq!(
+        focused(&mut cx).as_ref(),
+        Some(&toggle_handle),
+        "重置后焦点必须回到「只看典籍（维基文库）」开关，不得落在已卸载的提示上"
+    );
+
+    // 没有键盘死胡同：重置后 Tab 必须从开关继续走到已挂载的控件，Shift+Tab 回到开关。
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    let after_reset = focused(&mut cx).expect("重置后 Tab 必须仍能移动焦点");
+    assert_ne!(after_reset, toggle_handle);
+    assert_ne!(after_reset, notice_focus);
+    assert!(
+        row_focus.contains(&after_reset),
+        "重置后 Tab 的下一站必须是已挂载的结果行，got {after_reset:?}"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    draw(&mut cx);
+    assert_eq!(
+        focused(&mut cx).as_ref(),
+        Some(&toggle_handle),
+        "Shift+Tab 必须回到「只看典籍（维基文库）」开关"
+    );
+
+    // Enter 同样能打开筛选，Space 同样能在提示上恢复。
+    press(&mut cx, "enter");
+    app.read_with(&mut cx, |app, _| {
+        assert!(app.online_classics_only, "Enter 必须也能打开筛选");
+    });
+    assert_non_classic_rows_hidden(&mut cx, "Enter 打开后");
+
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    assert_ne!(
+        focused(&mut cx).expect("Tab 必须把焦点交给隐藏提示"),
+        toggle_focus
+    );
+    press(&mut cx, "space");
+    app.read_with(&mut cx, |app, _| {
+        assert!(!app.online_classics_only, "Space 必须也能一键恢复");
+    });
+    assert_all_rows_visible(&mut cx, "Space 重置后");
+    assert_eq!(
+        focused(&mut cx).as_ref(),
+        Some(&toggle_handle),
+        "Space 重置后焦点同样必须回到开关"
+    );
 }
 
 #[gpui::test]

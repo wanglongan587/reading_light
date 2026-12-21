@@ -686,6 +686,8 @@ pub(super) struct OnlineFocusHandles {
     pub(super) tabs: Vec<FocusHandle>,
     pub(super) rows: Vec<FocusHandle>,
     pub(super) source_chip: FocusHandle,
+    /// 「只看典籍（维基文库）」开关：隐藏提示重置筛选后把焦点交回这里。
+    pub(super) classics_toggle: FocusHandle,
     pub(super) detail_title: FocusHandle,
     pub(super) detail_primary: FocusHandle,
     pub(super) detail_secondary: FocusHandle,
@@ -1717,6 +1719,7 @@ impl ReadingApp {
                 .collect(),
             rows: Vec::new(),
             source_chip: cx.focus_handle(),
+            classics_toggle: cx.focus_handle(),
             detail_title: cx.focus_handle(),
             detail_primary: cx.focus_handle(),
             detail_secondary: cx.focus_handle(),

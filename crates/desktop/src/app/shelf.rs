@@ -2620,7 +2620,7 @@ impl ReadingApp {
                         Toggled::False
                     })
                     .aria_label(toggle_label.to_owned())
-                    .tab_index(0)
+                    .track_focus(&self.online_focus.classics_toggle.clone().tab_stop(true))
                     .cursor_pointer()
                     .min_h(px(32.))
                     .gap_2()
@@ -2679,8 +2679,11 @@ impl ReadingApp {
             .border_color(self.border_subtle())
             .hover(|style| style.border_color(self.border_strong()))
             .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 this.online_classics_only = false;
+                // 提示自身会随筛选关闭而卸载；焦点必须当场交回仍挂载的开关，
+                // 否则焦点句柄落在已卸载元素上，Tab 不再前进。
+                window.focus(&this.online_focus.classics_toggle, cx);
                 cx.notify();
             }))
             .child(
