@@ -1101,8 +1101,18 @@ fn production_user_feed_policy_allows_registered_extra_download_host_across_host
         opds_feed_xml(&epub_on_other_host).into_bytes(),
     );
     let feed_url = stub.url("/opds/feed.xml");
+    let feed = OpdsFeedConfig {
+        id: "feed-cross-host".into(),
+        name: "跨主机书源".into(),
+        url: feed_url.clone(),
+        acknowledged: true,
+        extra_download_hosts: vec!["LOCALHOST".into()],
+    };
 
-    let ctx = production_ctx(&setup).with_user_feed_hosts(["127.0.0.1", "LOCALHOST"]);
+    // 与 desktop online_context() 同一条接线：从书源配置（目录主机 ∪ 额外下载主机）推导策略主机。
+    let ctx = production_ctx(&setup).with_user_feed_hosts(online::user_feed_hosts_from_feeds(
+        std::slice::from_ref(&feed),
+    ));
     assert_eq!(ctx.network, NetworkPolicy::Production);
     // 目录主机与显式登记的额外下载主机：仅各自这一台主机放宽为 UserFeed。
     assert_eq!(
@@ -1130,13 +1140,7 @@ fn production_user_feed_policy_allows_registered_extra_download_host_across_host
         );
     }
 
-    let registry = ProviderRegistry::with_user_opds_feeds(vec![OpdsFeedConfig {
-        id: "feed-cross-host".into(),
-        name: "跨主机书源".into(),
-        url: feed_url,
-        acknowledged: true,
-        extra_download_hosts: vec!["LOCALHOST".into()],
-    }]);
+    let registry = ProviderRegistry::with_user_opds_feeds(vec![feed]);
     let request = DownloadRequest {
         id: BookId {
             provider: ProviderId::new("user-opds"),
@@ -1186,16 +1190,26 @@ fn production_user_feed_policy_rejects_unregistered_and_unrelaxed_extra_hosts() 
         },
         format: None,
     };
-    let ctx = production_ctx(&setup).with_user_feed_hosts(["127.0.0.1", "localhost"]);
-
-    // ① 未登记 extra host：resolve_download 的主机白名单拒绝，不发 EPUB 请求。
-    let plain_registry = ProviderRegistry::with_user_opds_feeds(vec![OpdsFeedConfig {
+    let plain_feed = OpdsFeedConfig {
         id: "feed-cross-host".into(),
         name: "未登记下载主机".into(),
         url: feed_url.clone(),
         acknowledged: true,
         extra_download_hosts: Vec::new(),
-    }]);
+    };
+    let registered_feed = OpdsFeedConfig {
+        id: "feed-cross-host".into(),
+        name: "跨主机书源".into(),
+        url: feed_url,
+        acknowledged: true,
+        extra_download_hosts: vec!["LOCALHOST".into()],
+    };
+    let ctx = production_ctx(&setup).with_user_feed_hosts(online::user_feed_hosts_from_feeds(
+        std::slice::from_ref(&registered_feed),
+    ));
+
+    // ① 未登记 extra host：resolve_download 的主机白名单拒绝，不发 EPUB 请求。
+    let plain_registry = ProviderRegistry::with_user_opds_feeds(vec![plain_feed.clone()]);
     let err = online::resolve_download(&plain_registry, &ctx, &request).unwrap_err();
     assert!(
         matches!(err, ProviderError::Invalid(_)),
@@ -1207,14 +1221,11 @@ fn production_user_feed_policy_rejects_unregistered_and_unrelaxed_extra_hosts() 
     assert_eq!(requests(stub, "/opds/books/demo.epub"), 0);
 
     // ② 白名单登记了 extra host，但生产上下文只放宽目录主机：明文 http 仍被策略拒绝。
-    let registry = ProviderRegistry::with_user_opds_feeds(vec![OpdsFeedConfig {
-        id: "feed-cross-host".into(),
-        name: "跨主机书源".into(),
-        url: feed_url,
-        acknowledged: true,
-        extra_download_hosts: vec!["LOCALHOST".into()],
-    }]);
-    let ctx_without_extra = production_ctx(&setup).with_user_feed_hosts(["127.0.0.1"]);
+    let registry = ProviderRegistry::with_user_opds_feeds(vec![registered_feed]);
+    // 只从「未登记额外主机」的书源推导：user_feed_hosts 只有目录主机 127.0.0.1。
+    let ctx_without_extra = production_ctx(&setup).with_user_feed_hosts(
+        online::user_feed_hosts_from_feeds(std::slice::from_ref(&plain_feed)),
+    );
     assert_eq!(
         ctx_without_extra.policy_for(&epub_on_other_host),
         NetworkPolicy::Production,
