@@ -1133,6 +1133,21 @@ fn wikisource_search_rejects_empty_query_and_upstream_change_without_scraping() 
     assert!(outcomes[0].page.is_none());
     assert_eq!(requests(stub, "/w/api.php"), 1, "失败不得重试");
 
+    // 上游命中缺整数 pageid：不静默丢弃成空 Ok 页，而是 UpstreamChanged，不重试。
+    stub.register_route(
+        "/w/api.php",
+        "application/json",
+        r#"{"query":{"searchinfo":{"totalhits":1},"search":[{"title":"某书","snippet":"正文","size":3000}]}}"#.as_bytes(),
+    );
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("桃花源")).unwrap();
+    assert_eq!(outcomes[0].error, Some(ProviderError::UpstreamChanged));
+    assert!(outcomes[0].page.is_none());
+    assert_eq!(
+        requests(stub, "/w/api.php"),
+        2,
+        "缺 pageid 的命中必须报错，且只请求一次不重试"
+    );
+
     // 端点钉死：非回环地址构造不出 provider（生产改写不了官方端点，不做镜像发现）。
     for base in [
         online::WIKISOURCE_API,
@@ -1147,5 +1162,5 @@ fn wikisource_search_rejects_empty_query_and_upstream_change_without_scraping() 
             "应为 Invalid，实际：{err:?}"
         );
     }
-    assert_eq!(requests(stub, "/w/api.php"), 1, "端点校验不得发出任何请求");
+    assert_eq!(requests(stub, "/w/api.php"), 2, "端点校验不得发出任何请求");
 }

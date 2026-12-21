@@ -1409,32 +1409,62 @@ enum WikisourceHitTier {
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
 const WIKISOURCE_DOCUMENT_MARKERS: &[&str] = &[
     "民事判决书",
+    "民事判決書",
     "刑事判决书",
+    "刑事判決書",
     "行政判决书",
+    "行政判決書",
     "判决书",
+    "判決書",
     "裁定书",
+    "裁定書",
     "调解书",
+    "調解書",
     "决定书",
+    "決定書",
     "通知书",
+    "通知書",
+    "通知",
     "公告",
     "通告",
+    "通报",
+    "通報",
+    "公示",
     "批复",
+    "批復",
     "意见书",
+    "意見書",
     "意见",
+    "意見",
     "报告",
+    "報告",
     "方案",
     "办法",
+    "辦法",
     "规定",
+    "規定",
     "条例",
+    "條例",
     "细则",
+    "細則",
     "标准",
-    "指南",
+    "標準",
+    "操作指南",
+    "使用指南",
+    "办事指南",
+    "辦事指南",
+    "服务指南",
+    "服務指南",
     "目录",
+    "目錄",
     "索引",
     "纪要",
+    "紀要",
     "章程",
     "公约",
+    "公約",
     "声明",
+    "聲明",
 ];
 
 /// 「像书」的判据特征字（典籍 / 诗词 / 曲赋 / 演义章回 / 近体诗；不含「書」，
@@ -1776,9 +1806,10 @@ impl Provider for WikisourceProvider {
                 .and_then(|total| total.as_u64());
             let mut items: Vec<(WikisourceHitTier, BookSummary)> = Vec::new();
             for hit in hits {
-                let Some(pageid) = hit.get("pageid").and_then(|id| id.as_i64()) else {
-                    continue;
-                };
+                let pageid = hit
+                    .get("pageid")
+                    .and_then(|id| id.as_i64())
+                    .ok_or(ProviderError::UpstreamChanged)?;
                 let title = hit
                     .get("title")
                     .and_then(|title| title.as_str())
@@ -4757,6 +4788,29 @@ mod tests {
             "本院认为",
             Some(8_600)
         ));
+        // 繁体判决书与繁体公文特征同样沉底（不能因简体标记漏判而靠体积升为像书）。
+        assert_eq!(
+            wikisource_hit_tier("某區人民法院民事判決書", "本院認為", Some(8_600)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert!(!wikisource_looks_like_a_book(
+            "某區人民法院民事判決書",
+            "本院認為",
+            Some(8_600)
+        ));
+        // 单字书籍特征（传 / 集）不得遮蔽显式公文标题：公文判定先于书籍特征。
+        assert_eq!(
+            wikisource_hit_tier("关于开展全民阅读宣传活动的通知", "", Some(5_000)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert_eq!(
+            wikisource_hit_tier("关于征集全民阅读推广案例的通知", "", Some(5_000)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert_eq!(
+            wikisource_hit_tier("某年度阅读推广活动评选结果公示", "", Some(5_000)),
+            WikisourceHitTier::NonBookDocument
+        );
         assert_eq!(
             wikisource_hit_tier(
                 "关于公布第六批非物质文化遗产名录的公告",
@@ -4801,6 +4855,48 @@ mod tests {
                 "{title}"
             );
         }
+        for title in [
+            "最高人民法院刑事判決書",
+            "某區人民法院行政判決書",
+            "某案判決書",
+            "某法院民事裁定書",
+            "某人民調解委員會調解書",
+            "某局行政處罰決定書",
+            "某校錄取通知書",
+            "某府通知",
+            "某委通報",
+            "某年度評選結果公示",
+            "某委批復",
+            "某廳實施意見",
+            "某年度工作報告",
+            "某實施方案",
+            "某管理辦法",
+            "某規定",
+            "某條例",
+            "某實施細則",
+            "某行業標準",
+            "某總目錄",
+            "某篇目索引",
+            "某會議紀要",
+            "某章程",
+            "某公約",
+            "某聲明",
+        ] {
+            assert_eq!(
+                wikisource_hit_tier(title, "", Some(9_000)),
+                WikisourceHitTier::NonBookDocument,
+                "{title}"
+            );
+        }
+        // 「指南」单字过宽（如文天祥《指南錄》），只认现代复合词。
+        assert_ne!(
+            wikisource_hit_tier("指南錄", "", Some(300)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert_ne!(
+            wikisource_hit_tier("指南後錄", "", Some(300)),
+            WikisourceHitTier::NonBookDocument
+        );
         // 单字「函」只在公文式标题里生效，不误伤「函谷關記」这类典籍。
         assert_eq!(
             wikisource_hit_tier("关于商请协助的函", "", Some(5_000)),
