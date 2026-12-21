@@ -32,6 +32,32 @@ fn short_evidence_quote(quote: &str) -> String {
     }
 }
 
+/// 换音色后重新分句时，按 CFI 锚点找回「当前正在读的那一句」。
+///
+/// 旧实现直接把旧片段下标（`TtsStatus.segment_index`）套到重新分句的结果上；分句方式一变
+/// （实测一本 22 章的书：3701 段 → 5478 段）下标就不再对应同一句，切换音色会跳句。
+/// 现在先用当前片段的章节内字符偏移生成**可反向解析的 CFI 锚点**，再严格解析回新片段表；
+/// 锚点生成失败时退回与分句无关的偏移匹配，最后才保守钳制旧下标。
+pub(super) fn tts_resume_index_in(
+    parsed: &glow_core::book_context::ParsedEpubBook,
+    current: Option<&book_context::TtsSegment>,
+    previous_index: usize,
+    replanned: &[book_context::TtsSegment],
+) -> usize {
+    let clamp = || previous_index.min(replanned.len().saturating_sub(1));
+    let Some(current) = current else {
+        return clamp();
+    };
+    if let Ok(cfi) =
+        book_context::tts_position_cfi_in(parsed, current.chapter_index, current.char_start)
+        && let Ok(idx) = book_context::tts_segment_index_for_cfi_in(parsed, replanned, &cfi)
+    {
+        return idx;
+    }
+    book_context::tts_segment_index_at(replanned, current.chapter_index, current.char_start)
+        .unwrap_or_else(clamp)
+}
+
 impl ReadingApp {
     pub(super) fn inline_completion_book_id(&self) -> Option<String> {
         self.spoilers
@@ -1677,6 +1703,7 @@ impl ReadingApp {
                     &self.store.root,
                 );
                 self.stop_radio_if_playing();
+                self.tts_segments = segments.clone();
                 self.ensure_tts()
                     .start(segments, start_idx, voice, rate, 0.92, tts_cfg);
                 self.notice = Some(format!("正在召唤「{voice_label}」为您朗读当前章节…"));
@@ -1729,7 +1756,8 @@ impl ReadingApp {
                 self.save();
                 let label = tts::voice_by_id(&voice_id).label;
                 if self.tts_status.active {
-                    let resume_at = self.tts_status.segment_index;
+                    let previous_index = self.tts_status.segment_index;
+                    let current = self.tts_segments.get(previous_index).cloned();
                     if let Ok(book) = self
                         .store
                         .state
@@ -1745,13 +1773,16 @@ impl ReadingApp {
                                 .join(&book.id)
                                 .join("book.epub"),
                         )
-                        && let Ok((segs, _)) = book_context::extract_tts_segments(
-                            &bytes,
+                        && let Ok(parsed) = book_context::parse_epub_book(&bytes)
+                        && let Ok((segs, _)) = book_context::extract_tts_segments_in(
+                            &parsed,
                             book.location.as_ref().map(|l| l.cfi.as_str()),
                             book.chapter.as_deref(),
                             book.progress,
                         )
                     {
+                        let resume_at =
+                            tts_resume_index_in(&parsed, current.as_ref(), previous_index, &segs);
                         let rate = self.store.state.tts.rate;
                         let tts_cfg = tts::TtsRuntimeConfig::from_store(
                             &self.store.state.tts,
@@ -1759,6 +1790,7 @@ impl ReadingApp {
                             &self.store.load_secrets(),
                             &self.store.root,
                         );
+                        self.tts_segments = segs.clone();
                         self.ensure_tts()
                             .start(segs, resume_at, voice_id, rate, 0.92, tts_cfg);
                     }

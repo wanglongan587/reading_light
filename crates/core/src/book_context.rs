@@ -51,11 +51,19 @@ pub struct VerifiedPassageScope {
     pub truncated_selection: bool,
 }
 
+/// 一句可朗读片段。
+///
+/// `char_start` / `char_end` 是片段在本章规范化文本里的**字符**偏移（与 [`VerifiedCfiSpan`]
+/// 同一坐标系：段落之间占 1 个分隔字符），`char_end` 不含。偏移与分句方式无关，因此重新分句后
+/// 仍可用它（或由它生成的 CFI 锚点）找回同一句，见 [`tts_segment_index_at`] /
+/// [`tts_segment_index_for_cfi`]。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TtsSegment {
     pub chapter_index: usize,
     pub chapter_title: String,
     pub text: String,
+    pub char_start: usize,
+    pub char_end: usize,
 }
 
 struct SpineChapterMeta {
@@ -1172,11 +1180,21 @@ pub fn extract_tts_segments(
     progress: Option<f32>,
 ) -> Result<(Vec<TtsSegment>, usize)> {
     let parsed = parse_epub_book(epub_bytes)?;
+    extract_tts_segments_in(&parsed, current_cfi, current_chapter, progress)
+}
+
+/// 同 [`extract_tts_segments`]，但复用已解析的书（重新分句 + 按 CFI 续播时只需解析一次）。
+pub fn extract_tts_segments_in(
+    parsed: &ParsedEpubBook,
+    current_cfi: Option<&str>,
+    current_chapter: Option<&str>,
+    progress: Option<f32>,
+) -> Result<(Vec<TtsSegment>, usize)> {
     let chapters: Vec<&BookChapter> = parsed.chapters.iter().map(|m| &m.chapter).collect();
     let start_chapter_idx = current_cfi
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|cfi| resolve_cfi_in_parsed(&parsed, cfi).ok())
+        .and_then(|cfi| resolve_cfi_in_parsed(parsed, cfi).ok())
         .map(|span| span.chapter_index)
         .or_else(|| {
             current_chapter
@@ -1198,6 +1216,7 @@ pub fn extract_tts_segments(
         if ci == start_chapter_idx {
             start_segment_idx = segments.len();
         }
+        let mut para_base = 0usize;
         for para in &ch.paragraphs {
             for planned in crate::segment::plan_segments(para, 200) {
                 if planned.text.chars().count() >= 2 {
@@ -1205,14 +1224,179 @@ pub fn extract_tts_segments(
                         chapter_index: ci,
                         chapter_title: ch.title.clone(),
                         text: planned.text,
+                        char_start: para_base + planned.char_start,
+                        char_end: para_base + planned.char_end,
                     });
                 }
             }
+            para_base += para.chars().count() + 1;
         }
     }
     ensure!(!segments.is_empty(), "本书没有可供朗读的正文段落");
     let start_idx = start_segment_idx.min(segments.len() - 1);
     Ok((segments, start_idx))
+}
+
+/// 在片段表里定位「包含或紧跟」某个章节内字符偏移的片段下标。
+///
+/// 命中规则（与分句方式无关，因此换一套分句结果也能落回同一句）：
+/// 1. 片段区间包含该偏移（`char_start <= offset < char_end`）→ 直接命中；
+/// 2. 否则取该章里第一个起点在该偏移之后的片段（不倒退、不重复已读内容）；
+/// 3. 偏移已越过该章全部片段 → 取该章最后一个片段；
+/// 4. 该章没有任何片段 → `None`（由调用方决定回退策略）。
+pub fn tts_segment_index_at(
+    segments: &[TtsSegment],
+    chapter_index: usize,
+    char_offset: usize,
+) -> Option<usize> {
+    let mut next = None;
+    let mut last = None;
+    for (idx, seg) in segments.iter().enumerate() {
+        if seg.chapter_index != chapter_index {
+            continue;
+        }
+        if seg.char_start <= char_offset && char_offset < seg.char_end {
+            return Some(idx);
+        }
+        if next.is_none() && seg.char_start > char_offset {
+            next = Some(idx);
+        }
+        last = Some(idx);
+    }
+    next.or(last)
+}
+
+/// 为「章节内字符偏移」生成 CFI 锚点，并要求它能被 [`resolve_cfi_in_epub`] 反向解析回同一位置。
+///
+/// 锚点指向真实文本节点与 UTF-16 偏移，因此与分句结果无关；无法生成可反向解析的锚点时报错，
+/// 调用方应回退到 [`tts_segment_index_at`] 的偏移匹配，而不是猜一个下标。
+pub fn tts_position_cfi(
+    epub_bytes: &[u8],
+    chapter_index: usize,
+    char_offset: usize,
+) -> Result<String> {
+    let parsed = parse_epub_book(epub_bytes)?;
+    char_anchor_cfi(&parsed, chapter_index, char_offset)
+}
+
+/// 同 [`tts_position_cfi`]，但复用已解析的书。
+pub fn tts_position_cfi_in(
+    parsed: &ParsedEpubBook,
+    chapter_index: usize,
+    char_offset: usize,
+) -> Result<String> {
+    char_anchor_cfi(parsed, chapter_index, char_offset)
+}
+
+/// 严格解析 CFI 并映射到片段下标：按 CFI 续播，不依赖任何旧片段序号。
+pub fn tts_segment_index_for_cfi(
+    epub_bytes: &[u8],
+    segments: &[TtsSegment],
+    cfi: &str,
+) -> Result<usize> {
+    let parsed = parse_epub_book(epub_bytes)?;
+    tts_segment_index_for_cfi_in(&parsed, segments, cfi)
+}
+
+/// 同 [`tts_segment_index_for_cfi`]，但复用已解析的书。
+pub fn tts_segment_index_for_cfi_in(
+    parsed: &ParsedEpubBook,
+    segments: &[TtsSegment],
+    cfi: &str,
+) -> Result<usize> {
+    let span = resolve_cfi_in_parsed(parsed, cfi)?;
+    tts_segment_index_at(segments, span.chapter_index, span.start_char)
+        .with_context(|| format!("CFI 指向的第 {} 章没有可朗读的片段", span.chapter_index))
+}
+
+/// 在 `node` 子树里收集「能解析到 `target` 章节内字符偏移」的 CFI 内容路径。
+///
+/// 路径形态与 [`resolve_dom_path_offset`] 严格对应：元素步骤为偶数（1 起），终点文本步骤为
+/// `/{2k+1}:{utf16 偏移}`，其中 `k` 是该文本节点之前出现过的元素子节点个数。
+fn collect_text_paths_for_offset(
+    indexed: &IndexedXhtml,
+    node: &markup5ever_rcdom::Handle,
+    path: &mut Vec<usize>,
+    target: usize,
+    out: &mut Vec<String>,
+) {
+    use markup5ever_rcdom::NodeData;
+
+    let mut chunk_idx = 0usize;
+    let mut chunk_utf16 = 0usize;
+    let mut elem_idx = 0usize;
+    for child in node.children.borrow().iter() {
+        match &child.data {
+            NodeData::Text { contents } => {
+                let key = Rc::as_ptr(child) as usize;
+                let utf16_len = contents.borrow().encode_utf16().count();
+                if let Some(map) = indexed.text_utf16_map.get(&key)
+                    && let Some(local) = map.iter().position(|v| *v == target)
+                {
+                    let mut content = String::new();
+                    for idx in path.iter() {
+                        content.push_str(&format!("/{}", idx * 2));
+                    }
+                    content.push_str(&format!("/{}:{}", chunk_idx * 2 + 1, chunk_utf16 + local));
+                    out.push(content);
+                }
+                chunk_utf16 += utf16_len;
+            }
+            NodeData::Element { .. } => {
+                elem_idx += 1;
+                path.push(elem_idx);
+                collect_text_paths_for_offset(indexed, child, path, target, out);
+                path.pop();
+                chunk_idx += 1;
+                chunk_utf16 = 0;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 为章节内字符偏移生成可反向解析的 CFI 锚点（生成后立即回验，失败即报错）。
+fn char_anchor_cfi(
+    parsed: &ParsedEpubBook,
+    chapter_index: usize,
+    char_offset: usize,
+) -> Result<String> {
+    use markup5ever_rcdom::NodeData;
+
+    let meta = parsed
+        .chapters
+        .get(chapter_index)
+        .with_context(|| format!("章节索引 {chapter_index} 超出本书范围"))?;
+    let indexed = index_xhtml(&meta.xhtml);
+    let html_root = indexed
+        .dom
+        .document
+        .children
+        .borrow()
+        .iter()
+        .find(|n| matches!(n.data, NodeData::Element { .. }))
+        .cloned()
+        .context("章节缺少根元素")?;
+
+    let mut paths = Vec::new();
+    let mut path = Vec::new();
+    collect_text_paths_for_offset(&indexed, &html_root, &mut path, char_offset, &mut paths);
+
+    for content_path in paths {
+        let cfi = format!(
+            "epubcfi(/{}/{}!{})",
+            parsed.spine_element_step,
+            (meta.spine_index + 1) * 2,
+            content_path
+        );
+        if let Ok(span) = resolve_cfi_in_parsed(parsed, &cfi)
+            && span.chapter_index == chapter_index
+            && span.start_char == char_offset
+        {
+            return Ok(cfi);
+        }
+    }
+    bail!("无法为第 {chapter_index} 章字符偏移 {char_offset} 生成可反向解析的 CFI 锚点")
 }
 
 /// Offline zero-API-key preview builder so users can immediately inspect the Spoiler-Free Recap
@@ -2366,6 +2550,166 @@ mod tests {
         assert_eq!(segments[start_idx].chapter_title, "第二章");
         assert!(segments[..start_idx].iter().all(|s| s.chapter_index < 1));
         assert!(segments[start_idx..].iter().all(|s| s.chapter_index >= 1));
+    }
+
+    /// 接线前的分句方式：按固定字数硬切（模拟旧 `split_into_tts_chunks`），
+    /// 用来证明「按片段下标续播」在分句方式变化后会跳句。
+    fn legacy_chunk_segments(epub: &[u8], max_chars: usize) -> Vec<TtsSegment> {
+        let chapters = extract_epub_chapters(epub).unwrap();
+        let mut out = Vec::new();
+        for ch in &chapters {
+            let mut base = 0usize;
+            for para in &ch.paragraphs {
+                let chars: Vec<char> = para.chars().collect();
+                let mut start = 0usize;
+                while start < chars.len() {
+                    let end = (start + max_chars).min(chars.len());
+                    let text: String = chars[start..end].iter().collect();
+                    if text.chars().count() >= 2 {
+                        out.push(TtsSegment {
+                            chapter_index: ch.index,
+                            chapter_title: ch.title.clone(),
+                            text,
+                            char_start: base + start,
+                            char_end: base + end,
+                        });
+                    }
+                    start = end;
+                }
+                base += para.chars().count() + 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tts_segments_expose_chapter_char_offsets() {
+        let epub = text_epub(
+            "# 第一章\n第一句话慢慢铺开。第二句话继续温柔流淌。\n第二段也在这里，安静地收束。",
+            "测试书",
+            "作者",
+        )
+        .unwrap();
+        let (segments, _) = extract_tts_segments(&epub, None, None, None).unwrap();
+        let chapters = extract_epub_chapters(&epub).unwrap();
+        assert!(segments.len() >= 4);
+        for seg in &segments {
+            let chapter = &chapters[seg.chapter_index];
+            let slice: String = chapter
+                .text
+                .chars()
+                .skip(seg.char_start)
+                .take(seg.char_end - seg.char_start)
+                .collect();
+            assert_eq!(slice, seg.text, "偏移必须指向本章规范化文本里的同一段文字");
+        }
+    }
+
+    #[test]
+    fn tts_segment_index_at_covers_containment_gaps_and_chapter_bounds() {
+        let seg = |chapter_index: usize, char_start: usize, char_end: usize| TtsSegment {
+            chapter_index,
+            chapter_title: format!("第 {} 章", chapter_index + 1),
+            text: "片段".into(),
+            char_start,
+            char_end,
+        };
+        let segments = vec![
+            seg(0, 0, 3),
+            seg(0, 4, 9), // 3..4 是被过滤掉的短片段留下的空隙
+            seg(1, 0, 4),
+        ];
+        assert_eq!(tts_segment_index_at(&segments, 0, 0), Some(0));
+        assert_eq!(tts_segment_index_at(&segments, 0, 2), Some(0));
+        assert_eq!(
+            tts_segment_index_at(&segments, 0, 3),
+            Some(1),
+            "空隙里不倒退，取下一段"
+        );
+        assert_eq!(tts_segment_index_at(&segments, 0, 4), Some(1));
+        assert_eq!(tts_segment_index_at(&segments, 0, 8), Some(1));
+        assert_eq!(
+            tts_segment_index_at(&segments, 0, 99),
+            Some(1),
+            "越过本章末尾取本章最后一段"
+        );
+        assert_eq!(tts_segment_index_at(&segments, 1, 2), Some(2));
+        assert_eq!(
+            tts_segment_index_at(&segments, 7, 0),
+            None,
+            "没有片段的章节返回 None"
+        );
+    }
+
+    #[test]
+    fn tts_position_cfi_round_trips_to_the_same_segment() {
+        let epub = text_epub(
+            "# 第一章\n第一句话慢慢铺开。第二句话继续温柔流淌。第三句话在这里收束。\n# 第二章\n这里开启了新的旅程。夜里很安静。",
+            "测试书",
+            "作者",
+        )
+        .unwrap();
+        let (segments, _) = extract_tts_segments(&epub, None, None, None).unwrap();
+        for (idx, seg) in segments.iter().enumerate() {
+            let cfi = tts_position_cfi(&epub, seg.chapter_index, seg.char_start)
+                .unwrap_or_else(|e| panic!("第 {idx} 段应能生成可反向解析的锚点：{e}"));
+            let span = resolve_cfi_in_epub(&epub, &cfi).unwrap();
+            assert_eq!(span.chapter_index, seg.chapter_index);
+            assert_eq!(span.start_char, seg.char_start);
+            assert_eq!(
+                tts_segment_index_for_cfi(&epub, &segments, &cfi).unwrap(),
+                idx,
+                "按 CFI 续播必须回到同一句"
+            );
+        }
+        assert!(tts_segment_index_for_cfi(&epub, &segments, "epubcfi(/6/99!/4/2/1:0)").is_err());
+    }
+
+    #[test]
+    fn tts_resume_by_cfi_survives_a_different_segmentation() {
+        let body = "第一句话慢慢铺开，像夜里的一盏灯。第二句话继续温柔流淌，落在窗台上。第三句话在这里收束，留下一室安静。第四句话又轻轻响起，像远处的风。第五句话把故事带到远方。第六句话说完就安静了。";
+        let epub = text_epub(
+            &format!("# 第一章\n{body}\n第二段接着往下说，字数足够多，可以撑起更多的片段。"),
+            "测试书",
+            "作者",
+        )
+        .unwrap();
+        let (replanned, _) = extract_tts_segments(&epub, None, None, None).unwrap();
+        let legacy = legacy_chunk_segments(&epub, 12);
+        assert!(
+            legacy.len() != replanned.len(),
+            "两套分句的片段数必须不同：legacy={} replanned={}",
+            legacy.len(),
+            replanned.len()
+        );
+
+        let mut anchored = 0usize;
+        let mut drifted = 0usize;
+        for (legacy_idx, seg) in legacy.iter().enumerate() {
+            let Ok(cfi) = tts_position_cfi(&epub, seg.chapter_index, seg.char_start) else {
+                continue;
+            };
+            let expected = replanned
+                .iter()
+                .position(|s| {
+                    s.chapter_index == seg.chapter_index
+                        && s.char_start <= seg.char_start
+                        && seg.char_start < s.char_end
+                })
+                .expect("旧片段起点必须落在某个新片段里");
+            // 新行为：按 CFI 续播 → 总是落回包含该位置的同一句。
+            let by_cfi = tts_segment_index_for_cfi(&epub, &replanned, &cfi).unwrap();
+            assert_eq!(by_cfi, expected, "按 CFI 续播必须回到同一句");
+            // 旧行为：把旧片段下标直接套到新分句结果上。
+            let by_index = legacy_idx.min(replanned.len() - 1);
+            if by_index != expected {
+                drifted += 1;
+                assert_ne!(replanned[by_index].text, replanned[expected].text);
+            }
+            anchored += 1;
+        }
+        assert!(anchored > 0, "至少要有一个旧片段能生成可反向解析的锚点");
+        assert!(drifted > 0, "按旧下标续播必须被证明会跳句");
     }
 
     #[test]
