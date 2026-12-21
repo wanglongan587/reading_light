@@ -3814,10 +3814,7 @@ mod tests {
             vec!["plain", "verified", "unverified"],
             "开关打开后未核验源也纳入；source: None 的书两种情况下都在"
         );
-        assert_eq!(
-            crate::model::SyncSettings::default().include_unverified_sources,
-            false
-        );
+        assert!(!crate::model::SyncSettings::default().include_unverified_sources);
     }
 
     #[test]
