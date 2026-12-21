@@ -124,7 +124,23 @@ const PULSE_FADE_MS=1500;
 const PULSE_REMOVE_MS=1560;
 const PULSE_STATIC_MS=2000;
 let pulseTimer:ReturnType<typeof setTimeout>|undefined;
+let pulseRaf=0;
 let pulseDoc:Document|null=null;
+// Product-side timeline of the last locate pulse, surfaced through __glowDebug. The visual fade is
+// PULSE_FADE_MS; the "gone within 1.6s" contract is a property of this clock, so it has to be
+// observable here instead of being inferred from how fast a probe can round-trip into the frame.
+const pulseTimeline={
+ count:0,
+ mode:'' as ''|'fade'|'static',
+ appliedAt:0,
+ appliedAtWall:0,
+ removedAt:null as number|null,
+ removedAtWall:null as number|null,
+ reason:'',
+ // Frame callbacks that watched this pulse. A release with no frame callback at all means the
+ // wall-clock backstop did the work, which is the path this pulse must not depend on.
+ ticks:0,
+};
 
 type AnchorSnapshot={
  sectionIndex:number;
@@ -3036,10 +3052,16 @@ type PulseWindow=Window&{
  CSS?:{highlights?:{set:(name:string,value:unknown)=>void;delete:(name:string)=>boolean;has?:(name:string)=>boolean}};
  Highlight?:new(...ranges:AbstractRange[])=>unknown;
 };
-function clearLocatePulse(){
+function clearLocatePulse(reason='sync'){
  if(pulseTimer!==undefined){clearTimeout(pulseTimer);pulseTimer=undefined;}
+ if(pulseRaf){cancelAnimationFrame(pulseRaf);pulseRaf=0;}
  const doc=pulseDoc;
  pulseDoc=null;
+ if(doc){
+  pulseTimeline.removedAt=performance.now();
+  pulseTimeline.removedAtWall=Date.now();
+  pulseTimeline.reason=reason;
+ }
  if(!doc)return;
  try{
   const view=doc.defaultView as unknown as PulseWindow|null;
@@ -3127,8 +3149,35 @@ function applyLocatePulse(text:string,cfi?:string){
   }catch{continue;}
   pulseDoc=doc;
   const reduced=Boolean(theme?.reduced_motion);
+  pulseTimeline.count+=1;
+  pulseTimeline.mode=reduced?'static':'fade';
+  pulseTimeline.appliedAt=performance.now();
+  pulseTimeline.appliedAtWall=Date.now();
+  pulseTimeline.removedAt=null;
+  pulseTimeline.removedAtWall=null;
+  pulseTimeline.reason='';
+  pulseTimeline.ticks=0;
   doc.documentElement.setAttribute('data-glow-pulse',reduced?'static':'fade');
-  pulseTimer=setTimeout(clearLocatePulse,reduced?PULSE_STATIC_MS:PULSE_REMOVE_MS);
+  // The fade is a 1500ms time-driven animation, so the cleanup follows the same clock instead of a
+  // wall-clock timer that can be delayed by whatever the main thread is doing. The CSS animation
+  // starts on the first frame after the attribute lands, so the frame callback below releases the
+  // highlight on the first frame at or after 1500ms - that can be a frame early relative to the
+  // paint, never late. A wall-clock timer stays behind it as the last resort (hidden tab, animation
+  // disabled, suspended frame callbacks) so the pulse can never outlive the contract.
+  if(reduced){
+   pulseTimer=setTimeout(()=>clearLocatePulse('static-timeout'),PULSE_STATIC_MS);
+  }else{
+   const startedAt=pulseTimeline.appliedAt;
+   const tick=()=>{
+    pulseRaf=0;
+    if(pulseDoc!==doc)return;
+    pulseTimeline.ticks+=1;
+    if(performance.now()-startedAt>=PULSE_FADE_MS){clearLocatePulse('animation-end');return;}
+    pulseRaf=requestAnimationFrame(tick);
+   };
+   pulseRaf=requestAnimationFrame(tick);
+   pulseTimer=setTimeout(()=>clearLocatePulse('timeout'),PULSE_REMOVE_MS);
+  }
   announceLive(t('已定位到这一句','Located this line'));
   return;
  }
@@ -3335,7 +3384,7 @@ function checkRestoreState(preCfi:string,expectedMode:string){
  };
 }
 // Read-only probes for native smoke & failure diagnostics; never part of the bridge.
-(window as any).__glowDebug=()=>({cfi:currentCfi,endCfi:currentEndCfi,href:currentHref,mode,manager:String(rendition?.settings?.manager||''),displayedPage,displayedTotal,visibleAnchors:collectVisibleAnchors(),failed:readerFailed,searchGen:searchGeneration,locationSeq,hidden:document.hidden,readerWidth:reader.clientWidth,readerHeight:reader.clientHeight,pendingReflow,pendingModeRemount,atBookEnd:isLastReadableContentVisible(),iframeCount:reader.querySelectorAll('iframe').length,activeEndSelectionCfi,activeSelectionReversed,lastFailure:failureContext,failures:failureLog.slice(-8),status:status.textContent,offlineDictCount:OFFLINE_DICT.length,marginMarkerCount:marginMarkers.childElementCount});
+(window as any).__glowDebug=()=>({cfi:currentCfi,endCfi:currentEndCfi,href:currentHref,mode,manager:String(rendition?.settings?.manager||''),displayedPage,displayedTotal,visibleAnchors:collectVisibleAnchors(),failed:readerFailed,searchGen:searchGeneration,locationSeq,hidden:document.hidden,readerWidth:reader.clientWidth,readerHeight:reader.clientHeight,pendingReflow,pendingModeRemount,atBookEnd:isLastReadableContentVisible(),iframeCount:reader.querySelectorAll('iframe').length,pulse:{...pulseTimeline},activeEndSelectionCfi,activeSelectionReversed,lastFailure:failureContext,failures:failureLog.slice(-8),status:status.textContent,offlineDictCount:OFFLINE_DICT.length,marginMarkerCount:marginMarkers.childElementCount});
 (window as any).__glowCheckRestore=checkRestoreState;
 (window as any).__glowLayoutProbe=()=>{
  const {vw,vh}=viewportBounds();

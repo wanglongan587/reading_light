@@ -1976,20 +1976,59 @@ test('a locate pulse marks the target line once, fades out, and leaves no DOM or
   }
   return null;
  };
+ const pulseTimeline=()=>page.evaluate(()=>(window as any).__glowDebug().pulse as {count:number;mode:string;appliedAt:number;appliedAtWall:number;removedAt:number|null;removedAtWall:number|null;reason:string;ticks:number});
+ // The contract is a lifetime, so it is read from the reader's monotonic clock; the wall-clock
+ // stamps stay in the timeline for diagnostics but are not asserted on (a system clock step during
+ // the fade must not be able to move the gate).
+ const pulseLifetime=(timeline:{appliedAt:number;removedAt:number|null})=>{
+  expect(timeline.removedAt).not.toBeNull();
+  return (timeline.removedAt as number)-timeline.appliedAt;
+ };
+
+ // The highlight registry is per-document, so the residue count has to be read inside the chapter frames.
+ const registrySize=async()=>{
+  let total=0;
+  for(const frame of page.frames().filter(f=>f.parentFrame()!==null)){
+   total+=await frame.evaluate(()=>Number((window as any).CSS?.highlights?.size??0)).catch(()=>0);
+  }
+  return total;
+ };
+ const baselineHighlights=await registrySize();
 
  // Case-insensitive pulse text that spans whitespace inside the chapter
  await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:target.href,pulse:'希望像 一粒种子'});
  await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
- const detectedAt=Date.now();
  const live=(await findPulse())!;
  expect(live.text.replace(/\s+/g,'')).toContain('希望像一粒种子');
  expect(live.attr).toBe('fade');
  expect(live.alpha).toBe(1);
  expect(live.pulseNodes).toBe(0);
+ // The pulse counts as applied once, and keeps its own product-side timeline
+ const applied=await pulseTimeline();
+ expect(applied.mode).toBe('fade');
+ expect(applied.count).toBe(1);
+ expect(applied.removedAtWall).toBeNull();
+ expect(await registrySize()).toBe(baselineHighlights+1);
 
- // Fully removed again inside the 1.6s budget
- await expect.poll(async()=>Boolean(await findPulse()),{timeout:2000,intervals:[40]}).toBe(false);
- expect(Date.now()-detectedAt).toBeLessThanOrEqual(1600);
+ // Fully removed again inside the 1.6s budget. The budget is a property of the reader's clock: a
+ // probe has to round-trip into the chapter frame, so it only observes "gone" tens of milliseconds
+ // after the reader already cleared the pulse. Measuring the budget from the first observation
+ // therefore asserts on probe latency instead of on the reader (that is what used to slip to
+ // ~1.61s under load), so the lifetime is read from the product timeline.
+ await expect.poll(async()=>Boolean(await findPulse()),{timeout:2500,intervals:[40]}).toBe(false);
+ const settled=await pulseTimeline();
+ expect(settled.count).toBe(1);
+ expect(settled.removedAtWall).not.toBeNull();
+ // Frame callbacks have to be what watches the pulse: a reader that went back to relying only on a
+ // wall-clock timer records no frame at all. Which of the two then wins the last frame is a race
+ // that depends on load, so the reason is only required to be one of them - the lifetime bound
+ // below is the actual contract.
+ expect(settled.ticks).toBeGreaterThan(0);
+ expect(['animation-end','timeout']).toContain(settled.reason);
+ const visibleFor=pulseLifetime(settled);
+ expect(visibleFor,`pulse stayed ${visibleFor}ms (product clock)`).toBeGreaterThanOrEqual(1450);
+ expect(visibleFor,`pulse stayed ${visibleFor}ms (product clock)`).toBeLessThanOrEqual(1600);
+ expect(await registrySize()).toBe(baselineHighlights);
  for(const frame of page.frames().filter(f=>f.parentFrame()!==null)){
   const after=await frame.evaluate(()=>({
    registered:Boolean((window as any).CSS?.highlights?.get?.('glow-locate-pulse')),
@@ -2006,6 +2045,20 @@ test('a locate pulse marks the target line once, fades out, and leaves no DOM or
  await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
  const fallback=(await findPulse())!;
  expect(fallback.text).toContain('希望像一粒种子');
+ // A second locate replaces the pulse rather than stacking a second mark, and it also honours the
+ // same 1.6s contract and leaves the same empty registry behind.
+ expect((await pulseTimeline()).count).toBe(2);
+ expect(await registrySize()).toBe(baselineHighlights+1);
+ await expect.poll(async()=>Boolean(await findPulse()),{timeout:2500,intervals:[40]}).toBe(false);
+ const replaced=await pulseTimeline();
+ expect(replaced.count).toBe(2);
+ expect(replaced.removedAtWall).not.toBeNull();
+ expect(replaced.ticks).toBeGreaterThan(0);
+ expect(['animation-end','timeout']).toContain(replaced.reason);
+ const replacedFor=pulseLifetime(replaced);
+ expect(replacedFor,`second pulse stayed ${replacedFor}ms (product clock)`).toBeGreaterThanOrEqual(1450);
+ expect(replacedFor,`second pulse stayed ${replacedFor}ms (product clock)`).toBeLessThanOrEqual(1600);
+ expect(await registrySize()).toBe(baselineHighlights);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
 });
 
