@@ -835,12 +835,16 @@ fn restart_preserves_online_book_provenance_and_reading_position() {
 
 // ───────────────────── 维基文库检索（官方 MediaWiki list=search） ─────────────────────
 
-/// 官方 `action=query&list=search` 响应：`size` / `snippet` / 标题决定「像书」判定，
-/// 故意把「不像书」的条目放在前面，检验降噪排序。
-const WIKISOURCE_SEARCH_JSON: &str = r#"{"query":{"searchinfo":{"totalhits":3},"search":[
-{"pageid":11,"title":"判决书","snippet":"<span class=\"searchmatch\">某案判决全文</span>","size":300},
-{"pageid":22,"title":"桃花源記","snippet":"<span class=\"searchmatch\">晋太元中，武陵人捕鱼为业。</span>","size":4200},
-{"pageid":33,"title":"合同","snippet":"<span>甲方与乙方</span>","size":200}
+/// 官方 `action=query&list=search` 响应：标题 / 摘要 / `size` 共同决定三级降噪排序，
+/// 故意把大体积民事判决书与官方公告放在上游前面，典籍 / 诗词体积小或中等，检验不丢弃且可解释。
+const WIKISOURCE_SEARCH_JSON: &str = r#"{"query":{"searchinfo":{"totalhits":7},"search":[
+{"pageid":11,"title":"某市中级人民法院民事判决书","snippet":"<span class=\"searchmatch\">本院认为</span>，被告人……","size":8600},
+{"pageid":22,"title":"山坡羊·潼關懷古","snippet":"<span class=\"searchmatch\">峰巒如聚，波濤如怒。</span>","size":320},
+{"pageid":33,"title":"关于公布第六批非物质文化遗产名录的公告","snippet":"<span>现予公布。</span>","size":9200},
+{"pageid":44,"title":"浣溪沙·燈火闌珊欲曉時","snippet":"<span>燈火闌珊欲曉時。</span>","size":1800},
+{"pageid":55,"title":"合同","snippet":"<span>甲方与乙方</span>","size":200},
+{"pageid":66,"title":"桃花源記","snippet":"<span class=\"searchmatch\">晋太元中，武陵人捕鱼为业。</span>","size":4200},
+{"pageid":77,"title":"青溪闲录","snippet":"<span>溪山清话数则</span>","size":2400}
 ]}}"#;
 
 /// 登记一个指向回环 stub 的维基文库书源（端点只能回环，见 `with_loopback_base`）。
@@ -914,52 +918,99 @@ fn wikisource_search_uses_official_list_search_and_ranks_book_like_entries_first
         "默认必须是诚实 UA（不编造联系方式）"
     );
 
-    // 2. 降噪：像书排前、其余保持原相对顺序、不过滤。
+    // 2. 降噪：典籍 / 诗词排最前，中性居中，公文 / 法律沉底；同层保持上游顺序，不过滤。
     let page = outcome.page.as_ref().expect("应有检索结果页");
     assert_eq!(page.provider.as_str(), "wikisource");
     assert_eq!(page.query, "桃花源");
     assert_eq!(page.page, 1);
-    assert_eq!(page.total, Some(3), "searchinfo.totalhits 必须透出");
+    assert_eq!(page.total, Some(7), "searchinfo.totalhits 必须透出");
     let titles: Vec<&str> = page.items.iter().map(|item| item.title.as_str()).collect();
     assert_eq!(
         titles,
-        vec!["桃花源記", "判决书", "合同"],
-        "像书的排前，其余保持原相对顺序"
+        vec![
+            "山坡羊·潼關懷古",
+            "浣溪沙·燈火闌珊欲曉時",
+            "桃花源記",
+            "青溪闲录",
+            "合同",
+            "某市中级人民法院民事判决书",
+            "关于公布第六批非物质文化遗产名录的公告",
+        ],
+        "典籍 / 诗词排最前，中性居中，大体积公文 / 法律沉底；同层保持上游顺序"
     );
-    assert_eq!(page.items.len(), 3, "不像书的条目不得被丢弃");
-
-    let book = &page.items[0];
+    assert_eq!(page.items.len(), 7, "所有上游命中都必须保留，不得丢弃");
+    let mut ids: Vec<&str> = page
+        .items
+        .iter()
+        .map(|item| item.id.value.as_str())
+        .collect();
+    ids.sort_unstable();
     assert_eq!(
-        book.summary, "晋太元中，武陵人捕鱼为业。",
+        ids,
+        vec!["11", "22", "33", "44", "55", "66", "77"],
+        "每个上游命中恰好返回一次"
+    );
+
+    let classic = &page.items[0];
+    assert_eq!(
+        classic.summary, "峰巒如聚，波濤如怒。",
         "HTML 标签必须剥离，且像书的条目不加标记"
     );
-    assert_eq!(book.id.value, "22");
-    assert_eq!(book.author, "维基文库贡献者");
-    assert_eq!(book.language, "zh");
-    assert_eq!(book.source_name, "中文维基文库");
+    assert_eq!(classic.id.value, "22");
+    assert_eq!(classic.author, "维基文库贡献者");
+    assert_eq!(classic.language, "zh");
+    assert_eq!(classic.source_name, "中文维基文库");
     assert_eq!(
-        book.license.as_deref(),
+        classic.license.as_deref(),
         Some("CC BY-SA 4.0（需署名：维基文库贡献者）")
     );
-    assert_eq!(book.formats.len(), 1);
-    assert_eq!(book.formats[0].format, online::FORMAT_WIKISOURCE_JSON);
-    assert_eq!(book.formats[0].mime, "application/json");
+    assert_eq!(classic.formats.len(), 1);
+    assert_eq!(classic.formats[0].format, online::FORMAT_WIKISOURCE_JSON);
+    assert_eq!(classic.formats[0].mime, "application/json");
     assert_eq!(
-        book.formats[0].url_hash,
+        classic.formats[0].url_hash,
         online::url_hash(&format!(
             "{}?action=parse&pageid={}&prop=text&format=json&formatversion=2",
             stub.url("/w/api.php"),
-            book.id.value
+            classic.id.value
         )),
         "票据地址必须是同一官方 API 的 action=parse；只留哈希，不落真实 URL"
     );
-    assert!(
-        page.items[1].summary.starts_with("（可能非书籍条目）"),
-        "{}",
-        page.items[1].summary
+    assert_eq!(
+        page.items[1].summary, "燈火闌珊欲曉時。",
+        "词牌条目（体积 < 2000）仍按典籍 / 诗词排最前"
     );
-    assert!(page.items[1].summary.contains("某案判决全文"));
-    assert!(page.items[2].summary.starts_with("（可能非书籍条目）"));
+    assert_eq!(
+        page.items[2].summary, "晋太元中，武陵人捕鱼为业。",
+        "桃花源記 保留原文摘要且不加标记"
+    );
+    assert_eq!(page.items[2].id.value, "66");
+    for item in &page.items[..4] {
+        assert!(
+            !item.summary.starts_with("（可能非书籍条目）"),
+            "像书的条目不加标记：{}",
+            item.summary
+        );
+    }
+    assert!(
+        page.items[4].summary.starts_with("（可能非书籍条目）"),
+        "{}",
+        page.items[4].summary
+    );
+    assert!(page.items[4].summary.contains("甲方与乙方"));
+    for item in &page.items[5..] {
+        assert!(
+            item.summary.starts_with("（可能非书籍条目）"),
+            "大体积公文 / 法律条目仍标记为非书：{}",
+            item.summary
+        );
+    }
+    assert!(page.items[5].summary.contains("本院认为"));
+    assert!(
+        page.items[5].summary.contains("民事判决书") || page.items[5].title.contains("民事判决书")
+    );
+    assert!(page.items[6].summary.contains("现予公布"));
+    assert!(page.items[6].title.contains("公告"));
 
     // 3. 同参再检索命中 TTL 缓存，不再打上游。
     let again = online::search_all(&registry, &ctx, &SearchRequest::new("桃花源")).unwrap();
@@ -1000,12 +1051,34 @@ fn wikisource_search_uses_official_list_search_and_ranks_book_like_entries_first
     .with_contact("glow@example.org");
     let outcomes = online::search_all(&registry, &en_ctx, &SearchRequest::new("桃花源")).unwrap();
     let page = outcomes[0].page.as_ref().expect("应有检索结果页");
-    assert_eq!(page.items[0].title, "桃花源記");
-    assert!(
-        page.items[1].summary.starts_with("(may not be a book)"),
-        "{}",
-        page.items[1].summary
+    let titles: Vec<&str> = page.items.iter().map(|item| item.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "山坡羊·潼關懷古",
+            "浣溪沙·燈火闌珊欲曉時",
+            "桃花源記",
+            "青溪闲录",
+            "合同",
+            "某市中级人民法院民事判决书",
+            "关于公布第六批非物质文化遗产名录的公告",
+        ]
     );
+    assert_eq!(page.items.len(), 7, "英文 locale 下同样不丢弃任何条目");
+    for item in &page.items[..4] {
+        assert!(
+            !item.summary.starts_with("(may not be a book)"),
+            "{}",
+            item.summary
+        );
+    }
+    for item in &page.items[4..] {
+        assert!(
+            item.summary.starts_with("(may not be a book)"),
+            "{}",
+            item.summary
+        );
+    }
     assert_eq!(page.items[0].author, "Wikisource contributors");
     assert_eq!(page.items[0].source_name, "Chinese Wikisource");
     assert_eq!(
@@ -1060,6 +1133,21 @@ fn wikisource_search_rejects_empty_query_and_upstream_change_without_scraping() 
     assert!(outcomes[0].page.is_none());
     assert_eq!(requests(stub, "/w/api.php"), 1, "失败不得重试");
 
+    // 上游命中缺整数 pageid：不静默丢弃成空 Ok 页，而是 UpstreamChanged，不重试。
+    stub.register_route(
+        "/w/api.php",
+        "application/json",
+        r#"{"query":{"searchinfo":{"totalhits":1},"search":[{"title":"某书","snippet":"正文","size":3000}]}}"#.as_bytes(),
+    );
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("桃花源")).unwrap();
+    assert_eq!(outcomes[0].error, Some(ProviderError::UpstreamChanged));
+    assert!(outcomes[0].page.is_none());
+    assert_eq!(
+        requests(stub, "/w/api.php"),
+        2,
+        "缺 pageid 的命中必须报错，且只请求一次不重试"
+    );
+
     // 端点钉死：非回环地址构造不出 provider（生产改写不了官方端点，不做镜像发现）。
     for base in [
         online::WIKISOURCE_API,
@@ -1074,7 +1162,7 @@ fn wikisource_search_rejects_empty_query_and_upstream_change_without_scraping() 
             "应为 Invalid，实际：{err:?}"
         );
     }
-    assert_eq!(requests(stub, "/w/api.php"), 1, "端点校验不得发出任何请求");
+    assert_eq!(requests(stub, "/w/api.php"), 2, "端点校验不得发出任何请求");
 }
 
 // ───────────────────── 生产策略下的跨主机下载（额外下载主机） ─────────────────────

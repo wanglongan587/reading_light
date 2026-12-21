@@ -1393,37 +1393,246 @@ fn wikisource_untitled(locale: Locale) -> &'static str {
     pick(locale, "未命名条目", "Untitled entry")
 }
 
-/// 「像书」的判据特征字（繁体典籍用字；不含简体「书」，以免把「判决书」这类条目误判为书）。
+/// 维基文库检索条目的降噪层级：声明顺序即排序优先级；同层保持上游相对顺序。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WikisourceHitTier {
+    /// 显式典籍 / 诗词 / 集传 / 作者标记（或足够长的非公文条目）：排最前。
+    BookLike,
+    /// 无明确正负信号的条目：排中间。
+    Neutral,
+    /// 显式公文 / 法律 / 公告 / 名录类条目：沉底，与正文长度无关。
+    NonBookDocument,
+}
+
+/// 显式公文 / 法律 / 公告 / 名录类标题特征（命中即沉底，不看正文长度）。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+const WIKISOURCE_DOCUMENT_MARKERS: &[&str] = &[
+    "民事判决书",
+    "民事判決書",
+    "刑事判决书",
+    "刑事判決書",
+    "行政判决书",
+    "行政判決書",
+    "判决书",
+    "判決書",
+    "裁定书",
+    "裁定書",
+    "调解书",
+    "調解書",
+    "决定书",
+    "決定書",
+    "通知书",
+    "通知書",
+    "通知",
+    "公告",
+    "通告",
+    "通报",
+    "通報",
+    "公示",
+    "批复",
+    "批復",
+    "意见书",
+    "意見書",
+    "意见",
+    "意見",
+    "报告",
+    "報告",
+    "方案",
+    "办法",
+    "辦法",
+    "规定",
+    "規定",
+    "条例",
+    "條例",
+    "细则",
+    "細則",
+    "标准",
+    "標準",
+    "操作指南",
+    "使用指南",
+    "办事指南",
+    "辦事指南",
+    "服务指南",
+    "服務指南",
+    "目录",
+    "目錄",
+    "索引",
+    "纪要",
+    "紀要",
+    "章程",
+    "公约",
+    "公約",
+    "声明",
+    "聲明",
+];
+
+/// 「像书」的判据特征字（典籍 / 诗词 / 曲赋 / 演义章回 / 近体诗；不含「書」，
+/// 以免把「判決書」这类条目误判为书；简体「书」同理不入列）。
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
 const WIKISOURCE_BOOK_MARKERS: &[&str] = &[
     "詩",
+    "诗",
+    "詞",
+    "词",
+    "賦",
+    "赋",
     "集",
     "記",
+    "记",
     "傳",
-    "論",
-    "書",
+    "传",
     "卷",
     "篇",
+    "曲",
+    "辭",
+    "辞",
+    "演義",
+    "演义",
+    "章回",
+    "七律",
+    "五律",
+    "七絕",
+    "七绝",
+    "五絕",
+    "五绝",
+    "絕句",
+    "绝句",
     "圖書集成",
+    "图书集成",
     "四庫全書",
+    "四库全书",
     "太平御覽",
+    "太平御览",
     "古文觀止",
+    "古文观止",
+    "詩經",
+    "诗经",
+    "論語",
+    "论语",
+    "尚書",
+    "尚书",
+    "漢書",
+    "汉书",
+    "資治通鑑",
+    "资治通鉴",
+    "楚辭",
+    "楚辞",
+    "樂府",
+    "乐府",
+    "唐詩",
+    "唐诗",
+    "宋詞",
+    "宋词",
+    "元曲",
+    "文選",
+    "文选",
 ];
-/// 典籍特征命中时视为「像书」的正文最小长度。
+
+/// 常见词牌名（标题命中即按诗词 / 曲处理，简体与繁体并列）。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+const WIKISOURCE_CI_TUNE_MARKERS: &[&str] = &[
+    "浣溪沙",
+    "蝶戀花",
+    "蝶恋花",
+    "菩薩蠻",
+    "菩萨蛮",
+    "水調歌頭",
+    "水调歌头",
+    "念奴嬌",
+    "念奴娇",
+    "山坡羊",
+    "天淨沙",
+    "天净沙",
+    "沁園春",
+    "沁园春",
+    "如夢令",
+    "如梦令",
+    "臨江仙",
+    "临江仙",
+    "卜算子",
+    "憶江南",
+    "忆江南",
+    "滿江紅",
+    "满江红",
+    "鷓鴣天",
+    "鹧鸪天",
+    "定風波",
+    "定风波",
+    "青玉案",
+    "漁家傲",
+    "渔家傲",
+    "虞美人",
+    "釵頭鳳",
+    "钗头凤",
+    "一剪梅",
+    "聲聲慢",
+    "声声慢",
+    "醉花陰",
+    "醉花阴",
+];
+/// 正文长度达到该值时，非公文条目也视为「像书」。仅作正向信号，不能把公文 / 法律类升为「像书」。
 pub const WIKISOURCE_BOOK_MIN_SIZE: u64 = 2000;
 
-/// 维基文库检索结果是否「像书」（任一命中即可）：
-/// 标题/摘要含「作者：」；或标题含典籍特征字；或正文足够长（`size >= 2000`）。
+/// 标题是否显式属于公文 / 法律 / 公告 / 名录类条目。
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-fn wikisource_looks_like_a_book(title: &str, snippet: &str, size: Option<u64>) -> bool {
-    let has_author = title.contains("作者：")
-        || title.contains("作者:")
-        || snippet.contains("作者：")
-        || snippet.contains("作者:");
-    let has_marker = WIKISOURCE_BOOK_MARKERS
+fn wikisource_is_official_document(title: &str) -> bool {
+    let has_marker = WIKISOURCE_DOCUMENT_MARKERS
         .iter()
         .any(|marker| title.contains(marker));
-    has_author || has_marker || size.is_some_and(|size| size >= WIKISOURCE_BOOK_MIN_SIZE)
+    // 「函」单字过宽（如「函谷關」），只在公文式标题里生效。
+    let is_letter = title.ends_with('函')
+        || title.contains("函〔")
+        || title.contains("函[")
+        || title.contains("公函")
+        || title.contains("复函")
+        || title.contains("復函")
+        || title.contains("的函");
+    has_marker || is_letter
+}
+
+/// 标题是否含典籍 / 诗词 / 曲赋 / 词牌等正向特征。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn wikisource_has_classical_marker(title: &str) -> bool {
+    WIKISOURCE_BOOK_MARKERS
+        .iter()
+        .chain(WIKISOURCE_CI_TUNE_MARKERS.iter())
+        .any(|marker| title.contains(marker))
+}
+
+/// 标题或摘要是否含作者标记。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn wikisource_has_author_marker(title: &str, snippet: &str) -> bool {
+    title.contains("作者：")
+        || title.contains("作者:")
+        || snippet.contains("作者：")
+        || snippet.contains("作者:")
+}
+
+/// 可解释的三级分类（不丢弃任何条目）：
+/// 1. 标题命中公文 / 法律 / 公告 / 名录特征 → `NonBookDocument`，与 `size` 无关；
+/// 2. 标题含典籍 / 诗词 / 词牌特征，或标题 / 摘要含「作者：」，或 `size >= 2000` → `BookLike`；
+/// 3. 其余 → `Neutral`。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn wikisource_hit_tier(title: &str, snippet: &str, size: Option<u64>) -> WikisourceHitTier {
+    if wikisource_is_official_document(title) {
+        return WikisourceHitTier::NonBookDocument;
+    }
+    let has_classical = wikisource_has_classical_marker(title);
+    let has_author = wikisource_has_author_marker(title, snippet);
+    let is_large = size.is_some_and(|size| size >= WIKISOURCE_BOOK_MIN_SIZE);
+    if has_classical || has_author || is_large {
+        WikisourceHitTier::BookLike
+    } else {
+        WikisourceHitTier::Neutral
+    }
+}
+
+/// 维基文库检索结果是否「像书」（即最高层 `BookLike`）：
+/// 标题/摘要含「作者：」；或标题含典籍 / 诗词 / 词牌特征；或非公文条目正文足够长（`size >= 2000`）。
+#[cfg_attr(not(test), allow(dead_code))]
+fn wikisource_looks_like_a_book(title: &str, snippet: &str, size: Option<u64>) -> bool {
+    wikisource_hit_tier(title, snippet, size) == WikisourceHitTier::BookLike
 }
 
 /// 「不像书」的条目在摘要前加的标记（不丢弃条目，来源透明、用户自行判断）。
@@ -1595,11 +1804,12 @@ impl Provider for WikisourceProvider {
                 .and_then(|query| query.get("searchinfo"))
                 .and_then(|info| info.get("totalhits"))
                 .and_then(|total| total.as_u64());
-            let mut items: Vec<(bool, BookSummary)> = Vec::new();
+            let mut items: Vec<(WikisourceHitTier, BookSummary)> = Vec::new();
             for hit in hits {
-                let Some(pageid) = hit.get("pageid").and_then(|id| id.as_i64()) else {
-                    continue;
-                };
+                let pageid = hit
+                    .get("pageid")
+                    .and_then(|id| id.as_i64())
+                    .ok_or(ProviderError::UpstreamChanged)?;
                 let title = hit
                     .get("title")
                     .and_then(|title| title.as_str())
@@ -1611,7 +1821,8 @@ impl Provider for WikisourceProvider {
                         .unwrap_or(""),
                 );
                 let size = hit.get("size").and_then(|size| size.as_u64());
-                let looks_like_a_book = wikisource_looks_like_a_book(&title, &snippet, size);
+                let tier = wikisource_hit_tier(&title, &snippet, size);
+                let looks_like_a_book = tier == WikisourceHitTier::BookLike;
                 let summary = if looks_like_a_book {
                     snippet
                 } else {
@@ -1624,7 +1835,7 @@ impl Provider for WikisourceProvider {
                 };
                 let pageid = pageid.to_string();
                 items.push((
-                    looks_like_a_book,
+                    tier,
                     BookSummary {
                         id: BookId {
                             provider: self.id.clone(),
@@ -1641,8 +1852,9 @@ impl Provider for WikisourceProvider {
                     },
                 ));
             }
-            // 降噪：稳定排序把「像书」的条目排前，其余保持原相对顺序（不过滤、不丢弃）。
-            items.sort_by_key(|(looks_like_a_book, _)| !*looks_like_a_book);
+            // 降噪：按层级稳定排序（典籍 / 诗词 → 中性 → 公文 / 法律），同层保持上游相对顺序；
+            // 不过滤、不丢弃，每个上游命中恰好返回一次。
+            items.sort_by_key(|(tier, _)| *tier);
             let items = items.into_iter().map(|(_, item)| item).collect();
             Ok(SearchPage {
                 provider: self.id.clone(),
@@ -4500,10 +4712,16 @@ mod tests {
 
     #[test]
     fn wikisource_search_ranks_book_like_entries_first_and_marks_the_rest() {
-        let search_json = r#"{"query":{"searchinfo":{"totalhits":3},"search":[
-{"pageid":1,"title":"判决书","snippet":"<span>某案判决全文</span>","size":300},
-{"pageid":2,"title":"桃花源記","snippet":"<span>晋太元中，武陵人捕鱼为业。</span>","size":4200},
-{"pageid":3,"title":"合同","snippet":"<span>甲方与乙方</span>","size":200}
+        // 真实机器上的典型混杂结果：大体积民事判决书与公告排在上游前面，
+        // 典籍 / 诗词 / 词作体积小或中等，中性条目与官方公文夹在其中。
+        let search_json = r#"{"query":{"searchinfo":{"totalhits":7},"search":[
+{"pageid":11,"title":"某市中级人民法院民事判决书","snippet":"<span>本院认为，被告人……</span>","size":8600},
+{"pageid":22,"title":"山坡羊·潼關懷古","snippet":"<span>峰巒如聚，波濤如怒。</span>","size":320},
+{"pageid":33,"title":"关于公布第六批非物质文化遗产名录的公告","snippet":"<span>现予公布。</span>","size":9200},
+{"pageid":44,"title":"浣溪沙·燈火闌珊欲曉時","snippet":"<span>燈火闌珊欲曉時。</span>","size":1800},
+{"pageid":55,"title":"合同","snippet":"<span>甲方与乙方</span>","size":200},
+{"pageid":66,"title":"桃花源記","snippet":"<span>晋太元中，武陵人捕鱼为业。</span>","size":4200},
+{"pageid":77,"title":"青溪闲录","snippet":"<span>溪山清话数则</span>","size":2400}
 ]}}"#;
         let server = StubServer::start(vec![(
             "/w/api.php".into(),
@@ -4519,54 +4737,260 @@ mod tests {
             ))
             .unwrap();
 
+        let expected_titles = vec![
+            "山坡羊·潼關懷古",
+            "浣溪沙·燈火闌珊欲曉時",
+            "桃花源記",
+            "青溪闲录",
+            "合同",
+            "某市中级人民法院民事判决书",
+            "关于公布第六批非物质文化遗产名录的公告",
+        ];
+
         // 中文标记。
         let zh_dir = tempfile::tempdir().unwrap();
         let outcomes = search_all(
             &registry,
             &ctx(zh_dir.path(), 1_000),
-            &SearchRequest::new("桃花源"),
+            &SearchRequest::new("山坡"),
         )
         .unwrap();
         let page = outcomes[0].page.as_ref().expect("应有搜索结果");
+        assert_eq!(page.total, Some(7), "searchinfo.totalhits 必须透出");
         let titles: Vec<&str> = page.items.iter().map(|item| item.title.as_str()).collect();
         assert_eq!(
-            titles,
-            vec!["桃花源記", "判决书", "合同"],
-            "像书的排前，其余保持原相对顺序"
+            titles, expected_titles,
+            "典籍 / 诗词排最前，中性居中，公文 / 法律沉底；同层保持上游顺序"
         );
-        assert_eq!(page.items.len(), 3, "不像书的条目不得被过滤掉");
-        assert!(page.items[0].summary.starts_with("晋太元中"));
+        assert_eq!(page.items.len(), 7, "所有上游命中都必须保留，不得过滤");
+        let mut ids: Vec<&str> = page
+            .items
+            .iter()
+            .map(|item| item.id.value.as_str())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            vec!["11", "22", "33", "44", "55", "66", "77"],
+            "每个上游命中恰好返回一次"
+        );
+        assert_eq!(page.items[0].summary, "峰巒如聚，波濤如怒。");
+        assert_eq!(page.items[1].summary, "燈火闌珊欲曉時。");
+        assert_eq!(page.items[2].summary, "晋太元中，武陵人捕鱼为业。");
+        for item in &page.items[..4] {
+            assert!(
+                !item.summary.starts_with("（可能非书籍条目）"),
+                "像书的条目不加标记：{}",
+                item.summary
+            );
+        }
         assert!(
-            page.items[1].summary.starts_with("（可能非书籍条目）"),
+            page.items[4].summary.starts_with("（可能非书籍条目）"),
             "{}",
-            page.items[1].summary
+            page.items[4].summary
         );
-        assert!(page.items[2].summary.starts_with("（可能非书籍条目）"));
+        assert!(page.items[4].summary.contains("甲方与乙方"));
+        for item in &page.items[5..] {
+            assert!(
+                item.summary.starts_with("（可能非书籍条目）"),
+                "大体积公文 / 法律条目仍标记为非书：{}",
+                item.summary
+            );
+        }
+        assert!(page.items[5].summary.contains("本院认为"));
+        assert!(page.items[6].summary.contains("现予公布"));
 
         // 英文标记。
         let en_dir = tempfile::tempdir().unwrap();
         let en = ctx(en_dir.path(), 1_000).with_locale(Locale::EnUs);
-        let outcomes = search_all(&registry, &en, &SearchRequest::new("桃花源")).unwrap();
+        let outcomes = search_all(&registry, &en, &SearchRequest::new("山坡")).unwrap();
         let page = outcomes[0].page.as_ref().expect("应有搜索结果");
-        assert_eq!(page.items[0].title, "桃花源記");
-        assert!(
-            page.items[1].summary.starts_with("(may not be a book)"),
-            "{}",
-            page.items[1].summary
-        );
+        let titles: Vec<&str> = page.items.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(titles, expected_titles);
+        for item in &page.items[..4] {
+            assert!(
+                !item.summary.starts_with("(may not be a book)"),
+                "{}",
+                item.summary
+            );
+        }
+        for item in &page.items[4..] {
+            assert!(
+                item.summary.starts_with("(may not be a book)"),
+                "{}",
+                item.summary
+            );
+        }
     }
 
     #[test]
     fn wikisource_book_likeness_rules_are_explicit() {
+        assert_eq!(
+            wikisource_hit_tier("桃花源記", "", None),
+            WikisourceHitTier::BookLike
+        );
+        assert_eq!(
+            wikisource_hit_tier("山坡羊·潼關懷古", "", None),
+            WikisourceHitTier::BookLike
+        );
+        assert_eq!(
+            wikisource_hit_tier("浣溪沙·燈火闌珊欲曉時", "", None),
+            WikisourceHitTier::BookLike
+        );
+        assert_eq!(
+            wikisource_hit_tier("某书", "作者：某人", None),
+            WikisourceHitTier::BookLike
+        );
+        assert_eq!(
+            wikisource_hit_tier("某书", "", Some(2_000)),
+            WikisourceHitTier::BookLike
+        );
         assert!(wikisource_looks_like_a_book("桃花源記", "", None));
         assert!(wikisource_looks_like_a_book("某书", "作者：某人", None));
         assert!(wikisource_looks_like_a_book("某书", "", Some(2_000)));
+        assert_eq!(
+            wikisource_hit_tier("合同", "甲方与乙方", None),
+            WikisourceHitTier::Neutral
+        );
+        assert_eq!(
+            wikisource_hit_tier("青溪闲录", "", Some(200)),
+            WikisourceHitTier::Neutral
+        );
+        assert!(!wikisource_looks_like_a_book("合同", "甲方与乙方", None));
+
+        // 公文 / 法律类：体积再大（>= 2000）也不是像书，必须沉底。
+        assert_eq!(
+            wikisource_hit_tier("某市中级人民法院民事判决书", "本院认为", Some(8_600)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert!(!wikisource_looks_like_a_book(
+            "某市中级人民法院民事判决书",
+            "本院认为",
+            Some(8_600)
+        ));
+        // 繁体判决书与繁体公文特征同样沉底（不能因简体标记漏判而靠体积升为像书）。
+        assert_eq!(
+            wikisource_hit_tier("某區人民法院民事判決書", "本院認為", Some(8_600)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert!(!wikisource_looks_like_a_book(
+            "某區人民法院民事判決書",
+            "本院認為",
+            Some(8_600)
+        ));
+        // 单字书籍特征（传 / 集）不得遮蔽显式公文标题：公文判定先于书籍特征。
+        assert_eq!(
+            wikisource_hit_tier("关于开展全民阅读宣传活动的通知", "", Some(5_000)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert_eq!(
+            wikisource_hit_tier("关于征集全民阅读推广案例的通知", "", Some(5_000)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert_eq!(
+            wikisource_hit_tier("某年度阅读推广活动评选结果公示", "", Some(5_000)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert_eq!(
+            wikisource_hit_tier(
+                "关于公布第六批非物质文化遗产名录的公告",
+                "现予公布",
+                Some(9_200)
+            ),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert!(!wikisource_looks_like_a_book(
+            "关于公布第六批非物质文化遗产名录的公告",
+            "现予公布",
+            Some(9_200)
+        ));
+        // 公文特征优先于书籍字：标题既含「诗经」又含「目录 / 公告」也必须沉底。
+        assert_eq!(
+            wikisource_hit_tier("关于《诗经》研究目录的公告", "", Some(9_000)),
+            WikisourceHitTier::NonBookDocument
+        );
+        for title in [
+            "最高人民法院刑事判决书",
+            "某区人民法院行政判决书",
+            "沪某民初字第1号民事裁定书",
+            "某人民调解委员会调解书",
+            "某局行政处罚决定书",
+            "某校录取通知书",
+            "某府通告",
+            "某委批复",
+            "某厅实施意见",
+            "某年度工作报告",
+            "某实施方案",
+            "某管理办法",
+            "某条例",
+            "某实施细则",
+            "某行业标准",
+            "某操作指南",
+            "某总目录",
+            "某篇目索引",
+        ] {
+            assert_eq!(
+                wikisource_hit_tier(title, "", Some(9_000)),
+                WikisourceHitTier::NonBookDocument,
+                "{title}"
+            );
+        }
+        for title in [
+            "最高人民法院刑事判決書",
+            "某區人民法院行政判決書",
+            "某案判決書",
+            "某法院民事裁定書",
+            "某人民調解委員會調解書",
+            "某局行政處罰決定書",
+            "某校錄取通知書",
+            "某府通知",
+            "某委通報",
+            "某年度評選結果公示",
+            "某委批復",
+            "某廳實施意見",
+            "某年度工作報告",
+            "某實施方案",
+            "某管理辦法",
+            "某規定",
+            "某條例",
+            "某實施細則",
+            "某行業標準",
+            "某總目錄",
+            "某篇目索引",
+            "某會議紀要",
+            "某章程",
+            "某公約",
+            "某聲明",
+        ] {
+            assert_eq!(
+                wikisource_hit_tier(title, "", Some(9_000)),
+                WikisourceHitTier::NonBookDocument,
+                "{title}"
+            );
+        }
+        // 「指南」单字过宽（如文天祥《指南錄》），只认现代复合词。
+        assert_ne!(
+            wikisource_hit_tier("指南錄", "", Some(300)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert_ne!(
+            wikisource_hit_tier("指南後錄", "", Some(300)),
+            WikisourceHitTier::NonBookDocument
+        );
+        // 单字「函」只在公文式标题里生效，不误伤「函谷關記」这类典籍。
+        assert_eq!(
+            wikisource_hit_tier("关于商请协助的函", "", Some(5_000)),
+            WikisourceHitTier::NonBookDocument
+        );
+        assert_eq!(
+            wikisource_hit_tier("函谷關記", "", Some(300)),
+            WikisourceHitTier::BookLike
+        );
         assert!(!wikisource_looks_like_a_book(
             "判决书",
             "某案判决全文",
             Some(300)
         ));
-        assert!(!wikisource_looks_like_a_book("合同", "甲方与乙方", None));
         assert_eq!(WIKISOURCE_BOOK_MIN_SIZE, 2000);
     }
 
