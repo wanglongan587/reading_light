@@ -1,6 +1,162 @@
 use super::*;
 
+/// 通用页迁移提示的本机标记文件；只存在于数据目录，不进 state.json / 同步 / 备份。
+const SPACES_MOVE_NOTICE_MARKER: &str = "settings-spaces-move.dismissed";
+
+pub(super) fn spaces_move_notice_marker_path(root: &std::path::Path) -> PathBuf {
+    root.join(SPACES_MOVE_NOTICE_MARKER)
+}
+
 impl ReadingApp {
+    fn spaces_move_notice_visible(&self) -> bool {
+        !spaces_move_notice_marker_path(&self.store.root).exists()
+    }
+
+    fn spaces_move_notice(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let t = self.theme();
+        h_flex()
+            .id("spaces-move-notice")
+            .debug_selector(|| "spaces-move-notice".into())
+            .w_full()
+            .justify_between()
+            .items_center()
+            .flex_wrap()
+            .gap_3()
+            .p_3()
+            .rounded(px(8.))
+            .bg(self.subtle_surface())
+            .border_1()
+            .border_color(self.border_subtle())
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_size(px(TEXT_BODY))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(self.tr(
+                                "护眼与动效已移至「阅读空间」",
+                                "Eye comfort & motion moved to Spaces",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(
+                                "昼夜节律、护眼暖光滤镜与减少动态开关现在位于「偏好设置 → 阅读空间」，在线书源 UA 联系方式也在那里。",
+                                "Daylight rhythm, warm tint, reduced motion, and the online source UA contact now live in Preferences → Spaces.",
+                            )),
+                    ),
+            )
+            .child(
+                Button::new("dismiss-spaces-move-notice")
+                    .label(self.tr("知道了", "Got it"))
+                    .ghost()
+                    .rounded(px(6.))
+                    .font_family(self.ui_font())
+                    .text_size(px(TEXT_BODY))
+                    .debug_selector(|| "dismiss-spaces-move-notice".into())
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        let path = spaces_move_notice_marker_path(&this.store.root);
+                        match glow_core::store::atomic_write(&path, b"dismissed\n") {
+                            Ok(()) => cx.notify(),
+                            Err(err) => {
+                                let message = this.tr(
+                                    "无法保存提示状态。",
+                                    "Could not save notice state.",
+                                );
+                                this.set_error(format!("{message} {err}"));
+                                cx.notify();
+                            }
+                        }
+                    })),
+            )
+    }
+
+    /// 护眼开关行：与 `render_switch_setting_row` 相同的既有视觉语言，但以 Button 承载，
+    /// 让这三个控件进入 Tab 顺序并支持 Enter / Space 激活。
+    #[allow(clippy::too_many_arguments)]
+    fn comfort_switch_row(
+        &self,
+        id: &'static str,
+        title: &str,
+        desc: &str,
+        checked: bool,
+        action: Action,
+        cx: &Context<Self>,
+    ) -> Button {
+        let t = self.theme();
+        let is_dark = self.is_dark();
+        let button_id = format!("settings-{id}");
+        #[cfg(all(test, feature = "ui-test"))]
+        self.record_rendered_button_id(&button_id);
+        let variant = ButtonCustomVariant::new(cx)
+            .color(
+                rgb(hex(&t.background))
+                    .opacity(if is_dark { 0.56 } else { 0.62 })
+                    .into(),
+            )
+            .foreground(rgb(hex(&t.text)).into())
+            .hover(self.hover_surface())
+            .active(self.active_surface());
+        let title_text = title.to_owned();
+        let desc_text = desc.to_owned();
+        Button::new(SharedString::from(button_id))
+            .custom(variant)
+            .w_full()
+            .min_h(px(44.))
+            .p_3()
+            .rounded_xl()
+            .border_1()
+            .border_color(self.border_subtle())
+            .font_family(self.ui_font())
+            .text_size(px(TEXT_BODY))
+            .toggled(checked)
+            .accessibility_label(title.to_owned())
+            .debug_selector(move || id.to_owned())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.act(action.clone(), window, cx);
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_BODY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.text)))
+                                    .child(title_text),
+                            )
+                            .when(!desc.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(desc_text),
+                                )
+                            }),
+                    )
+                    .child(self.switch_pill_visual(checked)),
+            )
+    }
+
     pub(super) fn theme_card(
         &self,
         i: usize,
@@ -670,6 +826,9 @@ impl ReadingApp {
         let active_theme = self.theme();
         let en = self.locale().is_english();
         let zh_active = !en;
+        let notice = self
+            .spaces_move_notice_visible()
+            .then(|| self.spaces_move_notice(cx));
         v_flex()
             .id("settings-general-card")
             .p_5()
@@ -781,6 +940,7 @@ impl ReadingApp {
                             ),
                     ),
             )
+            .when_some(notice, |el, notice| el.child(notice))
             .child(
                 h_flex()
                     .gap_2p5()
@@ -947,7 +1107,7 @@ impl ReadingApp {
             .child(
                 v_flex()
                     .gap_2p5()
-                    .child(self.render_switch_setting_row(
+                    .child(self.comfort_switch_row(
                         "toggle-daylight-auto",
                         self.tr("昼夜节律自动换纸", "Daylight Auto Palette"),
                         self.tr(
@@ -958,7 +1118,7 @@ impl ReadingApp {
                         Action::ToggleDaylightAuto,
                         cx,
                     ))
-                    .child(self.render_switch_setting_row(
+                    .child(self.comfort_switch_row(
                         "toggle-warm-filter",
                         self.tr("护眼暖光滤镜", "Warm Eye-Care Tint"),
                         self.tr(
@@ -969,7 +1129,7 @@ impl ReadingApp {
                         Action::ToggleWarmFilter,
                         cx,
                     ))
-                    .child(self.render_switch_setting_row(
+                    .child(self.comfort_switch_row(
                         "toggle-reduced-motion",
                         self.tr("减少动态与粒子", "Reduced Motion"),
                         self.tr(

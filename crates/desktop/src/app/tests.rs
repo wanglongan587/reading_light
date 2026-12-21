@@ -12805,3 +12805,294 @@ fn online_letter_offers_a_single_primary_action(cx: &mut TestAppContext) {
         assert!(ids.iter().any(|id| id == "online-detail-again"));
     });
 }
+
+#[gpui::test]
+fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let contact_path = ReadingApp::online_contact_path(&store.root);
+    let (window, app) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| test_app(store, window, cx))
+            })
+        })
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window, cx);
+    cx.simulate_resize(size(px(1024.), px(720.)));
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::OpenSettingsTab(SettingsTab::Spaces), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    for sel in [
+        "toggle-daylight-auto",
+        "toggle-warm-filter",
+        "toggle-reduced-motion",
+        "settings-online-contact",
+    ] {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "{sel} must mount on the Spaces tab"
+        );
+    }
+
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    let press = |cx: &mut VisualTestContext, key: &str| {
+        let keystroke =
+            cx.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    };
+    // 五个页签 + 三个主题包操作按钮之后，按阅读顺序依次是三个护眼开关。
+    for _ in 0..9 {
+        cx.simulate_keystrokes("tab");
+    }
+    draw(&mut cx);
+    press(&mut cx, "space");
+    app.read_with(&mut cx, |app, _| {
+        assert!(
+            app.store.state.daylight_auto,
+            "Tab 必须先到「昼夜节律自动换纸」，Space 可切换"
+        );
+    });
+
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    press(&mut cx, "space");
+    app.read_with(&mut cx, |app, _| {
+        assert!(
+            app.store.state.warm_filter,
+            "Tab 的下一站必须是「护眼暖光滤镜」，Space 可切换"
+        );
+    });
+
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    press(&mut cx, "space");
+    app.read_with(&mut cx, |app, _| {
+        assert!(
+            app.store.state.theme.reduced_motion,
+            "Tab 的下一站必须是「减少动态与粒子」，Space 可切换"
+        );
+        assert_eq!(
+            app.theme().reduced_motion,
+            app.store.state.theme.reduced_motion
+        );
+    });
+
+    // 下一站：在线书源联系方式输入框。真实键盘输入，再 Tab 到保存按钮回车保存。
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    let input_focus = app.read_with(&mut cx, |app, cx| {
+        app.online_contact_input.read(cx).focus_handle(cx)
+    });
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.focused(cx).as_ref(),
+            Some(&input_focus),
+            "Tab 必须把焦点移到在线书源联系方式输入框"
+        );
+    });
+    cx.simulate_input("reader@example.com");
+    draw(&mut cx);
+    app.read_with(&mut cx, |app, cx| {
+        assert_eq!(
+            app.online_contact_input.read(cx).value(),
+            "reader@example.com"
+        );
+    });
+
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    press(&mut cx, "enter");
+    app.read_with(&mut cx, |app, _| {
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.online_contact, "reader@example.com");
+        assert!(
+            app.online_context()
+                .user_agent
+                .contains("contact: reader@example.com")
+        );
+        let state_json = serde_json::to_string(&app.store.state).unwrap();
+        assert!(!state_json.contains("reader@example.com"));
+    });
+    assert_eq!(
+        fs::read_to_string(&contact_path).unwrap().trim(),
+        "reader@example.com"
+    );
+
+    // Shift+Tab 反向走回输入框，清空后用纯键盘保存回默认 UA。
+    cx.simulate_keystrokes("shift-tab");
+    draw(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.focused(cx).as_ref(),
+            Some(&input_focus),
+            "Shift+Tab 必须从保存按钮回到联系方式输入框"
+        );
+    });
+    let backspaces = std::iter::repeat_n("backspace", "reader@example.com".len())
+        .collect::<Vec<_>>()
+        .join(" ");
+    cx.simulate_keystrokes(&backspaces);
+    draw(&mut cx);
+    app.read_with(&mut cx, |app, cx| {
+        assert!(app.online_contact_input.read(cx).value().is_empty());
+    });
+
+    // Shift+Tab 反向依次经过三个开关，证明反向阅读顺序也完整可达。
+    cx.simulate_keystrokes("shift-tab");
+    draw(&mut cx);
+    press(&mut cx, "space");
+    app.read_with(&mut cx, |app, _| {
+        assert!(
+            !app.store.state.theme.reduced_motion,
+            "Shift+Tab 必须回到「减少动态与粒子」"
+        );
+    });
+    cx.simulate_keystrokes("shift-tab");
+    draw(&mut cx);
+    press(&mut cx, "space");
+    app.read_with(&mut cx, |app, _| {
+        assert!(
+            !app.store.state.warm_filter,
+            "Shift+Tab 必须回到「护眼暖光滤镜」"
+        );
+    });
+    cx.simulate_keystrokes("shift-tab");
+    draw(&mut cx);
+    press(&mut cx, "space");
+    app.read_with(&mut cx, |app, _| {
+        assert!(
+            !app.store.state.daylight_auto,
+            "Shift+Tab 必须回到「昼夜节律自动换纸」"
+        );
+    });
+
+    // 正向再走回输入框并 Tab 到保存，回车提交清空 → 默认 UA。
+    cx.simulate_keystrokes("tab tab tab");
+    draw(&mut cx);
+    cx.update(|window, cx| {
+        assert_eq!(
+            window.focused(cx).as_ref(),
+            Some(&input_focus),
+            "正向 Tab 必须再次经过三个开关回到输入框"
+        );
+    });
+    cx.simulate_keystrokes("tab");
+    draw(&mut cx);
+    press(&mut cx, "enter");
+    app.read_with(&mut cx, |app, _| {
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.online_contact.is_empty());
+        assert_eq!(
+            app.online_context().user_agent,
+            glow_core::netguard::DEFAULT_USER_AGENT
+        );
+        assert_eq!(
+            app.online_context().user_agent,
+            "GlowReading/2.1 (+local desktop client)"
+        );
+    });
+    assert!(!contact_path.exists());
+}
+
+#[gpui::test]
+fn spaces_move_notice_is_one_time_and_local_only(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let root = store.root.clone();
+    let marker = super::themes_view::spaces_move_notice_marker_path(&root);
+    let contact = "notice-reader@example.com";
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::OpenSettingsTab(SettingsTab::General), window, cx);
+        app.online_contact_input.update(cx, |s, cx| {
+            s.set_value(contact, window, cx);
+        });
+        app.act(Action::SaveOnlineContact, window, cx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        app.save();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("spaces-move-notice").is_some(),
+        "通用页必须显示一次性迁移提示"
+    );
+    assert!(cx.debug_bounds("settings-update-strip").is_some());
+    assert!(cx.debug_bounds("toggle-daylight-auto").is_none());
+    let state_before = fs::read_to_string(root.join("state.json")).unwrap();
+    assert!(!state_before.contains("settings-spaces-move"));
+    assert!(!state_before.contains(contact));
+
+    let dismiss = cx
+        .debug_bounds("dismiss-spaces-move-notice")
+        .expect("迁移提示的「知道了」按钮必须挂载");
+    cx.simulate_click(dismiss.center(), Modifiers::default());
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("spaces-move-notice").is_none(),
+        "点击「知道了」后提示必须消失"
+    );
+    assert!(marker.exists(), "关闭状态必须写入本机标记文件");
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "dismissed");
+    let state_after = fs::read_to_string(root.join("state.json")).unwrap();
+    assert_eq!(
+        state_before, state_after,
+        "关闭提示不得改写 state.json（不新增状态字段、不升 schema）"
+    );
+    assert!(!state_after.contains("settings-spaces-move"));
+    assert!(!state_after.contains("comfort-moved"));
+    assert!(!state_after.contains(contact));
+    app.read_with(cx, |app, _| {
+        assert_eq!(
+            app.store.state.version,
+            glow_core::store::CURRENT_STATE_VERSION
+        );
+    });
+    let state_serialized = app.read_with(cx, |app, _| {
+        serde_json::to_string(&app.store.state).unwrap()
+    });
+    assert!(!state_serialized.contains("settings-spaces-move"));
+    assert!(!state_serialized.contains(contact));
+    drop(app);
+
+    // 同一数据目录重建应用：标记文件仍在 → 提示不再出现。
+    let root_reopen = root.clone();
+    let (app2, cx2) = cx.cx.add_window_view(|window, cx| {
+        let mut store = Store::open(root_reopen).unwrap();
+        store.state.privacy_seen = true;
+        test_app(store, window, cx)
+    });
+    app2.update_in(cx2, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::OpenSettingsTab(SettingsTab::General), window, cx);
+    });
+    cx2.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx2.debug_bounds("settings-update-strip").is_some());
+    assert!(
+        cx2.debug_bounds("spaces-move-notice").is_none(),
+        "重开/重建应用后一次性提示必须保持关闭"
+    );
+    let state_reopened = fs::read_to_string(root.join("state.json")).unwrap();
+    assert_eq!(state_before, state_reopened);
+    assert!(!state_reopened.contains("settings-spaces-move"));
+    assert!(!state_reopened.contains(contact));
+}
