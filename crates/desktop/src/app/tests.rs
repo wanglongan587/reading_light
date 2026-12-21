@@ -12990,12 +12990,11 @@ fn online_letter_offers_a_single_primary_action(cx: &mut TestAppContext) {
     });
 }
 
-#[gpui::test]
-fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        cx.bind_keys(bindings());
-    });
+fn run_spaces_comfort_keyboard_flow(
+    cx: &mut TestAppContext,
+    window_width: f32,
+    window_height: f32,
+) {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().into()).unwrap();
     store.state.privacy_seen = true;
@@ -13008,13 +13007,72 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
         })
         .unwrap();
     let mut cx = VisualTestContext::from_window(window, cx);
-    cx.simulate_resize(size(px(1024.), px(720.)));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(window_width), px(window_height)));
 
     app.update_in(&mut cx, |app, window, cx| {
         app.act(Action::Page(Page::Themes), window, cx);
         app.act(Action::OpenSettingsTab(SettingsTab::Spaces), window, cx);
     });
-    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let daylight_focus = app.read_with(&mut cx, |app, _| app.comfort_daylight_focus.clone());
+    let warm_focus = app.read_with(&mut cx, |app, _| app.comfort_warm_focus.clone());
+    let reduced_focus = app.read_with(&mut cx, |app, _| app.comfort_reduced_motion_focus.clone());
+    let save_focus = app.read_with(&mut cx, |app, _| app.contact_save_focus.clone());
+    let input_focus = app.read_with(&mut cx, |app, cx| {
+        app.online_contact_input.read(cx).focus_handle(cx)
+    });
+
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+        });
+    };
+    // 焦点变化会先让测试窗口自动派发一帧焦点事件，ScrollAnchor 随后在下一帧应用滚动。
+    let settle = |cx: &mut VisualTestContext| {
+        draw(cx);
+    };
+    let press = |cx: &mut VisualTestContext, key: &str| {
+        let keystroke =
+            cx.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        draw(cx);
+    };
+    let assert_focused_and_visible = |cx: &mut VisualTestContext,
+                                      expected: &FocusHandle,
+                                      selector: &'static str,
+                                      label: &str| {
+        cx.update(|window, cx| {
+            assert_eq!(
+                window.focused(cx).as_ref(),
+                Some(expected),
+                "{label}: Tab 必须把焦点移到该控件"
+            );
+        });
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{label}: 缺少已布局控件选择器 {selector}"));
+        let top = f32::from(bounds.top());
+        let bottom = f32::from(bounds.bottom());
+        let left = f32::from(bounds.left());
+        let right = f32::from(bounds.right());
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{label}: 控件必须有有效尺寸，got {bounds:?}"
+        );
+        assert!(
+            top >= 0.0 && left >= 0.0 && bottom <= window_height && right <= window_width,
+            "{label}: 获得键盘焦点后必须完整处于 {window_width}x{window_height} 视口内，got {bounds:?}"
+        );
+    };
+
+    settle(&mut cx);
     for sel in [
         "toggle-daylight-auto",
         "toggle-warm-filter",
@@ -13027,25 +13085,24 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
         );
     }
 
-    let draw = |cx: &mut VisualTestContext| {
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-    };
-    let press = |cx: &mut VisualTestContext, key: &str| {
-        let keystroke =
-            cx.update(|_, cx| Keystroke::parse_with_os(key, cx.platform_info().os).unwrap());
-        cx.simulate_event(KeyDownEvent {
-            keystroke: keystroke.clone(),
-            is_held: false,
-            prefer_character_input: false,
-        });
-        cx.simulate_event(KeyUpEvent { keystroke });
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-    };
-    // 五个页签 + 三个主题包操作按钮之后，按阅读顺序依次是三个护眼开关。
-    for _ in 0..9 {
+    // 从当前焦点逐次 Tab，直到真正到达第一枚护眼开关；不依赖固定 Tab 次数。
+    let mut tabs_to_first_comfort = 0usize;
+    while cx.update(|window, cx| window.focused(cx)) != Some(daylight_focus.clone()) {
+        assert!(
+            tabs_to_first_comfort < 64,
+            "Tab 未能到达昼夜节律开关，焦点停在 {:?}",
+            cx.update(|window, cx| window.focused(cx))
+        );
         cx.simulate_keystrokes("tab");
+        settle(&mut cx);
+        tabs_to_first_comfort += 1;
     }
-    draw(&mut cx);
+    assert_focused_and_visible(
+        &mut cx,
+        &daylight_focus,
+        "toggle-daylight-auto",
+        "昼夜节律自动换纸",
+    );
     press(&mut cx, "space");
     app.read_with(&mut cx, |app, _| {
         assert!(
@@ -13055,7 +13112,8 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
     });
 
     cx.simulate_keystrokes("tab");
-    draw(&mut cx);
+    settle(&mut cx);
+    assert_focused_and_visible(&mut cx, &warm_focus, "toggle-warm-filter", "护眼暖光滤镜");
     press(&mut cx, "space");
     app.read_with(&mut cx, |app, _| {
         assert!(
@@ -13065,7 +13123,13 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
     });
 
     cx.simulate_keystrokes("tab");
-    draw(&mut cx);
+    settle(&mut cx);
+    assert_focused_and_visible(
+        &mut cx,
+        &reduced_focus,
+        "toggle-reduced-motion",
+        "减少动态与粒子",
+    );
     press(&mut cx, "space");
     app.read_with(&mut cx, |app, _| {
         assert!(
@@ -13080,19 +13144,15 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
 
     // 下一站：在线书源联系方式输入框。真实键盘输入，再 Tab 到保存按钮回车保存。
     cx.simulate_keystrokes("tab");
-    draw(&mut cx);
-    let input_focus = app.read_with(&mut cx, |app, cx| {
-        app.online_contact_input.read(cx).focus_handle(cx)
-    });
-    cx.update(|window, cx| {
-        assert_eq!(
-            window.focused(cx).as_ref(),
-            Some(&input_focus),
-            "Tab 必须把焦点移到在线书源联系方式输入框"
-        );
-    });
+    settle(&mut cx);
+    assert_focused_and_visible(
+        &mut cx,
+        &input_focus,
+        "settings-online-contact-input",
+        "在线书源联系方式输入框",
+    );
     cx.simulate_input("reader@example.com");
-    draw(&mut cx);
+    settle(&mut cx);
     app.read_with(&mut cx, |app, cx| {
         assert_eq!(
             app.online_contact_input.read(cx).value(),
@@ -13101,7 +13161,8 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
     });
 
     cx.simulate_keystrokes("tab");
-    draw(&mut cx);
+    settle(&mut cx);
+    assert_focused_and_visible(&mut cx, &save_focus, "保存联系方式", "保存联系方式按钮");
     press(&mut cx, "enter");
     app.read_with(&mut cx, |app, _| {
         assert!(app.error.is_none(), "{:?}", app.error);
@@ -13121,26 +13182,31 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
 
     // Shift+Tab 反向走回输入框，清空后用纯键盘保存回默认 UA。
     cx.simulate_keystrokes("shift-tab");
-    draw(&mut cx);
-    cx.update(|window, cx| {
-        assert_eq!(
-            window.focused(cx).as_ref(),
-            Some(&input_focus),
-            "Shift+Tab 必须从保存按钮回到联系方式输入框"
-        );
-    });
+    settle(&mut cx);
+    assert_focused_and_visible(
+        &mut cx,
+        &input_focus,
+        "settings-online-contact-input",
+        "在线书源联系方式输入框",
+    );
     let backspaces = std::iter::repeat_n("backspace", "reader@example.com".len())
         .collect::<Vec<_>>()
         .join(" ");
     cx.simulate_keystrokes(&backspaces);
-    draw(&mut cx);
+    settle(&mut cx);
     app.read_with(&mut cx, |app, cx| {
         assert!(app.online_contact_input.read(cx).value().is_empty());
     });
 
-    // Shift+Tab 反向依次经过三个开关，证明反向阅读顺序也完整可达。
+    // Shift+Tab 反向依次经过三个开关，证明反向阅读顺序也完整可达且始终可见。
     cx.simulate_keystrokes("shift-tab");
-    draw(&mut cx);
+    settle(&mut cx);
+    assert_focused_and_visible(
+        &mut cx,
+        &reduced_focus,
+        "toggle-reduced-motion",
+        "减少动态与粒子",
+    );
     press(&mut cx, "space");
     app.read_with(&mut cx, |app, _| {
         assert!(
@@ -13149,7 +13215,8 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
         );
     });
     cx.simulate_keystrokes("shift-tab");
-    draw(&mut cx);
+    settle(&mut cx);
+    assert_focused_and_visible(&mut cx, &warm_focus, "toggle-warm-filter", "护眼暖光滤镜");
     press(&mut cx, "space");
     app.read_with(&mut cx, |app, _| {
         assert!(
@@ -13158,7 +13225,13 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
         );
     });
     cx.simulate_keystrokes("shift-tab");
-    draw(&mut cx);
+    settle(&mut cx);
+    assert_focused_and_visible(
+        &mut cx,
+        &daylight_focus,
+        "toggle-daylight-auto",
+        "昼夜节律自动换纸",
+    );
     press(&mut cx, "space");
     app.read_with(&mut cx, |app, _| {
         assert!(
@@ -13168,17 +13241,22 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
     });
 
     // 正向再走回输入框并 Tab 到保存，回车提交清空 → 默认 UA。
-    cx.simulate_keystrokes("tab tab tab");
-    draw(&mut cx);
-    cx.update(|window, cx| {
-        assert_eq!(
-            window.focused(cx).as_ref(),
-            Some(&input_focus),
-            "正向 Tab 必须再次经过三个开关回到输入框"
-        );
-    });
+    for (expected, selector, label) in [
+        (&warm_focus, "toggle-warm-filter", "护眼暖光滤镜"),
+        (&reduced_focus, "toggle-reduced-motion", "减少动态与粒子"),
+        (
+            &input_focus,
+            "settings-online-contact-input",
+            "在线书源联系方式输入框",
+        ),
+    ] {
+        cx.simulate_keystrokes("tab");
+        settle(&mut cx);
+        assert_focused_and_visible(&mut cx, expected, selector, label);
+    }
     cx.simulate_keystrokes("tab");
-    draw(&mut cx);
+    settle(&mut cx);
+    assert_focused_and_visible(&mut cx, &save_focus, "保存联系方式", "保存联系方式按钮");
     press(&mut cx, "enter");
     app.read_with(&mut cx, |app, _| {
         assert!(app.error.is_none(), "{:?}", app.error);
@@ -13193,6 +13271,16 @@ fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestA
         );
     });
     assert!(!contact_path.exists());
+}
+
+#[gpui::test]
+fn spaces_comfort_controls_and_contact_are_keyboard_tab_reachable(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.bind_keys(bindings());
+    });
+    run_spaces_comfort_keyboard_flow(cx, 1024., 720.);
+    run_spaces_comfort_keyboard_flow(cx, 2048., 1104.);
 }
 
 #[gpui::test]
