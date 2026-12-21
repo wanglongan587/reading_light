@@ -105,6 +105,13 @@ pub struct OpdsFeedConfig {
     pub url: String,
     /// 用户已确认该书源的使用条款（未确认的书源不会保存）。
     pub acknowledged: bool,
+    /// 该书源把 EPUB 放在**另一台主机**（CDN / 下载服务器）时，用户额外登记的下载主机。
+    ///
+    /// 只有在这里登记过的主机才会进入 `user-opds` provider 的 `allowed_hosts`；
+    /// 未登记的下载主机会被 `resolve_download` 的主机白名单拒绝。
+    /// 旧 JSON 无此字段时为空（行为零变化，不升 `CURRENT_STATE_VERSION`）。
+    #[serde(default)]
+    pub extra_download_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -757,6 +764,12 @@ pub struct SyncSettings {
     /// before leaving the device (zero-knowledge sync).
     #[serde(default)]
     pub e2ee_enabled: bool,
+    /// 用户显式选择把「未核验来源」的书也纳入同步快照 / 备份（默认关闭）。
+    ///
+    /// 关闭（默认）时 `SyncSnapshot::from_state` 排除 `source.is_some() && !source.verified`
+    /// 的书；`source: None` 的既有书行为零变化。不升 `CURRENT_STATE_VERSION`。
+    #[serde(default)]
+    pub include_unverified_sources: bool,
     pub last_sync_at: Option<String>,
     pub last_sync_summary: Option<String>,
 }
@@ -773,6 +786,7 @@ impl Default for SyncSettings {
             sync_books: false,
             auto_sync_on_exit: false,
             e2ee_enabled: false,
+            include_unverified_sources: false,
             last_sync_at: None,
             last_sync_summary: None,
         }

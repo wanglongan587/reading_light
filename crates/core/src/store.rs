@@ -30,6 +30,32 @@ pub struct Store {
     db: Mutex<Database>,
 }
 
+/// 规范化 OPDS 书源的「额外下载主机」：去空白、小写、去重、丢弃空项。
+///
+/// 只接受主机名字符集（与 [`crate::netguard::parse_remote_url`] 的主机规则一致），
+/// 不允许带协议、路径或凭据。
+fn normalize_extra_download_hosts(hosts: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in hosts {
+        let host = raw.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            continue;
+        }
+        ensure!(
+            host.chars().all(|c| c.is_ascii_alphanumeric()
+                || c == '.'
+                || c == '-'
+                || c == '_'
+                || c == ':'),
+            "额外下载主机「{raw}」不是合法的主机名（请只填写主机名，不要带协议、路径或端口以外的字符）"
+        );
+        if !out.iter().any(|existing| existing == &host) {
+            out.push(host);
+        }
+    }
+    Ok(out)
+}
+
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(root.join("books"))?;
@@ -1215,11 +1241,26 @@ impl Store {
     }
 
     /// 保存 OPDS 书源：必须显式确认使用条款，并走加固通道做可达性探测。
+    ///
+    /// 等价于 `add_opds_feed_acknowledged_with_hosts(..., Vec::new())`（旧行为零变化）。
     pub fn add_opds_feed_acknowledged(
         &mut self,
         name: String,
         url: String,
         acknowledged: bool,
+    ) -> Result<OpdsFeedConfig> {
+        self.add_opds_feed_acknowledged_with_hosts(name, url, acknowledged, Vec::new())
+    }
+
+    /// 并列入口：在确认条款之外，登记该书源把 EPUB 放在**另一台主机**（CDN / 下载服务器）
+    /// 时的额外下载主机。登记后这些主机会进入 `user-opds` provider 的 `allowed_hosts`；
+    /// 未登记的下载主机会被 `resolve_download` 的主机白名单拒绝。
+    pub fn add_opds_feed_acknowledged_with_hosts(
+        &mut self,
+        name: String,
+        url: String,
+        acknowledged: bool,
+        extra_download_hosts: Vec<String>,
     ) -> Result<OpdsFeedConfig> {
         let name = name.trim().to_owned();
         let url = url.trim().to_owned();
@@ -1235,8 +1276,25 @@ impl Store {
             acknowledged,
             "请先勾选「我已确认该书源允许程序化访问（已阅读其 robots.txt 与使用条款）」后再保存；未确认的书源不会入库。"
         );
-        if let Some(existing) = self.state.opds_feeds.iter().find(|f| f.url == url) {
-            return Ok(existing.clone());
+        let extra_download_hosts = normalize_extra_download_hosts(&extra_download_hosts)?;
+        if let Some(index) = self.state.opds_feeds.iter().position(|f| f.url == url) {
+            if extra_download_hosts.is_empty() {
+                return Ok(self.state.opds_feeds[index].clone());
+            }
+            // 已存在的书源：把新登记的下载主机并入（去重）后保存。
+            let previous = self.state.opds_feeds.clone();
+            let feed = &mut self.state.opds_feeds[index];
+            for host in extra_download_hosts {
+                if !feed.extra_download_hosts.iter().any(|h| h == &host) {
+                    feed.extra_download_hosts.push(host);
+                }
+            }
+            let updated = feed.clone();
+            if let Err(error) = self.save() {
+                self.state.opds_feeds = previous;
+                return Err(error);
+            }
+            return Ok(updated);
         }
         // 用户已显式确认的自建书源：只放宽这一台主机（家庭 LAN 的 Calibre-Web / Komga / Kavita），
         // 跳到其它主机仍一律拒绝。书海的在线 provider 不走这条策略。
@@ -1250,6 +1308,7 @@ impl Store {
             name,
             url,
             acknowledged: true,
+            extra_download_hosts,
         };
         let previous = self.state.opds_feeds.clone();
         self.state.opds_feeds.push(feed.clone());
@@ -1963,6 +2022,7 @@ mod tests {
             name: "Calibre".into(),
             url: "https://books.example.com/opds".into(),
             acknowledged: true,
+            extra_download_hosts: vec![],
         };
         store.state.opds_feeds.push(feed.clone());
         store.save().unwrap();
@@ -1973,6 +2033,71 @@ mod tests {
         assert_eq!(reopened.state.books[0].tags, vec!["睡前必读", "唐诗"]);
         assert_eq!(reopened.state.opds_feeds.len(), 1);
         assert_eq!(reopened.state.opds_feeds[0].id, feed.id);
+    }
+
+    /// 额外下载主机（目录与 EPUB 不同主机的部署）：归一化、去重、持久化、非法值拒绝。
+    #[cfg(feature = "network")]
+    #[test]
+    fn opds_feed_extra_download_hosts_are_normalized_and_persisted() {
+        use crate::netguard::stub::{StubResponse, StubServer};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let feed_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>自建书库</title></feed>"#;
+        let server = StubServer::start(vec![(
+            "/opds".into(),
+            StubResponse::ok("application/atom+xml", feed_xml.as_bytes().to_vec()),
+        )]);
+        let mut store = Store::open(root.clone()).unwrap();
+
+        // 旧签名行为不变：没有额外下载主机。
+        let plain = store
+            .add_opds_feed_acknowledged("自建书库".into(), server.url("/opds"), true)
+            .unwrap();
+        assert!(plain.extra_download_hosts.is_empty());
+
+        // 并列入口：去空白、小写、去重，并入已存在的同一书源。
+        let updated = store
+            .add_opds_feed_acknowledged_with_hosts(
+                "自建书库".into(),
+                server.url("/opds"),
+                true,
+                vec![
+                    " CDN.Example.COM ".into(),
+                    "cdn.example.com".into(),
+                    "  ".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(updated.extra_download_hosts, vec!["cdn.example.com"]);
+        assert_eq!(store.state.opds_feeds.len(), 1);
+
+        let reopened = Store::open(root).unwrap();
+        assert_eq!(
+            reopened.state.opds_feeds[0].extra_download_hosts,
+            vec!["cdn.example.com"]
+        );
+
+        // 非法主机名（带协议/路径）被拒绝，且不新增书源。
+        assert!(
+            store
+                .add_opds_feed_acknowledged_with_hosts(
+                    "另一个源".into(),
+                    server.url("/opds-2"),
+                    true,
+                    vec!["https://cdn.example.com/books".into()],
+                )
+                .is_err()
+        );
+        assert_eq!(store.state.opds_feeds.len(), 1);
+
+        // 旧 JSON 无该字段时仍可读（不升 CURRENT_STATE_VERSION）。
+        let legacy: OpdsFeedConfig = serde_json::from_str(
+            r#"{"id":"x","name":"n","url":"https://example.com/opds","acknowledged":true}"#,
+        )
+        .unwrap();
+        assert!(legacy.extra_download_hosts.is_empty());
+        assert_eq!(CURRENT_STATE_VERSION, 2);
     }
 
     #[test]

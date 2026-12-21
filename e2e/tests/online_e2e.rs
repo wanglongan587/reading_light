@@ -71,6 +71,7 @@ fn feed_config(stub: &StubServers, path: &str, name: &str) -> OpdsFeedConfig {
         name: name.to_owned(),
         url: stub.url(path),
         acknowledged: true,
+        extra_download_hosts: Vec::new(),
     }
 }
 

@@ -1317,6 +1317,15 @@ impl ReadingApp {
                 action: Action::ShelfTab(ShelfTab::Online),
             },
             PaletteItem {
+                zh_title: "同步 · 切换未核验来源的在线书",
+                en_title: "Sync · Toggle Unverified Online Sources",
+                zh_desc: "开启后，来自第三方在线书源且未核验的书也会进入同步与备份",
+                en_desc: "When on, books from unverified third-party online sources also join sync and backup",
+                keywords: "sync backup unverified online source provenance toggle",
+                icon: IconName::Database,
+                action: Action::ToggleSyncUnverifiedSources,
+            },
+            PaletteItem {
                 zh_title: "光影 · 切换昼夜自然光影随动",
                 en_title: "Display · Toggle Circadian Daylight",
                 zh_desc: "依本地晨光/晴午/暮色/深夜自动调节暖光护眼",

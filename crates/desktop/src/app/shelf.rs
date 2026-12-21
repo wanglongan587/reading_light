@@ -1432,6 +1432,7 @@ impl ReadingApp {
                     .gap_2()
                     .pt_1()
                     .min_h(px(44.))
+                    .min_w(px(44.))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.act(Action::ShelfTab(tab), window, cx);
                         if let Some(handle) = this.study_tab_focus_handle(idx) {
@@ -2367,7 +2368,8 @@ impl ReadingApp {
             .accessibility_label(label.to_owned())
             .font_family(self.ui_font())
             .text_size(px(TEXT_BODY))
-            .min_h(px(44.));
+            .min_h(px(44.))
+            .min_w(px(44.));
         if let Some(icon) = icon {
             button = button.icon(icon);
         }
@@ -2447,6 +2449,49 @@ impl ReadingApp {
                 },
                 cx,
             ))
+    }
+
+    /// 检索首跳说明 + 取消入口（原位静态显示；不弹窗、不替换整页、不请求帧）。
+    ///
+    /// 单独成帧：书海视图的渲染栈帧已经很深，把这段构建链放进自己的函数里，
+    /// 免得再撑大 `shelf_online_view` 的帧（debug 构建下会顶爆 ui-test 线程栈）。
+    pub(super) fn online_loading_note(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let note = self
+            .tr(
+                "正在检索…首次检索需下载公共领域目录（约 21 MB），可能需要几十秒。",
+                "Searching… the first search downloads the public-domain catalog (about 21 MB) and may take tens of seconds.",
+            )
+            .to_owned();
+        v_flex()
+            .id("online-loading-note")
+            .debug_selector(|| "online-loading-note".into())
+            .gap_2()
+            .p_4()
+            .rounded(px(8.))
+            .bg(rgb(hex(&t.paper)).opacity(0.92))
+            .border_1()
+            .border_color(self.border_subtle())
+            .child(
+                div()
+                    .id("online-loading-note-text")
+                    .role(Role::Status)
+                    .aria_label(note.clone())
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(note),
+            )
+            .child(self.online_button(
+                "online-search-cancel",
+                self.tr("取消检索", "Cancel search"),
+                Some(IconName::X),
+                false,
+                None,
+                Action::OnlineCancelSearch,
+                cx,
+            ))
+            .into_any_element()
     }
 
     /// 加载态：同色静态骨架原位替换结果区（不呼吸、不闪烁、不请求帧）。
@@ -2707,6 +2752,7 @@ impl ReadingApp {
 
         match &self.online_notice_state {
             OnlineNoticeState::Loading => {
+                view = view.child(self.online_loading_note(cx));
                 view = view.child(self.online_static_skeleton("online-skeleton"));
             }
             OnlineNoticeState::Error(message) => {
@@ -3285,10 +3331,8 @@ impl ReadingApp {
 
         // 主操作区（下载只在信笺内发起）。
         let action_row = match actions {
-            OnlineDetailActions::Download => h_flex()
-                .gap_2()
-                .flex_wrap()
-                .child(self.online_button(
+            OnlineDetailActions::Download => {
+                h_flex().gap_2().flex_wrap().child(self.online_button(
                     "online-detail-download",
                     self.tr("下载到书架", "Download to shelf"),
                     Some(IconName::Download),
@@ -3297,15 +3341,7 @@ impl ReadingApp {
                     Action::OnlineImportEntry(idx, false),
                     cx,
                 ))
-                .child(self.online_button(
-                    "online-detail-download-open",
-                    self.tr("下载后立即阅读", "Download and read now"),
-                    Some(IconName::BookOpen),
-                    false,
-                    Some(&self.online_focus.detail_secondary),
-                    Action::OnlineImportEntry(idx, true),
-                    cx,
-                )),
+            }
             OnlineDetailActions::Downloading => h_flex()
                 .gap_2()
                 .flex_wrap()
@@ -3684,6 +3720,31 @@ impl ReadingApp {
                                 )
                                 .primary()
                                 .disabled(!self.opds_acknowledged),
+                            ),
+                    )
+                    // 额外下载主机：目录与电子书文件不在同一主机（反向代理 / NAS）时填写。
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(self.render_labeled_field(
+                                "opds-extra-hosts-label",
+                                self.tr(
+                                    "额外下载主机（逗号分隔，可选）",
+                                    "Extra download hosts (comma-separated, optional)",
+                                ),
+                                Input::new(&self.opds_extra_hosts_input)
+                                    .w_full()
+                                    .into_any_element(),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(self.tr(
+                                        "目录与电子书文件不在同一主机时填写，例如反向代理或 NAS 的域名。",
+                                        "Fill this in when the catalog and the book files are not on the same host, e.g. a reverse proxy or NAS domain.",
+                                    )),
                             ),
                     )
                     .child(

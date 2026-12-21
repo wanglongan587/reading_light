@@ -9,6 +9,11 @@
 //!   scheme/host/DNS），连接 ≤10s、总 ≤45s，**流式**读取 `take(MAX+1)`（读到第 MAX+1
 //!   字节立即判超限，不先全量缓冲），校验 Content-Type 白名单与魔数，拒收加密/DRM EPUB。
 //! - 所有错误均为中文可执行文案，不透出 reqwest 英文原文。
+//!
+//! **本地化边界**：本模块的错误串是全局函数（没有 `ProviderContext`、拿不到用户 locale），
+//! 因此**一律保持中文**，不随 UI 语言切换（与既有 core 模式一致）。
+//! 需要按用户语言切换的面向用户文案（来源名 / 许可 / 商标声明 / 拒绝原因）写在
+//! `crate::online` 里，在构造处用 `crate::i18n::pick(ctx.locale, zh, en)` 生成。
 
 use anyhow::{Result, anyhow, bail, ensure};
 use std::io::Read;
@@ -130,31 +135,39 @@ fn blocked_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return blocked_v4(v4);
     }
+    if let Some(v4) = embedded_v4(ip) {
+        return blocked_v4(v4);
+    }
     let seg = ip.segments();
-    // 6to4（2002::/16）与 NAT64（64:ff9b::/96）内嵌 IPv4，按内嵌地址判定。
-    if seg[0] == 0x2002 {
-        let v4 = Ipv4Addr::new(
-            (seg[1] >> 8) as u8,
-            (seg[1] & 0xff) as u8,
-            (seg[2] >> 8) as u8,
-            (seg[2] & 0xff) as u8,
-        );
-        return blocked_v4(v4);
-    }
-    if seg[0] == 0x0064 && seg[1] == 0xff9b {
-        let v4 = Ipv4Addr::new(
-            (seg[6] >> 8) as u8,
-            (seg[6] & 0xff) as u8,
-            (seg[7] >> 8) as u8,
-            (seg[7] & 0xff) as u8,
-        );
-        return blocked_v4(v4);
-    }
     ip.is_loopback()      // ::1
         || ip.is_unspecified() // ::
         || ip.is_multicast()   // ff00::/8
         || (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 唯一本地
         || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 链路本地
+}
+
+/// 6to4（`2002::/16`）与 NAT64（`64:ff9b::/96`）内嵌的 IPv4；非这两类前缀时返回 `None`。
+///
+/// [`blocked_v6`] 与 [`ip_is_fake_ip`] 共用，保证两者的判定口径一致。
+fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let seg = ip.segments();
+    if seg[0] == 0x2002 {
+        return Some(Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        ));
+    }
+    if seg[0] == 0x0064 && seg[1] == 0xff9b {
+        return Some(Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        ));
+    }
+    None
 }
 
 /// 该 IP 是否属于必须拒绝的私网/环回/链路本地/元数据/保留地址。
@@ -225,8 +238,11 @@ pub fn ip_is_fake_ip(ip: IpAddr) -> bool {
             let o = v4.octets();
             o[0] == 198 && (o[1] & 0xfe) == 18 // 198.18.0.0/15
         }
+        // IPv4 映射、6to4（2002::/16）与 NAT64（64:ff9b::/96）一律按内嵌的 IPv4 判定
+        // （与 `blocked_v6` 口径一致）。
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
+            .or_else(|| embedded_v4(v6))
             .map(|v4| ip_is_fake_ip(IpAddr::V4(v4)))
             .unwrap_or(false),
     }
@@ -402,6 +418,47 @@ pub fn system_proxy_configured() -> bool {
     })
 }
 
+/// `GLOW_TRUST_PROXY_DNS` 的取值解析（纯函数，便于单测）。
+///
+/// 仅 `1` / `true` / `yes`（大小写不敏感、去空白）为真；其余（含未设置）一律为假。
+pub fn trust_proxy_dns_from(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+}
+
+/// 用户是否显式开启「信任代理侧 DNS」开关（环境变量 `GLOW_TRUST_PROXY_DNS`，`OnceLock` 缓存）。
+///
+/// 开代理时本机 DNS 的结果并不是真正会被连接的地址；部分部署把代理的 `fake-ip-range`
+/// 配成了私网段（例如 `10.0.0.0/8`），此时默认规则会把**所有**域名都拒掉。开启本开关后，
+/// [`validate_remote_url`] 在**已配置代理**的前提下跳过「解析结果 IP」这一道校验；
+/// 字面量 IP、协议、逐跳重验、主机白名单与 UserFeed 主机钉住全部保留。
+pub fn trust_proxy_dns() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE
+        .get_or_init(|| trust_proxy_dns_from(std::env::var("GLOW_TRUST_PROXY_DNS").ok().as_deref()))
+}
+
+/// 「本机 DNS 解析出的 IP」是否放行（纯函数：四个参数全部显式传入，不依赖宿主环境）。
+///
+/// - `trust_proxy_dns && proxy_configured`：跳过这道校验（主机名交给代理解析）。
+/// - 否则保持默认：开代理时只有落在 [`ip_is_fake_ip`] 的解析结果放行，其余按 [`ip_allowed`]。
+pub fn resolved_ip_allowed(
+    ip: IpAddr,
+    policy: &NetworkPolicy,
+    proxy_configured: bool,
+    trust_proxy_dns: bool,
+) -> bool {
+    if trust_proxy_dns && proxy_configured {
+        return true;
+    }
+    if proxy_configured && ip_is_fake_ip(ip) {
+        return true;
+    }
+    ip_allowed(ip, policy)
+}
+
 /// 校验远程地址：协议 / 长度 / 字符 / 主机解析结果（SSRF）。
 pub fn validate_remote_url(url: &str, policy: &NetworkPolicy) -> Result<RemoteUrl> {
     let parsed = parse_remote_url(url)?;
@@ -451,13 +508,13 @@ pub fn validate_remote_url(url: &str, policy: &NetworkPolicy) -> Result<RemoteUr
     };
     // 代理 fake-IP：开代理时本机 DNS 结果不是实际连接地址，但**只在解析结果落在
     // fake-IP 段时**放行；私网/环回/链路本地/元数据仍然无条件拒绝。
-    let proxy_fake_ip = system_proxy_configured();
+    // `GLOW_TRUST_PROXY_DNS` 开关开启且已配置代理时，整道「解析结果 IP」校验跳过
+    // （见 [`resolved_ip_allowed`]）；字面量 IP、协议、逐跳重验与主机钉住不受影响。
+    let proxy_configured = system_proxy_configured();
+    let trust_proxy_dns = trust_proxy_dns();
     for ip in ips {
-        if proxy_fake_ip && ip_is_fake_ip(ip) {
-            continue;
-        }
         ensure!(
-            ip_allowed(ip, policy),
+            resolved_ip_allowed(ip, policy, proxy_configured, trust_proxy_dns),
             "已拒绝访问内网或保留地址（{ip}），该链接可能指向本机或私有网络。"
         );
     }
@@ -1270,6 +1327,55 @@ pub(crate) mod tests {
             "169.254.169.254".parse().unwrap(),
             &production()
         ));
+    }
+
+    #[test]
+    fn fake_ip_range_covers_6to4_and_nat64_embedded_addresses() {
+        // 6to4（2002::/16）内嵌 198.18.0.166 → 属于 fake-IP 段。
+        assert!(ip_is_fake_ip("2002:c612:00a6::1".parse().unwrap()));
+        // NAT64（64:ff9b::/96）内嵌 198.18.0.166。
+        assert!(ip_is_fake_ip("64:ff9b::c612:00a6".parse().unwrap()));
+        // 内嵌私网地址不属于 fake-IP（并且与 blocked_v6 口径一致地按内嵌地址拒绝）。
+        assert!(!ip_is_fake_ip("2002:0a00:0001::1".parse().unwrap()));
+        assert!(ip_is_blocked("2002:0a00:0001::1".parse().unwrap()));
+        assert!(!ip_is_fake_ip("64:ff9b::0a00:0001".parse().unwrap()));
+        // 普通公网 IPv6 不受影响。
+        assert!(!ip_is_fake_ip("2001:4860:4860::8888".parse().unwrap()));
+    }
+
+    #[test]
+    fn trust_proxy_dns_env_values_are_explicit() {
+        for value in ["1", "true", "TRUE", " yes ", "Yes"] {
+            assert!(trust_proxy_dns_from(Some(value)), "{value} 应为真");
+        }
+        for value in ["0", "false", "no", "", "on", "1 2", "truex"] {
+            assert!(!trust_proxy_dns_from(Some(value)), "{value} 应为假");
+        }
+        assert!(!trust_proxy_dns_from(None));
+        // 进程内 OnceLock 缓存：重复读取必须一致（不依赖宿主环境变量）。
+        assert_eq!(trust_proxy_dns(), trust_proxy_dns());
+    }
+
+    #[test]
+    fn proxy_dns_trust_switch_only_skips_the_resolved_ip_check() {
+        let private: IpAddr = "10.0.0.1".parse().unwrap();
+        // 开关开 + 已配置代理：解析结果 IP 这道校验跳过。
+        assert!(resolved_ip_allowed(private, &production(), true, true));
+        // 开关关（默认）：私网解析结果仍然拒绝。
+        assert!(!resolved_ip_allowed(private, &production(), true, false));
+        // 开关开但没有代理：与默认完全一致。
+        assert!(!resolved_ip_allowed(private, &production(), false, true));
+        // fake-IP 段的既有放行不受开关影响。
+        let fake: IpAddr = "198.18.0.166".parse().unwrap();
+        assert!(resolved_ip_allowed(fake, &production(), true, false));
+        assert!(resolved_ip_allowed(fake, &production(), false, false));
+        // 链路本地 / 元数据在开关打开时也不会被放行到「总是拒绝」之外（ip_is_always_blocked 保留）。
+        assert!(ip_is_always_blocked("169.254.169.254".parse().unwrap()));
+        // 字面量 IP 校验、协议校验、主机钉住不经过本函数，全部保留。
+        assert!(validate_remote_url("https://10.0.0.1/x", &production()).is_err());
+        assert!(validate_remote_url("http://example.com/x", &production()).is_err());
+        let lan = NetworkPolicy::for_user_feed("http://192.168.1.10:8080/opds").unwrap();
+        assert!(validate_remote_url("https://evil.example.com/x", &lan).is_err());
     }
 
     #[test]

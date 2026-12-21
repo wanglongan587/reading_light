@@ -816,6 +816,42 @@ impl ReadingApp {
                         cx,
                     )),
             )
+            // 在线书源 UA 联系方式（可选）：仅存本机专用文件，不进 state.json / 同步 / 备份。
+            .child(
+                v_flex()
+                    .id("settings-online-contact")
+                    .debug_selector(|| "settings-online-contact".into())
+                    .gap_2()
+                    .pt_1()
+                    .child(self.render_labeled_field(
+                        "online-contact-label",
+                        self.tr(
+                            "在线书源联系邮箱或网址（可选，用于 User-Agent）",
+                            "Online source contact email or URL (optional, used in the User-Agent)",
+                        ),
+                        Input::new(&self.online_contact_input).w_full().into_any_element(),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&active_theme.muted)))
+                            .child(self.tr(
+                                "Wikimedia / Open Library 的 UA 政策要求可联系方式；留空或格式无效时使用默认 UA，应用不会编造联系方式。",
+                                "Wikimedia / Open Library UA policies ask for a reachable contact; when left blank or invalid the default UA is used, and the app never invents a contact.",
+                            )),
+                    )
+                    .child(
+                        h_flex().gap_2().items_center().child(
+                            self.button_with_icon(
+                                self.tr("保存联系方式", "Save contact"),
+                                IconName::Check,
+                                Action::SaveOnlineContact,
+                                cx,
+                            ),
+                        ),
+                    ),
+            )
             .child(
                 h_flex()
                     .gap_2p5()

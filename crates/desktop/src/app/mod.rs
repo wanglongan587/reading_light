@@ -423,8 +423,12 @@ enum Action {
     OpdsToggleAcknowledge,
     // 书海（M2 · DESIGN §3.4）
     OnlineSearchSubmit,
+    /// 取消在途检索：清 rx、递增 `search_id` 让迟到结果作废；不产生任何文件。
+    OnlineCancelSearch,
     OnlineSelectSource(glow_core::online::ProviderId),
-    /// `bool` = `open_now`：仅当用户点「下载后立即阅读」时下载完成才打开阅读器。
+    /// `bool` = `open_now`：下载完成是否直接打开阅读器。
+    /// 信笺已收敛为唯一主操作「下载到书架」，这里不再有 `open_now = true` 的入口；
+    /// 参数保留给既有路径（收书篓「打开」等）与既有 ui-test 断言。
     OnlineImportEntry(usize, bool),
     OnlineRetry,
     OnlineClear,
@@ -435,6 +439,8 @@ enum Action {
     OnlineCancelDownload,
     OnlineToggleDock,
     OnlineRecomputeSnapshotSha,
+    /// 保存「在线书源联系邮箱或网址」（写进 User-Agent）；仅存本机专用文件。
+    SaveOnlineContact,
     DismissReunion,
     OpenFootnote(String),
     AskAiFootnote,
@@ -476,6 +482,8 @@ enum Action {
     SetLocale(String),
     // Phase 3 V2.0: Zero-Knowledge E2EE Sync & Local Health Diagnostics / Backup Center
     ToggleSyncE2ee,
+    /// 未核验来源的在线书是否参与同步与备份（默认关闭）。
+    ToggleSyncUnverifiedSources,
     GenerateSyncPassphrase,
     RefreshDiagnostics,
     RepairDatabase,
@@ -573,7 +581,7 @@ pub(super) enum OnlineRetryTarget {
 /// 信笺主操作区当前提供的动作（渲染与焦点陷阱共用同一份判定）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OnlineDetailActions {
-    /// 尚未发起：主「下载到书架」+ 次「下载后立即阅读」。
+    /// 尚未发起：唯一主操作「下载到书架」。
     Download,
     /// 下载中：只有次「先不收了」。
     Downloading,
@@ -1152,6 +1160,8 @@ pub struct ReadingApp {
     book_meta_tags_input: Entity<InputState>,
     opds_name_input: Entity<InputState>,
     opds_url_input: Entity<InputState>,
+    /// 额外下载主机（逗号分隔，可选）：目录与电子书文件不在同一主机时填写。
+    opds_extra_hosts_input: Entity<InputState>,
     opds_active_title: String,
     opds_active_url: String,
     opds_entries: Vec<opds::OpdsEntry>,
@@ -1161,6 +1171,10 @@ pub struct ReadingApp {
     opds_acknowledged: bool,
     // ── 书海（M2 · DESIGN §3.4）──
     online_query_input: Entity<InputState>,
+    /// 用户自己提供的联系方式（写进 User-Agent）；仅存本机专用文件，不进 state.json / 同步 / 备份。
+    online_contact_input: Entity<InputState>,
+    /// 当前生效的联系方式（空串 = 使用默认 UA）。
+    online_contact: String,
     online_results: Vec<OnlineResultRow>,
     /// 单来源失败（不把整次搜索当失败）：`(来源名, 中文原因)`。
     online_source_errors: Vec<(String, String)>,
@@ -1650,6 +1664,21 @@ impl ReadingApp {
                 "OPDS 1.2 URL (https://.../opds)",
             ))
         });
+        let opds_extra_hosts_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(ph(
+                "额外下载主机（逗号分隔，如：cdn.example.com, nas.example.com）",
+                "Extra download hosts (comma-separated, e.g. cdn.example.com, nas.example.com)",
+            ))
+        });
+        let online_contact = Self::load_online_contact(&store.root);
+        let online_contact_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(ph(
+                "如：reader@example.com 或 https://example.org/glow",
+                "e.g. reader@example.com or https://example.org/glow",
+            ));
+            s.set_value(online_contact.clone(), window, cx);
+            s
+        });
         let online_query_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(ph(
                 "书名或关键词（如：静夜思 / 红楼梦）",
@@ -1906,6 +1935,7 @@ impl ReadingApp {
             book_meta_tags_input,
             opds_name_input,
             opds_url_input,
+            opds_extra_hosts_input,
             opds_active_title: String::new(),
             opds_active_url: String::new(),
             opds_entries: vec![],
@@ -1913,6 +1943,8 @@ impl ReadingApp {
             opds_import_rx: None,
             opds_acknowledged: false,
             online_query_input,
+            online_contact_input,
+            online_contact,
             online_results: vec![],
             online_source_errors: vec![],
             online_search_rx: None,
@@ -2607,6 +2639,26 @@ impl ReadingApp {
                 ph(
                     "OPDS 1.2 地址（https://.../opds）",
                     "OPDS 1.2 URL (https://.../opds)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.opds_extra_hosts_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "额外下载主机（逗号分隔，如：cdn.example.com, nas.example.com）",
+                    "Extra download hosts (comma-separated, e.g. cdn.example.com, nas.example.com)",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.online_contact_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                ph(
+                    "如：reader@example.com 或 https://example.org/glow",
+                    "e.g. reader@example.com or https://example.org/glow",
                 ),
                 window,
                 cx,
@@ -3328,6 +3380,24 @@ impl ReadingApp {
 
     // ───────────────────────────── 书海（M2 · DESIGN §3.4） ─────────────────────────────
 
+    /// UA 联系方式的本机专用文件（纯文本单行）。
+    ///
+    /// 个人数据：**不进** `state.json` / `SyncSnapshot` / 备份包 / 诊断报告。
+    pub(super) fn online_contact_path(root: &std::path::Path) -> std::path::PathBuf {
+        root.join("online-contact.txt")
+    }
+
+    /// 读入本机联系方式；文件不存在 / 读失败 / 为空 / 超长一律视为「未设置」（用默认 UA，不报错、不编造）。
+    pub(super) fn load_online_contact(root: &std::path::Path) -> String {
+        std::fs::read_to_string(Self::online_contact_path(root))
+            .ok()
+            .map(|text| text.trim().to_owned())
+            .filter(|text| {
+                !text.is_empty() && text.chars().count() <= glow_core::online::MAX_CONTACT_LENGTH
+            })
+            .unwrap_or_default()
+    }
+
     /// 命令层硬禁用：core 门禁（网络加固完成 ∧ DESIGN 首行 v2.4）；ui-test 可显式关掉做负向断言。
     pub(super) fn online_commands_enabled(&self) -> bool {
         #[cfg(all(test, feature = "ui-test"))]
@@ -3374,6 +3444,8 @@ impl ReadingApp {
             self.online_now_secs(),
         )
         .with_user_feed_hosts(hosts)
+        // 用户自己提供的联系方式；空 / 非法时 core 保持默认 UA（不报错、不编造）。
+        .with_contact(&self.online_contact)
     }
 
     /// 已登记书源（白名单）展示信息；不联网。
@@ -3478,8 +3550,10 @@ impl ReadingApp {
         if self.online_detail_open {
             let mut targets = vec![self.online_focus.detail_title.clone()];
             match self.online_detail_actions() {
-                OnlineDetailActions::Download
-                | OnlineDetailActions::Done
+                OnlineDetailActions::Download | OnlineDetailActions::Notice => {
+                    targets.push(self.online_focus.detail_primary.clone());
+                }
+                OnlineDetailActions::Done
                 | OnlineDetailActions::Retry
                 | OnlineDetailActions::ExternalBrowser => {
                     targets.push(self.online_focus.detail_primary.clone());
@@ -3487,9 +3561,6 @@ impl ReadingApp {
                 }
                 OnlineDetailActions::Downloading => {
                     targets.push(self.online_focus.detail_secondary.clone());
-                }
-                OnlineDetailActions::Notice => {
-                    targets.push(self.online_focus.detail_primary.clone());
                 }
             }
             targets.push(self.online_focus.detail_close.clone());

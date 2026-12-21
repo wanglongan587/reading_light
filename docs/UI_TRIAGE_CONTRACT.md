@@ -135,6 +135,10 @@
 | S-11 | Z-Library 仅不可聚焦纯文本披露 | 书海 → 来源笺 | 只出现不可聚焦纯文本「不提供接入」与不可聚焦纯文本核查记录；无 details / summary、无域名、无路径、无外链、无可聚焦入口；页面文本、`aria-label`、`title` 与按钮可访问名称均不含该域名 | 待填 |
 | S-12 | 网络加固量化达标 + 未达标硬禁用（负向单测） | core 单测 + 桌面 `OnlineSearchSubmit` / `OnlineImportEntry` 负向路径 | 单文件 ≤ 32MB、解压总量 ≤ 100MB、重定向 ≤ 3 且逐跳重验、仅 HTTPS（dev 回环例外；另对用户显式确认的自建书源主机放宽为 `UserFeed`，且仍拒元数据地址与跳主机）、连接 ≤ 10s、总 ≤ 45s 均达标；**已配置代理时仅放行解析结果落在 fake-IP 段 `198.18.0.0/15` 的地址，私网/环回/链路本地/元数据仍无条件拒绝**；`resolve_download` 对 `Ready(ticket)` 强制校验主机白名单；未加固或 `DESIGN.md` 首行版本未达 v2.4 时，命令层直接返回中文错误且不发任何请求 | 待填 |
 | S-13 | Bridge v1 零漂移 | `task check:contracts` / `cargo test -p glow-core bridge` | `BRIDGE_PROTOCOL_VERSION = 1`；11 命令与 15 事件不变；`generated_typescript_bindings_are_up_to_date` 通过；书海未向桥接协议新增任何字段或变体 | 待填 |
+| S-14 | UA 联系方式（可选设置项，默认留空） | 菜单 → 偏好设置 → UA 联系方式（具体分区以实现为准，验收时补实际路径） | 可填联系邮箱或 `https://` URL；非空且合法时 UA 为 `GlowReading/2.1 (+local desktop client; contact: <…>)`；留空或非法时保持默认诚实 UA `GlowReading/2.1 (+local desktop client)`，不编造地址或邮箱；默认值为空；中英各一套文案且只显示当前语言 | 待填 |
+| S-15 | 自建 OPDS 的额外下载主机 | 书房 → 找书 → OPDS 书源 → 额外下载主机 | 目录与 EPUB 不在同一主机（反向代理 + NAS 等）时可登记额外下载主机；`resolve_download` 的主机白名单 = 书源主机 ∪ 额外下载主机；未登记的主机一律拒绝（`ProviderError::Invalid` 且不取数）；不改变 S-12 的量化门槛与地址校验 | 待填 |
+| S-16 | 代理 DNS 信任开关（默认关） | 环境变量 `GLOW_TRUST_PROXY_DNS=1`（无界面入口）+ 系统已配置出网代理 | 开关开启且系统已配置代理时跳过「解析结果 IP」这道校验；字面量 IP、协议、逐跳重验、主机白名单、自建书源主机钉住全部保留；默认（关）时与 S-12 一致：只放行 fake-IP 段 `198.18.0.0/15`，私网 / 环回 / 链路本地 / 元数据地址无条件拒绝 | 待填 |
+| S-17 | 未核验来源参与同步 / 备份的 opt-in（默认关） | 菜单 → 偏好设置 → 同步与备份 → 未核验来源参与同步 / 备份 | 默认排除 `source.is_some() && !source.verified` 的书，打开后纳入；`source` 为空的既有书行为零变化；开关不改 provenance 字段、不改 SQLite 表、不升状态版本；两种语言下只显示当前语言 | 待填 |
 
 **放行条件（书海）**　逐行记录入口、实际结果与重启后数据，覆盖宽窄窗、两种语言、键盘 / 指针 / 触控、减动与九套主题，并区分真机走查与回环 stub / 仿真证据（见 DESIGN §3.4.12）。未填证据位置、或仅能看到入口而无法完成操作的项，均不得判为通过。
 

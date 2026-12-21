@@ -9,6 +9,7 @@
 //! - 首批 4 个合规 provider：`wikisource` / `gutenberg` / `openlibrary` / `user-opds`。
 //!   **不接入 Z-Library 及任何镜像**，不抓 HTML、不存 Cookie、不绕验证码、不破 DRM。
 
+use crate::i18n::{Locale, pick};
 use crate::model::{BookSource, OpdsFeedConfig};
 use crate::netguard::{
     self, ExpectKind, GuardedRequest, GuardedResponse, NetworkPolicy, RemoteUrl,
@@ -281,6 +282,9 @@ pub struct OnlineSearchOutcome {
     pub cached: bool,
 }
 
+/// 用户联系方式（写进 UA）的最大长度。
+pub const MAX_CONTACT_LENGTH: usize = 200;
+
 /// 调用方提供的运行上下文。
 #[derive(Debug, Clone)]
 pub struct ProviderContext {
@@ -293,6 +297,9 @@ pub struct ProviderContext {
     /// 用户已在「OPDS 书源」里显式确认条款的自建书源主机（家庭 LAN / 回环）。
     /// 只有这些主机会被放宽为 [`NetworkPolicy::UserFeed`]；书海的在线 provider 不受影响。
     pub user_feed_hosts: Vec<String>,
+    /// 面向用户文案的语种（来源名 / 许可 / 商标声明 / 拒绝原因）。
+    /// 默认 `Locale::ZhCn`，desktop 用 [`ProviderContext::with_locale`] 传入用户语种。
+    pub locale: Locale,
 }
 
 impl ProviderContext {
@@ -303,7 +310,38 @@ impl ProviderContext {
             user_agent: netguard::DEFAULT_USER_AGENT.to_owned(),
             clock_now_secs,
             user_feed_hosts: Vec::new(),
+            locale: Locale::ZhCn,
         }
+    }
+
+    /// 设置面向用户文案的语种（默认 `Locale::ZhCn`）。
+    pub fn with_locale(mut self, locale: Locale) -> Self {
+        self.locale = locale;
+        self
+    }
+
+    /// 在 UA 里附上用户自己提供的联系方式（Wikimedia / Open Library 的 UA 政策要求）。
+    ///
+    /// - 去空白后为空 → UA 保持 [`netguard::DEFAULT_USER_AGENT`]；
+    /// - 非空且通过校验（邮箱：含 `@` 且无空白/控制字符；或 `https://` 开头的 URL；长度 ≤ 200）
+    ///   → UA 变为 `GlowReading/2.1 (+local desktop client; contact: <contact>)`；
+    /// - 非法 → **忽略**并保持默认 UA（不报错、不编造任何默认联系方式）。
+    pub fn with_contact(mut self, contact: &str) -> Self {
+        let trimmed = contact.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > MAX_CONTACT_LENGTH
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return self;
+        }
+        if !(trimmed.contains('@') || trimmed.starts_with("https://")) {
+            return self;
+        }
+        self.user_agent = format!(
+            "{}; contact: {trimmed})",
+            netguard::DEFAULT_USER_AGENT.trim_end_matches(')')
+        );
+        self
     }
 
     /// 登记用户已确认的自建书源主机（desktop 从 `store.state.opds_feeds` 填入）。
@@ -612,17 +650,27 @@ impl ProviderRegistry {
 
     /// 首批 4 个合规 provider（不含用户自建 OPDS 书源）。
     pub fn with_builtin() -> Self {
-        Self::with_user_opds_feeds(Vec::new())
+        Self::with_builtin_for(Locale::ZhCn)
+    }
+
+    /// 首批 4 个合规 provider（不含用户自建 OPDS 书源），登记信息按给定语种生成。
+    pub fn with_builtin_for(locale: Locale) -> Self {
+        Self::with_user_opds_feeds_for(Vec::new(), locale)
     }
 
     /// 首批 4 个合规 provider + 用户自建 OPDS 书源（来自 `state.opds_feeds`）。
     pub fn with_user_opds_feeds(feeds: Vec<OpdsFeedConfig>) -> Self {
+        Self::with_user_opds_feeds_for(feeds, Locale::ZhCn)
+    }
+
+    /// 首批 4 个合规 provider + 用户自建 OPDS 书源，登记信息（来源名 / 许可）按给定语种生成。
+    pub fn with_user_opds_feeds_for(feeds: Vec<OpdsFeedConfig>, locale: Locale) -> Self {
         let mut registry = Self::new();
-        registry.push(wikisource_registration());
-        registry.push(gutenberg_registration());
-        registry.push(openlibrary_registration());
+        registry.push(wikisource_registration(locale));
+        registry.push(gutenberg_registration(locale));
+        registry.push(openlibrary_registration(locale));
         if !feeds.is_empty() {
-            registry.push(user_opds_registration(feeds));
+            registry.push(user_opds_registration(feeds, locale));
         }
         registry
     }
@@ -695,10 +743,18 @@ impl ProviderRegistry {
                 });
             }
             if !state.breaker.allows(now) {
-                return Err(ProviderError::Network(format!(
-                    "书源「{}」连续失败已熔断，请在 {} 秒后再试。",
-                    registration.source_name, CIRCUIT_BREAKER_COOLDOWN_SECS
-                )));
+                return Err(ProviderError::Network(pick(
+                    ctx.locale,
+                    &format!(
+                        "书源「{}」连续失败已熔断，请在 {} 秒后再试。",
+                        registration.source_name, CIRCUIT_BREAKER_COOLDOWN_SECS
+                    ),
+                    &format!(
+                        "Source \"{}\" was circuit-broken after repeated failures; please retry in {} seconds.",
+                        registration.source_name, CIRCUIT_BREAKER_COOLDOWN_SECS
+                    ),
+                )
+                .to_owned()));
             }
             if let Some(wait) = state.bucket.try_acquire(now) {
                 return Err(ProviderError::RateLimited {
@@ -748,10 +804,17 @@ impl ProviderRegistry {
             cached: false,
         };
         if !registration.provider.capabilities().search {
-            outcome.error = Some(ProviderError::Invalid(format!(
-                "书源「{}」不支持检索。",
-                registration.source_name
-            )));
+            outcome.error = Some(ProviderError::Invalid(
+                pick(
+                    ctx.locale,
+                    &format!("书源「{}」不支持检索。", registration.source_name),
+                    &format!(
+                        "Source \"{}\" does not support search.",
+                        registration.source_name
+                    ),
+                )
+                .to_owned(),
+            ));
             return outcome;
         }
         let cache_key = format!(
@@ -841,7 +904,12 @@ pub fn search_all(
         .collect();
     if outcomes.is_empty() {
         return Err(ProviderError::Invalid(
-            "尚未登记任何书源，请先在「找书 → OPDS 书源」里添加自建书源。".into(),
+            pick(
+                ctx.locale,
+                "尚未登记任何书源，请先在「找书 → OPDS 书源」里添加自建书源。",
+                "No book source is registered yet; add a self-hosted source under \"Find books → OPDS sources\" first.",
+            )
+            .to_owned(),
         ));
     }
     Ok(outcomes)
@@ -857,13 +925,30 @@ pub fn detail(
         return Err(ProviderError::Disabled);
     }
     let registration = registry.get(&id.provider).ok_or_else(|| {
-        ProviderError::Invalid(format!("书源「{}」未登记，不能使用。", id.provider))
+        ProviderError::Invalid(
+            pick(
+                ctx.locale,
+                &format!("书源「{}」未登记，不能使用。", id.provider),
+                &format!(
+                    "Source \"{}\" is not registered and cannot be used.",
+                    id.provider
+                ),
+            )
+            .to_owned(),
+        )
     })?;
     if !registration.provider.capabilities().detail {
-        return Err(ProviderError::Invalid(format!(
-            "书源「{}」不提供详情。",
-            registration.source_name
-        )));
+        return Err(ProviderError::Invalid(
+            pick(
+                ctx.locale,
+                &format!("书源「{}」不提供详情。", registration.source_name),
+                &format!(
+                    "Source \"{}\" does not provide details.",
+                    registration.source_name
+                ),
+            )
+            .to_owned(),
+        ));
     }
     let cache_key = format!("detail|{}|{}", registration.id, id.value);
     let cache = ctx.cache();
@@ -901,7 +986,17 @@ pub fn resolve_download(
         return Err(ProviderError::Disabled);
     }
     let registration = registry.get(&req.id.provider).ok_or_else(|| {
-        ProviderError::Invalid(format!("书源「{}」未登记，不能使用。", req.id.provider))
+        ProviderError::Invalid(
+            pick(
+                ctx.locale,
+                &format!("书源「{}」未登记，不能使用。", req.id.provider),
+                &format!(
+                    "Source \"{}\" is not registered and cannot be used.",
+                    req.id.provider
+                ),
+            )
+            .to_owned(),
+        )
     })?;
     let permit = registry.acquire(registration, ctx)?;
     let result = registration.provider.resolve_download(ctx, req);
@@ -912,7 +1007,7 @@ pub fn resolve_download(
             // 这道校验补上「被篡改的用户自建 OPDS 书源把 acquisition link 指向任意主机」
             // 的空档（此前 allowed_hosts 只在注册期校验非空）。
             if let DownloadResolution::Ready(ticket) = &resolution {
-                ensure_ticket_host_allowed(registration, &ticket.url)?;
+                ensure_ticket_host_allowed(registration, &ticket.url, ctx.locale)?;
             }
             registry.record(registration, ctx, &Ok(()));
             Ok(resolution)
@@ -924,14 +1019,28 @@ pub fn resolve_download(
     }
 }
 
+/// 票据 URL 的主机必须可解析（只允许 http/https）。
+fn ticket_host(url: &str, locale: Locale) -> Result<String, ProviderError> {
+    let parsed = netguard::parse_remote_url(url).map_err(|err| {
+        ProviderError::Invalid(
+            pick(
+                locale,
+                &format!("下载地址无效，已拒绝：{err}"),
+                &format!("The download URL is invalid and was rejected: {err}"),
+            )
+            .to_owned(),
+        )
+    })?;
+    Ok(parsed.host.to_ascii_lowercase())
+}
+
 /// 票据 URL 的主机必须在该 provider 登记的 `allowed_hosts` 内（运行时强校验）。
 fn ensure_ticket_host_allowed(
     registration: &ProviderRegistration,
     url: &str,
+    locale: Locale,
 ) -> Result<(), ProviderError> {
-    let parsed = netguard::parse_remote_url(url)
-        .map_err(|err| ProviderError::Invalid(format!("下载地址无效，已拒绝：{err}")))?;
-    let host = parsed.host.to_ascii_lowercase();
+    let host = ticket_host(url, locale)?;
     let allowed = registration
         .allowed_hosts
         .iter()
@@ -939,16 +1048,60 @@ fn ensure_ticket_host_allowed(
     if allowed {
         return Ok(());
     }
-    Err(ProviderError::Invalid(format!(
-        "已拒绝从「{host}」取书：该地址不在书源「{}」登记的主机白名单内。",
-        registration.source_name
-    )))
+    Err(ProviderError::Invalid(
+        pick(
+            locale,
+            &format!(
+                "已拒绝从「{host}」取书：该地址不在书源「{}」登记的主机白名单内。",
+                registration.source_name
+            ),
+            &format!(
+                "Refused to fetch the book from \"{host}\": the address is not in the host allowlist registered for source \"{}\".",
+                registration.source_name
+            ),
+        )
+        .to_owned(),
+    ))
+}
+
+/// 票据 URL 的主机必须在**任一已登记 provider** 的 `allowed_hosts` 并集内（纵深防御）。
+///
+/// `DownloadTicket` 没有 provider 字段，无法反查它来自哪个书源；因此用并集校验：
+/// 至少不会被引到「从未登记过的任意主机」。
+fn ensure_ticket_host_in_registry(
+    registry: &ProviderRegistry,
+    url: &str,
+    locale: Locale,
+) -> Result<(), ProviderError> {
+    let host = ticket_host(url, locale)?;
+    let allowed = registry.registrations().iter().any(|registration| {
+        registration
+            .allowed_hosts
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host))
+    });
+    if allowed {
+        return Ok(());
+    }
+    Err(ProviderError::Invalid(
+        pick(
+            locale,
+            &format!("已拒绝从「{host}」取书：该地址不在任何已登记书源的主机白名单内。"),
+            &format!(
+                "Refused to fetch the book from \"{host}\": the address is not in the host allowlist of any registered source."
+            ),
+        )
+        .to_owned(),
+    ))
 }
 
 /// 维基文库票据的格式标记：官方 API JSON → 本地转 EPUB。
 pub const FORMAT_WIKISOURCE_JSON: &str = "wikisource-json";
 
 /// 按票据取回字节（走加固通道 + Content-Type/魔数/加密校验）。
+///
+/// **前置条件**：票据必须来自 [`resolve_download`]（那里已做主机白名单校验）；
+/// 本函数自身不做白名单校验，纵深防御请用 [`fetch_ready_ticket_in`]。
 pub fn fetch_ready_ticket(
     ctx: &ProviderContext,
     ticket: &DownloadTicket,
@@ -968,15 +1121,30 @@ pub fn fetch_ready_ticket(
             &ctx.guarded(ExpectKind::Json, Some("application/json")),
         )
         .map_err(netguard_error)?;
-        if let Some(err) = classify_response(&response) {
+        if let Some(err) = classify_response(&response, ctx.locale) {
             return Err(err);
         }
         let html = wikisource_parse_html(&response.body)?;
         let article = crate::clipper::extract_readable_article(&html, None).map_err(|err| {
-            ProviderError::Invalid(format!("官方 API 返回的内容无法转换为书籍：{err}"))
+            ProviderError::Invalid(
+                pick(
+                    ctx.locale,
+                    &format!("官方 API 返回的内容无法转换为书籍：{err}"),
+                    &format!("The content returned by the official API could not be converted into a book: {err}"),
+                )
+                .to_owned(),
+            )
         })?;
-        let epub = crate::clipper::article_to_epub(&article)
-            .map_err(|err| ProviderError::Invalid(format!("本地生成 EPUB 失败：{err}")))?;
+        let epub = crate::clipper::article_to_epub(&article).map_err(|err| {
+            ProviderError::Invalid(
+                pick(
+                    ctx.locale,
+                    &format!("本地生成 EPUB 失败：{err}"),
+                    &format!("Failed to build the EPUB locally: {err}"),
+                )
+                .to_owned(),
+            )
+        })?;
         netguard::verify_epub_bytes(&epub).map_err(netguard_error)?;
         epub
     } else {
@@ -991,20 +1159,45 @@ pub fn fetch_ready_ticket(
             &ctx.guarded(expect, None),
         )
         .map_err(netguard_error)?;
-        if let Some(err) = classify_response(&response) {
+        if let Some(err) = classify_response(&response, ctx.locale) {
             return Err(err);
         }
         if let Some(expected) = ticket.expected_size {
             let actual = response.body.len() as u64;
             if actual != expected {
-                return Err(ProviderError::Invalid(format!(
-                    "下载大小与预期不符（预期 {expected} 字节，实际 {actual} 字节），已拒绝入库。"
-                )));
+                return Err(ProviderError::Invalid(
+                    pick(
+                        ctx.locale,
+                        &format!(
+                            "下载大小与预期不符（预期 {expected} 字节，实际 {actual} 字节），已拒绝入库。"
+                        ),
+                        &format!(
+                            "Downloaded size does not match the expectation (expected {expected} bytes, got {actual} bytes); the file was rejected."
+                        ),
+                    )
+                    .to_owned(),
+                ));
             }
         }
         response.body
     };
     Ok(bytes)
+}
+
+/// 纵深防御版取回：先按主机白名单校验票据，再调 [`fetch_ready_ticket`]。
+///
+/// `DownloadTicket` 没有 provider 字段，因此用 `registry` 里**所有**已登记 provider 的
+/// `allowed_hosts` 并集做校验：白名单外主机的票据在这里被拒绝，不会发出任何网络请求。
+pub fn fetch_ready_ticket_in(
+    registry: &ProviderRegistry,
+    ctx: &ProviderContext,
+    ticket: &DownloadTicket,
+) -> Result<Vec<u8>, ProviderError> {
+    if !online_enabled() {
+        return Err(ProviderError::Disabled);
+    }
+    ensure_ticket_host_in_registry(registry, &ticket.url, ctx.locale)?;
+    fetch_ready_ticket(ctx, ticket)
 }
 
 /// 全部 provider 的健康报告（只读轻量、带缓存，不探测未知域名）。
@@ -1092,7 +1285,7 @@ fn strip_html(raw: &str) -> String {
 }
 
 /// 把上游 HTTP 状态映射为契约错误（challenge/429/401 只提示，不重试、不伪装）。
-fn classify_response(response: &GuardedResponse) -> Option<ProviderError> {
+fn classify_response(response: &GuardedResponse, locale: Locale) -> Option<ProviderError> {
     if response.is_success() {
         return None;
     }
@@ -1101,7 +1294,12 @@ fn classify_response(response: &GuardedResponse) -> Option<ProviderError> {
             retry_after_secs: response.retry_after_secs.unwrap_or(60),
         }),
         401 | 407 => Some(ProviderError::Network(
-            "该书源需要登录凭据；本应用不代存任何第三方账号，请改用外部浏览器或自建书源。".into(),
+            pick(
+                locale,
+                "该书源需要登录凭据；本应用不代存任何第三方账号，请改用外部浏览器或自建书源。",
+                "This source requires sign-in credentials; this app never stores third-party accounts. Use an external browser or a self-hosted source instead.",
+            )
+            .to_owned(),
         )),
         403 | 503 => {
             let text = response.text().to_ascii_lowercase();
@@ -1113,16 +1311,25 @@ fn classify_response(response: &GuardedResponse) -> Option<ProviderError> {
             {
                 Some(ProviderError::HumanVerificationRequired)
             } else {
-                Some(ProviderError::Network(format!(
-                    "该书源返回 HTTP {}，请稍后再试。",
-                    response.status
-                )))
+                Some(ProviderError::Network(
+                    pick(
+                        locale,
+                        &format!("该书源返回 HTTP {}，请稍后再试。", response.status),
+                        &format!("The source returned HTTP {}; please try again later.", response.status),
+                    )
+                    .to_owned(),
+                ))
             }
         }
         404 => Some(ProviderError::NotFound),
-        status => Some(ProviderError::Network(format!(
-            "该书源返回 HTTP {status}，请稍后再试。"
-        ))),
+        status => Some(ProviderError::Network(
+            pick(
+                locale,
+                &format!("该书源返回 HTTP {status}，请稍后再试。"),
+                &format!("The source returned HTTP {status}; please try again later."),
+            )
+            .to_owned(),
+        )),
     }
 }
 
@@ -1155,10 +1362,75 @@ impl BookSource {
 pub const WIKISOURCE_API: &str = "https://zh.wikisource.org/w/api.php";
 /// 官方文档。
 pub const WIKISOURCE_DOCS_URL: &str = "https://www.mediawiki.org/wiki/API:Main_page";
-const WIKISOURCE_LICENSE: &str = "CC BY-SA 4.0（需署名：维基文库贡献者）";
+const WIKISOURCE_LICENSE_ZH: &str = "CC BY-SA 4.0（需署名：维基文库贡献者）";
+const WIKISOURCE_LICENSE_EN: &str = "CC BY-SA 4.0 (attribution required: Wikisource contributors)";
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-const WIKISOURCE_TRADEMARK: &str =
+const WIKISOURCE_TRADEMARK_ZH: &str =
     "维基文库与 Wikimedia 是 Wikimedia Foundation 的商标；本应用与其无关联。";
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+const WIKISOURCE_TRADEMARK_EN: &str = "Wikisource and Wikimedia are trademarks of the Wikimedia Foundation; this app is not affiliated with them.";
+
+fn wikisource_license(locale: Locale) -> &'static str {
+    pick(locale, WIKISOURCE_LICENSE_ZH, WIKISOURCE_LICENSE_EN)
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn wikisource_trademark(locale: Locale) -> &'static str {
+    pick(locale, WIKISOURCE_TRADEMARK_ZH, WIKISOURCE_TRADEMARK_EN)
+}
+
+fn wikisource_source_name(locale: Locale) -> &'static str {
+    pick(locale, "中文维基文库", "Chinese Wikisource")
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn wikisource_author(locale: Locale) -> &'static str {
+    pick(locale, "维基文库贡献者", "Wikisource contributors")
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn wikisource_untitled(locale: Locale) -> &'static str {
+    pick(locale, "未命名条目", "Untitled entry")
+}
+
+/// 「像书」的判据特征字（繁体典籍用字；不含简体「书」，以免把「判决书」这类条目误判为书）。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+const WIKISOURCE_BOOK_MARKERS: &[&str] = &[
+    "詩",
+    "集",
+    "記",
+    "傳",
+    "論",
+    "書",
+    "卷",
+    "篇",
+    "圖書集成",
+    "四庫全書",
+    "太平御覽",
+    "古文觀止",
+];
+/// 典籍特征命中时视为「像书」的正文最小长度。
+pub const WIKISOURCE_BOOK_MIN_SIZE: u64 = 2000;
+
+/// 维基文库检索结果是否「像书」（任一命中即可）：
+/// 标题/摘要含「作者：」；或标题含典籍特征字；或正文足够长（`size >= 2000`）。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn wikisource_looks_like_a_book(title: &str, snippet: &str, size: Option<u64>) -> bool {
+    let has_author = title.contains("作者：")
+        || title.contains("作者:")
+        || snippet.contains("作者：")
+        || snippet.contains("作者:");
+    let has_marker = WIKISOURCE_BOOK_MARKERS
+        .iter()
+        .any(|marker| title.contains(marker));
+    has_author || has_marker || size.is_some_and(|size| size >= WIKISOURCE_BOOK_MIN_SIZE)
+}
+
+/// 「不像书」的条目在摘要前加的标记（不丢弃条目，来源透明、用户自行判断）。
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn wikisource_non_book_marker(locale: Locale) -> &'static str {
+    pick(locale, "（可能非书籍条目）", "(may not be a book)")
+}
 
 /// 中文维基文库（官方 MediaWiki API；Ready 下载：官方 JSON → 本地转 EPUB）。
 pub struct WikisourceProvider {
@@ -1197,12 +1469,17 @@ impl WikisourceProvider {
         )
     }
 
-    fn offer(&self, pageid: &str) -> FormatOffer {
+    fn offer(&self, pageid: &str, locale: Locale) -> FormatOffer {
         FormatOffer {
             format: FORMAT_WIKISOURCE_JSON.into(),
             mime: "application/json".into(),
             size_bytes: None,
-            label: "官方 API 正文（本地转 EPUB）".into(),
+            label: pick(
+                locale,
+                "官方 API 正文（本地转 EPUB）",
+                "Official API text (converted to EPUB locally)",
+            )
+            .to_owned(),
             url_hash: url_hash(&self.parse_url(pageid)),
         }
     }
@@ -1262,7 +1539,12 @@ impl Provider for WikisourceProvider {
             let query = req.query.trim();
             if query.is_empty() {
                 return Err(ProviderError::Invalid(
-                    "请输入要寻找的书名或关键词。".into(),
+                    pick(
+                        ctx.locale,
+                        "请输入要寻找的书名或关键词。",
+                        "Please enter a book title or keyword to look for.",
+                    )
+                    .to_owned(),
                 ));
             }
             let page = req.page.max(1);
@@ -1278,7 +1560,7 @@ impl Provider for WikisourceProvider {
                 &ctx.guarded(ExpectKind::Json, Some("application/json")),
             )
             .map_err(netguard_error)?;
-            if let Some(err) = classify_response(&response) {
+            if let Some(err) = classify_response(&response, ctx.locale) {
                 return Err(err);
             }
             let value: serde_json::Value = serde_json::from_slice(&response.body)
@@ -1293,7 +1575,7 @@ impl Provider for WikisourceProvider {
                 .and_then(|query| query.get("searchinfo"))
                 .and_then(|info| info.get("totalhits"))
                 .and_then(|total| total.as_u64());
-            let mut items = Vec::new();
+            let mut items: Vec<(bool, BookSummary)> = Vec::new();
             for hit in hits {
                 let Some(pageid) = hit.get("pageid").and_then(|id| id.as_i64()) else {
                     continue;
@@ -1301,29 +1583,47 @@ impl Provider for WikisourceProvider {
                 let title = hit
                     .get("title")
                     .and_then(|title| title.as_str())
-                    .unwrap_or("未命名条目")
+                    .unwrap_or(wikisource_untitled(ctx.locale))
                     .to_owned();
-                let summary = strip_html(
+                let snippet = strip_html(
                     hit.get("snippet")
                         .and_then(|snippet| snippet.as_str())
                         .unwrap_or(""),
                 );
+                let size = hit.get("size").and_then(|size| size.as_u64());
+                let looks_like_a_book = wikisource_looks_like_a_book(&title, &snippet, size);
+                let summary = if looks_like_a_book {
+                    snippet
+                } else {
+                    let marker = wikisource_non_book_marker(ctx.locale);
+                    if snippet.is_empty() {
+                        marker.to_owned()
+                    } else {
+                        format!("{marker} {snippet}")
+                    }
+                };
                 let pageid = pageid.to_string();
-                items.push(BookSummary {
-                    id: BookId {
-                        provider: self.id.clone(),
-                        value: pageid.clone(),
+                items.push((
+                    looks_like_a_book,
+                    BookSummary {
+                        id: BookId {
+                            provider: self.id.clone(),
+                            value: pageid.clone(),
+                        },
+                        title,
+                        author: wikisource_author(ctx.locale).to_owned(),
+                        year: None,
+                        summary,
+                        language: "zh".into(),
+                        license: Some(wikisource_license(ctx.locale).to_owned()),
+                        source_name: wikisource_source_name(ctx.locale).to_owned(),
+                        formats: vec![self.offer(&pageid, ctx.locale)],
                     },
-                    title,
-                    author: "维基文库贡献者".into(),
-                    year: None,
-                    summary,
-                    language: "zh".into(),
-                    license: Some(WIKISOURCE_LICENSE.into()),
-                    source_name: "中文维基文库".into(),
-                    formats: vec![self.offer(&pageid)],
-                });
+                ));
             }
+            // 降噪：稳定排序把「像书」的条目排前，其余保持原相对顺序（不过滤、不丢弃）。
+            items.sort_by_key(|(looks_like_a_book, _)| !*looks_like_a_book);
+            let items = items.into_iter().map(|(_, item)| item).collect();
             Ok(SearchPage {
                 provider: self.id.clone(),
                 query: req.query.clone(),
@@ -1343,7 +1643,14 @@ impl Provider for WikisourceProvider {
         #[cfg(feature = "network")]
         {
             if id.value.trim().is_empty() || !id.value.chars().all(|c| c.is_ascii_digit()) {
-                return Err(ProviderError::Invalid("维基文库条目编号无效。".into()));
+                return Err(ProviderError::Invalid(
+                    pick(
+                        ctx.locale,
+                        "维基文库条目编号无效。",
+                        "The Wikisource entry id is invalid.",
+                    )
+                    .to_owned(),
+                ));
             }
             let url = format!(
                 "{}?action=query&prop=info%7Cextracts&pageids={}&exintro=1&explaintext=1&inprop=url&format=json&formatversion=2",
@@ -1356,7 +1663,7 @@ impl Provider for WikisourceProvider {
                 &ctx.guarded(ExpectKind::Json, Some("application/json")),
             )
             .map_err(netguard_error)?;
-            if let Some(err) = classify_response(&response) {
+            if let Some(err) = classify_response(&response, ctx.locale) {
                 return Err(err);
             }
             let value: serde_json::Value = serde_json::from_slice(&response.body)
@@ -1373,7 +1680,7 @@ impl Provider for WikisourceProvider {
             let title = page
                 .get("title")
                 .and_then(|title| title.as_str())
-                .unwrap_or("未命名条目")
+                .unwrap_or(wikisource_untitled(ctx.locale))
                 .to_owned();
             let description = page
                 .get("extract")
@@ -1385,28 +1692,33 @@ impl Provider for WikisourceProvider {
                 .and_then(|url| url.as_str())
                 .unwrap_or("https://zh.wikisource.org/")
                 .to_owned();
-            let offer = self.offer(&id.value);
+            let offer = self.offer(&id.value, ctx.locale);
             let summary = BookSummary {
                 id: id.clone(),
                 title,
-                author: "维基文库贡献者".into(),
+                author: wikisource_author(ctx.locale).to_owned(),
                 year: None,
                 summary: description.chars().take(200).collect(),
                 language: "zh".into(),
-                license: Some(WIKISOURCE_LICENSE.into()),
-                source_name: "中文维基文库".into(),
+                license: Some(wikisource_license(ctx.locale).to_owned()),
+                source_name: wikisource_source_name(ctx.locale).to_owned(),
                 formats: vec![offer.clone()],
             };
             Ok(BookDetail {
                 summary,
                 description,
                 provenance: ProvenanceRecord {
-                    source_name: "中文维基文库（Wikisource）".into(),
+                    source_name: pick(
+                        ctx.locale,
+                        "中文维基文库（Wikisource）",
+                        "Chinese Wikisource (Wikisource)",
+                    )
+                    .to_owned(),
                     source_url,
                     fetched_at: rfc3339(ctx.clock_now_secs),
-                    license: WIKISOURCE_LICENSE.into(),
+                    license: wikisource_license(ctx.locale).to_owned(),
                     sha256: sha256_hex(&response.body),
-                    trademark_notice: WIKISOURCE_TRADEMARK.into(),
+                    trademark_notice: wikisource_trademark(ctx.locale).to_owned(),
                 },
                 offers: vec![offer],
             })
@@ -1423,7 +1735,7 @@ impl Provider for WikisourceProvider {
         ctx: &ProviderContext,
         req: &DownloadRequest,
     ) -> Result<DownloadResolution, ProviderError> {
-        let offer = self.offer(&req.id.value);
+        let offer = self.offer(&req.id.value, ctx.locale);
         Ok(DownloadResolution::Ready(DownloadTicket {
             offer,
             expires_at: Some(ctx.clock_now_secs.saturating_add(300)),
@@ -1445,7 +1757,7 @@ impl Provider for WikisourceProvider {
                 &ctx.network,
                 &ctx.guarded(ExpectKind::Json, Some("application/json")),
             ) {
-                Ok(response) => match classify_response(&response) {
+                Ok(response) => match classify_response(&response, ctx.locale) {
                     Some(err) => HealthReport {
                         provider: self.id.clone(),
                         ok: false,
@@ -1455,7 +1767,12 @@ impl Provider for WikisourceProvider {
                     None => HealthReport {
                         provider: self.id.clone(),
                         ok: true,
-                        detail: "官方 MediaWiki API 可达。".into(),
+                        detail: pick(
+                            ctx.locale,
+                            "官方 MediaWiki API 可达。",
+                            "The official MediaWiki API is reachable.",
+                        )
+                        .to_owned(),
                         checked_at: ctx.clock_now_secs,
                     },
                 },
@@ -1473,24 +1790,29 @@ impl Provider for WikisourceProvider {
             HealthReport {
                 provider: self.id.clone(),
                 ok: false,
-                detail: "当前构建未启用网络功能。".into(),
+                detail: pick(
+                    ctx.locale,
+                    "当前构建未启用网络功能。",
+                    "This build does not have network support enabled.",
+                )
+                .to_owned(),
                 checked_at: 0,
             }
         }
     }
 }
 
-fn wikisource_registration() -> ProviderRegistration {
+fn wikisource_registration(locale: Locale) -> ProviderRegistration {
     ProviderRegistration {
         id: ProviderId::new("wikisource"),
-        source_name: "中文维基文库".into(),
+        source_name: wikisource_source_name(locale).to_owned(),
         docs_url: WIKISOURCE_DOCS_URL.into(),
         tos_reviewed_at: "2026-12-18".into(),
         allowed_hosts: vec!["zh.wikisource.org".into()],
         auth: AuthState::Anonymous,
         rate_limit_per_sec: 1,
         burst: 2,
-        license: WIKISOURCE_LICENSE.into(),
+        license: wikisource_license(locale).to_owned(),
         provider: Arc::new(WikisourceProvider::new()),
     }
 }
@@ -1501,9 +1823,40 @@ fn wikisource_registration() -> ProviderRegistration {
 pub const GUTENBERG_CATALOG_URL: &str = "https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv";
 /// 官方文档（离线目录说明）。
 pub const GUTENBERG_DOCS_URL: &str = "https://www.gutenberg.org/ebooks/offline_catalogs.html";
-const GUTENBERG_LICENSE: &str = "公共领域（Project Gutenberg 机器可读目录数据）";
-const GUTENBERG_TRADEMARK: &str =
+const GUTENBERG_LICENSE_ZH: &str = "公共领域（Project Gutenberg 机器可读目录数据）";
+const GUTENBERG_LICENSE_EN: &str =
+    "Public domain (Project Gutenberg machine-readable catalog data)";
+const GUTENBERG_TRADEMARK_ZH: &str =
     "Project Gutenberg 是 Project Gutenberg Literary Archive Foundation 的商标；本应用与其无关联。";
+const GUTENBERG_TRADEMARK_EN: &str = "Project Gutenberg is a trademark of the Project Gutenberg Literary Archive Foundation; this app is not affiliated with it.";
+
+fn gutenberg_license(locale: Locale) -> &'static str {
+    pick(locale, GUTENBERG_LICENSE_ZH, GUTENBERG_LICENSE_EN)
+}
+
+fn gutenberg_trademark(locale: Locale) -> &'static str {
+    pick(locale, GUTENBERG_TRADEMARK_ZH, GUTENBERG_TRADEMARK_EN)
+}
+
+fn gutenberg_source_name(locale: Locale) -> &'static str {
+    pick(
+        locale,
+        "Project Gutenberg 目录",
+        "Project Gutenberg catalog",
+    )
+}
+
+fn gutenberg_provenance_name(locale: Locale) -> &'static str {
+    pick(
+        locale,
+        "Project Gutenberg 机器可读目录",
+        "Project Gutenberg machine-readable catalog",
+    )
+}
+
+fn gutenberg_unknown_author(locale: Locale) -> &'static str {
+    pick(locale, "佚名", "Unknown author")
+}
 /// 本地缓存文件名。
 pub const GUTENBERG_CATALOG_FILE: &str = "gutenberg-pg_catalog.csv";
 /// 目录缓存的 provenance 文件名。
@@ -1567,7 +1920,12 @@ impl GutenbergProvider {
         {
             if self.allowlist_enforced && !gutenberg_url_allowed(&self.catalog_url) {
                 return Err(ProviderError::Invalid(
-                    "古登堡只允许使用公共领域机器可读目录。".into(),
+                    pick(
+                        ctx.locale,
+                        "古登堡只允许使用公共领域机器可读目录。",
+                        "Only the public-domain machine-readable catalog may be used for Project Gutenberg.",
+                    )
+                    .to_owned(),
                 ));
             }
             let response = netguard::guarded_get(
@@ -1576,20 +1934,36 @@ impl GutenbergProvider {
                 &ctx.guarded(ExpectKind::Csv, Some("text/csv")),
             )
             .map_err(netguard_error)?;
-            if let Some(err) = classify_response(&response) {
+            if let Some(err) = classify_response(&response, ctx.locale) {
                 return Err(err);
             }
-            std::fs::create_dir_all(&ctx.cache_dir)
-                .map_err(|err| ProviderError::Invalid(format!("无法创建缓存目录：{err}")))?;
-            crate::store::atomic_write(&path, &response.body)
-                .map_err(|err| ProviderError::Invalid(format!("无法写入古登堡目录缓存：{err}")))?;
+            std::fs::create_dir_all(&ctx.cache_dir).map_err(|err| {
+                ProviderError::Invalid(
+                    pick(
+                        ctx.locale,
+                        &format!("无法创建缓存目录：{err}"),
+                        &format!("Could not create the cache directory: {err}"),
+                    )
+                    .to_owned(),
+                )
+            })?;
+            crate::store::atomic_write(&path, &response.body).map_err(|err| {
+                ProviderError::Invalid(
+                    pick(
+                        ctx.locale,
+                        &format!("无法写入古登堡目录缓存：{err}"),
+                        &format!("Could not write the Project Gutenberg catalog cache: {err}"),
+                    )
+                    .to_owned(),
+                )
+            })?;
             let record = ProvenanceRecord {
-                source_name: "Project Gutenberg 机器可读目录".into(),
+                source_name: gutenberg_provenance_name(ctx.locale).to_owned(),
                 source_url: GUTENBERG_CATALOG_URL.into(),
                 fetched_at: rfc3339(ctx.clock_now_secs),
-                license: GUTENBERG_LICENSE.into(),
+                license: gutenberg_license(ctx.locale).to_owned(),
                 sha256: sha256_hex(&response.body),
-                trademark_notice: GUTENBERG_TRADEMARK.into(),
+                trademark_notice: gutenberg_trademark(ctx.locale).to_owned(),
             };
             if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
                 let _ = crate::store::atomic_write(&Self::provenance_path(ctx), &bytes);
@@ -1605,8 +1979,16 @@ impl GutenbergProvider {
 
     fn rows(&self, ctx: &ProviderContext) -> Result<Vec<CatalogRow>, ProviderError> {
         let path = self.ensure_catalog(ctx)?;
-        let text = std::fs::read_to_string(&path)
-            .map_err(|err| ProviderError::Invalid(format!("无法读取古登堡目录缓存：{err}")))?;
+        let text = std::fs::read_to_string(&path).map_err(|err| {
+            ProviderError::Invalid(
+                pick(
+                    ctx.locale,
+                    &format!("无法读取古登堡目录缓存：{err}"),
+                    &format!("Could not read the Project Gutenberg catalog cache: {err}"),
+                )
+                .to_owned(),
+            )
+        })?;
         parse_catalog(&text)
     }
 }
@@ -1632,7 +2014,7 @@ impl CatalogRow {
         terms.iter().all(|term| haystack.contains(term))
     }
 
-    fn summary(&self, provider: &ProviderId) -> BookSummary {
+    fn summary(&self, provider: &ProviderId, locale: Locale) -> BookSummary {
         BookSummary {
             id: BookId {
                 provider: provider.clone(),
@@ -1640,15 +2022,20 @@ impl CatalogRow {
             },
             title: self.title.clone(),
             author: if self.authors.is_empty() {
-                "佚名".into()
+                gutenberg_unknown_author(locale).to_owned()
             } else {
                 self.authors.clone()
             },
             year: Some(self.issued.clone()).filter(|value| !value.is_empty()),
-            summary: format!("主题：{}", self.subjects),
+            summary: pick(
+                locale,
+                &format!("主题：{}", self.subjects),
+                &format!("Subjects: {}", self.subjects),
+            )
+            .to_owned(),
             language: self.language.clone(),
-            license: Some(GUTENBERG_LICENSE.into()),
-            source_name: "Project Gutenberg 目录".into(),
+            license: Some(gutenberg_license(locale).to_owned()),
+            source_name: gutenberg_source_name(locale).to_owned(),
             formats: vec![],
         }
     }
@@ -1766,7 +2153,7 @@ impl Provider for GutenbergProvider {
             .iter()
             .skip(start)
             .take(PAGE_SIZE)
-            .map(|row| row.summary(&self.id))
+            .map(|row| row.summary(&self.id, ctx.locale))
             .collect();
         Ok(SearchPage {
             provider: self.id.clone(),
@@ -1783,21 +2170,29 @@ impl Provider for GutenbergProvider {
             .iter()
             .find(|row| row.id == id.value)
             .ok_or(ProviderError::NotFound)?;
-        let summary = row.summary(&self.id);
+        let summary = row.summary(&self.id, ctx.locale);
         let path = Self::catalog_path(ctx);
         let sha256 = recompute_snapshot_sha256(&path).unwrap_or_default();
         Ok(BookDetail {
-            description: format!(
-                "主题：{}；书架：{}。该书在古登堡页面提供多种格式，请在浏览器中下载后导入。",
-                row.subjects, row.bookshelves
-            ),
+            description: pick(
+                ctx.locale,
+                &format!(
+                    "主题：{}；书架：{}。该书在古登堡页面提供多种格式，请在浏览器中下载后导入。",
+                    row.subjects, row.bookshelves
+                ),
+                &format!(
+                    "Subjects: {}; bookshelves: {}. This book is offered in several formats on its Project Gutenberg page; download it in your browser and import it.",
+                    row.subjects, row.bookshelves
+                ),
+            )
+            .to_owned(),
             provenance: ProvenanceRecord {
-                source_name: "Project Gutenberg 机器可读目录".into(),
+                source_name: gutenberg_provenance_name(ctx.locale).to_owned(),
                 source_url: GUTENBERG_CATALOG_URL.into(),
                 fetched_at: rfc3339(ctx.clock_now_secs),
-                license: GUTENBERG_LICENSE.into(),
+                license: gutenberg_license(ctx.locale).to_owned(),
                 sha256,
-                trademark_notice: GUTENBERG_TRADEMARK.into(),
+                trademark_notice: gutenberg_trademark(ctx.locale).to_owned(),
             },
             summary,
             offers: vec![],
@@ -1806,17 +2201,29 @@ impl Provider for GutenbergProvider {
 
     fn resolve_download(
         &self,
-        _ctx: &ProviderContext,
+        ctx: &ProviderContext,
         req: &DownloadRequest,
     ) -> Result<DownloadResolution, ProviderError> {
         if req.id.value.trim().is_empty() || !req.id.value.chars().all(|c| c.is_ascii_digit()) {
-            return Err(ProviderError::Invalid("古登堡书籍编号无效。".into()));
+            return Err(ProviderError::Invalid(
+                pick(
+                    ctx.locale,
+                    "古登堡书籍编号无效。",
+                    "The Project Gutenberg book id is invalid.",
+                )
+                .to_owned(),
+            ));
         }
         Ok(DownloadResolution::ExternalBrowser {
             url: format!("https://www.gutenberg.org/ebooks/{}", req.id.value),
-            reason: "Project Gutenberg 的 robots.txt 与 robot_access 政策只允许人类访问与机器可读目录数据，\
-本应用不会程序化抓取单书文件。请在浏览器打开该书页面下载 EPUB 后，用「导入」收入书房。"
-                .into(),
+            reason: pick(
+                ctx.locale,
+                "Project Gutenberg 的 robots.txt 与 robot_access 政策只允许人类访问与机器可读目录数据，\
+本应用不会程序化抓取单书文件。请在浏览器打开该书页面下载 EPUB 后，用「导入」收入书房。",
+                "Project Gutenberg's robots.txt and robot_access policy only allow human access plus machine-readable catalog data; \
+this app never fetches individual book files programmatically. Open the book page in your browser, download the EPUB, then use \"Import\" to add it to your library.",
+            )
+            .to_owned(),
         })
     }
 
@@ -1824,11 +2231,29 @@ impl Provider for GutenbergProvider {
         let path = Self::catalog_path(ctx);
         let detail = if path.exists() {
             match std::fs::metadata(&path) {
-                Ok(meta) => format!("本地目录缓存就绪（{} MB）。", meta.len() / (1024 * 1024)),
-                Err(err) => format!("本地目录缓存不可读：{err}"),
+                Ok(meta) => pick(
+                    ctx.locale,
+                    &format!("本地目录缓存就绪（{} MB）。", meta.len() / (1024 * 1024)),
+                    &format!(
+                        "The local catalog cache is ready ({} MB).",
+                        meta.len() / (1024 * 1024)
+                    ),
+                )
+                .to_owned(),
+                Err(err) => pick(
+                    ctx.locale,
+                    &format!("本地目录缓存不可读：{err}"),
+                    &format!("The local catalog cache is unreadable: {err}"),
+                )
+                .to_owned(),
             }
         } else {
-            "尚未下载公共领域目录（首次检索时自动获取）。".into()
+            pick(
+                ctx.locale,
+                "尚未下载公共领域目录（首次检索时自动获取）。",
+                "The public-domain catalog has not been downloaded yet (it is fetched on the first search).",
+            )
+            .to_owned()
         };
         HealthReport {
             provider: self.id.clone(),
@@ -1839,17 +2264,17 @@ impl Provider for GutenbergProvider {
     }
 }
 
-fn gutenberg_registration() -> ProviderRegistration {
+fn gutenberg_registration(locale: Locale) -> ProviderRegistration {
     ProviderRegistration {
         id: ProviderId::new("gutenberg"),
-        source_name: "Project Gutenberg 目录".into(),
+        source_name: gutenberg_source_name(locale).to_owned(),
         docs_url: GUTENBERG_DOCS_URL.into(),
         tos_reviewed_at: "2026-12-18".into(),
         allowed_hosts: vec!["www.gutenberg.org".into()],
         auth: AuthState::Anonymous,
         rate_limit_per_sec: 1,
         burst: 1,
-        license: GUTENBERG_LICENSE.into(),
+        license: gutenberg_license(locale).to_owned(),
         provider: Arc::new(GutenbergProvider::new()),
     }
 }
@@ -1858,9 +2283,43 @@ fn gutenberg_registration() -> ProviderRegistration {
 
 pub const OPENLIBRARY_SEARCH_URL: &str = "https://openlibrary.org/search.json";
 pub const OPENLIBRARY_DOCS_URL: &str = "https://openlibrary.org/developers/api";
-const OPENLIBRARY_LICENSE: &str = "书目元数据（Open Library，CC0 / 各自版权声明）";
+const OPENLIBRARY_LICENSE_ZH: &str = "书目元数据（Open Library，CC0 / 各自版权声明）";
+const OPENLIBRARY_LICENSE_EN: &str =
+    "Bibliographic metadata (Open Library, CC0 / respective copyright notices)";
 #[cfg_attr(not(feature = "network"), allow(dead_code))]
-const OPENLIBRARY_TRADEMARK: &str = "Open Library 是 Internet Archive 的项目；本应用与其无关联。";
+const OPENLIBRARY_TRADEMARK_ZH: &str =
+    "Open Library 是 Internet Archive 的项目；本应用与其无关联。";
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+const OPENLIBRARY_TRADEMARK_EN: &str =
+    "Open Library is a project of the Internet Archive; this app is not affiliated with it.";
+
+fn openlibrary_license(locale: Locale) -> &'static str {
+    pick(locale, OPENLIBRARY_LICENSE_ZH, OPENLIBRARY_LICENSE_EN)
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn openlibrary_trademark(locale: Locale) -> &'static str {
+    pick(locale, OPENLIBRARY_TRADEMARK_ZH, OPENLIBRARY_TRADEMARK_EN)
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn openlibrary_untitled(locale: Locale) -> &'static str {
+    pick(locale, "未命名条目", "Untitled entry")
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn openlibrary_unknown_author(locale: Locale) -> &'static str {
+    pick(locale, "佚名", "Unknown author")
+}
+
+#[cfg_attr(not(feature = "network"), allow(dead_code))]
+fn openlibrary_summary_note(locale: Locale) -> &'static str {
+    pick(
+        locale,
+        "Open Library 书目元数据（不提供电子书下载）。",
+        "Open Library bibliographic metadata (no e-book downloads).",
+    )
+}
 
 /// Open Library：search/detail；下载返回 `Unavailable`（仅元数据）。
 pub struct OpenLibraryProvider {
@@ -1941,7 +2400,12 @@ impl Provider for OpenLibraryProvider {
             let query = req.query.trim();
             if query.is_empty() {
                 return Err(ProviderError::Invalid(
-                    "请输入要寻找的书名或关键词。".into(),
+                    pick(
+                        ctx.locale,
+                        "请输入要寻找的书名或关键词。",
+                        "Please enter a book title or keyword to look for.",
+                    )
+                    .to_owned(),
                 ));
             }
             let page = req.page.max(1);
@@ -1956,7 +2420,7 @@ impl Provider for OpenLibraryProvider {
                 &ctx.guarded(ExpectKind::Json, Some("application/json")),
             )
             .map_err(netguard_error)?;
-            if let Some(err) = classify_response(&response) {
+            if let Some(err) = classify_response(&response, ctx.locale) {
                 return Err(err);
             }
             let value: serde_json::Value = serde_json::from_slice(&response.body)
@@ -1982,7 +2446,7 @@ impl Provider for OpenLibraryProvider {
                     title: doc
                         .get("title")
                         .and_then(|title| title.as_str())
-                        .unwrap_or("未命名条目")
+                        .unwrap_or(openlibrary_untitled(ctx.locale))
                         .to_owned(),
                     author: doc
                         .get("author_name")
@@ -1995,12 +2459,12 @@ impl Provider for OpenLibraryProvider {
                                 .join("、")
                         })
                         .filter(|value| !value.is_empty())
-                        .unwrap_or_else(|| "佚名".into()),
+                        .unwrap_or_else(|| openlibrary_unknown_author(ctx.locale).to_owned()),
                     year: doc
                         .get("first_publish_year")
                         .and_then(|year| year.as_i64())
                         .map(|year| year.to_string()),
-                    summary: "Open Library 书目元数据（不提供电子书下载）。".into(),
+                    summary: openlibrary_summary_note(ctx.locale).to_owned(),
                     language: doc
                         .get("language")
                         .and_then(|lang| lang.as_array())
@@ -2008,7 +2472,7 @@ impl Provider for OpenLibraryProvider {
                         .and_then(|lang| lang.as_str())
                         .unwrap_or("")
                         .to_owned(),
-                    license: Some(OPENLIBRARY_LICENSE.into()),
+                    license: Some(openlibrary_license(ctx.locale).to_owned()),
                     source_name: "Open Library".into(),
                     formats: vec![],
                 });
@@ -2031,16 +2495,23 @@ impl Provider for OpenLibraryProvider {
     fn detail(&self, ctx: &ProviderContext, id: &BookId) -> Result<BookDetail, ProviderError> {
         #[cfg(feature = "network")]
         {
-            let url = self
-                .key_to_url(&id.value)
-                .ok_or_else(|| ProviderError::Invalid("Open Library 条目编号无效。".into()))?;
+            let url = self.key_to_url(&id.value).ok_or_else(|| {
+                ProviderError::Invalid(
+                    pick(
+                        ctx.locale,
+                        "Open Library 条目编号无效。",
+                        "The Open Library entry key is invalid.",
+                    )
+                    .to_owned(),
+                )
+            })?;
             let response = netguard::guarded_get(
                 &url,
                 &ctx.network,
                 &ctx.guarded(ExpectKind::Json, Some("application/json")),
             )
             .map_err(netguard_error)?;
-            if let Some(err) = classify_response(&response) {
+            if let Some(err) = classify_response(&response, ctx.locale) {
                 return Err(err);
             }
             let value: serde_json::Value = serde_json::from_slice(&response.body)
@@ -2064,11 +2535,11 @@ impl Provider for OpenLibraryProvider {
             let summary = BookSummary {
                 id: id.clone(),
                 title,
-                author: "佚名".into(),
+                author: openlibrary_unknown_author(ctx.locale).to_owned(),
                 year: None,
                 summary: description.chars().take(200).collect(),
                 language: String::new(),
-                license: Some(OPENLIBRARY_LICENSE.into()),
+                license: Some(openlibrary_license(ctx.locale).to_owned()),
                 source_name: "Open Library".into(),
                 formats: vec![],
             };
@@ -2079,9 +2550,9 @@ impl Provider for OpenLibraryProvider {
                     source_name: "Open Library".into(),
                     source_url: url,
                     fetched_at: rfc3339(ctx.clock_now_secs),
-                    license: OPENLIBRARY_LICENSE.into(),
+                    license: openlibrary_license(ctx.locale).to_owned(),
                     sha256: sha256_hex(&response.body),
-                    trademark_notice: OPENLIBRARY_TRADEMARK.into(),
+                    trademark_notice: openlibrary_trademark(ctx.locale).to_owned(),
                 },
                 offers: vec![],
             })
@@ -2095,13 +2566,18 @@ impl Provider for OpenLibraryProvider {
 
     fn resolve_download(
         &self,
-        _ctx: &ProviderContext,
+        ctx: &ProviderContext,
         _req: &DownloadRequest,
     ) -> Result<DownloadResolution, ProviderError> {
         Ok(DownloadResolution::Unavailable {
-            reason: "Open Library 只提供书目元数据，不提供电子书下载。请在浏览器中查看该书页面，\
-自行寻找合法的公版或自建书源后再导入。"
-                .into(),
+            reason: pick(
+                ctx.locale,
+                "Open Library 只提供书目元数据，不提供电子书下载。请在浏览器中查看该书页面，\
+自行寻找合法的公版或自建书源后再导入。",
+                "Open Library only provides bibliographic metadata, not e-book downloads. Open the book page in your browser, \
+find a legitimate public-domain or self-hosted source, and import it from there.",
+            )
+            .to_owned(),
         })
     }
 
@@ -2114,7 +2590,7 @@ impl Provider for OpenLibraryProvider {
                 &ctx.network,
                 &ctx.guarded(ExpectKind::Json, Some("application/json")),
             ) {
-                Ok(response) => match classify_response(&response) {
+                Ok(response) => match classify_response(&response, ctx.locale) {
                     Some(err) => HealthReport {
                         provider: self.id.clone(),
                         ok: false,
@@ -2124,7 +2600,12 @@ impl Provider for OpenLibraryProvider {
                     None => HealthReport {
                         provider: self.id.clone(),
                         ok: true,
-                        detail: "Open Library 检索接口可达（限速 1 次/秒）。".into(),
+                        detail: pick(
+                            ctx.locale,
+                            "Open Library 检索接口可达（限速 1 次/秒）。",
+                            "The Open Library search API is reachable (rate-limited to 1 request/second).",
+                        )
+                        .to_owned(),
                         checked_at: ctx.clock_now_secs,
                     },
                 },
@@ -2142,14 +2623,19 @@ impl Provider for OpenLibraryProvider {
             HealthReport {
                 provider: self.id.clone(),
                 ok: false,
-                detail: "当前构建未启用网络功能。".into(),
+                detail: pick(
+                    ctx.locale,
+                    "当前构建未启用网络功能。",
+                    "This build does not have network support enabled.",
+                )
+                .to_owned(),
                 checked_at: 0,
             }
         }
     }
 }
 
-fn openlibrary_registration() -> ProviderRegistration {
+fn openlibrary_registration(locale: Locale) -> ProviderRegistration {
     ProviderRegistration {
         id: ProviderId::new("openlibrary"),
         source_name: "Open Library".into(),
@@ -2159,7 +2645,7 @@ fn openlibrary_registration() -> ProviderRegistration {
         auth: AuthState::Anonymous,
         rate_limit_per_sec: 1,
         burst: 1,
-        license: OPENLIBRARY_LICENSE.into(),
+        license: openlibrary_license(locale).to_owned(),
         provider: Arc::new(OpenLibraryProvider::new()),
     }
 }
@@ -2193,15 +2679,22 @@ impl UserOpdsProvider {
                 &ctx.guarded(ExpectKind::Xml, Some("application/atom+xml")),
             )
             .map_err(netguard_error)?;
-            if let Some(err) = classify_response(&response) {
+            if let Some(err) = classify_response(&response, ctx.locale) {
                 return Err(err);
             }
             let text = response.text();
             crate::opds::parse_feed(&text, &feed.url).map_err(|err| {
-                ProviderError::Invalid(format!(
-                    "书源「{}」返回的不是有效的 OPDS 1.2 目录：{err}",
-                    feed.name
-                ))
+                ProviderError::Invalid(
+                    pick(
+                        ctx.locale,
+                        &format!("书源「{}」返回的不是有效的 OPDS 1.2 目录：{err}", feed.name),
+                        &format!(
+                            "Source \"{}\" did not return a valid OPDS 1.2 catalog: {err}",
+                            feed.name
+                        ),
+                    )
+                    .to_owned(),
+                )
             })
         }
         #[cfg(not(feature = "network"))]
@@ -2229,6 +2722,7 @@ impl UserOpdsProvider {
         provider: &ProviderId,
         source_name: &str,
         entry: &crate::opds::OpdsEntry,
+        locale: Locale,
     ) -> BookSummary {
         let offer = entry.epub_url.as_ref().map(|url| FormatOffer {
             format: "epub".into(),
@@ -2247,7 +2741,7 @@ impl UserOpdsProvider {
             year: None,
             summary: entry.summary.clone(),
             language: String::new(),
-            license: Some("用户自建书源（由该服务器自行声明）".into()),
+            license: Some(user_opds_license(locale).to_owned()),
             source_name: source_name.to_owned(),
             formats: offer.into_iter().collect(),
         }
@@ -2278,7 +2772,12 @@ impl Provider for UserOpdsProvider {
     ) -> Result<SearchPage, ProviderError> {
         if self.feeds.is_empty() {
             return Err(ProviderError::Invalid(
-                "尚未添加自建 OPDS 书源，请先在「找书 → OPDS 书源」里添加。".into(),
+                pick(
+                    ctx.locale,
+                    "尚未添加自建 OPDS 书源，请先在「找书 → OPDS 书源」里添加。",
+                    "No self-hosted OPDS source has been added yet; add one under \"Find books → OPDS sources\".",
+                )
+                .to_owned(),
             ));
         }
         let terms: Vec<String> = req
@@ -2305,7 +2804,7 @@ impl Provider for UserOpdsProvider {
             .iter()
             .skip(start)
             .take(PAGE_SIZE)
-            .map(|(source, entry)| Self::summary(&self.id, source, entry))
+            .map(|(source, entry)| Self::summary(&self.id, source, entry, ctx.locale))
             .collect();
         Ok(SearchPage {
             provider: self.id.clone(),
@@ -2322,7 +2821,7 @@ impl Provider for UserOpdsProvider {
             .iter()
             .find(|(_, entry)| entry.id == id.value)
             .ok_or(ProviderError::NotFound)?;
-        let summary = Self::summary(&self.id, source, entry);
+        let summary = Self::summary(&self.id, source, entry, ctx.locale);
         let offers = summary.formats.clone();
         Ok(BookDetail {
             description: entry.summary.clone(),
@@ -2335,9 +2834,9 @@ impl Provider for UserOpdsProvider {
                     .map(|feed| feed.url.clone())
                     .unwrap_or_default(),
                 fetched_at: rfc3339(ctx.clock_now_secs),
-                license: "用户自建书源（由该服务器自行声明）".into(),
+                license: user_opds_license(ctx.locale).to_owned(),
                 sha256: sha256_hex(entry.id.as_bytes()),
-                trademark_notice: "该书源由用户自行搭建，本应用与其无关联。".into(),
+                trademark_notice: user_opds_trademark(ctx.locale).to_owned(),
             },
             summary,
             offers,
@@ -2356,7 +2855,12 @@ impl Provider for UserOpdsProvider {
             .ok_or(ProviderError::NotFound)?;
         let Some(url) = entry.epub_url.clone() else {
             return Ok(DownloadResolution::Unavailable {
-                reason: "该条目没有 EPUB 下载链接（可能是目录节点），请进入子目录后再选择。".into(),
+                reason: pick(
+                    ctx.locale,
+                    "该条目没有 EPUB 下载链接（可能是目录节点），请进入子目录后再选择。",
+                    "This entry has no EPUB download link (it may be a catalog node); open the sub-catalog and pick a book.",
+                )
+                .to_owned(),
             });
         };
         let offer = FormatOffer {
@@ -2380,7 +2884,12 @@ impl Provider for UserOpdsProvider {
             return HealthReport {
                 provider: self.id.clone(),
                 ok: false,
-                detail: "尚未添加自建 OPDS 书源。".into(),
+                detail: pick(
+                    ctx.locale,
+                    "尚未添加自建 OPDS 书源。",
+                    "No self-hosted OPDS source has been added yet.",
+                )
+                .to_owned(),
                 checked_at: ctx.clock_now_secs,
             };
         }
@@ -2388,10 +2897,24 @@ impl Provider for UserOpdsProvider {
         let mut ok = true;
         for feed in &self.feeds {
             match self.fetch_feed(ctx, feed) {
-                Ok(parsed) => details.push(format!("{}：{} 条", feed.name, parsed.entries.len())),
+                Ok(parsed) => details.push(
+                    pick(
+                        ctx.locale,
+                        &format!("{}：{} 条", feed.name, parsed.entries.len()),
+                        &format!("{}: {} entries", feed.name, parsed.entries.len()),
+                    )
+                    .to_owned(),
+                ),
                 Err(err) => {
                     ok = false;
-                    details.push(format!("{}：{}", feed.name, err));
+                    details.push(
+                        pick(
+                            ctx.locale,
+                            &format!("{}：{}", feed.name, err),
+                            &format!("{}: {}", feed.name, err),
+                        )
+                        .to_owned(),
+                    );
                 }
             }
         }
@@ -2404,24 +2927,48 @@ impl Provider for UserOpdsProvider {
     }
 }
 
-fn user_opds_registration(feeds: Vec<OpdsFeedConfig>) -> ProviderRegistration {
-    let allowed_hosts: Vec<String> = feeds
+fn user_opds_license(locale: Locale) -> &'static str {
+    pick(
+        locale,
+        "用户自建书源（由该服务器自行声明）",
+        "Self-hosted source (as declared by that server)",
+    )
+}
+
+fn user_opds_trademark(locale: Locale) -> &'static str {
+    pick(
+        locale,
+        "该书源由用户自行搭建，本应用与其无关联。",
+        "This source is self-hosted by the user; this app is not affiliated with it.",
+    )
+}
+
+fn user_opds_registration(feeds: Vec<OpdsFeedConfig>, locale: Locale) -> ProviderRegistration {
+    // 目录主机 ∪ 用户额外登记的下载主机（去重、小写）。
+    let mut hosts: std::collections::BTreeSet<String> = feeds
         .iter()
         .filter_map(|feed| netguard::parse_remote_url(&feed.url).ok())
-        .map(|url: RemoteUrl| url.host)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
+        .map(|url: RemoteUrl| url.host.to_ascii_lowercase())
         .collect();
+    for feed in &feeds {
+        for host in &feed.extra_download_hosts {
+            let host = host.trim().to_ascii_lowercase();
+            if !host.is_empty() {
+                hosts.insert(host);
+            }
+        }
+    }
+    let allowed_hosts: Vec<String> = hosts.into_iter().collect();
     ProviderRegistration {
         id: ProviderId::new("user-opds"),
-        source_name: "自建 OPDS 书源".into(),
+        source_name: pick(locale, "自建 OPDS 书源", "Self-hosted OPDS source").to_owned(),
         docs_url: "https://opds-spec.org/opds-1.2".into(),
         tos_reviewed_at: "2026-12-18".into(),
         allowed_hosts,
         auth: AuthState::Basic,
         rate_limit_per_sec: 4,
         burst: 4,
-        license: "用户自建书源（由该服务器自行声明）".into(),
+        license: user_opds_license(locale).to_owned(),
         provider: Arc::new(UserOpdsProvider::new(feeds)),
     }
 }
@@ -2780,7 +3327,8 @@ mod tests {
     #[test]
     fn wikisource_search_detail_and_ready_download_produce_local_epub() {
         let dir = tempfile::tempdir().unwrap();
-        let search_json = r#"{"query":{"searchinfo":{"totalhits":1},"search":[{"pageid":42,"title":"论语","snippet":"<span>儒家经典</span>"}]}}"#;
+        // `size` ≥ 2000：按「像书」判定，摘要不加「可能非书籍条目」标记（降噪规则见 item 8）。
+        let search_json = r#"{"query":{"searchinfo":{"totalhits":1},"search":[{"pageid":42,"title":"论语","snippet":"<span>儒家经典</span>","size":4200}]}}"#;
         let detail_json = r#"{"query":{"pages":[{"pageid":42,"title":"论语","extract":"子曰：学而时习之。","fullurl":"https://zh.wikisource.org/wiki/論語"}]}}"#;
         let parse_json = r#"{"parse":{"title":"论语","pageid":42,"text":"<div class=\"mw-parser-output\"><p>子曰：学而时习之，不亦说乎。</p><p>有朋自远方来，不亦乐乎。</p></div>"}}"#;
         let server = StubServer::start(vec![
@@ -3097,6 +3645,7 @@ mod tests {
             name: "自建书库".into(),
             url: server.url("/opds"),
             acknowledged: true,
+            extra_download_hosts: vec![],
         }];
         let registry = ProviderRegistry::with_user_opds_feeds(feeds);
         let ctx = ctx(dir.path(), 1_000);
@@ -3241,9 +3790,34 @@ mod tests {
             ],
             ..Default::default()
         };
+        assert!(!state.sync.include_unverified_sources, "默认必须为 false");
         let snapshot = crate::sync::SyncSnapshot::from_state(&state, "dev".into());
         let ids: Vec<&str> = snapshot.books.iter().map(|book| book.id.as_str()).collect();
         assert_eq!(ids, vec!["plain", "verified"], "未核验源默认不同步");
+    }
+
+    #[test]
+    fn sync_snapshot_includes_unverified_sources_only_after_explicit_opt_in() {
+        let mut state = crate::model::State {
+            books: vec![
+                sample_book("plain", None),
+                sample_book("verified", Some(source(true))),
+                sample_book("unverified", Some(source(false))),
+            ],
+            ..Default::default()
+        };
+        state.sync.include_unverified_sources = true;
+        let snapshot = crate::sync::SyncSnapshot::from_state(&state, "dev".into());
+        let ids: Vec<&str> = snapshot.books.iter().map(|book| book.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["plain", "verified", "unverified"],
+            "开关打开后未核验源也纳入；source: None 的书两种情况下都在"
+        );
+        assert_eq!(
+            crate::model::SyncSettings::default().include_unverified_sources,
+            false
+        );
     }
 
     #[test]
@@ -3556,5 +4130,346 @@ mod tests {
             value: "/works/../../etc/passwd".into(),
         };
         assert!(self::detail(&registry, &self::ctx(dir.path(), 1_002), &bad).is_err());
+    }
+
+    // ───────────────────────────── 未决项收口（Lane E） ─────────────────────────────
+
+    fn sample_epub() -> Vec<u8> {
+        stub::build_epub(&[
+            ("mimetype", b"application/epub+zip".to_vec(), false),
+            (
+                "META-INF/container.xml",
+                stub::container_xml().into(),
+                false,
+            ),
+            ("book.opf", stub::opf_xml().into(), false),
+            (
+                "c0.xhtml",
+                "<html><body>瓦尔登湖</body></html>".as_bytes().to_vec(),
+                true,
+            ),
+        ])
+    }
+
+    #[test]
+    fn user_opds_extra_download_host_is_required_when_epub_lives_on_another_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let epub_server = StubServer::start(vec![(
+            "/books/walden.epub".into(),
+            StubResponse::ok("application/epub+zip", sample_epub()),
+        )]);
+        // 目录主机是 127.0.0.1，EPUB 主机是 localhost：不同主机。
+        let epub_url = epub_server
+            .url("/books/walden.epub")
+            .replace("127.0.0.1", "localhost");
+        let feed_xml = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>自建书库</title>
+  <entry>
+    <id>urn:book:1</id>
+    <title>瓦尔登湖</title>
+    <author><name>梭罗</name></author>
+    <summary>在湖畔安静地生活。</summary>
+    <link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="{epub_url}"/>
+  </entry>
+</feed>"#
+        );
+        let catalog_server = StubServer::start(vec![(
+            "/opds".into(),
+            StubResponse::ok("application/atom+xml; charset=utf-8", feed_xml.into_bytes()),
+        )]);
+        let base_feed = OpdsFeedConfig {
+            id: "feed-1".into(),
+            name: "自建书库".into(),
+            url: catalog_server.url("/opds"),
+            acknowledged: true,
+            extra_download_hosts: vec![],
+        };
+        let request = DownloadRequest {
+            id: BookId {
+                provider: ProviderId::new("user-opds"),
+                value: "urn:book:1".into(),
+            },
+            format: None,
+        };
+        let ctx = ctx(dir.path(), 1_000);
+
+        // 未登记下载主机：resolve_download 的主机白名单拒绝。
+        let plain = ProviderRegistry::with_user_opds_feeds(vec![base_feed.clone()]);
+        let err = resolve_download(&plain, &ctx, &request).unwrap_err();
+        assert!(
+            matches!(err, ProviderError::Invalid(_)),
+            "未登记的下载主机必须被拒绝，实际 {err:?}"
+        );
+        assert!(err.to_string().contains("主机白名单"), "{err}");
+
+        // 登记了 extra host：能取到（主机去重、小写）。
+        let mut feed = base_feed.clone();
+        feed.extra_download_hosts = vec!["LOCALHOST".into(), " localhost ".into()];
+        let registry = ProviderRegistry::with_user_opds_feeds(vec![feed]);
+        let registration = registry
+            .get(&ProviderId::new("user-opds"))
+            .expect("应已登记 user-opds");
+        assert_eq!(registration.allowed_hosts, vec!["127.0.0.1", "localhost"]);
+        let DownloadResolution::Ready(ticket) =
+            resolve_download(&registry, &ctx, &request).unwrap()
+        else {
+            panic!("登记了额外下载主机后应返回 Ready");
+        };
+        let bytes = fetch_ready_ticket_in(&registry, &ctx, &ticket).unwrap();
+        netguard::verify_epub_bytes(&bytes).unwrap();
+    }
+
+    #[test]
+    fn provenance_license_and_trademark_follow_the_context_locale() {
+        let ws_detail = r#"{"query":{"pages":[{"pageid":42,"title":"论语","extract":"子曰","fullurl":"https://zh.wikisource.org/wiki/論語"}]}}"#;
+        let ol_detail = r#"{"title":"Walden","description":{"value":"A life in the woods."}}"#;
+        let server = StubServer::start(vec![
+            (
+                "/w/api.php".into(),
+                StubResponse::ok("application/json", ws_detail.as_bytes().to_vec())
+                    .with_query("prop=info"),
+            ),
+            (
+                "/works/OL45804W.json".into(),
+                StubResponse::ok("application/json", ol_detail.as_bytes().to_vec()),
+            ),
+        ]);
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(
+                Arc::new(WikisourceProvider::with_base(&server.url("/w/api.php"))),
+                10,
+                10,
+            ))
+            .unwrap();
+        registry
+            .register(test_registration(
+                Arc::new(OpenLibraryProvider::with_base(&server.url("/search.json"))),
+                10,
+                10,
+            ))
+            .unwrap();
+        let ws_id = BookId {
+            provider: ProviderId::new("wikisource"),
+            value: "42".into(),
+        };
+        let ol_id = BookId {
+            provider: ProviderId::new("openlibrary"),
+            value: "/works/OL45804W".into(),
+        };
+
+        // 默认中文（两个独立缓存目录，避免命中短期缓存）。
+        let zh_dir = tempfile::tempdir().unwrap();
+        let zh = ctx(zh_dir.path(), 1_000);
+        assert_eq!(zh.locale, Locale::ZhCn);
+        let zh_ws = detail(&registry, &zh, &ws_id).unwrap();
+        let zh_ol = detail(&registry, &zh, &ol_id).unwrap();
+        assert!(zh_ws.provenance.license.contains("需署名"));
+        assert!(zh_ws.provenance.trademark_notice.contains("商标"));
+        assert!(zh_ol.provenance.license.contains("书目元数据"));
+        assert!(
+            zh_ol
+                .provenance
+                .trademark_notice
+                .contains("Internet Archive")
+        );
+
+        // 英文：许可与商标声明均为英文。
+        let en_dir = tempfile::tempdir().unwrap();
+        let en = ctx(en_dir.path(), 1_000).with_locale(Locale::EnUs);
+        let en_ws = detail(&registry, &en, &ws_id).unwrap();
+        let en_ol = detail(&registry, &en, &ol_id).unwrap();
+        assert!(
+            en_ws.provenance.license.contains("attribution required"),
+            "{}",
+            en_ws.provenance.license
+        );
+        assert!(
+            en_ws
+                .provenance
+                .trademark_notice
+                .contains("trademarks of the Wikimedia Foundation"),
+            "{}",
+            en_ws.provenance.trademark_notice
+        );
+        assert!(
+            en_ol.provenance.license.contains("Bibliographic metadata"),
+            "{}",
+            en_ol.provenance.license
+        );
+        assert!(
+            en_ol
+                .provenance
+                .trademark_notice
+                .contains("a project of the Internet Archive"),
+            "{}",
+            en_ol.provenance.trademark_notice
+        );
+        assert!(en_ol.provenance.license.contains("CC0"));
+    }
+
+    #[test]
+    fn contact_is_appended_to_the_user_agent_only_when_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = ProviderContext::new(dir.path(), NetworkPolicy::Production, 0);
+        assert_eq!(base.user_agent, netguard::DEFAULT_USER_AGENT);
+        // 去空白后为空 → 保持默认 UA。
+        assert_eq!(
+            base.clone().with_contact("   ").user_agent,
+            netguard::DEFAULT_USER_AGENT
+        );
+        // 合法邮箱。
+        assert_eq!(
+            base.clone().with_contact(" reader@example.com ").user_agent,
+            "GlowReading/2.1 (+local desktop client; contact: reader@example.com)"
+        );
+        // 合法 https URL。
+        assert_eq!(
+            base.clone()
+                .with_contact("https://example.org/glow")
+                .user_agent,
+            "GlowReading/2.1 (+local desktop client; contact: https://example.org/glow)"
+        );
+        // 非法一律忽略（不报错、不编造）。
+        let too_long = "x".repeat(MAX_CONTACT_LENGTH + 1);
+        for bad in [
+            "not-a-contact",
+            "reader example@example.com",
+            "http://example.org/glow",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                base.clone().with_contact(bad).user_agent,
+                netguard::DEFAULT_USER_AGENT,
+                "非法联系方式必须被忽略：{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn fetch_ready_ticket_in_rejects_hosts_outside_every_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = StubServer::start(vec![(
+            "/fake.epub".into(),
+            StubResponse::ok("application/epub+zip", b"%PDF-1.7 nope".to_vec()),
+        )]);
+        let ticket = |url: String| DownloadTicket {
+            offer: FormatOffer {
+                format: "epub".into(),
+                mime: "application/epub+zip".into(),
+                size_bytes: None,
+                label: "EPUB".into(),
+                url_hash: url_hash(&url),
+            },
+            expires_at: None,
+            expected_mime: "application/epub+zip".into(),
+            expected_size: None,
+            url,
+        };
+        let registry = ProviderRegistry::with_builtin();
+        let ctx = ctx(dir.path(), 1_000);
+        // 白名单外主机的票据：直接被拒绝，不发任何请求。
+        let err = fetch_ready_ticket_in(
+            &registry,
+            &ctx,
+            &ticket("https://evil.example.net/steal.epub".into()),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ProviderError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("主机白名单"), "{err}");
+
+        // 登记过的主机：主机校验通过，交给 fetch_ready_ticket（此处因假 EPUB 被拒，但错误不再来自白名单）。
+        let mut local = ProviderRegistry::new();
+        local
+            .register(test_registration(
+                Arc::new(CountingProvider {
+                    id: ProviderId::new("t"),
+                    calls: Arc::new(Mutex::new(0)),
+                    fail: false,
+                }),
+                10,
+                10,
+            ))
+            .unwrap();
+        let err =
+            fetch_ready_ticket_in(&local, &ctx, &ticket(server.url("/fake.epub"))).unwrap_err();
+        assert!(
+            !err.to_string().contains("主机白名单"),
+            "已登记主机不得被白名单拒绝：{err}"
+        );
+    }
+
+    #[test]
+    fn wikisource_search_ranks_book_like_entries_first_and_marks_the_rest() {
+        let search_json = r#"{"query":{"searchinfo":{"totalhits":3},"search":[
+{"pageid":1,"title":"判决书","snippet":"<span>某案判决全文</span>","size":300},
+{"pageid":2,"title":"桃花源記","snippet":"<span>晋太元中，武陵人捕鱼为业。</span>","size":4200},
+{"pageid":3,"title":"合同","snippet":"<span>甲方与乙方</span>","size":200}
+]}}"#;
+        let server = StubServer::start(vec![(
+            "/w/api.php".into(),
+            StubResponse::ok("application/json", search_json.as_bytes().to_vec())
+                .with_query("list=search"),
+        )]);
+        let mut registry = ProviderRegistry::new();
+        registry
+            .register(test_registration(
+                Arc::new(WikisourceProvider::with_base(&server.url("/w/api.php"))),
+                10,
+                10,
+            ))
+            .unwrap();
+
+        // 中文标记。
+        let zh_dir = tempfile::tempdir().unwrap();
+        let outcomes = search_all(
+            &registry,
+            &ctx(zh_dir.path(), 1_000),
+            &SearchRequest::new("桃花源"),
+        )
+        .unwrap();
+        let page = outcomes[0].page.as_ref().expect("应有搜索结果");
+        let titles: Vec<&str> = page.items.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec!["桃花源記", "判决书", "合同"],
+            "像书的排前，其余保持原相对顺序"
+        );
+        assert_eq!(page.items.len(), 3, "不像书的条目不得被过滤掉");
+        assert!(page.items[0].summary.starts_with("晋太元中"));
+        assert!(
+            page.items[1].summary.starts_with("（可能非书籍条目）"),
+            "{}",
+            page.items[1].summary
+        );
+        assert!(page.items[2].summary.starts_with("（可能非书籍条目）"));
+
+        // 英文标记。
+        let en_dir = tempfile::tempdir().unwrap();
+        let en = ctx(en_dir.path(), 1_000).with_locale(Locale::EnUs);
+        let outcomes = search_all(&registry, &en, &SearchRequest::new("桃花源")).unwrap();
+        let page = outcomes[0].page.as_ref().expect("应有搜索结果");
+        assert_eq!(page.items[0].title, "桃花源記");
+        assert!(
+            page.items[1].summary.starts_with("(may not be a book)"),
+            "{}",
+            page.items[1].summary
+        );
+    }
+
+    #[test]
+    fn wikisource_book_likeness_rules_are_explicit() {
+        assert!(wikisource_looks_like_a_book("桃花源記", "", None));
+        assert!(wikisource_looks_like_a_book("某书", "作者：某人", None));
+        assert!(wikisource_looks_like_a_book("某书", "", Some(2_000)));
+        assert!(!wikisource_looks_like_a_book(
+            "判决书",
+            "某案判决全文",
+            Some(300)
+        ));
+        assert!(!wikisource_looks_like_a_book("合同", "甲方与乙方", None));
+        assert_eq!(WIKISOURCE_BOOK_MIN_SIZE, 2000);
     }
 }

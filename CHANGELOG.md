@@ -52,6 +52,18 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 - **合规收窄（如实记录，未美化）**：Project Gutenberg `robots.txt` 有 `Disallow: /ebooks/search`，`policy/robot_access.html` 声明站点仅供人类、自动化访问会封 IP，例外只有镜像 / `robot/harvest` / 机器可读目录数据。因此生产**不请求** PG 的搜索 OPDS、`/ebooks/{id}.opds` 与单书文件，只用公共领域机器可读目录 `pg_catalog.csv`（本地缓存 + 本地检索），取书一律 `ExternalBrowser`。Open Library 仅元数据，中文维基文库走官方 MediaWiki API，用户自建 OPDS 照旧。**不接入 Z-Library 及其镜像。**
 - **未决项**：Wikimedia 与 Open Library 的 UA 政策要求带联系方式，项目尚无公开仓库地址与联系邮箱，默认 UA 保持诚实且不编造；未核验源同步的 opt-in 粒度待定。
 
+### Fixed & Improved (2026-12-18, M2 open items)
+
+- **进度条 SSOT 收敛（改规格，不改代码）**：`DESIGN.md` §3.4.7 的「进度推进」行改为「下载为单次取数，**不显示进度条、不显示百分比**（禁假进度）；只显示『下载中…』状态文字 + 可取消；完成 / 失败 / 取消各自给出明确文案」；同步删除 §3.4 里其它 `aria-valuenow` 措辞，并收敛 §3.4.6 收书篓与 §3.4.9 的相关表述（实现只有状态文字 + 「先不收了」取消）。
+- **唯一主操作**：信笺内**只有一个主操作**「下载到书架」（移除「下载后立即阅读」）；「立即阅读」只在下载完成后出现，且是唯一会打开阅读器的动作。`DESIGN.md` §3.4.4 与 §3.4.7 已按实现收敛。
+- **UA 联系方式（可选设置项，默认留空）**：设置里可填联系邮箱或 `https://` URL，非空且合法时拼进 User-Agent（`GlowReading/2.1 (+local desktop client; contact: <…>)`）；留空或非法时保持默认诚实 UA，不编造。项目方尚未提供公开仓库 / 邮箱，因此默认留空。
+- **自建 OPDS 的额外下载主机**：目录与 EPUB 文件不在同一主机（反向代理 + NAS 等）时，用户可在「OPDS 书源」里额外登记下载主机；`resolve_download` 的主机白名单 = 书源主机 ∪ 额外下载主机；未登记的主机一律拒绝。
+- **代理 DNS 信任开关（默认关）**：环境变量 `GLOW_TRUST_PROXY_DNS=1` 且系统已配置代理时，跳过「解析结果 IP」这道校验；字面量 IP、协议、逐跳重验、主机白名单、自建书源主机钉住全部保留。默认（关）时只放行 fake-IP 段 `198.18.0.0/15`。
+- **未核验来源参与同步 / 备份的 opt-in（默认关）**：设置 → 同步与备份新增开关；默认排除 `source.is_some() && !source.verified` 的书，打开后纳入；`source` 为空的既有书行为零变化。
+- **维基文库检索降噪**：稳定排序把「像书」的条目排前（判据：`作者：`、典籍特征标题、正文长度）；不像书的条目**不丢弃**，只在摘要前加「（可能非书籍条目）」标记，由用户自行判断。
+- **core provenance 双语**：来源名 / 许可等 provenance 展示文案按 locale 双语提供，界面只显示当前语言。
+- **文档同步**：`docs/ONLINE_BOOKS_INTEGRATION.md` §0（新增 §0.6 取数纵深防御 `fetch_ready_ticket_in(registry, ctx, ticket)` 与检索降噪；§0.1 / §0.3 / §0.4 同步四个新能力）、`docs/ROADMAP.md` §8.1 / §8.3（未决项清零，仅保留项目方公开仓库 / 邮箱等待决）、`docs/UI_TRIAGE_CONTRACT.md` §5 新增 S-14…S-17。
+
 ## [Unreleased]
 
 ### Fixed & Polished (2026-12-18, healing reading audit)

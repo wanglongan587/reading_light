@@ -1869,6 +1869,24 @@ impl ReadingApp {
                 self.store.state.sync.auto_sync_on_exit = !self.store.state.sync.auto_sync_on_exit;
                 self.save();
             }
+            Action::ToggleSyncUnverifiedSources => {
+                self.store.state.sync.include_unverified_sources =
+                    !self.store.state.sync.include_unverified_sources;
+                self.save();
+                self.set_notice(if self.store.state.sync.include_unverified_sources {
+                    self.tr(
+                        "已开启：未核验来源的在线书也会进入同步与备份。",
+                        "Enabled: books from unverified online sources now join sync and backup.",
+                    )
+                    .to_owned()
+                } else {
+                    self.tr(
+                        "已关闭：未核验来源的在线书不再进入同步与备份。",
+                        "Disabled: books from unverified online sources are excluded from sync and backup again.",
+                    )
+                    .to_owned()
+                });
+            }
             Action::ToggleSyncE2ee => {
                 self.store.state.sync.e2ee_enabled = !self.store.state.sync.e2ee_enabled;
                 self.save();
@@ -2094,12 +2112,26 @@ impl ReadingApp {
                         "Tick \"I confirm this catalog allows programmatic access (I have read its robots.txt and terms)\" before saving; unconfirmed catalogs are never stored.",
                     )
                 );
-                let feed =
-                    self.store
-                        .add_opds_feed_acknowledged(name, url, self.opds_acknowledged)?;
+                // 额外下载主机：逗号分隔（兼容全角逗号），归一化与校验交给 core。
+                let extra_hosts = self
+                    .opds_extra_hosts_input
+                    .read(cx)
+                    .value()
+                    .split([',', '，'])
+                    .map(|host| host.trim().to_owned())
+                    .filter(|host| !host.is_empty())
+                    .collect::<Vec<_>>();
+                let feed = self.store.add_opds_feed_acknowledged_with_hosts(
+                    name,
+                    url,
+                    self.opds_acknowledged,
+                    extra_hosts,
+                )?;
                 self.opds_name_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.opds_url_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.opds_extra_hosts_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.notice = Some(format!("已添加 OPDS 书源「{}」。", feed.name));
             }
@@ -2203,6 +2235,17 @@ impl ReadingApp {
                 self.online_detail_rx = None;
                 self.online_focus.rows.clear();
                 self.online_retry_target = Some(OnlineRetryTarget::Search);
+            }
+            Action::OnlineCancelSearch => {
+                // 取消检索：清 rx + 递增 search_id（让在途结果作废）；不产生任何文件。
+                self.online_search_rx = None;
+                self.online_search_id = self.online_search_id.wrapping_add(1);
+                self.online_notice_state = OnlineNoticeState::Empty { searched: true };
+                self.online_retry_target = None;
+                self.set_notice(
+                    self.tr("已取消这次检索。", "Cancelled this search.")
+                        .to_owned(),
+                );
             }
             Action::OnlineSelectSource(provider) => {
                 // 再次选中同一书源 = 恢复「全部已登记书源」。
@@ -2400,6 +2443,30 @@ impl ReadingApp {
                         );
                     }
                 }
+            }
+            Action::SaveOnlineContact => {
+                // 联系方式是个人数据：只写本机专用文件，不进 state.json / 同步 / 备份。
+                // 这里只做长度上限提示；邮箱 / URL 格式由 core 静默忽略（非法 = 默认 UA）。
+                let contact = self.online_contact_input.read(cx).value().trim().to_owned();
+                anyhow::ensure!(
+                    contact.chars().count() <= glow_core::online::MAX_CONTACT_LENGTH,
+                    "{}",
+                    self.tr(
+                        "联系方式请控制在 200 个字符以内。",
+                        "Keep the contact within 200 characters.",
+                    )
+                );
+                let path = Self::online_contact_path(&self.store.root);
+                if contact.is_empty() {
+                    // 清空 = 删文件：`with_contact("")` 回到默认 UA。
+                    if path.exists() {
+                        std::fs::remove_file(&path)?;
+                    }
+                } else {
+                    glow_core::store::atomic_write(&path, contact.as_bytes())?;
+                }
+                self.online_contact = contact;
+                self.set_notice(self.tr("已保存联系方式。", "Contact saved.").to_owned());
             }
             Action::DismissReunion => {
                 self.reunion_dismissed = true;
@@ -6537,7 +6604,22 @@ impl ReadingApp {
                         )
                     }),
             )
-            .child(mode_pills);
+            .child(mode_pills)
+            // 未核验来源的 opt-in：与同步模式无关（备份走同一份 snapshot），因此常显。
+            .child(self.render_switch_setting_row(
+                "sync-toggle-unverified-sources",
+                self.tr(
+                    "同步未核验来源的在线书（默认关闭）",
+                    "Sync books from unverified online sources (off by default)",
+                ),
+                self.tr(
+                    "开启后，来自第三方在线书源且未核验的书也会进入同步与备份。",
+                    "When on, books from third-party online sources that are not verified also join sync and backup.",
+                ),
+                sync.include_unverified_sources,
+                Action::ToggleSyncUnverifiedSources,
+                cx,
+            ));
 
         if mode == "github" {
             card = card

@@ -25,6 +25,7 @@ pub fn preset_feeds() -> Vec<OpdsFeedConfig> {
         name: "Standard Ebooks · 精排英文公版馆".into(),
         url: "https://standardebooks.org/feeds/opds".into(),
         acknowledged: true,
+        extra_download_hosts: vec![],
     }]
 }
 

@@ -104,12 +104,17 @@ impl SyncSnapshot {
             updated_at: now(),
             device_name,
             // 未核验来源的书默认不进 E2EE 同步（brief §2.5）；source: None 的既有书行为零变化。
-            books: state
-                .books
-                .iter()
-                .filter(|book| book.source.as_ref().is_none_or(|source| source.verified))
-                .cloned()
-                .collect(),
+            // 用户显式打开 `sync.include_unverified_sources` 后全部纳入。
+            books: if state.sync.include_unverified_sources {
+                state.books.clone()
+            } else {
+                state
+                    .books
+                    .iter()
+                    .filter(|book| book.source.as_ref().is_none_or(|source| source.verified))
+                    .cloned()
+                    .collect()
+            },
             journal: state.journal.clone(),
             custom_themes: state.custom_themes.clone(),
             soundscape_mix: state.soundscape_mix.clamped(),

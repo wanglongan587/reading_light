@@ -12192,3 +12192,324 @@ fn desktop_breathing_copy_never_names_the_4_7_8_cadence() {
         }
     }
 }
+
+// ───────────────────────────── 书海 · 未决项收口（Lane F）ui-test ─────────────────────────────
+
+/// 检索 stub：不触网，直接回一条结果（取消用例里它必然被丢弃）。
+fn online_stub_search(
+    _registry: &glow_core::online::ProviderRegistry,
+    _context: &glow_core::online::ProviderContext,
+    _request: &glow_core::online::SearchRequest,
+) -> Result<Vec<glow_core::online::OnlineSearchOutcome>, glow_core::online::ProviderError> {
+    Ok(vec![online_test_outcome()])
+}
+
+#[gpui::test]
+fn online_contact_is_local_only_and_reaches_the_user_agent(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        // 默认：未设置 → core 默认 UA（应用不编造联系方式）。
+        assert!(app.online_contact.is_empty());
+        assert_eq!(
+            app.online_context().user_agent,
+            glow_core::netguard::DEFAULT_USER_AGENT
+        );
+
+        // 保存：写本机专用文件，UA 带上联系方式，并给中文提示。
+        app.online_contact_input.update(cx, |s, cx| {
+            s.set_value("  reader@example.com  ", window, cx)
+        });
+        app.act(Action::SaveOnlineContact, window, cx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.online_contact, "reader@example.com");
+        assert!(
+            app.online_context()
+                .user_agent
+                .contains("contact: reader@example.com")
+        );
+        assert!(app.notice.as_deref().is_some_and(|n| n.contains("已保存")));
+        let path = ReadingApp::online_contact_path(&app.store.root);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().trim(),
+            "reader@example.com"
+        );
+
+        // 联系方式是个人数据：绝不进 State（因此也不进同步 / 备份）。
+        let state_json = serde_json::to_string(&app.store.state).unwrap();
+        assert!(!state_json.contains("reader@example.com"));
+
+        // 清空：删文件，回到默认 UA。
+        app.online_contact_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        app.act(Action::SaveOnlineContact, window, cx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.online_contact.is_empty());
+        assert!(!path.exists());
+        assert_eq!(
+            app.online_context().user_agent,
+            glow_core::netguard::DEFAULT_USER_AGENT
+        );
+
+        // 超长：只提示，不写盘（格式校验交给 core，UI 不做）。
+        let too_long = "a".repeat(glow_core::online::MAX_CONTACT_LENGTH + 1);
+        app.online_contact_input
+            .update(cx, |s, cx| s.set_value(too_long, window, cx));
+        app.act(Action::SaveOnlineContact, window, cx);
+        assert!(app.error.is_some(), "超长必须给出提示");
+        assert!(!path.exists());
+    });
+}
+
+#[gpui::test]
+fn opds_feed_keeps_extra_download_hosts(cx: &mut TestAppContext) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+
+    // 回环 OPDS stub：只服务一次可达性探测（Content-Type 必须命中 core 的 XML 白名单）。
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>自建书源</title></feed>"#;
+    let server = std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+            match stream.read(&mut byte) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => head.push(byte[0]),
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/atom+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+    let feed_url = format!("http://{addr}/opds");
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Opds), window, cx);
+        app.opds_name_input
+            .update(cx, |s, cx| s.set_value("自建书源", window, cx));
+        app.opds_url_input
+            .update(cx, |s, cx| s.set_value(feed_url.clone(), window, cx));
+        app.opds_extra_hosts_input.update(cx, |s, cx| {
+            s.set_value("CDN.Example.com, nas.example.com", window, cx)
+        });
+
+        // 未勾选合规确认：仍然拒绝，不入库（保持现状）。
+        app.act(Action::OpdsAddFeed, window, cx);
+        assert!(app.store.state.opds_feeds.is_empty());
+
+        // 已确认：额外下载主机归一化（去空白 / 小写）后落库。
+        app.error = None;
+        app.opds_acknowledged = true;
+        app.act(Action::OpdsAddFeed, window, cx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.store.state.opds_feeds.len(), 1);
+        assert_eq!(
+            app.store.state.opds_feeds[0].extra_download_hosts,
+            vec!["cdn.example.com".to_owned(), "nas.example.com".to_owned()]
+        );
+    });
+    let _ = server.join();
+}
+
+#[gpui::test]
+fn sync_unverified_sources_opt_in_changes_the_snapshot(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let _legacy_id = store.install_catalog_book("wangwei-autumn").unwrap();
+    let unverified_id = store
+        .import_epub_bytes_with_source(
+            online_test_epub_bytes(),
+            "online",
+            &["书海"],
+            glow_core::BookSource::from_provenance(
+                "online",
+                &online_test_provenance(),
+                "url-hash",
+                false,
+            ),
+        )
+        .unwrap();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        // 默认关闭：未核验来源的书不进快照；source: None 的既有书照旧。
+        assert!(!app.store.state.sync.include_unverified_sources);
+        let snapshot =
+            glow_core::sync::SyncSnapshot::from_state(&app.store.state, "测试设备".into());
+        assert!(snapshot.books.iter().all(|book| book.id != unverified_id));
+        assert!(snapshot.books.iter().any(|book| book.source.is_none()));
+
+        // 命令面板可搜到。
+        app.act(Action::TogglePalette, window, cx);
+        app.palette_input
+            .update(cx, |s, cx| s.set_value("未核验", window, cx));
+        let commands = app.filtered_palette_commands(cx);
+        assert!(
+            commands.iter().any(|(title, _, _, action)| matches!(
+                action,
+                Action::ToggleSyncUnverifiedSources
+            ) && title.contains("未核验")),
+            "命令面板必须能搜到未核验来源开关"
+        );
+        app.act(Action::ClosePalette, window, cx);
+
+        // 切换后：全部纳入。
+        app.act(Action::ToggleSyncUnverifiedSources, window, cx);
+        assert!(app.store.state.sync.include_unverified_sources);
+        let snapshot =
+            glow_core::sync::SyncSnapshot::from_state(&app.store.state, "测试设备".into());
+        assert!(snapshot.books.iter().any(|book| book.id == unverified_id));
+        assert!(snapshot.books.iter().any(|book| book.source.is_none()));
+    });
+}
+
+#[gpui::test]
+fn online_search_cancel_discards_the_late_payload(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        // 门禁显式打开 + stub worker：提交不触网。
+        app.online_gate_override = Some(true);
+        app.online_search_worker = online_stub_search;
+        app.online_query_input
+            .update(cx, |s, cx| s.set_value("静夜思", window, cx));
+
+        app.act(Action::OnlineSearchSubmit, window, cx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.online_notice_state, OnlineNoticeState::Loading);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 首跳说明与取消入口：原位渲染在结果区（不弹窗、不替换整页）。
+    assert!(cx.debug_bounds("online-loading-note").is_some());
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.rendered_button_ids
+                .borrow()
+                .iter()
+                .any(|id| id == "online-search-cancel"),
+            "加载态必须给出「取消检索」入口"
+        );
+    });
+
+    app.update_in(cx, |app, window, cx| {
+        let submitted_id = app.online_search_id;
+        // 取消：清 rx、递增 search_id、回到空态、给中文提示。
+        app.act(Action::OnlineCancelSearch, window, cx);
+        assert!(app.online_search_rx.is_none());
+        assert_eq!(app.online_search_id, submitted_id + 1);
+        assert_eq!(
+            app.online_notice_state,
+            OnlineNoticeState::Empty { searched: true }
+        );
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("已取消"))
+        );
+
+        // 迟到的 payload（旧 search_id）必须被丢弃：结果区与状态都不变。
+        let (tx, rx) = app.notifying_channel();
+        app.online_search_rx = Some(rx);
+        tx.send(OnlineSearchPayload {
+            search_id: submitted_id,
+            result: Ok(vec![online_test_outcome()]),
+        })
+        .unwrap();
+        app.tick_features(window, cx);
+        assert!(app.online_results.is_empty());
+        assert!(app.online_focus.rows.is_empty());
+        assert_eq!(
+            app.online_notice_state,
+            OnlineNoticeState::Empty { searched: true }
+        );
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("online-empty").is_some());
+}
+
+#[gpui::test]
+fn online_letter_offers_a_single_primary_action(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_results = vec![online_test_row()];
+        app.online_focus.rows = vec![cx.focus_handle()];
+        app.online_notice_state = OnlineNoticeState::Ready;
+        // 直接摆出信笺（不起详情 worker，不触网）。
+        app.online_selected = Some(0);
+        app.online_detail_open = true;
+        app.online_detail_state = OnlineDetailState::Ready;
+        assert!(matches!(
+            app.online_detail_actions(),
+            OnlineDetailActions::Download
+        ));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 信笺里只有唯一主操作「下载到书架」，没有「下载后立即阅读」入口。
+    app.read_with(cx, |app, _| {
+        let ids = app.rendered_button_ids.borrow();
+        assert!(
+            ids.iter().any(|id| id == "online-detail-download"),
+            "信笺必须保留唯一主操作「下载到书架」"
+        );
+        assert!(
+            !ids.iter().any(|id| id.contains("download-open")),
+            "信笺不得再有「下载后立即阅读」入口：{ids:?}"
+        );
+    });
+
+    // 完成态仍有「立即阅读」+「再次下载」。
+    app.update_in(cx, |app, _window, _cx| {
+        app.online_outcome = Some(OnlineOutcome::Done {
+            book_id: "book-1".into(),
+            title: "静夜思".into(),
+        });
+        app.online_outcome_entry = Some(0);
+        assert!(matches!(
+            app.online_detail_actions(),
+            OnlineDetailActions::Done
+        ));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    app.read_with(cx, |app, _| {
+        let ids = app.rendered_button_ids.borrow();
+        assert!(ids.iter().any(|id| id == "online-detail-read"));
+        assert!(ids.iter().any(|id| id == "online-detail-again"));
+    });
+}
