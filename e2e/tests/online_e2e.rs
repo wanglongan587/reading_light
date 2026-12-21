@@ -1331,3 +1331,124 @@ fn production_user_feed_policy_rejects_unregistered_and_unrelaxed_extra_hosts() 
     assert!(text.contains("自建书源请启用 HTTPS"), "{text}");
     assert_eq!(requests(stub, "/opds/books/demo.epub"), 0);
 }
+
+/// 对抗性官方主机配置：用户把内置官方主机填进 OPDS 目录 URL 与额外下载主机时，
+/// 策略仍是 Production、user-opds 白名单排除官方主机、官方主机票据被白名单拒绝且零取回。
+#[test]
+fn production_policy_excludes_official_hosts_from_user_feeds_and_refuses_official_tickets() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let official_ticket = "https://www.gutenberg.org/cache/epub/11/pg11.epub";
+    stub.register_route(
+        "/opds/official-trap.xml",
+        "application/atom+xml; charset=utf-8",
+        opds_feed_xml(official_ticket).into_bytes(),
+    );
+    let trap_feed_url = stub.url("/opds/official-trap.xml");
+    let trap_feed = OpdsFeedConfig {
+        id: "feed-official-trap".into(),
+        name: "伪装官方主机".into(),
+        url: trap_feed_url.clone(),
+        acknowledged: true,
+        extra_download_hosts: vec![
+            " ZH.WIKISOURCE.ORG ".into(),
+            "www.gutenberg.org".into(),
+            "OpenLibrary.org".into(),
+            "www.gutenberg.org".into(),
+            "   ".into(),
+            " CDN.Example.COM ".into(),
+        ],
+    };
+    let official_feed = OpdsFeedConfig {
+        id: "feed-official-url".into(),
+        name: "官方 URL 伪装".into(),
+        url: " https://zh.wikisource.org/w/api.php ".into(),
+        acknowledged: true,
+        extra_download_hosts: vec![
+            " WWW.GUTENBERG.ORG ".into(),
+            " openlibrary.org ".into(),
+            "www.gutenberg.org".into(),
+        ],
+    };
+
+    // 官方主机（无论来自目录 URL 还是额外下载主机、任何大小写/空白/重复形式）不进入放宽名单。
+    let derived = online::user_feed_hosts_from_feeds(&[official_feed.clone(), trap_feed.clone()]);
+    assert_eq!(derived, vec!["127.0.0.1", "cdn.example.com"]);
+    let ctx = production_ctx(&setup).with_user_feed_hosts(derived);
+    assert_eq!(ctx.network, NetworkPolicy::Production);
+
+    // 官方主机一律保持 Production（http 明文也不会被放宽）。
+    for official in [
+        "https://zh.wikisource.org/w/api.php",
+        "http://zh.wikisource.org/w/api.php",
+        "https://ZH.WIKISOURCE.ORG/w/api.php",
+        "https://www.gutenberg.org/ebooks/1",
+        "http://www.gutenberg.org/ebooks/1",
+        "https://openlibrary.org/search.json",
+        "http://openlibrary.org/search.json",
+        official_feed.url.as_str(),
+    ] {
+        assert_eq!(
+            ctx.policy_for(official),
+            NetworkPolicy::Production,
+            "{official} 必须保持 Production"
+        );
+    }
+    // 自建/回环/自定义主机保持既有放宽行为。
+    assert_eq!(
+        ctx.policy_for(&trap_feed_url),
+        NetworkPolicy::UserFeed {
+            allowed_host: "127.0.0.1".into()
+        }
+    );
+    assert_eq!(
+        ctx.policy_for("http://cdn.example.com/books/a.epub"),
+        NetworkPolicy::UserFeed {
+            allowed_host: "cdn.example.com".into()
+        }
+    );
+
+    // 官方主机不得进入 user-opds allowed_hosts；纯官方配置不登记空的 user-opds。
+    let official_only_registry = ProviderRegistry::with_user_opds_feeds(vec![official_feed]);
+    assert!(
+        official_only_registry
+            .get(&ProviderId::new("user-opds"))
+            .is_none()
+    );
+    for (id, host) in [
+        ("wikisource", "zh.wikisource.org"),
+        ("gutenberg", "www.gutenberg.org"),
+        ("openlibrary", "openlibrary.org"),
+    ] {
+        let registration = official_only_registry.get(&ProviderId::new(id)).unwrap();
+        assert!(
+            registration.allowed_hosts.iter().any(|h| h == host),
+            "{id} 官方登记必须保留 {host}"
+        );
+    }
+
+    // user-opds 解析到官方主机票据：白名单拒绝，只读了一次本地目录，零 EPUB/官方主机请求。
+    let registry = ProviderRegistry::with_user_opds_feeds(vec![trap_feed]);
+    let registration = registry
+        .get(&ProviderId::new("user-opds"))
+        .expect("回环目录主机应登记 user-opds");
+    assert_eq!(
+        registration.allowed_hosts,
+        vec!["127.0.0.1", "cdn.example.com"]
+    );
+    let request = DownloadRequest {
+        id: BookId {
+            provider: ProviderId::new("user-opds"),
+            value: "urn:book:demo".into(),
+        },
+        format: None,
+    };
+    let err = online::resolve_download(&registry, &ctx, &request).unwrap_err();
+    assert!(matches!(err, ProviderError::Invalid(_)), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains("主机白名单"), "{text}");
+    assert!(text.contains("www.gutenberg.org"), "{text}");
+    assert_eq!(requests(stub, "/opds/official-trap.xml"), 1);
+    assert_eq!(requests(stub, "/opds/books/demo.epub"), 0);
+    assert_eq!(stub.recorded_requests().len(), 1, "官方主机票据必须零取回");
+}
