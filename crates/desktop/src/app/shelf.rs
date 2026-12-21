@@ -177,6 +177,23 @@ impl ReadingApp {
 
     // ───────────────────────────── 书海（M2 · DESIGN §3.4） ─────────────────────────────
 
+    /// 「只看典籍（维基文库）」是否隐藏该行：仅当筛选打开、来源是维基文库、
+    /// 且核心分类明确为非典籍（`Some(false)`）；其它来源与未分类（`None`）永不隐藏。
+    pub(super) fn online_row_hidden_by_classics_filter(&self, row: &OnlineResultRow) -> bool {
+        self.online_classics_only
+            && row.provider.as_str() == "wikisource"
+            && row.summary.is_non_book_like()
+    }
+
+    /// 隐藏提示文案（渲染与 ui-test 共用）：N 为当前结果视图实际隐藏的条数。
+    pub(super) fn online_hidden_notice_label(&self, hidden: usize) -> String {
+        if self.locale().is_english() {
+            format!("Hidden {hidden} non-classic entries · Show all")
+        } else {
+            format!("已隐藏 {hidden} 条非典籍条目 · 显示全部")
+        }
+    }
+
     pub(super) fn online_format_size(bytes: u64) -> String {
         const KB: f64 = 1024.0;
         let bytes = bytes as f64;
@@ -2559,9 +2576,125 @@ impl ReadingApp {
     }
 
     /// 书海（DESIGN §3.4）：页题 + 静态窗景 + 搜索表单 + 常显角标 + 单列纸签行 + 三态原位骨架。
+    /// 结果头：计数标题 +「只看典籍（维基文库）」开关（默认关，仅本次会话）。
+    /// 单独成帧，避免再把 `shelf_online_view` 的渲染栈帧撑爆（debug ui-test）。
+    pub(super) fn online_results_header(
+        &self,
+        count: usize,
+        filter_on: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let count_label = if self.locale().is_english() {
+            format!("{count} results")
+        } else {
+            format!("找到 {count} 条结果")
+        };
+        let toggle_label = self.tr("只看典籍（维基文库）", "Classics only (Wikisource)");
+        h_flex()
+            .id("online-results-header")
+            .w_full()
+            .gap_3()
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .id("online-results-count")
+                    .role(Role::Heading)
+                    .aria_level(2)
+                    .aria_label(count_label.clone())
+                    .text_size(px(TEXT_BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(count_label),
+            )
+            .child(
+                h_flex()
+                    .id("online-classics-toggle")
+                    .debug_selector(|| "online-classics-toggle".into())
+                    .role(Role::CheckBox)
+                    .aria_toggled(if filter_on {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .aria_label(toggle_label.to_owned())
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .min_h(px(32.))
+                    .gap_2()
+                    .items_center()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if filter_on {
+                        rgb(hex(&t.accent)).into()
+                    } else {
+                        self.border_subtle()
+                    })
+                    .hover(|style| style.border_color(self.border_strong()))
+                    .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.online_classics_only = !this.online_classics_only;
+                        cx.notify();
+                    }))
+                    .child(self.switch_pill_visual(filter_on))
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(toggle_label),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 隐藏提示 + 一键恢复（「已隐藏 N 条非典籍条目 · 显示全部」）。
+    /// 单独成帧，避免撑大 `shelf_online_view` 的渲染栈帧。
+    pub(super) fn online_hidden_notice(
+        &self,
+        hidden_count: usize,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme();
+        let notice_label = self.online_hidden_notice_label(hidden_count);
+        h_flex()
+            .id("online-hidden-notice")
+            .debug_selector(|| "online-hidden-notice".into())
+            .role(Role::Button)
+            .aria_label(notice_label.clone())
+            .tab_index(0)
+            .cursor_pointer()
+            .min_h(px(32.))
+            .px_2p5()
+            .py_1()
+            .items_center()
+            .rounded(px(6.))
+            .bg(self.subtle_surface())
+            .border_1()
+            .border_color(self.border_subtle())
+            .hover(|style| style.border_color(self.border_strong()))
+            .focus_visible(|style| style.border_color(rgb(hex(&t.accent))))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.online_classics_only = false;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(notice_label),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn shelf_online_view(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
-        let en = self.locale().is_english();
         let narrow = window.viewport_size().width < px(700.);
         let sources = self.online_sources();
         let scoped = self
@@ -2593,6 +2726,17 @@ impl ReadingApp {
                 Some(id) => &row.provider == id,
                 None => true,
             })
+            .collect();
+        let filter_on = self.online_classics_only;
+        let hidden_count = rows
+            .iter()
+            .filter(|(_, row)| self.online_row_hidden_by_classics_filter(row))
+            .count();
+        // 过滤只改可见子集，保留原始行索引（行 id / 焦点句柄 / 详情条目稳定）。
+        let visible_rows: Vec<(usize, &OnlineResultRow)> = rows
+            .iter()
+            .copied()
+            .filter(|(_, row)| !self.online_row_hidden_by_classics_filter(row))
             .collect();
 
         let mut view = v_flex()
@@ -2714,26 +2858,12 @@ impl ReadingApp {
                 )),
         );
 
-        // 结果头：计数标题（只改同一结果集）。
+        // 结果头：计数标题 +「只看典籍（维基文库）」开关（默认关，仅本次会话）。
         if matches!(self.online_notice_state, OnlineNoticeState::Ready) {
-            let count = rows.len();
-            let count_label = if en {
-                format!("{count} results")
-            } else {
-                format!("找到 {count} 条结果")
-            };
-            view = view.child(
-                div()
-                    .id("online-results-count")
-                    .role(Role::Heading)
-                    .aria_level(2)
-                    .aria_label(count_label.clone())
-                    .text_size(px(TEXT_BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .font_family(self.ui_font())
-                    .text_color(rgb(hex(&t.text)))
-                    .child(count_label),
-            );
+            view = view.child(self.online_results_header(rows.len(), filter_on, cx));
+            if filter_on {
+                view = view.child(self.online_hidden_notice(hidden_count, cx));
+            }
         }
 
         // 单来源失败：只提示（role=alert），不把整次搜索当失败。
@@ -2888,7 +3018,7 @@ impl ReadingApp {
             }
             OnlineNoticeState::Ready => {
                 // 纸签行：结果区始终单列；每行一个可聚焦 button、只有一个主操作（「查看」）。
-                for (idx, row) in rows {
+                for (idx, row) in visible_rows {
                     let Some(focus) = self.online_focus.rows.get(idx).cloned() else {
                         continue;
                     };

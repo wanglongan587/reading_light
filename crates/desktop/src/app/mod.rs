@@ -1176,6 +1176,8 @@ pub struct ReadingApp {
     /// 当前生效的联系方式（空串 = 使用默认 UA）。
     online_contact: String,
     online_results: Vec<OnlineResultRow>,
+    /// 书海「只看典籍（维基文库）」筛选：仅本次会话、默认关，不持久化。
+    online_classics_only: bool,
     /// 单来源失败（不把整次搜索当失败）：`(来源名, 中文原因)`。
     online_source_errors: Vec<(String, String)>,
     online_search_rx: Option<mpsc::Receiver<OnlineSearchPayload>>,
@@ -1948,6 +1950,7 @@ impl ReadingApp {
             online_contact_input,
             online_contact,
             online_results: vec![],
+            online_classics_only: false,
             online_source_errors: vec![],
             online_search_rx: None,
             online_detail_rx: None,

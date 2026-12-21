@@ -950,6 +950,25 @@ fn wikisource_search_uses_official_list_search_and_ranks_book_like_entries_first
         vec!["11", "22", "33", "44", "55", "66", "77"],
         "每个上游命中恰好返回一次"
     );
+    // 分类暴露不改变「不丢弃」：BookLike 为 Some(true)，Neutral / NonBookDocument 为 Some(false)。
+    for item in &page.items[..4] {
+        assert_eq!(
+            item.book_like,
+            Some(true),
+            "典籍 / 诗词必须暴露 Some(true)：{}",
+            item.title
+        );
+        assert!(!item.is_non_book_like());
+    }
+    for item in &page.items[4..] {
+        assert_eq!(
+            item.book_like,
+            Some(false),
+            "中性 / 公文必须暴露 Some(false)：{}",
+            item.title
+        );
+        assert!(item.is_non_book_like());
+    }
 
     let classic = &page.items[0];
     assert_eq!(
@@ -1092,6 +1111,111 @@ fn wikisource_search_uses_official_list_search_and_ranks_book_like_entries_first
     assert!(
         ua.contains("contact: glow@example.org"),
         "用户自己填的联系方式才拼进 UA：{ua}"
+    );
+}
+
+#[test]
+fn mixed_provider_search_classifies_only_wikisource_and_leaves_other_providers_unclassified() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    stub.register_route(
+        "/w/api.php",
+        "application/json",
+        WIKISOURCE_SEARCH_JSON.as_bytes(),
+    );
+    stub.register_route(
+        "/opds/feed.xml",
+        "application/atom+xml; charset=utf-8",
+        opds_feed_xml("/opds/books/demo.epub").into_bytes(),
+    );
+    let mut registry = wikisource_registry(stub);
+    registry
+        .register(ProviderRegistration {
+            id: ProviderId::new("user-opds"),
+            source_name: "自建 OPDS 书源".into(),
+            docs_url: "https://opds-spec.org/opds-1.2".into(),
+            tos_reviewed_at: "2026-12-18".into(),
+            allowed_hosts: vec!["127.0.0.1".into()],
+            auth: AuthState::Basic,
+            rate_limit_per_sec: 10,
+            burst: 10,
+            license: "用户自建书源（由该服务器自行声明）".into(),
+            provider: Arc::new(UserOpdsProvider::new(vec![feed_config(
+                stub,
+                "/opds/feed.xml",
+                "微光测试书源",
+            )])),
+        })
+        .expect("登记自建 OPDS 书源");
+    let ctx = ProviderContext::new(
+        setup.data_dir().join("online-cache-mixed"),
+        NetworkPolicy::DevLoopback,
+        CLOCK_NOW,
+    );
+
+    let outcomes = online::search_all(&registry, &ctx, &SearchRequest::new("山坡")).unwrap();
+    assert_eq!(outcomes.len(), 2, "混合来源应各自返回一个 outcome");
+    let wikisource = outcomes
+        .iter()
+        .find(|outcome| outcome.provider.as_str() == "wikisource")
+        .expect("应包含维基文库");
+    let opds = outcomes
+        .iter()
+        .find(|outcome| outcome.provider.as_str() == "user-opds")
+        .expect("应包含自建 OPDS");
+    let wikisource_page = wikisource.page.as_ref().expect("维基文库应有结果页");
+    let opds_page = opds.page.as_ref().expect("自建 OPDS 应有结果页");
+    assert!(wikisource.error.is_none(), "{:?}", wikisource.error);
+    assert!(opds.error.is_none(), "{:?}", opds.error);
+    assert_eq!(
+        wikisource_page.items.len(),
+        7,
+        "分类暴露不得丢弃任何维基文库命中"
+    );
+    assert_eq!(opds_page.items.len(), 1, "其它来源结果保持不变");
+    assert_eq!(
+        requests(stub, "/w/api.php"),
+        1,
+        "分类暴露不得增加官方请求次数"
+    );
+
+    // 其它来源永远 None（未分类），绝不在「只看典籍」下被隐藏。
+    assert_eq!(opds_page.items[0].title, "山坡灯火");
+    assert_eq!(opds_page.items[0].book_like, None);
+    assert!(!opds_page.items[0].is_non_book_like());
+
+    // 只有 wikisource 且非典籍（Some(false)）的条目会被 UI 筛选隐藏。
+    let hidden: Vec<&str> = outcomes
+        .iter()
+        .filter(|outcome| outcome.provider.as_str() == "wikisource")
+        .flat_map(|outcome| outcome.page.iter())
+        .flat_map(|page| page.items.iter())
+        .filter(|item| item.is_non_book_like())
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(
+        hidden,
+        vec![
+            "合同",
+            "某市中级人民法院民事判决书",
+            "关于公布第六批非物质文化遗产名录的公告"
+        ],
+        "仅维基文库 Neutral / NonBookDocument 命中会隐藏；其它来源与未分类条目永不进入"
+    );
+    let surviving_wikisource: Vec<&str> = wikisource_page
+        .items
+        .iter()
+        .filter(|item| item.book_like == Some(true))
+        .map(|item| item.title.as_str())
+        .collect();
+    assert_eq!(
+        surviving_wikisource,
+        vec![
+            "山坡羊·潼關懷古",
+            "浣溪沙·燈火闌珊欲曉時",
+            "桃花源記",
+            "青溪闲录"
+        ]
     );
 }
 

@@ -10828,6 +10828,7 @@ fn online_test_summary() -> glow_core::online::BookSummary {
             label: "官方 API 正文（本地转 EPUB）".into(),
             url_hash: "url-hash".into(),
         }],
+        book_like: Some(true),
     }
 }
 
@@ -10877,6 +10878,34 @@ fn online_test_row() -> OnlineResultRow {
     OnlineResultRow {
         provider: online_test_provider(),
         summary: online_test_summary(),
+        license: "CC BY-SA 4.0".into(),
+    }
+}
+
+fn online_classified_test_row(
+    provider: &str,
+    value: &str,
+    title: &str,
+    summary: &str,
+    book_like: Option<bool>,
+) -> OnlineResultRow {
+    let provider_id = glow_core::online::ProviderId::new(provider);
+    let mut item = online_test_summary();
+    item.id = glow_core::online::BookId {
+        provider: provider_id.clone(),
+        value: value.into(),
+    };
+    item.title = title.into();
+    item.summary = summary.into();
+    item.source_name = if provider == "wikisource" {
+        "中文维基文库".into()
+    } else {
+        "Open Library".into()
+    };
+    item.book_like = book_like;
+    OnlineResultRow {
+        provider: provider_id,
+        summary: item,
         license: "CC BY-SA 4.0".into(),
     }
 }
@@ -11100,6 +11129,161 @@ fn online_search_discards_stale_search_id(cx: &mut TestAppContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
     assert!(cx.debug_bounds("online-row-0").is_some());
     assert!(cx.debug_bounds("online-scope-badge").is_some());
+}
+
+#[gpui::test]
+fn online_classics_only_filter_is_default_off_hides_only_wikisource_non_classics_and_resets(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let root = store.root.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Shelf), window, cx);
+        app.act(Action::ShelfTab(ShelfTab::Online), window, cx);
+        app.online_results = vec![
+            online_classified_test_row(
+                "wikisource",
+                "22",
+                "山坡羊·潼關懷古",
+                "峰巒如聚，波濤如怒。",
+                Some(true),
+            ),
+            // 带旧标记文本但核心分类为 Some(false)：必须按分类隐藏，不解析字符串。
+            online_classified_test_row(
+                "wikisource",
+                "55",
+                "合同",
+                "（可能非书籍条目） 甲方与乙方",
+                Some(false),
+            ),
+            // 不带标记文本但核心分类为 Some(false)：仍必须隐藏（不解析字符串）。
+            online_classified_test_row(
+                "wikisource",
+                "11",
+                "某市中级人民法院民事判决书",
+                "本院认为，被告人……",
+                Some(false),
+            ),
+            online_classified_test_row("openlibrary", "OL1", "Walden", "主题：Essays", None),
+            online_classified_test_row(
+                "wikisource",
+                "66",
+                "桃花源記",
+                "晋太元中，武陵人捕鱼为业。",
+                Some(true),
+            ),
+            // 带标记文本但核心分类为 Some(true)：不得被隐藏。
+            online_classified_test_row(
+                "wikisource",
+                "88",
+                "静夜思",
+                "（可能非书籍条目） 床前明月光",
+                Some(true),
+            ),
+        ];
+        app.online_focus.rows = (0..6).map(|_| cx.focus_handle()).collect();
+        app.online_notice_state = OnlineNoticeState::Ready;
+        assert!(!app.online_classics_only, "筛选默认必须为关");
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 默认关：全部 6 行都显示，无隐藏提示。
+    for sel in [
+        "online-row-0",
+        "online-row-1",
+        "online-row-2",
+        "online-row-3",
+        "online-row-4",
+        "online-row-5",
+    ] {
+        assert!(cx.debug_bounds(sel).is_some(), "默认关应显示全部：{sel}");
+    }
+    assert!(cx.debug_bounds("online-classics-toggle").is_some());
+    assert!(cx.debug_bounds("online-hidden-notice").is_none());
+
+    // 打开筛选：只隐藏 wikisource 且 book_like == Some(false) 的两行（索引 1、2）。
+    let toggle = cx
+        .debug_bounds("online-classics-toggle")
+        .expect("「只看典籍（维基文库）」开关必须可点击")
+        .center();
+    cx.simulate_click(toggle, Modifiers::default());
+    app.read_with(cx, |app, _| assert!(app.online_classics_only));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    for sel in ["online-row-1", "online-row-2"] {
+        assert!(cx.debug_bounds(sel).is_none(), "非典籍行必须隐藏：{sel}");
+    }
+    for sel in [
+        "online-row-0",
+        "online-row-3",
+        "online-row-4",
+        "online-row-5",
+    ] {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "典籍行与其它来源行不得被隐藏：{sel}"
+        );
+    }
+    assert!(cx.debug_bounds("online-hidden-notice").is_some());
+    app.update_in(cx, |app, _, _| {
+        assert_eq!(
+            app.online_hidden_notice_label(2),
+            "已隐藏 2 条非典籍条目 · 显示全部",
+            "隐藏数必须是当前结果视图实际隐藏的条数"
+        );
+        // 会话态：保存状态也不得写入筛选字段。
+        app.save();
+    });
+    let saved = fs::read_to_string(root.join("state.json")).unwrap_or_default();
+    assert!(
+        !saved.contains("online_classics_only") && !saved.contains("classics_only"),
+        "筛选必须仅会话保存，不得写进 state.json"
+    );
+
+    // 隐藏数随当前来源范围变化：限定到非维基来源时为 0，该来源行照常显示。
+    app.update_in(cx, |app, _, cx| {
+        app.online_source_id = Some(glow_core::online::ProviderId::new("openlibrary"));
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("online-row-3").is_some());
+    assert!(cx.debug_bounds("online-hidden-notice").is_some());
+    app.read_with(cx, |app, _| {
+        assert_eq!(
+            app.online_hidden_notice_label(0),
+            "已隐藏 0 条非典籍条目 · 显示全部"
+        );
+    });
+
+    // 提示本身就是一键恢复：点「显示全部」回到关闭态与全量条目。
+    let notice = cx
+        .debug_bounds("online-hidden-notice")
+        .expect("隐藏提示必须挂载")
+        .center();
+    cx.simulate_click(notice, Modifiers::default());
+    app.read_with(cx, |app, _| assert!(!app.online_classics_only));
+    app.update_in(cx, |app, _, cx| {
+        app.online_source_id = None;
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("online-hidden-notice").is_none());
+    for sel in [
+        "online-row-0",
+        "online-row-1",
+        "online-row-2",
+        "online-row-3",
+        "online-row-4",
+        "online-row-5",
+    ] {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "重置后必须恢复全部条目：{sel}"
+        );
+    }
 }
 
 #[gpui::test]
