@@ -1069,7 +1069,7 @@ fn ticket_host(url: &str, locale: Locale) -> Result<String, ProviderError> {
             .to_owned(),
         )
     })?;
-    Ok(normalize_host(&parsed.host).ok_or_else(|| {
+    normalize_host(&parsed.host).ok_or_else(|| {
         ProviderError::Invalid(
             pick(
                 locale,
@@ -1078,7 +1078,7 @@ fn ticket_host(url: &str, locale: Locale) -> Result<String, ProviderError> {
             )
             .to_owned(),
         )
-    })?)
+    })
 }
 
 /// 票据 URL 的主机必须在该 provider 登记的 `allowed_hosts` 内（运行时强校验）。
