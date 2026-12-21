@@ -346,7 +346,7 @@ impl ProviderContext {
 
     /// 登记用户已确认的自建书源主机（desktop 从 `store.state.opds_feeds` 填入）。
     ///
-    /// 主机规范化（去空白、小写）后保存；内置官方在线 provider 的主机即使被显式传入也会被剔除。
+    /// 主机规范化（去空白、小写、去尾点）后保存；内置官方在线 provider 的主机即使被显式传入也会被剔除。
     pub fn with_user_feed_hosts<I, S>(mut self, hosts: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -366,7 +366,8 @@ impl ProviderContext {
     /// 该地址应使用的出网策略：用户自建书源主机 → `UserFeed`（只放宽这一台主机）；
     /// 其余一律沿用 `self.network`（书海在线 provider 永远走 `Production`）。
     ///
-    /// 内置官方在线 provider 的主机永远返回 `Production`（即便它们被写进 `user_feed_hosts`）。
+    /// 内置官方在线 provider 的主机永远返回 `Production`（即便它们被写进 `user_feed_hosts`，
+    /// 或 URL 使用了大小写/尾点等 FQDN 变体）。
     pub fn policy_for(&self, url: &str) -> NetworkPolicy {
         if matches!(self.network, NetworkPolicy::DevLoopback) {
             return self.network.clone();
@@ -374,12 +375,23 @@ impl ProviderContext {
         let Ok(parsed) = netguard::parse_remote_url(url) else {
             return self.network.clone();
         };
-        let host = parsed.host.to_ascii_lowercase();
+        let Some(host) = normalize_host(&parsed.host) else {
+            return self.network.clone();
+        };
         if is_official_provider_host(&host) {
             return NetworkPolicy::Production;
         }
-        if self.user_feed_hosts.iter().any(|h| h == &host) {
-            return NetworkPolicy::UserFeed { allowed_host: host };
+        if self
+            .user_feed_hosts
+            .iter()
+            .filter_map(|stored| normalize_host(stored))
+            .any(|stored| stored == host)
+        {
+            // netguard 用 URL 解析出的原始 host 逐字校验 `UserFeed::allowed_host`，
+            // 因此这里保留 URL 自己的尾点 FQDN 形式。
+            return NetworkPolicy::UserFeed {
+                allowed_host: parsed.host.to_ascii_lowercase(),
+            };
         }
         self.network.clone()
     }
@@ -1046,7 +1058,16 @@ fn ticket_host(url: &str, locale: Locale) -> Result<String, ProviderError> {
             .to_owned(),
         )
     })?;
-    Ok(parsed.host.to_ascii_lowercase())
+    Ok(normalize_host(&parsed.host).ok_or_else(|| {
+        ProviderError::Invalid(
+            pick(
+                locale,
+                "下载地址无效，已拒绝：地址缺少主机名。",
+                "The download URL is invalid and was rejected: the URL has no host name.",
+            )
+            .to_owned(),
+        )
+    })?)
 }
 
 /// 票据 URL 的主机必须在该 provider 登记的 `allowed_hosts` 内（运行时强校验）。
@@ -1063,7 +1084,8 @@ fn ensure_ticket_host_allowed(
         && registration
             .allowed_hosts
             .iter()
-            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host));
+            .filter_map(|allowed| normalize_host(allowed))
+            .any(|allowed| allowed == host);
     if allowed {
         return Ok(());
     }
@@ -1097,7 +1119,8 @@ fn ensure_ticket_host_in_registry(
         registration
             .allowed_hosts
             .iter()
-            .any(|allowed| allowed.trim().eq_ignore_ascii_case(&host))
+            .filter_map(|allowed| normalize_host(allowed))
+            .any(|allowed| allowed == host)
     });
     if allowed {
         return Ok(());
@@ -3194,10 +3217,12 @@ fn user_opds_trademark(locale: Locale) -> &'static str {
     )
 }
 
-/// 规范化主机名：去空白、转 ASCII 小写；空串返回 `None`。
+/// 规范化主机名：去空白、转 ASCII 小写、去掉 DNS 根区尾点
+/// （`zh.wikisource.org.` 与 `zh.wikisource.org` 等价）；空串返回 `None`。
 fn normalize_host(host: &str) -> Option<String> {
     let host = host.trim().to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
+    let host = host.trim_end_matches('.');
+    (!host.is_empty()).then_some(host.to_owned())
 }
 
 /// 内置官方在线 provider 的 allowlist 主机（直接取自官方 registration，规范化、去重、排序）。
@@ -3227,9 +3252,9 @@ fn is_official_provider_host(host: &str) -> bool {
 }
 
 /// 用户自建书源可被放宽的主机名单：目录 URL 主机 ∪ 显式登记的额外下载主机，
-/// 但始终排除内置官方在线 provider 的主机（大小写/空白/重复形式都先规范化再过滤）。
+/// 但始终排除内置官方在线 provider 的主机（大小写/空白/尾点/重复形式都先规范化再过滤）。
 ///
-/// 主机去空白、转小写、去重并按字典序排序。同一份名单同时用于 `user-opds` 的
+/// 主机去空白、转小写、去尾点、去重并按字典序排序。同一份名单同时用于 `user-opds` 的
 /// `allowed_hosts` 白名单与 [`ProviderContext::policy_for`] 的 `UserFeed` 放宽，
 /// 避免「白名单放行但出网策略仍按 Production 拒绝」的漂移。
 pub fn user_feed_hosts_from_feeds(feeds: &[OpdsFeedConfig]) -> Vec<String> {
@@ -3398,7 +3423,22 @@ mod tests {
                 is_official_provider_host(&format!("  {}  ", official.to_ascii_uppercase())),
                 "大小写/空白形式也必须识别：{official}"
             );
+            for variant in [
+                format!("{official}."),
+                format!("  {}.  ", official.to_ascii_uppercase()),
+                format!("{official}.."),
+            ] {
+                assert!(
+                    is_official_provider_host(&variant),
+                    "尾点 FQDN 形式也必须识别：{variant}"
+                );
+            }
         }
+        assert_eq!(
+            normalize_host("  ZH.WikiSource.org.  ").as_deref(),
+            Some("zh.wikisource.org")
+        );
+        assert_eq!(normalize_host("  ...  "), None);
         for other in [
             "",
             "books.local",
@@ -3433,6 +3473,18 @@ mod tests {
                 acknowledged: true,
                 extra_download_hosts: vec!["zh.wikisource.org".into()],
             },
+            OpdsFeedConfig {
+                id: "official-trailing-dot".into(),
+                name: "尾点官方地址".into(),
+                url: " HTTPS://ZH.WIKISOURCE.ORG.:443/w/api.php ".into(),
+                acknowledged: true,
+                extra_download_hosts: vec![
+                    " WWW.GUTENBERG.ORG. ".into(),
+                    "www.gutenberg.org.".into(),
+                    "OpenLibrary.org.".into(),
+                    "  openlibrary.org.  ".into(),
+                ],
+            },
         ];
         assert!(user_feed_hosts_from_feeds(&official_only).is_empty());
         assert!(
@@ -3458,7 +3510,8 @@ mod tests {
             extra_download_hosts: vec![
                 " LOCALHOST ".into(),
                 "127.0.0.1".into(),
-                "www.gutenberg.org".into(),
+                "www.gutenberg.org.".into(),
+                "OpenLibrary.org.".into(),
                 "192.168.1.20".into(),
             ],
         });
@@ -3494,6 +3547,17 @@ mod tests {
                 acknowledged: true,
                 extra_download_hosts: vec!["zh.wikisource.org".into(), "openlibrary.org".into()],
             },
+            OpdsFeedConfig {
+                id: "feed-official-dot".into(),
+                name: "尾点官方地址".into(),
+                url: " HTTPS://OPENLIBRARY.ORG.:443/search.json ".into(),
+                acknowledged: true,
+                extra_download_hosts: vec![
+                    " WWW.GUTENBERG.ORG. ".into(),
+                    " ZH.WIKISOURCE.ORG. ".into(),
+                    "openlibrary.org.".into(),
+                ],
+            },
         ];
         let derived = user_feed_hosts_from_feeds(&feeds);
         assert!(
@@ -3508,6 +3572,9 @@ mod tests {
                 "www.gutenberg.org",
                 "OpenLibrary.org",
                 "www.gutenberg.org",
+                " ZH.WIKISOURCE.ORG. ",
+                "www.gutenberg.org.",
+                "OpenLibrary.org.",
             ]);
         assert!(production.user_feed_hosts.is_empty());
         for url in [
@@ -3518,6 +3585,13 @@ mod tests {
             "http://www.gutenberg.org/catalog/1",
             "https://openlibrary.org/search.json",
             "http://openlibrary.org/search.json",
+            "https://zh.wikisource.org./w/api.php",
+            "http://zh.wikisource.org./w/api.php",
+            " https://WWW.GUTENBERG.ORG./catalog/1 ",
+            "http://www.gutenberg.org./catalog/1",
+            "https://openlibrary.org./search.json",
+            "http://openlibrary.org./search.json",
+            "https://ZH.WIKISOURCE.ORG.:443/w/api.php",
         ] {
             assert_eq!(
                 production.policy_for(url),
@@ -3527,7 +3601,25 @@ mod tests {
         }
         // 直接写公共字段也不能绕过。
         let mut tampered = ProviderContext::new(dir.path(), NetworkPolicy::Production, 0);
-        tampered.user_feed_hosts = vec!["www.gutenberg.org".into(), "zh.wikisource.org".into()];
+        tampered.user_feed_hosts = vec![
+            "www.gutenberg.org.".into(),
+            "zh.wikisource.org.".into(),
+            "openlibrary.org.".into(),
+            "www.gutenberg.org".into(),
+            "zh.wikisource.org".into(),
+        ];
+        assert_eq!(
+            tampered.policy_for("https://www.gutenberg.org./catalog/1"),
+            NetworkPolicy::Production
+        );
+        assert_eq!(
+            tampered.policy_for("http://zh.wikisource.org./w/api.php"),
+            NetworkPolicy::Production
+        );
+        assert_eq!(
+            tampered.policy_for("https://openlibrary.org./search.json"),
+            NetworkPolicy::Production
+        );
         assert_eq!(
             tampered.policy_for("https://www.gutenberg.org/catalog/1"),
             NetworkPolicy::Production
@@ -3592,6 +3684,47 @@ mod tests {
         ] {
             assert_eq!(dev.policy_for(url), NetworkPolicy::DevLoopback, "{url}");
         }
+    }
+
+    #[test]
+    fn trailing_dot_custom_hosts_still_relax_after_canonicalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let feeds = vec![OpdsFeedConfig {
+            id: "dot-custom".into(),
+            name: "尾点自建".into(),
+            url: "http://books.local.:8080/opds".into(),
+            acknowledged: true,
+            extra_download_hosts: vec![" CDN.Example.COM. ".into(), "127.0.0.1.".into()],
+        }];
+        let derived = user_feed_hosts_from_feeds(&feeds);
+        assert_eq!(derived, vec!["127.0.0.1", "books.local", "cdn.example.com"]);
+        let production = ProviderContext::new(dir.path(), NetworkPolicy::Production, 0)
+            .with_user_feed_hosts(derived);
+        // 保留 URL 自身尾点形式给 netguard 的逐字主机钉住校验；非尾点形式同样匹配。
+        assert_eq!(
+            production.policy_for("http://books.local.:8080/opds"),
+            NetworkPolicy::UserFeed {
+                allowed_host: "books.local.".into()
+            }
+        );
+        assert_eq!(
+            production.policy_for("http://books.local:8080/opds"),
+            NetworkPolicy::UserFeed {
+                allowed_host: "books.local".into()
+            }
+        );
+        assert_eq!(
+            production.policy_for("https://cdn.example.com./a.epub"),
+            NetworkPolicy::UserFeed {
+                allowed_host: "cdn.example.com.".into()
+            }
+        );
+        assert_eq!(
+            production.policy_for("http://127.0.0.1.:9/x.epub"),
+            NetworkPolicy::UserFeed {
+                allowed_host: "127.0.0.1.".into()
+            }
+        );
     }
 
     fn test_registration(
@@ -4811,6 +4944,10 @@ mod tests {
             "https://zh.wikisource.org/w/api.php",
             "http://www.gutenberg.org/cache/epub/11/pg11.epub",
             "https://openlibrary.org/books/OL1M.epub",
+            "https://zh.wikisource.org./w/api.php",
+            "http://www.gutenberg.org./cache/epub/11/pg11.epub",
+            "https://openlibrary.org./books/OL1M.epub",
+            "https://ZH.WIKISOURCE.ORG.:443/w/api.php",
         ] {
             let feed_xml = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
@@ -4837,6 +4974,9 @@ mod tests {
                     "www.gutenberg.org".into(),
                     "OpenLibrary.org".into(),
                     "www.gutenberg.org".into(),
+                    " ZH.WIKISOURCE.ORG. ".into(),
+                    "www.gutenberg.org.".into(),
+                    "OpenLibrary.org.".into(),
                 ],
             };
             let registry = ProviderRegistry::with_user_opds_feeds(vec![feed.clone()]);
@@ -4873,9 +5013,9 @@ mod tests {
                     tos_reviewed_at: "2026-12-18".into(),
                     allowed_hosts: vec![
                         "127.0.0.1".into(),
-                        "zh.wikisource.org".into(),
-                        "www.gutenberg.org".into(),
-                        "openlibrary.org".into(),
+                        "zh.wikisource.org.".into(),
+                        "www.gutenberg.org.".into(),
+                        "openlibrary.org.".into(),
                     ],
                     auth: AuthState::Basic,
                     rate_limit_per_sec: 4,
