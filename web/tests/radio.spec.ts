@@ -164,6 +164,27 @@ async function sampleCanvasGrid(page: Page) {
     });
   });
 }
+// The H.264 backdrop becomes visible only after the fetch, decode and texture upload finish, and
+// software GL runs every page through one shared GPU process, so the first committed frame can
+// land well after the stage already flipped over to the new state. Wait on the media pipeline's own
+// readiness (the final state_rev is applied and its own frame is committed) and let the assertions
+// below check the derived backdropKind/counters strictly.
+async function waitForVideoBackdrop(page: Page, stateRev: number) {
+  await expect
+    .poll(
+      async () => {
+        const dbg = await page.evaluate(() => window.__glowRadioDebug!());
+        const settled =
+          dbg.stateRev === stateRev &&
+          dbg.videoState === 'ready' &&
+          dbg.videoCommittedReadyState >= 2 &&
+          dbg.videoFramesPresented >= 1;
+        return `stateRev=${dbg.stateRev}/${stateRev} video=${dbg.videoState} committed=${dbg.videoCommittedReadyState} frames=${dbg.videoFramesPresented} kind=${dbg.backdropKind} settled=${settled}`;
+      },
+      { timeout: 30000 },
+    )
+    .toContain('settled=true');
+}
 
 test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
   test('launch skips placeholder GPU passes and coalesces paused state updates', async ({ page, baseURL }) => {
@@ -880,9 +901,10 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
       .toBe('custom_image');
 
     // Step 2: Custom image -> H.264 MP4 video #1
+    const rev1 = rev++;
     await sendCommand(page, req++, {
       kind: 'sync_state',
-      state_rev: rev++,
+      state_rev: rev1,
       state: makeState({
         dim_factor: 1.0,
         custom_bg_url: `${resolvedBase}/custom-bg/mock.mp4`,
@@ -900,10 +922,9 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
         },
       }),
     });
-    await expect
-      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 8000 })
-      .toBe('custom_video');
+    await waitForVideoBackdrop(page, rev1);
     const vid1 = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(vid1.backdropKind).toBe('custom_video');
     expect(vid1.videoState).toBe('ready');
     expect(vid1.videoCommittedReadyState).toBeGreaterThanOrEqual(2);
     expect(vid1.videoWidth).toBeGreaterThan(0);
@@ -940,9 +961,10 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
       .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 6000 })
       .toBe('fluid');
 
+    const rev2 = rev++;
     await sendCommand(page, req++, {
       kind: 'sync_state',
-      state_rev: rev++,
+      state_rev: rev2,
       state: makeState({
         dim_factor: 1.0,
         custom_bg_url: `${resolvedBase}/custom-bg/mock-alt.mp4`,
@@ -960,10 +982,9 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
         },
       }),
     });
-    await expect
-      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 8000 })
-      .toBe('custom_video');
+    await waitForVideoBackdrop(page, rev2);
     const vid2 = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(vid2.backdropKind).toBe('custom_video');
     expect(vid2.videoState).toBe('ready');
     expect(vid2.videoFramesPresented).toBeGreaterThan(vid1.videoFramesPresented);
     const vid2Sample = await sampleCanvasGrid(page);
@@ -1031,16 +1052,17 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
       .toBeGreaterThanOrEqual(2);
 
     // Step 5: Rapid switching (bad -> image -> video -> station -> video) — stale callbacks ignored, final video wins
-    for (const step of [
+    const rapidSteps = [
       { url: `${resolvedBase}/custom-bg/bad.mp4`, isVid: true, mode: 'custom' },
       { url: `${resolvedBase}/custom-bg/mock.png`, isVid: false, mode: 'custom' },
       { url: `${resolvedBase}/custom-bg/mock.mp4`, isVid: true, mode: 'custom' },
       { url: undefined, isVid: false, mode: 'station' },
       { url: `${resolvedBase}/custom-bg/mock.mp4`, isVid: true, mode: 'custom' },
-    ]) {
+    ].map((step) => ({ ...step, stateRev: rev++ }));
+    for (const step of rapidSteps) {
       await sendCommand(page, req++, {
         kind: 'sync_state',
-        state_rev: rev++,
+        state_rev: step.stateRev,
         state: makeState({
           dim_factor: 1.0,
           custom_bg_url: step.url,
@@ -1059,9 +1081,10 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
         }),
       });
     }
-    await expect
-      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).backdropKind, { timeout: 8000 })
-      .toBe('custom_video');
+    await waitForVideoBackdrop(page, rapidSteps.at(-1)!.stateRev);
+    const rapidDbg = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(rapidDbg.backdropKind).toBe('custom_video');
+    expect(rapidDbg.videoState).toBe('ready');
     const rapidSample = await sampleCanvasGrid(page);
     expect(rapidSample.nonBlackCount).toBeGreaterThan(4);
 
@@ -1161,9 +1184,23 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
       }),
     });
     await sendCommand(page, req++, { kind: 'set_active', active: true });
+    // rafCount only advances on a rendered frame, and software GL defers the next frame until the
+    // previous GPU fence is signalled, so a backlogged rasteriser can hold the first frame after
+    // re-entry well past a couple of seconds. Gate on the engine reporting the active, non-reduced
+    // loop first, then require the counter to move.
     await expect
-      .poll(async () => (await page.evaluate(() => window.__glowRadioDebug!())).rafCount, { timeout: 5000 })
-      .toBeGreaterThan(exitB.rafCount);
+      .poll(
+        async () => {
+          const dbg = await page.evaluate(() => window.__glowRadioDebug!());
+          const advanced = dbg.active && !dbg.reducedMotion && !dbg.frozen && dbg.rafCount > exitB.rafCount;
+          return `active=${dbg.active} reduced=${dbg.reducedMotion} frozen=${dbg.frozen} raf=${dbg.rafCount}>${exitB.rafCount} advanced=${advanced}`;
+        },
+        { timeout: 20000 },
+      )
+      .toContain('advanced=true');
+    const reentered = await page.evaluate(() => window.__glowRadioDebug!());
+    expect(reentered.active).toBe(true);
+    expect(reentered.rafCount).toBeGreaterThan(exitB.rafCount);
     // Final exit before context teardown
     await sendCommand(page, req++, { kind: 'set_active', active: false });
 
