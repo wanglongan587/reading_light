@@ -3498,7 +3498,7 @@ fn phase3_sidebar_three_axes_and_five_settings_tabs_work(cx: &mut TestAppContext
         (
             "settings-tab-general",
             SettingsTab::General,
-            Some("toggle-daylight-auto"),
+            Some("settings-update-strip"),
         ),
     ] {
         let bounds = cx
@@ -12345,6 +12345,215 @@ fn online_contact_is_local_only_and_reaches_the_user_agent(cx: &mut TestAppConte
         app.act(Action::SaveOnlineContact, window, cx);
         assert!(app.error.is_some(), "超长必须给出提示");
         assert!(!path.exists());
+    });
+}
+
+#[gpui::test]
+fn spaces_tab_scrolls_to_comfort_switches_and_online_contact_at_2048x1104(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    cx.simulate_window_resize(cx.window_handle(), size(px(2048.), px(1104.)));
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::OpenSettingsTab(SettingsTab::Spaces), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    // 阅读空间页签：正文排印卡 + 新增的护眼与动效卡都已挂载。
+    assert!(cx.debug_bounds("settings-reading-card").is_some());
+    assert!(cx.debug_bounds("settings-comfort-card").is_some());
+    let comfort_before = cx
+        .debug_bounds("settings-online-contact")
+        .expect("online contact block laid out on the Spaces tab");
+    for sel in [
+        "toggle-daylight-auto",
+        "toggle-warm-filter",
+        "toggle-reduced-motion",
+        "settings-online-contact",
+    ] {
+        assert!(
+            cx.debug_bounds(sel).is_some(),
+            "{sel} must mount on the Spaces tab"
+        );
+    }
+
+    // 真实滚轮：反复向下滚，直到联系方式区块进入 1104 逻辑像素的可见视口。
+    let wheel_point = point(px(1024.), px(552.));
+    let scroll_down = |dy: f32| ScrollEvent {
+        position: wheel_point,
+        delta: ScrollDelta::Pixels(point(px(0.), px(dy))),
+        ..Default::default()
+    };
+    let mut scrolled = 0;
+    for _ in 0..40 {
+        let bounds = cx
+            .debug_bounds("settings-online-contact")
+            .expect("online contact block still laid out");
+        if f32::from(bounds.origin.y) >= 0.0 && f32::from(bounds.bottom()) <= 1104.0 {
+            break;
+        }
+        cx.simulate_event(scroll_down(-600.));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        scrolled += 1;
+    }
+    assert!(
+        scrolled > 0,
+        "the contact block must need scrolling, otherwise the regression is not covered"
+    );
+    assert!(
+        f32::from(comfort_before.origin.y) > 0.0,
+        "contact block starts below the fold"
+    );
+
+    let contact = cx
+        .debug_bounds("settings-online-contact")
+        .expect("online contact block after scrolling");
+    assert!(
+        f32::from(contact.origin.y) >= 0.0 && f32::from(contact.bottom()) <= 1104.0,
+        "contact block must be reachable by wheel scrolling, got {:?}",
+        contact
+    );
+    let save_btn = cx
+        .debug_bounds("保存联系方式")
+        .expect("save contact button laid out");
+    assert!(
+        f32::from(save_btn.origin.y) >= 0.0 && f32::from(save_btn.bottom()) <= 1104.0,
+        "save contact button must be clickable inside the viewport, got {:?}",
+        save_btn
+    );
+    for sel in [
+        "toggle-daylight-auto",
+        "toggle-warm-filter",
+        "toggle-reduced-motion",
+    ] {
+        let row = cx
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("{sel} must stay laid out after scrolling"));
+        assert!(
+            f32::from(row.origin.y) >= 0.0 && f32::from(row.bottom()) <= 1104.0,
+            "{sel} must be reachable by wheel scrolling, got {:?}",
+            row
+        );
+    }
+
+    // 通用页签不再承载这三枚开关与联系方式（它们已回到阅读空间流程）。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenSettingsTab(SettingsTab::General), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("settings-update-strip").is_some());
+    assert!(cx.debug_bounds("locale-zh").is_some());
+    assert!(cx.debug_bounds("settings-online-contact").is_none());
+    assert!(cx.debug_bounds("toggle-daylight-auto").is_none());
+    assert!(cx.debug_bounds("toggle-warm-filter").is_none());
+    assert!(cx.debug_bounds("toggle-reduced-motion").is_none());
+
+    // 小窗口（1024x720）同样必须能滚到联系方式区块。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::OpenSettingsTab(SettingsTab::Spaces), window, cx);
+    });
+    cx.simulate_window_resize(cx.window_handle(), size(px(1024.), px(720.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let small_point = point(px(700.), px(400.));
+    for _ in 0..80 {
+        let bounds = cx
+            .debug_bounds("settings-online-contact")
+            .expect("online contact block laid out at 1024x720");
+        if f32::from(bounds.origin.y) >= 0.0 && f32::from(bounds.bottom()) <= 720.0 {
+            break;
+        }
+        cx.simulate_event(ScrollEvent {
+            position: small_point,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    let small_contact = cx
+        .debug_bounds("settings-online-contact")
+        .expect("online contact block after small-window scroll");
+    assert!(
+        f32::from(small_contact.origin.y) >= 0.0 && f32::from(small_contact.bottom()) <= 720.0,
+        "contact block must also be reachable at 1024x720, got {:?}",
+        small_contact
+    );
+}
+
+#[gpui::test]
+fn spaces_tab_online_contact_save_reaches_the_user_agent(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    cx.simulate_window_resize(cx.window_handle(), size(px(2048.), px(1104.)));
+
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::OpenSettingsTab(SettingsTab::Spaces), window, cx);
+        app.online_contact_input
+            .update(cx, |s, cx| s.set_value("reader@example.org", window, cx));
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    let wheel_point = point(px(1024.), px(552.));
+    for _ in 0..40 {
+        let bounds = cx
+            .debug_bounds("settings-online-contact")
+            .expect("online contact block laid out");
+        if f32::from(bounds.origin.y) >= 0.0 && f32::from(bounds.bottom()) <= 1104.0 {
+            break;
+        }
+        cx.simulate_event(ScrollEvent {
+            position: wheel_point,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    // 真实点击「保存联系方式」按钮。
+    let save_btn = cx
+        .debug_bounds("保存联系方式")
+        .expect("save contact button reachable after scrolling");
+    cx.simulate_click(save_btn.center(), Modifiers::default());
+    let contact_path = app.read_with(cx, |app, _| {
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.online_contact, "reader@example.org");
+        assert_eq!(
+            app.online_context().user_agent,
+            "GlowReading/2.1 (+local desktop client; contact: reader@example.org)"
+        );
+        // 仅本机：绝不进 state.json（因此也不进同步 / 备份）。
+        let state_json = serde_json::to_string(&app.store.state).unwrap();
+        assert!(!state_json.contains("reader@example.org"));
+        ReadingApp::online_contact_path(&app.store.root)
+    });
+    assert_eq!(
+        fs::read_to_string(&contact_path).unwrap().trim(),
+        "reader@example.org"
+    );
+
+    // 清空再存：回到默认 UA，不编造任何联系方式。
+    app.update_in(cx, |app, window, cx| {
+        app.online_contact_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        app.act(Action::SaveOnlineContact, window, cx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert!(app.online_contact.is_empty());
+        assert!(!contact_path.exists());
+        assert_eq!(
+            app.online_context().user_agent,
+            glow_core::netguard::DEFAULT_USER_AGENT
+        );
+        assert_eq!(
+            app.online_context().user_agent,
+            "GlowReading/2.1 (+local desktop client)"
+        );
     });
 }
 
