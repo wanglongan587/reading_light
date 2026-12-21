@@ -159,6 +159,17 @@ pub struct BookSummary {
     pub license: Option<String>,
     pub source_name: String,
     pub formats: Vec<FormatOffer>,
+    /// 可选的核心分类（仅 Wikisource 检索命中填写）：`Some(true)` = 典籍 / 诗词等像书条目，
+    /// `Some(false)` = 非典籍（Neutral 与 NonBookDocument）；其它来源与旧缓存为 `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_like: Option<bool>,
+}
+
+impl BookSummary {
+    /// 核心分类是否明确为「非典籍」（`Some(false)`）；`None` 表示未分类，不得据此隐藏。
+    pub fn is_non_book_like(&self) -> bool {
+        self.book_like == Some(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1891,6 +1902,7 @@ impl Provider for WikisourceProvider {
                         license: Some(wikisource_license(ctx.locale).to_owned()),
                         source_name: wikisource_source_name(ctx.locale).to_owned(),
                         formats: vec![self.offer(&pageid, ctx.locale)],
+                        book_like: Some(looks_like_a_book),
                     },
                 ));
             }
@@ -1977,6 +1989,7 @@ impl Provider for WikisourceProvider {
                 license: Some(wikisource_license(ctx.locale).to_owned()),
                 source_name: wikisource_source_name(ctx.locale).to_owned(),
                 formats: vec![offer.clone()],
+                book_like: None,
             };
             Ok(BookDetail {
                 summary,
@@ -2311,6 +2324,7 @@ impl CatalogRow {
             license: Some(gutenberg_license(locale).to_owned()),
             source_name: gutenberg_source_name(locale).to_owned(),
             formats: vec![],
+            book_like: None,
         }
     }
 }
@@ -2749,6 +2763,7 @@ impl Provider for OpenLibraryProvider {
                     license: Some(openlibrary_license(ctx.locale).to_owned()),
                     source_name: "Open Library".into(),
                     formats: vec![],
+                    book_like: None,
                 });
             }
             Ok(SearchPage {
@@ -2816,6 +2831,7 @@ impl Provider for OpenLibraryProvider {
                 license: Some(openlibrary_license(ctx.locale).to_owned()),
                 source_name: "Open Library".into(),
                 formats: vec![],
+                book_like: None,
             };
             Ok(BookDetail {
                 summary,
@@ -3018,6 +3034,7 @@ impl UserOpdsProvider {
             license: Some(user_opds_license(locale).to_owned()),
             source_name: source_name.to_owned(),
             formats: offer.into_iter().collect(),
+            book_like: None,
         }
     }
 }
@@ -4084,6 +4101,7 @@ mod tests {
         assert_eq!(page.items[0].title, "论语");
         assert_eq!(page.items[0].summary, "儒家经典");
         assert_eq!(page.items[0].id.value, "42");
+        assert_eq!(page.items[0].book_like, Some(true), "检索命中暴露核心分类");
 
         let book_id = BookId {
             provider: id.clone(),
@@ -4091,6 +4109,7 @@ mod tests {
         };
         let detail = detail(&registry, &ctx, &book_id).unwrap();
         assert_eq!(detail.summary.title, "论语");
+        assert_eq!(detail.summary.book_like, None, "详情不重复提供检索分类");
         assert!(detail.provenance.license.contains("CC BY-SA 4.0"));
         assert!(!detail.provenance.sha256.is_empty());
         assert!(detail.provenance.trademark_notice.contains("Wikimedia"));
@@ -4258,6 +4277,8 @@ mod tests {
         assert_eq!(page.items[0].title, "Alice's Adventures in Wonderland");
         assert_eq!(page.items[0].author, "Carroll, Lewis");
         assert_eq!(page.items[0].year.as_deref(), Some("1993-06-01"));
+        assert_eq!(page.items[0].book_like, None, "其它来源不得提供典籍分类");
+        assert!(!page.items[0].is_non_book_like());
         assert_eq!(server.total(), 1, "目录只下载一次并缓存到本地");
 
         // 第二次检索走本地缓存（不同查询也复用同一份目录）。
@@ -4377,6 +4398,11 @@ mod tests {
         let page = opds_outcome.page.as_ref().expect("应有结果");
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].formats[0].format, "epub");
+        assert_eq!(
+            page.items[0].book_like, None,
+            "自建 OPDS 不得被标为典籍 / 非典籍"
+        );
+        assert!(!page.items[0].is_non_book_like());
 
         let book_id = BookId {
             provider: ProviderId::new("user-opds"),
@@ -4822,6 +4848,8 @@ mod tests {
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].author, "Henry David Thoreau");
         assert_eq!(page.items[0].year.as_deref(), Some("1854"));
+        assert_eq!(page.items[0].book_like, None, "Open Library 不提供典籍分类");
+        assert!(!page.items[0].is_non_book_like());
 
         let book_id = BookId {
             provider: ProviderId::new("openlibrary"),
@@ -5285,6 +5313,13 @@ mod tests {
                 "像书的条目不加标记：{}",
                 item.summary
             );
+            assert_eq!(
+                item.book_like,
+                Some(true),
+                "BookLike 暴露 Some(true)：{}",
+                item.title
+            );
+            assert!(!item.is_non_book_like(), "像书条目不视为非典籍");
         }
         assert!(
             page.items[4].summary.starts_with("（可能非书籍条目）"),
@@ -5297,6 +5332,20 @@ mod tests {
                 item.summary.starts_with("（可能非书籍条目）"),
                 "大体积公文 / 法律条目仍标记为非书：{}",
                 item.summary
+            );
+        }
+        // 中性（Neutral）与公文（NonBookDocument）都分类为非典籍 Some(false)。
+        for item in &page.items[4..] {
+            assert_eq!(
+                item.book_like,
+                Some(false),
+                "非典籍暴露 Some(false)：{}",
+                item.title
+            );
+            assert!(
+                item.is_non_book_like(),
+                "中性 / 公文均视为非典籍：{}",
+                item.title
             );
         }
         assert!(page.items[5].summary.contains("本院认为"));
@@ -5494,6 +5543,38 @@ mod tests {
             Some(300)
         ));
         assert_eq!(WIKISOURCE_BOOK_MIN_SIZE, 2000);
+    }
+
+    #[test]
+    fn book_summary_classification_is_optional_and_old_cache_defaults_none() {
+        // 旧缓存里的 SearchPage JSON 没有 `book_like` 字段：必须能读回 None，且不得被当成非典籍。
+        let old_search_page = r#"{"provider":"wikisource","query":"山坡","page":1,"total":1,"items":[{"id":{"provider":"wikisource","value":"55"},"title":"合同","author":"维基文库贡献者","year":null,"summary":"（可能非书籍条目） 甲方与乙方","language":"zh","license":null,"source_name":"中文维基文库","formats":[]}]}"#;
+        let page: SearchPage =
+            serde_json::from_str(old_search_page).expect("旧 SearchPage 应可反序列化");
+        assert_eq!(page.items[0].book_like, None);
+        assert!(
+            !page.items[0].is_non_book_like(),
+            "旧缓存缺少分类字段，界面不得据此隐藏"
+        );
+        let old_cache = format!(r#"{{"expires_at":2000,"payload":{old_search_page}}}"#);
+        let envelope: CacheEnvelope<SearchPage> =
+            serde_json::from_str(&old_cache).expect("旧缓存信封应可反序列化");
+        assert_eq!(envelope.payload.items[0].book_like, None);
+
+        // 新编码：Some(false) 写入并可往返；None 不写进 JSON（保持旧读取方向兼容）。
+        let mut classified = page.items[0].clone();
+        classified.book_like = Some(false);
+        assert!(classified.is_non_book_like());
+        let encoded = serde_json::to_string(&classified).unwrap();
+        assert!(encoded.contains(r#""book_like":false"#), "{encoded}");
+        let decoded: BookSummary = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.book_like, Some(false));
+        assert!(decoded.is_non_book_like());
+        let unclassified = serde_json::to_string(&page.items[0]).unwrap();
+        assert!(
+            !unclassified.contains("book_like"),
+            "None 不得写入缓存 JSON：{unclassified}"
+        );
     }
 
     #[test]
