@@ -3432,21 +3432,17 @@ impl ReadingApp {
         )
     }
 
-    /// 书海上下文：在线 provider 永远走 `Production`；只有用户已确认的自建书源主机被放宽。
+    /// 书海上下文：在线 provider 永远走 `Production`；只有用户已确认的自建书源主机
+    /// （目录主机 ∪ 显式登记的额外下载主机）被放宽。
     pub(super) fn online_context(&self) -> glow_core::online::ProviderContext {
-        let hosts = self
-            .store
-            .state
-            .opds_feeds
-            .iter()
-            .filter_map(|feed| glow_core::netguard::parse_remote_url(&feed.url).ok())
-            .map(|url| url.host);
         glow_core::online::ProviderContext::new(
             glow_core::online::default_cache_dir(&self.store.root),
             glow_core::netguard::NetworkPolicy::Production,
             self.online_now_secs(),
         )
-        .with_user_feed_hosts(hosts)
+        .with_user_feed_hosts(glow_core::online::user_feed_hosts_from_feeds(
+            &self.store.state.opds_feeds,
+        ))
         // 用户自己提供的联系方式；空 / 非法时 core 保持默认 UA（不报错、不编造）。
         .with_contact(&self.online_contact)
     }
