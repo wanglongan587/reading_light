@@ -2963,14 +2963,18 @@ fn user_opds_trademark(locale: Locale) -> &'static str {
     )
 }
 
-fn user_opds_registration(feeds: Vec<OpdsFeedConfig>, locale: Locale) -> ProviderRegistration {
-    // 目录主机 ∪ 用户额外登记的下载主机（去重、小写）。
+/// 用户自建书源可被放宽的主机名单：目录 URL 主机 ∪ 显式登记的额外下载主机。
+///
+/// 主机去空白、转小写、去重并按字典序排序。同一份名单同时用于 `user-opds` 的
+/// `allowed_hosts` 白名单与 [`ProviderContext::policy_for`] 的 `UserFeed` 放宽，
+/// 避免「白名单放行但出网策略仍按 Production 拒绝」的漂移。
+pub fn user_feed_hosts_from_feeds(feeds: &[OpdsFeedConfig]) -> Vec<String> {
     let mut hosts: std::collections::BTreeSet<String> = feeds
         .iter()
         .filter_map(|feed| netguard::parse_remote_url(&feed.url).ok())
         .map(|url: RemoteUrl| url.host.to_ascii_lowercase())
         .collect();
-    for feed in &feeds {
+    for feed in feeds {
         for host in &feed.extra_download_hosts {
             let host = host.trim().to_ascii_lowercase();
             if !host.is_empty() {
@@ -2978,7 +2982,12 @@ fn user_opds_registration(feeds: Vec<OpdsFeedConfig>, locale: Locale) -> Provide
             }
         }
     }
-    let allowed_hosts: Vec<String> = hosts.into_iter().collect();
+    hosts.into_iter().collect()
+}
+
+fn user_opds_registration(feeds: Vec<OpdsFeedConfig>, locale: Locale) -> ProviderRegistration {
+    // 目录主机 ∪ 用户额外登记的下载主机（去重、小写、排序）。
+    let allowed_hosts = user_feed_hosts_from_feeds(&feeds);
     ProviderRegistration {
         id: ProviderId::new("user-opds"),
         source_name: pick(locale, "自建 OPDS 书源", "Self-hosted OPDS source").to_owned(),
@@ -3003,27 +3012,98 @@ mod tests {
     }
 
     #[test]
+    fn user_feed_hosts_from_feeds_normalizes_and_includes_extra_download_hosts() {
+        let feeds = vec![
+            OpdsFeedConfig {
+                id: "feed-1".into(),
+                name: "自建书库".into(),
+                url: " HTTP://Books.Local:8080/opds ".into(),
+                acknowledged: true,
+                extra_download_hosts: vec![
+                    " CDN.Example.COM ".into(),
+                    "   ".into(),
+                    "cdn.example.com".into(),
+                ],
+            },
+            OpdsFeedConfig {
+                id: "feed-2".into(),
+                name: "另一书源".into(),
+                url: "https://nas.example.org/opds".into(),
+                acknowledged: true,
+                extra_download_hosts: vec!["BOOKS.local".into(), "192.168.1.20".into()],
+            },
+            OpdsFeedConfig {
+                id: "feed-3".into(),
+                name: "无效地址".into(),
+                url: "not a url".into(),
+                acknowledged: true,
+                extra_download_hosts: vec!["127.0.0.1".into()],
+            },
+        ];
+        assert_eq!(
+            user_feed_hosts_from_feeds(&feeds),
+            vec![
+                "127.0.0.1",
+                "192.168.1.20",
+                "books.local",
+                "cdn.example.com",
+                "nas.example.org",
+            ]
+        );
+        assert!(user_feed_hosts_from_feeds(&[]).is_empty());
+        // 白名单登记与出网策略使用同一份主机名单。
+        assert_eq!(
+            user_opds_registration(feeds.clone(), Locale::ZhCn).allowed_hosts,
+            user_feed_hosts_from_feeds(&feeds)
+        );
+    }
+
+    #[test]
     fn user_feed_hosts_only_relax_the_acknowledged_self_hosted_source() {
         let dir = tempfile::tempdir().unwrap();
+        let feeds = vec![OpdsFeedConfig {
+            id: "feed-1".into(),
+            name: "自建书库".into(),
+            url: "http://books.local:8080/opds".into(),
+            acknowledged: true,
+            extra_download_hosts: vec![" CDN.Example.COM ".into()],
+        }];
         let production = ProviderContext::new(dir.path(), NetworkPolicy::Production, 0)
-            .with_user_feed_hosts(["192.168.1.10", "Books.Local"]);
-        // 已确认的自建主机：放宽为 UserFeed（仅这一台主机）。
-        match production.policy_for("http://192.168.1.10:8080/opds") {
-            NetworkPolicy::UserFeed { allowed_host } => assert_eq!(allowed_host, "192.168.1.10"),
-            other => panic!("应为 UserFeed，实际 {other:?}"),
+            .with_user_feed_hosts(user_feed_hosts_from_feeds(&feeds));
+        // 已确认的自建目录主机与其显式登记的额外下载主机：放宽为 UserFeed（仅这一台主机）。
+        for (url, expected_host) in [
+            ("http://books.local:8080/opds", "books.local"),
+            ("http://cdn.example.com/books/a.epub", "cdn.example.com"),
+        ] {
+            match production.policy_for(url) {
+                NetworkPolicy::UserFeed { allowed_host } => {
+                    assert_eq!(allowed_host, expected_host)
+                }
+                other => panic!("{url} 应为 UserFeed，实际 {other:?}"),
+            }
         }
-        // 其它主机（含公网与其它内网地址）仍然是 Production。
-        assert_eq!(
-            production.policy_for("https://www.gutenberg.org/x"),
-            NetworkPolicy::Production
-        );
-        assert_eq!(
-            production.policy_for("http://192.168.1.11:8080/opds"),
-            NetworkPolicy::Production
-        );
+        // 官方在线 provider 主机、未登记的额外主机、其它内网主机仍然是 Production。
+        for url in [
+            "https://www.gutenberg.org/x",
+            "http://www.gutenberg.org/x",
+            "http://zh.wikisource.org/w/api.php",
+            "http://unregistered.example.com/a.epub",
+            "http://127.0.0.1:9/opds",
+            "http://192.168.1.11:8080/opds",
+        ] {
+            assert_eq!(
+                production.policy_for(url),
+                NetworkPolicy::Production,
+                "{url}"
+            );
+        }
         // dev 回环上下文不受影响。
         assert_eq!(
             ctx(dir.path(), 0).policy_for("http://127.0.0.1:1/x"),
+            NetworkPolicy::DevLoopback
+        );
+        assert_eq!(
+            ctx(dir.path(), 0).policy_for("http://books.local:8080/opds"),
             NetworkPolicy::DevLoopback
         );
     }

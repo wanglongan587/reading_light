@@ -1076,3 +1076,159 @@ fn wikisource_search_rejects_empty_query_and_upstream_change_without_scraping() 
     }
     assert_eq!(requests(stub, "/w/api.php"), 1, "端点校验不得发出任何请求");
 }
+
+// ───────────────────── 生产策略下的跨主机下载（额外下载主机） ─────────────────────
+
+/// 生产 `ProviderContext` 下，显式登记的额外下载主机与目录主机一样被放宽为 `UserFeed`：
+/// 目录在 127.0.0.1、EPUB 在 localhost 时也能下载成功。
+#[test]
+fn production_user_feed_policy_allows_registered_extra_download_host_across_hosts() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let epub = sample_epub();
+    stub.register_route(
+        "/opds/books/demo.epub",
+        "application/epub+zip",
+        epub.clone(),
+    );
+    let epub_on_other_host = stub
+        .url("/opds/books/demo.epub")
+        .replace("127.0.0.1", "localhost");
+    assert!(epub_on_other_host.starts_with("http://localhost:"));
+    stub.register_route(
+        "/opds/feed.xml",
+        "application/atom+xml; charset=utf-8",
+        opds_feed_xml(&epub_on_other_host).into_bytes(),
+    );
+    let feed_url = stub.url("/opds/feed.xml");
+
+    let ctx = production_ctx(&setup).with_user_feed_hosts(["127.0.0.1", "LOCALHOST"]);
+    assert_eq!(ctx.network, NetworkPolicy::Production);
+    // 目录主机与显式登记的额外下载主机：仅各自这一台主机放宽为 UserFeed。
+    assert_eq!(
+        ctx.policy_for(&feed_url),
+        NetworkPolicy::UserFeed {
+            allowed_host: "127.0.0.1".into()
+        }
+    );
+    assert_eq!(
+        ctx.policy_for(&epub_on_other_host),
+        NetworkPolicy::UserFeed {
+            allowed_host: "localhost".into()
+        }
+    );
+    // 官方在线 provider 主机保持 Production（明文 http 也不会被放宽）。
+    for official in [
+        "https://www.gutenberg.org/ebooks/1",
+        "http://www.gutenberg.org/ebooks/1",
+        "https://zh.wikisource.org/w/api.php",
+    ] {
+        assert_eq!(
+            ctx.policy_for(official),
+            NetworkPolicy::Production,
+            "{official} 必须保持 Production"
+        );
+    }
+
+    let registry = ProviderRegistry::with_user_opds_feeds(vec![OpdsFeedConfig {
+        id: "feed-cross-host".into(),
+        name: "跨主机书源".into(),
+        url: feed_url,
+        acknowledged: true,
+        extra_download_hosts: vec!["LOCALHOST".into()],
+    }]);
+    let request = DownloadRequest {
+        id: BookId {
+            provider: ProviderId::new("user-opds"),
+            value: "urn:book:demo".into(),
+        },
+        format: None,
+    };
+    let DownloadResolution::Ready(ticket) =
+        online::resolve_download(&registry, &ctx, &request).unwrap()
+    else {
+        panic!("登记了额外下载主机后生产策略下应返回 Ready");
+    };
+    assert_eq!(ticket.url, epub_on_other_host);
+    let bytes = online::fetch_ready_ticket_in(&registry, &ctx, &ticket).unwrap();
+    assert_eq!(bytes, epub, "经白名单校验取回的字节应等于示例 EPUB");
+    let direct = online::fetch_ready_ticket(&ctx, &ticket).unwrap();
+    assert_eq!(direct, epub, "直接取回应等于示例 EPUB");
+    assert_eq!(requests(stub, "/opds/books/demo.epub"), 2);
+    println!("[policy] 生产策略 + 显式额外下载主机：跨主机取回 EPUB 2 次");
+}
+
+/// 负向：未登记的额外主机仍被主机白名单拒绝；登记了白名单但生产上下文未放宽该主机时，
+/// 出网策略仍按 Production 拒绝明文 http。
+#[test]
+fn production_user_feed_policy_rejects_unregistered_and_unrelaxed_extra_hosts() {
+    let setup = GlowTestSetup::with_stubs().unwrap();
+    let stub = setup.stubs();
+    let epub = sample_epub();
+    stub.register_route(
+        "/opds/books/demo.epub",
+        "application/epub+zip",
+        epub.clone(),
+    );
+    let epub_on_other_host = stub
+        .url("/opds/books/demo.epub")
+        .replace("127.0.0.1", "localhost");
+    stub.register_route(
+        "/opds/feed.xml",
+        "application/atom+xml; charset=utf-8",
+        opds_feed_xml(&epub_on_other_host).into_bytes(),
+    );
+    let feed_url = stub.url("/opds/feed.xml");
+    let request = DownloadRequest {
+        id: BookId {
+            provider: ProviderId::new("user-opds"),
+            value: "urn:book:demo".into(),
+        },
+        format: None,
+    };
+    let ctx = production_ctx(&setup).with_user_feed_hosts(["127.0.0.1", "localhost"]);
+
+    // ① 未登记 extra host：resolve_download 的主机白名单拒绝，不发 EPUB 请求。
+    let plain_registry = ProviderRegistry::with_user_opds_feeds(vec![OpdsFeedConfig {
+        id: "feed-cross-host".into(),
+        name: "未登记下载主机".into(),
+        url: feed_url.clone(),
+        acknowledged: true,
+        extra_download_hosts: Vec::new(),
+    }]);
+    let err = online::resolve_download(&plain_registry, &ctx, &request).unwrap_err();
+    assert!(
+        matches!(err, ProviderError::Invalid(_)),
+        "未登记的下载主机必须被拒绝，实际 {err:?}"
+    );
+    let text = err.to_string();
+    assert!(text.contains("主机白名单"), "{text}");
+    assert!(text.contains("localhost"), "{text}");
+    assert_eq!(requests(stub, "/opds/books/demo.epub"), 0);
+
+    // ② 白名单登记了 extra host，但生产上下文只放宽目录主机：明文 http 仍被策略拒绝。
+    let registry = ProviderRegistry::with_user_opds_feeds(vec![OpdsFeedConfig {
+        id: "feed-cross-host".into(),
+        name: "跨主机书源".into(),
+        url: feed_url,
+        acknowledged: true,
+        extra_download_hosts: vec!["LOCALHOST".into()],
+    }]);
+    let ctx_without_extra = production_ctx(&setup).with_user_feed_hosts(["127.0.0.1"]);
+    assert_eq!(
+        ctx_without_extra.policy_for(&epub_on_other_host),
+        NetworkPolicy::Production,
+        "未登记进 user_feed_hosts 的额外主机必须保持 Production"
+    );
+    let DownloadResolution::Ready(ticket) =
+        online::resolve_download(&registry, &ctx_without_extra, &request).unwrap()
+    else {
+        panic!("目录主机已放宽，票据解析应返回 Ready");
+    };
+    let err = online::fetch_ready_ticket_in(&registry, &ctx_without_extra, &ticket).unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("只允许 https:// 链接"), "{text}");
+    assert!(text.contains("明文 http:// 已被拒绝"), "{text}");
+    assert!(text.contains("自建书源请启用 HTTPS"), "{text}");
+    assert_eq!(requests(stub, "/opds/books/demo.epub"), 0);
+}
