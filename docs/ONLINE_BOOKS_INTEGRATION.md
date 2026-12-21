@@ -10,7 +10,7 @@
 
 | 来源 | 允许的接口 | 取书方式 | 依据 |
 |---|---|---|---|
-| 中文维基文库 `wikisource` | 官方 MediaWiki API `https://zh.wikisource.org/w/api.php`：`action=query&list=search`、`action=query&prop=info｜extracts`、`action=parse&prop=text` 或 `Special:Export` XML | `Ready`（本地 HTML → EPUB，复用 `crate::formats`）；许可 CC BY-SA 与署名写入 provenance | 实测 `list=search` 返回 200 JSON |
+| 中文维基文库 `wikisource` | 官方 MediaWiki API `https://zh.wikisource.org/w/api.php`：`action=query&list=search`、`action=query&prop=info｜extracts`、`action=parse&prop=text` 或 `Special:Export` XML；`list=search` 结果按可解释三级降噪排序（典籍 / 诗词 → 中性 → 公文 / 法律，不丢弃、非书加本地化标记） | `Ready`（本地 HTML → EPUB，复用 `crate::formats`）；许可 CC BY-SA 与署名写入 provenance | 实测 `list=search` 返回 200 JSON（含大量「民事判决书」类上位结果） |
 | Project Gutenberg `gutenberg` | **仅**公共领域机器可读目录 `https://www.gutenberg.org/cache/epub/feeds/pg_catalog.csv`（本地缓存 + 本地检索） | `ExternalBrowser { url: "https://www.gutenberg.org/ebooks/{id}", reason }` | `robots.txt` 有 `Disallow: /ebooks/search`；`policy/robot_access.html` 声明站点仅供人类、自动化访问会封 IP，例外只有镜像 / `robot/harvest` / 机器可读目录数据 |
 | Open Library `openlibrary` | `https://openlibrary.org/search.json`（1 req/s），**仅元数据** | `Unavailable` / `ExternalBrowser` | 实测 200；官方定位为发现与元数据 |
 | 用户自建 OPDS `user-opds` | 用户配置的 Calibre-Web / Komga / Kavita feed，复用 `opds::parse_feed` | `Ready` | 用户自有服务器 |
@@ -97,7 +97,7 @@ pub const ONLINE_DISABLED_MESSAGE_ZH: &str = "在线找书尚未启用：网络�
 ### 0.6 取数纵深防御与检索降噪（2026-12-18）
 
 - **取数纵深防御**：`fetch_ready_ticket_in(registry, ctx, ticket)` 是 `fetch_ready_ticket` 的纵深防御变体，**先做主机白名单校验再取数**（白名单 = 该 provider 登记的书源主机 ∪ 用户额外登记的下载主机）。`fetch_ready_ticket` 自身**不做**白名单校验，因此**票据必须来自 `resolve_download`**（那里已强制校验主机白名单），不得从其它路径构造票据后直接取数。
-- **维基文库检索降噪**：稳定排序把「像书」的条目排前，判据为是否含 `作者：`、是否具典籍特征标题、正文长度；**不像书的条目不丢弃**，只在摘要前加「（可能非书籍条目）」标记（来源透明，由用户自行判断）。
+- **维基文库检索降噪**：按可解释三级分类稳定排序——① 标题命中显式公文 / 法律 / 公告 / 名录特征（「民事判决书」「刑事判决书」「行政判决书」「裁定书」「调解书」「决定书」「通知书」「公告」「通告」「批复」「函」「意见」「报告」「方案」「办法」「规定」「条例」「细则」「标准」「指南」「目录」「索引」等）→ 沉底，**`size >= 2000` 也不得升为「像书」**；② 标题具典籍 / 诗词 / 词牌 / 演义章回特征（「詩 / 詞 / 曲 / 賦 / 集 / 記 / 傳 / 卷 / 篇」、浣溪沙 / 蝶恋花 / 菩萨蛮 / 水调歌头 / 念奴娇 / 山坡羊 / 天净沙等）、标题或摘要含 `作者：`、或非公文条目 `size >= 2000` → 排最前；③ 其余中性条目 → 居中。同层保持上游相对顺序；**每个上游命中都必须返回且恰好一次（`items.len() == hits.len()`），不静默丢弃**；不像书的条目只在摘要前加本地化「（可能非书籍条目）」/「(may not be a book)」标记（来源透明，由用户自行判断）。仍只发一次官方 `list=search` 请求，不抓 HTML、不做镜像发现。
 
 
 ## 1. 核心层 `crates/core/src/online.rs`
