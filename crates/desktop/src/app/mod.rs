@@ -1241,6 +1241,12 @@ pub struct ReadingApp {
     mixer_trigger_focus: FocusHandle,
     modal_error: Option<String>,
     settings_tab: SettingsTab,
+    themes_scroll: ScrollHandle,
+    settings_comfort_anchor: ScrollAnchor,
+    comfort_daylight_focus: FocusHandle,
+    comfort_warm_focus: FocusHandle,
+    comfort_reduced_motion_focus: FocusHandle,
+    contact_save_focus: FocusHandle,
     reader_sidebar_open: bool,
     sidebar_collapsed: bool,
     ambient_popover_tab: u8,
@@ -1824,6 +1830,8 @@ impl ReadingApp {
             .copied()
             .unwrap_or(editorial_fallback)
             .into();
+        let themes_scroll = ScrollHandle::new();
+        let settings_comfort_anchor = ScrollAnchor::for_handle(themes_scroll.clone());
         let mut app = Self {
             store,
             page: Page::Shelf,
@@ -2010,6 +2018,12 @@ impl ReadingApp {
             mixer_trigger_focus: cx.focus_handle(),
             modal_error: None,
             settings_tab: SettingsTab::Spaces,
+            themes_scroll,
+            settings_comfort_anchor,
+            comfort_daylight_focus: cx.focus_handle(),
+            comfort_warm_focus: cx.focus_handle(),
+            comfort_reduced_motion_focus: cx.focus_handle(),
+            contact_save_focus: cx.focus_handle(),
             reader_sidebar_open: false,
             sidebar_collapsed: true,
             ambient_popover_tab: 0,
@@ -2176,6 +2190,21 @@ impl ReadingApp {
             #[cfg(all(test, feature = "ui-test"))]
             radio_boot_stage_rendered: std::cell::Cell::new(false),
         };
+        let contact_focus = app.online_contact_input.read(cx).focus_handle(cx);
+        let scroll_focus_handles = [
+            app.comfort_daylight_focus.clone(),
+            app.comfort_warm_focus.clone(),
+            app.comfort_reduced_motion_focus.clone(),
+            app.contact_save_focus.clone(),
+            contact_focus,
+        ];
+        for handle in &scroll_focus_handles {
+            let anchor = app.settings_comfort_anchor.clone();
+            let sub = window.on_focus_in(handle, cx, move |window, cx| {
+                anchor.scroll_to(window, cx);
+            });
+            app._window_subscriptions.push(sub);
+        }
         Self::gc_radio_bg(
             &app.store.root,
             app.store.state.radio.custom_bg_file.as_deref(),

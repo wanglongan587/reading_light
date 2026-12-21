@@ -89,6 +89,7 @@ impl ReadingApp {
         desc: &str,
         checked: bool,
         action: Action,
+        focus: &FocusHandle,
         cx: &Context<Self>,
     ) -> Button {
         let t = self.theme();
@@ -108,6 +109,7 @@ impl ReadingApp {
         let title_text = title.to_owned();
         let desc_text = desc.to_owned();
         Button::new(SharedString::from(button_id))
+            .track_focus(focus)
             .custom(variant)
             .w_full()
             .min_h(px(44.))
@@ -815,6 +817,7 @@ impl ReadingApp {
         v_flex()
             .id("themes-scroll")
             .overflow_y_scroll()
+            .track_scroll(&self.themes_scroll)
             .size_full()
             .px_7()
             .py_6()
@@ -1068,6 +1071,7 @@ impl ReadingApp {
         v_flex()
             .id("settings-comfort-card")
             .debug_selector(|| "settings-comfort-card".into())
+            .anchor_scroll(Some(self.settings_comfort_anchor.clone()))
             .p_5()
             .gap_4()
             .rounded_2xl()
@@ -1116,6 +1120,7 @@ impl ReadingApp {
                         ),
                         self.store.state.daylight_auto,
                         Action::ToggleDaylightAuto,
+                        &self.comfort_daylight_focus,
                         cx,
                     ))
                     .child(self.comfort_switch_row(
@@ -1127,6 +1132,7 @@ impl ReadingApp {
                         ),
                         self.store.state.warm_filter,
                         Action::ToggleWarmFilter,
+                        &self.comfort_warm_focus,
                         cx,
                     ))
                     .child(self.comfort_switch_row(
@@ -1138,6 +1144,7 @@ impl ReadingApp {
                         ),
                         t.reduced_motion,
                         Action::ToggleFlow,
+                        &self.comfort_reduced_motion_focus,
                         cx,
                     )),
             )
@@ -1154,7 +1161,11 @@ impl ReadingApp {
                             "在线书源联系邮箱或网址（可选，用于 User-Agent）",
                             "Online source contact email or URL (optional, used in the User-Agent)",
                         ),
-                        Input::new(&self.online_contact_input).w_full().into_any_element(),
+                        div()
+                            .w_full()
+                            .debug_selector(|| "settings-online-contact-input".into())
+                            .child(Input::new(&self.online_contact_input).w_full())
+                            .into_any_element(),
                     ))
                     .child(
                         div()
@@ -1173,7 +1184,8 @@ impl ReadingApp {
                                 IconName::Check,
                                 Action::SaveOnlineContact,
                                 cx,
-                            ),
+                            )
+                            .track_focus(&self.contact_save_focus),
                         ),
                     ),
             )
