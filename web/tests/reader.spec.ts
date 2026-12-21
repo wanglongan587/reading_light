@@ -64,6 +64,33 @@ async function resizeAndWaitForReflow(page:Page,width:number,height:number){
  })).toBe(true);
  await waitForSettledAnimations(page);
 }
+// A bumped location-event count only proves that some relocation landed: the continuous view can
+// still emit one more relocated event for the chapter it is leaving *after* the locate/restore
+// relocation, so the newest event may carry the old chapter's CFI. Poll the emitted CFI itself
+// (with a real progress value) so every assertion below reads the chapter the reader settled on.
+async function waitForChapter4Location(page:Page,timeout=20000){
+ await expect.poll(async()=>{
+  const loc=await latestLocation(page);
+  const progress=loc?.progress;
+  const atChapter4=typeof loc?.cfi==='string'&&/^epubcfi\(\/6\/8!/.test(loc.cfi);
+  const readable=typeof progress==='number'&&progress<1;
+  return `cfi=${loc?.cfi??'<none>'} progress=${progress} atChapter4=${atChapter4} readable=${readable}`;
+ },{timeout}).toContain('atChapter4=true readable=true');
+ const loc=await latestLocation(page);
+ expect(loc.cfi).toMatch(/^epubcfi\(\/6\/8!/);
+ expect(loc.progress).toBeLessThan(1);
+ return loc;
+}
+// A locate/configure is two-phase: the relocation event lands first, then the rendition finishes
+// pinning the anchor (relocating/pendingReflow/pendingModeRemount). Ask for the restore verdict only
+// once the reader reports it stopped settling, so the verdict below is the settled one.
+async function waitForRestoreState(page:Page,preCfi:string,mode:string,timeout=20000){
+ await expect.poll(async()=>{
+  const check=await page.evaluate(([pre,m])=>(window as any).__glowCheckRestore(pre,m),[preCfi,mode]);
+  return `settling=${check.settling} ok=${check.ok} sameChapter=${check.sameChapter} mode=${check.mode}/${check.expectedMode} manager=${check.manager} cfi=${check.cfi}`;
+ },{timeout}).toContain('settling=false');
+ return await page.evaluate(([pre,m])=>(window as any).__glowCheckRestore(pre,m),[preCfi,mode]);
+}
 test('real EPUB renders, exposes chapters, and selected text produces a located echo',async({page})=>{
  await open(page);
  const frame=page.frames().find(f=>f.parentFrame()!==null)!;
@@ -1002,13 +1029,9 @@ test('stage04 P0-14: short-chapter sample stays on chapter 4 across wide/narrow,
   expect(toc.length).toBe(6);
 
   // Locate to chapter 4 (index 3 -> c3.xhtml, /6/8)
-  const locBeforeJump=await eventCount(page,'location');
   await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:toc[3].href});
-  await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(locBeforeJump);
   await waitForSettledAnimations(page);
-  const atCh4=await latestLocation(page);
-  expect(atCh4.cfi).toMatch(/^epubcfi\(\/6\/8!/);
-  expect(atCh4.progress).toBeLessThan(1);
+  const atCh4=await waitForChapter4Location(page);
 
   // Plant a stale selection inside an off-screen earlier chapter iframe (c0.xhtml)
   // to verify reflow NEVER teleports back to an off-screen chapter (P0-14 native repro).
@@ -1040,22 +1063,20 @@ test('stage04 P0-14: short-chapter sample stays on chapter 4 across wide/narrow,
    {req:7,mode:'scrolled',font_size:20,line_height:1.9,width:720},
   ];
   for(const step of seq){
-   const n=await eventCount(page,'location');
    await command(page,{version:1,session:'test',request_id:step.req,kind:'configure',theme:{...theme,font_size:step.font_size,line_height:step.line_height,width:step.width},mode:step.mode});
-   await expect.poll(()=>eventCount(page,'location')).toBeGreaterThan(n);
    await waitForSettledAnimations(page);
-   const cur=await latestLocation(page);
+   const cur=await waitForChapter4Location(page);
    expect(cur.cfi).toMatch(/^epubcfi\(\/6\/8!/);
    expect(cur.progress).toBeLessThan(1);
-   const check=await page.evaluate(([pre,m])=>(window as any).__glowCheckRestore(pre,m),[atCh4.cfi,step.mode]);
-   expect(check.ok).toBe(true);
+   const check=await waitForRestoreState(page,atCh4.cfi,step.mode);
+   expect(check.ok,`restore ${JSON.stringify(check)}`).toBe(true);
    expect(check.sameChapter).toBe(true);
    expect(check.atBookEnd).toBe(false);
   }
   const otherSize=startSize.width===1280?{width:1024,height:720}:{width:1280,height:820};
   await resizeAndWaitForReflow(page,otherSize.width,otherSize.height);
   await resizeAndWaitForReflow(page,startSize.width,startSize.height);
-  const afterResize=await latestLocation(page);
+  const afterResize=await waitForChapter4Location(page);
   expect(afterResize.cfi).toMatch(/^epubcfi\(\/6\/8!/);
   expect(afterResize.progress).toBeLessThan(1);
   const frameProbe=await stopFrameProbe(page);
@@ -1067,7 +1088,7 @@ test('stage04 P0-14: short-chapter sample stays on chapter 4 across wide/narrow,
   await command(page,{version:1,session:'test',request_id:1,kind:'open',url:'/sample-short.epub',theme,mode:'scrolled',cfi:afterResize.cfi});
   await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='opened'))).toBeTruthy();
   await waitForSettledAnimations(page);
-  const reopened=await latestLocation(page);
+  const reopened=await waitForChapter4Location(page);
   expect(reopened.cfi).toMatch(/^epubcfi\(\/6\/8!/);
  }
 });
