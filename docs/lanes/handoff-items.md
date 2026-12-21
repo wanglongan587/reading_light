@@ -76,7 +76,7 @@
 
 | main 提交 | 内容 |
 |---|---|
-| `128ae68` | `feat(online)`：主工作区里另一会话完成但未提交的 M2 书海收尾（按用户指示直接提交，含 `docs/M2_HANDOFF.md`） |
+| `128ae68` | `feat(online)`：主工作区里另一会话完成但未提交的 M2 书海收尾（按用户指示直接提交，含 `docs/M2_HANDOFF.md`）。该文档随后按用户要求移除 |
 | `ad44eb6` | `merge: lane/handoff-items` —— 本 lane（`2b8c26c`）合入 main，**无冲突** |
 | `5559e9a` | `fix(clippy)`：M2 新增用例里的 `assert_eq!(bool, false)` 触发仓库门禁 `clippy::bool_assert_comparison`，改为 `assert!(!..)` |
 

@@ -4,6 +4,10 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 
 ## [Unreleased] · M2 书海
 
+### Docs & Compliance (2026-12-21)
+
+- **文档清理**：按用户要求删除已被替代的 M2 交接文档（`docs/` 下随 `128ae68` 误提交的文件）；历史提交与 lane 记录中的既成事实保持不变，仅在 `docs/lanes/handoff-items.md` 标注该文档随后移除。
+
 ### Fixed & Improved (2026-12-20, 听书续播按 CFI 锚点)
 
 - **换音色续播不再跳句**：`Action::TtsVoice` 原本把旧片段下标（`TtsStatus.segment_index`）直接套到重新分句的结果上，分句方式一变下标就失真（真实书库实测一本 22 章的书：旧分句 3701 段 → 新分句 5478 段，按旧下标续播 3688/3701 = 99.6% 的片段会跳到别的句子）。现在 `book_context::TtsSegment` 携带章节内字符偏移（`char_start` / `char_end`，与 `VerifiedCfiSpan` 同一坐标系），续播先用当前片段生成**可反向解析的 CFI 锚点**（`tts_position_cfi`），再严格解析回新片段表（`tts_segment_index_for_cfi`）；锚点不可生成时退回与分句无关的偏移匹配（`tts_segment_index_at`），最后才钳制旧下标。新增 `extract_tts_segments_in` / `tts_position_cfi_in` / `tts_segment_index_for_cfi_in`，换音色只需 `parse_epub_book` 一次。
