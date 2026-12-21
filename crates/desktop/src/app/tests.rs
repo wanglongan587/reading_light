@@ -11310,10 +11310,7 @@ fn online_classics_only_filter_is_default_off_hides_only_wikisource_non_classics
 }
 
 /// 纯键盘：Tab 到「只看典籍（维基文库）」开关 → Space/Enter 切换，
-/// Tab 到隐藏提示 → Enter/Space 一键恢复；两枚激活键在两个控件上都要生效。
-///
-/// 已知缺口（未改产品码）：激活隐藏提示后提示自身卸载，焦点句柄不再属于任何已挂载元素，
-/// 随后的 Tab 不再前进（需先点一下别的控件）。本测试因此直接 `window.focus` 把焦点交回开关。
+/// Tab 到隐藏提示 → Enter/Space 一键恢复，且重置后焦点回到仍在的开关、Tab 继续前进。
 #[gpui::test]
 fn online_classics_filter_and_hidden_notice_are_keyboard_operable(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -11382,6 +11379,7 @@ fn online_classics_filter_and_hidden_notice_are_keyboard_operable(cx: &mut TestA
     });
     let chip_focus = app.read_with(&mut cx, |app, _| app.online_focus.source_chip.clone());
     let row_focus = app.read_with(&mut cx, |app, _| app.online_focus.rows.clone());
+    let toggle_handle = app.read_with(&mut cx, |app, _| app.online_focus.classics_toggle.clone());
 
     let draw = |cx: &mut VisualTestContext| {
         cx.update(|window, cx| {
@@ -11458,6 +11456,10 @@ fn online_classics_filter_and_hidden_notice_are_keyboard_operable(cx: &mut TestA
     cx.simulate_keystrokes("tab");
     draw(&mut cx);
     let toggle_focus = focused(&mut cx).expect("Tab 必须把焦点交给「只看典籍（维基文库）」开关");
+    assert_eq!(
+        toggle_focus, toggle_handle,
+        "Tab 必须落在开关自己的焦点句柄上"
+    );
     assert_ne!(toggle_focus, chip_focus);
     assert!(
         !row_focus.contains(&toggle_focus),
@@ -11470,23 +11472,44 @@ fn online_classics_filter_and_hidden_notice_are_keyboard_operable(cx: &mut TestA
         assert!(app.online_classics_only, "Space 必须打开筛选");
     });
     assert_non_classic_rows_hidden(&mut cx, "Space 打开后");
+    assert_eq!(focused(&mut cx).as_ref(), Some(&toggle_handle));
 
-    // Tab 下一站是隐藏提示，Enter 一键恢复。
+    // Tab 下一站是隐藏提示，Enter 一键恢复；提示卸载后焦点必须回到仍在的开关。
     cx.simulate_keystrokes("tab");
     draw(&mut cx);
     let notice_focus = focused(&mut cx).expect("Tab 必须把焦点交给隐藏提示");
     assert_ne!(notice_focus, toggle_focus);
+    assert!(!row_focus.contains(&notice_focus));
     press(&mut cx, "enter");
     app.read_with(&mut cx, |app, _| {
         assert!(!app.online_classics_only, "Enter 必须一键恢复");
     });
     assert_all_rows_visible(&mut cx, "Enter 重置后");
+    assert_eq!(
+        focused(&mut cx).as_ref(),
+        Some(&toggle_handle),
+        "重置后焦点必须回到「只看典籍（维基文库）」开关，不得落在已卸载的提示上"
+    );
 
-    // 重置后提示已卸载，焦点句柄不再属于任何已挂载元素；这里直接把它交回仍然挂载的开关，
-    // 再用 Enter 打开、Space 在新挂载的提示上恢复，覆盖两枚激活键。
-    cx.update(|window, cx| window.focus(&toggle_focus, cx));
+    // 没有键盘死胡同：重置后 Tab 必须从开关继续走到已挂载的控件，Shift+Tab 回到开关。
+    cx.simulate_keystrokes("tab");
     draw(&mut cx);
-    assert_eq!(focused(&mut cx).as_ref(), Some(&toggle_focus));
+    let after_reset = focused(&mut cx).expect("重置后 Tab 必须仍能移动焦点");
+    assert_ne!(after_reset, toggle_handle);
+    assert_ne!(after_reset, notice_focus);
+    assert!(
+        row_focus.contains(&after_reset),
+        "重置后 Tab 的下一站必须是已挂载的结果行，got {after_reset:?}"
+    );
+    cx.simulate_keystrokes("shift-tab");
+    draw(&mut cx);
+    assert_eq!(
+        focused(&mut cx).as_ref(),
+        Some(&toggle_handle),
+        "Shift+Tab 必须回到「只看典籍（维基文库）」开关"
+    );
+
+    // Enter 同样能打开筛选，Space 同样能在提示上恢复。
     press(&mut cx, "enter");
     app.read_with(&mut cx, |app, _| {
         assert!(app.online_classics_only, "Enter 必须也能打开筛选");
@@ -11504,6 +11527,11 @@ fn online_classics_filter_and_hidden_notice_are_keyboard_operable(cx: &mut TestA
         assert!(!app.online_classics_only, "Space 必须也能一键恢复");
     });
     assert_all_rows_visible(&mut cx, "Space 重置后");
+    assert_eq!(
+        focused(&mut cx).as_ref(),
+        Some(&toggle_handle),
+        "Space 重置后焦点同样必须回到开关"
+    );
 }
 
 #[gpui::test]
