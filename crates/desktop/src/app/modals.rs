@@ -1088,7 +1088,8 @@ impl ReadingApp {
                 zh_desc: "开启后，来自第三方在线书源且未核验的书也会进入同步与备份",
                 en_desc: "When on, books from unverified third-party online sources also join sync and backup",
                 keywords: "sync backup unverified online source provenance toggle",
-                icon: IconName::Database,
+                // `Database` 不在图标资产里（渲染为空）；与偏好设置同名标签一致用同步图标。
+                icon: IconName::RefreshCw,
                 action: Action::ToggleSyncUnverifiedSources,
             },
             PaletteItem {
@@ -1110,7 +1111,8 @@ impl ReadingApp {
                     zh_desc: "生成完读纪念票根与完读私信",
                     en_desc: "Create completion ticket and reflection letter",
                     keywords: "completion finish ceremony ticket",
-                    icon: IconName::Bookmark,
+                    // `Bookmark` 不在图标资产里（渲染为空）；用资产里有的纸签图标。
+                    icon: IconName::ScrollText,
                     action: Action::OpenCompletionModal(book_id),
                 },
             );
@@ -1554,6 +1556,9 @@ impl ReadingApp {
                     .id(SharedString::from(format!("cmd-{}", idx + 1)))
                     .debug_selector(move || format!("palette-cmd-{idx}"))
                     .cursor_pointer()
+                    // 行不压缩：超出列表高度时纵向滚动，而不是把行高压到盖不住描述行
+                    // （round4 视觉·命令面板）。高亮框就是整行，因此与内容等高。
+                    .flex_shrink_0()
                     .min_h(px(36.))
                     .px_3()
                     .py_2()
@@ -1635,6 +1640,11 @@ impl ReadingApp {
                     )),
             );
         }
+        // 命令面板的遮罩降到约 30%（通用模态遮罩是 48% / 72%，在暖纸面上偏重）。
+        let palette_scrim = Hsla {
+            a: 0.30,
+            ..self.modal_scrim()
+        };
         div()
             .id("palette-overlay")
             .debug_selector(|| "palette-overlay".into())
@@ -1647,7 +1657,7 @@ impl ReadingApp {
             .pt(px(64.))
             .pb_6()
             .px_6()
-            .bg(self.modal_scrim())
+            .bg(palette_scrim)
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -1713,21 +1723,41 @@ impl ReadingApp {
                             .gap_2()
                             .items_center()
                             .child(
-                                Icon::new(IconName::Command)
-                                    .size(px(15.))
-                                    .text_color(rgb(hex(&t.accent))),
+                                // 键帽：Windows 上是 Ctrl，不是 ⌘。
+                                div()
+                                    .flex_shrink_0()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(self.border_subtle())
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(if cfg!(target_os = "macos") {
+                                        "⌘"
+                                    } else {
+                                        "Ctrl"
+                                    }),
                             )
                             .child(
                                 div()
                                     .flex_1()
                                     .child(Input::new(&self.palette_input).w_full()),
                             )
-                            .child(self.button_with_icon(
-                                self.tr("关闭", "Close"),
-                                IconName::X,
-                                Action::ClosePalette,
-                                cx,
-                            )),
+                            .child(
+                                // 只留「×」，可访问名称走 aria 标签（不要「× 关闭」重复）。
+                                Button::new("palette-close")
+                                    .icon(IconName::X)
+                                    .accessibility_label(self.tr("关闭", "Close").to_owned())
+                                    .ghost()
+                                    .font_family(self.ui_font())
+                                    .text_size(px(TEXT_BODY))
+                                    .debug_selector(|| "palette-close".into())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.act(Action::ClosePalette, window, cx)
+                                    })),
+                            ),
                     )
                     .child(list)
                     .child(
@@ -3406,6 +3436,46 @@ mod tests {
             })
         };
         app
+    }
+
+    /// 命令面板（round4 视觉 §7）：行不压缩——超出列表高度时纵向滚动，行高锁定为内容高度，
+    /// 选中高亮框就是整行，因此与标题 + 描述等高。
+    #[gpui::test]
+    fn palette_rows_keep_their_height_and_scroll_instead_of_compressing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.state.privacy_seen = true;
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::TogglePalette, window, cx);
+            assert!(app.is_palette_open());
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let count = app.read_with(cx, |app, cx| app.filtered_palette_commands(cx).len());
+        assert!(count >= 7, "未筛选时至少 7 项，实际 {count}");
+        let list = cx
+            .debug_bounds("palette-list")
+            .expect("palette list laid out");
+        let row0 = cx.debug_bounds("palette-cmd-0").expect("first row");
+        let row1 = cx.debug_bounds("palette-cmd-1").expect("second row");
+        let row_h = f32::from(row0.size.height);
+        let list_h = f32::from(list.size.height);
+        eprintln!("palette: count={count} row_h={row_h} list_h={list_h}");
+        // 行高锁定为内容高度（标题 + 描述 + 上下内边距 + 边框），不随项数压缩。
+        assert!(row_h >= 52.0, "行被压缩到 {row_h}px，高亮框盖不住描述行");
+        // 行与行不重叠。
+        assert!(
+            f32::from(row1.origin.y) >= f32::from(row0.bottom()),
+            "压缩后两行重叠"
+        );
+        // 内容超出列表高度时列表自己滚动，而不是压行。
+        assert!(
+            list_h < row_h * count as f32,
+            "列表高度 {list_h} 应当小于内容总高 {}（可纵向滚动）",
+            row_h * count as f32
+        );
     }
 
     /// 隐私说明是就地便签：只在书房页、没有弹层时出现；点「知道了」写入 `privacy_seen`。
