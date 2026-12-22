@@ -168,7 +168,19 @@ fn spine_colors(source: Option<&Theme>, current: &Theme) -> (String, String) {
         };
         (source.accent.clone(), ink)
     } else {
-        (current.accent.clone(), current.paper.clone())
+        // 回落分支同样复核对比度：当前强调色对纸面不足 3:1 时退到纯墨色，
+        // 书名再按 4.5:1 取纸色或墨色（round4 P2-2）。
+        let fill = if contrast(&current.accent, &current.paper) >= 3.0 {
+            current.accent.clone()
+        } else {
+            current.text.clone()
+        };
+        let ink = if contrast(&current.paper, &fill) >= 4.5 {
+            current.paper.clone()
+        } else {
+            current.text.clone()
+        };
+        (fill, ink)
     }
 }
 

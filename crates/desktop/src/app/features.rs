@@ -549,8 +549,13 @@ impl ReadingApp {
 
     pub(super) fn ensure_tts(&mut self) -> &tts::TtsPlayer {
         let notifier = self.event_wakeup.notifier_fn();
-        self.tts_player
-            .get_or_insert_with(move || tts::TtsPlayer::new_with_notifier(Some(notifier)))
+        let en = self.locale().is_english();
+        let player = self
+            .tts_player
+            .get_or_insert_with(move || tts::TtsPlayer::new_with_notifier(Some(notifier)));
+        // 状态条提示按当前 locale 给 zh/en 两版。
+        player.set_english(en);
+        player
     }
 
     /// 睡眠定时余量（秒）；未开定时或未开「随静读计时停播」时为 `None`（状态条不显示余量）。
@@ -571,20 +576,8 @@ impl ReadingApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let result = match action {
-            TtsControlAction::PlayPause => self.perform_feature(Action::TtsPauseResume, window, cx),
-            TtsControlAction::Prev => self.perform_feature(Action::TtsPrev, window, cx),
-            TtsControlAction::Next => self.perform_feature(Action::TtsNext, window, cx),
-            TtsControlAction::RateUp => {
-                let next = self.store.state.tts.rate + TTS_RATE_STEP;
-                self.perform_feature(Action::TtsRate(next), window, cx)
-            }
-            TtsControlAction::RateDown => {
-                let next = self.store.state.tts.rate - TTS_RATE_STEP;
-                self.perform_feature(Action::TtsRate(next), window, cx)
-            }
-            TtsControlAction::Close => self.perform_feature(Action::TtsStop, window, cx),
-        };
+        let mapped = tts_control_feature_action(action, self.store.state.tts.rate);
+        let result = self.perform_feature(mapped, window, cx);
         if let Err(err) = result {
             self.error = Some(err.to_string());
             cx.notify();
@@ -5574,11 +5567,8 @@ impl ReadingApp {
                                         cx,
                                     );
                                 }))
-                                .child(div().size(px(8.)).rounded_full().bg(if active {
-                                    rgb(self.success_hex())
-                                } else {
-                                    rgb(hex(&t.muted)).opacity(0.35)
-                                }))
+                                // 开关状态只用强调色实心 / 空心点（去掉全应用唯一的绿色状态点）。
+                                .child(self.ambient_state_dot(active))
                                 .child(
                                     v_flex()
                                         .gap_0p5()
@@ -7352,5 +7342,97 @@ fn relation_tone_color(tone: &str, default_accent: u32) -> u32 {
         "conflict" => 0xfb7185,
         "mystery" => 0xf59e0b,
         _ => default_accent,
+    }
+}
+
+/// 「正在读」条控件动作 → 既有 Tts* 动作的纯映射（宿主分发与 ui-test 共用）。
+pub(super) fn tts_control_feature_action(action: TtsControlAction, rate: f32) -> Action {
+    match action {
+        TtsControlAction::PlayPause => Action::TtsPauseResume,
+        TtsControlAction::Prev => Action::TtsPrev,
+        TtsControlAction::Next => Action::TtsNext,
+        TtsControlAction::RateUp => Action::TtsRate(rate + TTS_RATE_STEP),
+        TtsControlAction::RateDown => Action::TtsRate(rate - TTS_RATE_STEP),
+        TtsControlAction::Close => Action::TtsStop,
+    }
+}
+
+#[cfg(all(test, feature = "ui-test"))]
+mod tts_control_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn tts_control_app<'a>(
+        cx: &'a mut TestAppContext,
+        dir: &tempfile::TempDir,
+    ) -> (Entity<ReadingApp>, &'a mut gpui::VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.state.privacy_seen = true;
+        cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx))
+    }
+
+    #[test]
+    fn tts_control_actions_map_onto_the_existing_tts_actions() {
+        assert!(matches!(
+            tts_control_feature_action(TtsControlAction::PlayPause, 1.0),
+            Action::TtsPauseResume
+        ));
+        assert!(matches!(
+            tts_control_feature_action(TtsControlAction::Prev, 1.0),
+            Action::TtsPrev
+        ));
+        assert!(matches!(
+            tts_control_feature_action(TtsControlAction::Next, 1.0),
+            Action::TtsNext
+        ));
+        assert!(matches!(
+            tts_control_feature_action(TtsControlAction::Close, 1.0),
+            Action::TtsStop
+        ));
+        match tts_control_feature_action(TtsControlAction::RateUp, 1.0) {
+            Action::TtsRate(rate) => assert!((rate - 1.05).abs() < 1e-6),
+            other => panic!("RateUp 应映射到 TtsRate，实际 {other:?}"),
+        }
+        match tts_control_feature_action(TtsControlAction::RateDown, 1.0) {
+            Action::TtsRate(rate) => assert!((rate - 0.95).abs() < 1e-6),
+            other => panic!("RateDown 应映射到 TtsRate，实际 {other:?}"),
+        }
+    }
+
+    #[gpui::test]
+    fn tts_control_rate_buttons_reach_the_host_rate_state(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, cx) = tts_control_app(cx, &dir);
+        app.update_in(cx, |app, window, cx| {
+            let before = app.store.state.tts.rate;
+            app.handle_tts_control(TtsControlAction::RateUp, window, cx);
+            assert!((app.store.state.tts.rate - (before + TTS_RATE_STEP)).abs() < 1e-6);
+            app.handle_tts_control(TtsControlAction::RateDown, window, cx);
+            assert!((app.store.state.tts.rate - before).abs() < 1e-6);
+        });
+    }
+
+    #[gpui::test]
+    fn tts_control_close_stops_reading_and_play_pause_surfaces_host_errors(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, cx) = tts_control_app(cx, &dir);
+        app.update_in(cx, |app, window, cx| {
+            app.tts_status.active = true;
+            app.handle_tts_control(TtsControlAction::Close, window, cx);
+            assert!(!app.tts_status.active, "Close 应走 TtsStop");
+
+            // 未开书时 PlayPause 会落到 TtsStart 并失败：错误必须上抛到 error。
+            app.error = None;
+            app.handle_tts_control(TtsControlAction::PlayPause, window, cx);
+            assert!(app.error.is_some(), "宿主分发失败时必须把错误上抛到界面");
+            // Prev / Next 在未朗读时是空操作，不得报错。
+            app.error = None;
+            app.handle_tts_control(TtsControlAction::Prev, window, cx);
+            app.handle_tts_control(TtsControlAction::Next, window, cx);
+            assert!(app.error.is_none(), "Prev / Next 未朗读时不应报错");
+        });
     }
 }

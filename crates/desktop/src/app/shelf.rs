@@ -154,17 +154,18 @@ impl ReadingApp {
         catalog::find(demo_id).unwrap_or(&catalog::CATALOG_BOOKS[0])
     }
 
-    /// 「读这一段」要打开的书：书房里已有同名书（首启随包安装的那本）就直接用它，不重复入库；
+    /// 「读这一段」要打开的书：书房里已有这本示范书（带第一方来源标记）就直接用它，不重复入库；
     /// 空库时先装入这一本再打开。
+    ///
+    /// 只按标题匹配会把读者自己导入的同名书当成示范书（round4 P2-11），所以必须同时命中
+    /// 第一方来源标记：随包安装的示范书作者以「微光阅读」开头，公版馆入库的带「微光公版馆」标签。
     pub(super) fn demo_passage_book_id(&mut self) -> anyhow::Result<String> {
         let demo = self.demo_catalog_entry();
-        if let Some(book) = self
-            .store
-            .state
-            .books
-            .iter()
-            .find(|book| book.title == demo.title)
-        {
+        if let Some(book) = self.store.state.books.iter().find(|book| {
+            book.title == demo.title
+                && (book.author.starts_with("微光阅读")
+                    || book.tags.iter().any(|tag| tag == "微光公版馆"))
+        }) {
             return Ok(book.id.clone());
         }
         self.store.install_catalog_book(demo.id)
@@ -726,26 +727,10 @@ impl ReadingApp {
                         .relative()
                         .w(px(40.))
                         .h(px(56.))
+                        .rounded(px(COVER_RADIUS))
                         .overflow_hidden()
                         .bg(rgb(cover_colors[orig_idx % 4]))
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top_0()
-                                .w(px(5.))
-                                .h_full()
-                                .bg(self.spine_shadow_color()),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .left(px(5.))
-                                .top_0()
-                                .w(px(1.))
-                                .h_full()
-                                .bg(self.spine_highlight_color()),
-                        )
+                        .child(self.cover_spine_strip())
                         .child(
                             div()
                                 .absolute()
@@ -1259,26 +1244,10 @@ impl ReadingApp {
                     .relative()
                     .w(px(38.))
                     .h(px(52.))
+                    .rounded(px(COVER_RADIUS))
                     .overflow_hidden()
                     .bg(rgb(cover_colors[i % 4]))
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top_0()
-                            .w(px(5.))
-                            .h_full()
-                            .bg(self.spine_shadow_color()),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(5.))
-                            .top_0()
-                            .w(px(1.))
-                            .h_full()
-                            .bg(self.spine_highlight_color()),
-                    )
+                    .child(self.cover_spine_strip())
                     .child(
                         div()
                             .absolute()
@@ -1385,11 +1354,6 @@ impl ReadingApp {
                         .id(SharedString::from(format!("book-source-badge-{i}")))
                         .debug_selector(move || format!("book-source-badge-{i}"))
                         .flex_shrink_0()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgb(hex(&t.text)).opacity(0.12))
                         .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
@@ -4298,7 +4262,23 @@ fn cover_materials(theme_reduced_motion: bool, system_reduced_motion: bool, eink
 /// 封面外侧页角静态暖晕的暖色锚点（与本文件书房插画的灯色一致，不随主题换色）。
 const COVER_WARM_ANCHOR: u32 = 0xd8a65a;
 
+/// 封面圆角（DESIGN §2.2：纸面圆角 6px）。封面占位的书脊用同一个半径。
+const COVER_RADIUS: f32 = 6.;
+
 impl ReadingApp {
+    /// 封面占位的单条书脊：与封面等高（`top_0` + `bottom_0`）、同圆角（只圆装订侧两角），
+    /// 不再由「浅灰条 + 深棕条」两块拼成（round4 视觉·书房）。
+    fn cover_spine_strip(&self) -> Div {
+        div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(5.))
+            .rounded_l(px(COVER_RADIUS))
+            .bg(self.spine_shadow_color())
+    }
+
     /// 书房封面的材质开关：减少动态或墨水屏模式下关闭全部阴影 / 暖晕。
     pub(super) fn cover_materials_enabled(&self, cx: &App) -> bool {
         cover_materials(
@@ -4323,7 +4303,7 @@ impl ReadingApp {
             .debug_selector(move || debug_selector.clone())
             .relative()
             .flex_shrink_0()
-            .rounded(px(6.))
+            .rounded(px(COVER_RADIUS))
             .overflow_hidden()
             .hover(|style| style.opacity(0.92))
             .child(cover);

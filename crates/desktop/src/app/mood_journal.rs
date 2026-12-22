@@ -282,6 +282,42 @@ pub(super) const JOURNAL_DRAFT_FILE_NAME: &str = "journal-draft.txt";
 /// 输入停顿多久后落盘。
 pub(super) const JOURNAL_DRAFT_AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
 
+/// 草稿去抖的纯状态机（不依赖 `cx.spawn`，ui-test 可直接驱动）：`on_input` 顶掉上一次
+/// 未到期的任务并重新计时，`due` 判定某一代是否到期，`settle` 立刻作废全部待办。
+/// 生产与 ui-test 共用同一份逻辑。
+pub(super) struct DraftScheduler {
+    generation: std::cell::Cell<u64>,
+    due_at: std::cell::Cell<Option<Instant>>,
+}
+
+impl DraftScheduler {
+    pub(super) fn new() -> Self {
+        Self {
+            generation: std::cell::Cell::new(0),
+            due_at: std::cell::Cell::new(None),
+        }
+    }
+
+    /// 内容变化：顶掉未到期任务，从 `now` 起重新计 `delay`；返回本次代数。
+    pub(super) fn on_input(&self, now: Instant, delay: Duration) -> u64 {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.due_at.set(Some(now + delay));
+        generation
+    }
+
+    /// `generation` 这一代是否已到期（被顶掉或已 `settle` 的一律为 `false`）。
+    pub(super) fn due(&self, now: Instant, generation: u64) -> bool {
+        self.generation.get() == generation && self.due_at.get().is_some_and(|at| now >= at)
+    }
+
+    /// 保存成条目 / 清空输入：顶掉未到期任务。
+    pub(super) fn settle(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
+        self.due_at.set(None);
+    }
+}
+
 pub(super) fn journal_draft_path(root: &std::path::Path) -> PathBuf {
     root.join(JOURNAL_DRAFT_FILE_NAME)
 }
@@ -940,8 +976,7 @@ impl ReadingApp {
 
     /// 保存成条目或清空输入时调用：顶掉未到期的去抖任务，并按给定文本落盘（空串即清除）。
     pub(super) fn settle_journal_draft(&self, text: &str) {
-        self.journal_draft_gen
-            .set(self.journal_draft_gen.get().wrapping_add(1));
+        self.journal_draft_scheduler.settle();
         let _ = self.persist_journal_draft(text);
     }
 
@@ -970,15 +1005,16 @@ impl ReadingApp {
         if self.journal_draft_disk.borrow().as_deref() == Some(draft.as_str()) {
             return;
         }
-        let draft_gen = self.journal_draft_gen.get().wrapping_add(1);
-        self.journal_draft_gen.set(draft_gen);
+        let draft_gen = self
+            .journal_draft_scheduler
+            .on_input(self.app_now(), JOURNAL_DRAFT_AUTOSAVE_DELAY);
         if cfg!(test) {
             return;
         }
         cx.spawn(async move |this, cx| {
             futures_timer::Delay::new(JOURNAL_DRAFT_AUTOSAVE_DELAY).await;
             let _ = this.update(cx, |this, cx| {
-                if this.journal_draft_gen.get() != draft_gen {
+                if !this.journal_draft_scheduler.due(this.app_now(), draft_gen) {
                     return;
                 }
                 this.flush_journal_draft(cx);
@@ -2179,13 +2215,16 @@ impl ReadingApp {
         self.schedule_journal_bootstrap(cx);
         self.schedule_journal_draft_autosave(cx);
 
-        // Top quiet header: title + single "More" button (strictly within D §1.2 <= 5 budget)
+        // 50px 页眉栏（与书房 / 书页一致）：左对齐标题 + 右上「更多」（仍在 D §1.2 <= 5 预算内）。
         let header = h_flex()
             .w_full()
+            .h(px(50.))
+            .flex_shrink_0()
             .justify_between()
             .items_center()
-            .flex_wrap()
             .gap_3()
+            .border_b_1()
+            .border_color(self.border_subtle())
             .child(
                 div()
                     .text_size(px(TEXT_DISPLAY))
@@ -2886,6 +2925,8 @@ impl ReadingApp {
                     .id("journal-empty-state")
                     .debug_selector(|| "journal-empty-state".into())
                     .w_full()
+                    .flex_1()
+                    .justify_center()
                     .py_12()
                     .px_6()
                     .items_center()
@@ -3492,7 +3533,7 @@ impl ReadingApp {
             .w_full()
             .flex_wrap()
             .gap_6()
-            .items_start()
+            .items_stretch()
             .child(writer_pane)
             .child(timeline_pane);
 
@@ -4363,6 +4404,49 @@ mod journal_draft_and_prompt_tests {
 mod journal_draft_lock_tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn draft_scheduler_debounces_input_and_settle_cancels_pending_writes() {
+        let scheduler = DraftScheduler::new();
+        let delay = JOURNAL_DRAFT_AUTOSAVE_DELAY;
+        let t0 = Instant::now();
+
+        let first = scheduler.on_input(t0, delay);
+        assert!(!scheduler.due(t0 + Duration::from_millis(799), first));
+        assert!(scheduler.due(t0 + delay, first));
+
+        // 第二次输入顶掉第一次：两代不会同时到期。
+        let second = scheduler.on_input(t0 + Duration::from_millis(400), delay);
+        assert!(!scheduler.due(t0 + delay, first), "被顶掉的代数不得再落盘");
+        assert!(!scheduler.due(t0 + Duration::from_millis(1199), second));
+        assert!(scheduler.due(t0 + Duration::from_millis(1200), second));
+
+        // 保存成条目 / 清空输入：未到期任务立即作废。
+        scheduler.settle();
+        assert!(!scheduler.due(t0 + Duration::from_millis(5000), second));
+        assert!(!scheduler.due(t0 + Duration::from_millis(5000), first));
+    }
+
+    #[gpui::test]
+    fn settling_the_draft_cancels_a_pending_autosave(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, _window, _cx| {
+            let now = app.app_now();
+            let pending = app
+                .journal_draft_scheduler
+                .on_input(now, JOURNAL_DRAFT_AUTOSAVE_DELAY);
+            app.settle_journal_draft("");
+            assert!(
+                !app.journal_draft_scheduler
+                    .due(now + Duration::from_secs(5), pending),
+                "保存 / 清空后未到期的去抖任务必须被顶掉"
+            );
+        });
+    }
 
     #[gpui::test]
     fn locked_journal_neither_reads_nor_writes_the_draft(cx: &mut TestAppContext) {

@@ -1148,8 +1148,8 @@ pub struct ReadingApp {
     journal_breathing_open: bool,
     mood: String,
     mood_input: Entity<TextareaState>,
-    /// 手账草稿自动保存（journal lane）：去抖代数、已知磁盘内容与一次性会话引导的完成位。
-    journal_draft_gen: std::cell::Cell<u64>,
+    /// 手账草稿自动保存（journal lane）：去抖状态机、已知磁盘内容与一次性会话引导的完成位。
+    journal_draft_scheduler: mood_journal::DraftScheduler,
     journal_draft_disk: std::cell::RefCell<Option<String>>,
     journal_bootstrap_started: std::cell::Cell<bool>,
     journal_bootstrap_done: std::cell::Cell<bool>,
@@ -1971,7 +1971,7 @@ impl ReadingApp {
             journal_breathing_open: false,
             mood: String::new(),
             mood_input,
-            journal_draft_gen: std::cell::Cell::new(0),
+            journal_draft_scheduler: mood_journal::DraftScheduler::new(),
             journal_draft_disk: std::cell::RefCell::new(None),
             journal_bootstrap_started: std::cell::Cell::new(false),
             journal_bootstrap_done: std::cell::Cell::new(false),
@@ -3453,6 +3453,11 @@ impl ReadingApp {
         }
         self.quote_card_from_journal = false;
         self.last_diagnostics_note = None;
+        // 旅程 / 手账派生缓存（DESIGN §5）：上锁即作废，解锁后重新取数。
+        self.journey.note_saved = None;
+        self.journey.note_input = None;
+        *self.journal_prompt_line.borrow_mut() = None;
+        *self.journal_draft_disk.borrow_mut() = None;
     }
     pub(super) fn notifying_channel<T>(&self) -> (NotifyingSender<T>, mpsc::Receiver<T>) {
         let (tx, rx) = mpsc::channel();

@@ -80,6 +80,14 @@ impl ReadingApp {
         self.journey.return_scroll = self.mood_scroll.offset();
         self.journey.note_dismissed = false;
         self.journey.scroll.set_offset(point(px(0.), px(0.)));
+        if self.store.state.journal_locked {
+            // DESIGN §5「在取数、显示、异步返回与写出前复查当前锁」：锁态下只渲染锁态面，
+            // 不读盘、不建输入框、不取数。
+            self.journey.note_saved = None;
+            self.journey.note_input = None;
+            self.enter_journey_page(window, cx);
+            return;
+        }
         if self.journey.note_input.is_none() {
             let en = self.locale().is_english();
             let input = cx.new(|cx| {
@@ -109,6 +117,10 @@ impl ReadingApp {
             input.update(cx, |state, cx| state.set_value(value, window, cx));
         }
         self.journey.note_saved = saved;
+        self.enter_journey_page(window, cx);
+    }
+
+    fn enter_journey_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Journey;
         self.pending_page_report = Some(Page::Journey);
         self.page_transition_at = Instant::now();
@@ -129,6 +141,10 @@ impl ReadingApp {
     }
 
     fn save_journey_note(&mut self, cx: &mut Context<Self>) {
+        if self.store.state.journal_locked {
+            // 写出前复查锁（DESIGN §5）：锁态下不读输入框、不落盘。
+            return;
+        }
         let Some(input) = self.journey.note_input.clone() else {
             return;
         };
@@ -160,16 +176,18 @@ impl ReadingApp {
         cx.notify();
     }
 
-    /// 河流四档墨色：0 档是「这一天存在过」的最淡底色（装饰，不承载数据）；
-    /// 1–3 档必须对纸面 ≥ 3:1（图形门槛），不足时按 0.04 步长加浓直到达标。
+    /// 河流 1–3 档墨色（实心格）：必须对纸面 ≥ 3:1（DESIGN §2.2 必要图形门槛），
+    /// 不足时按 0.04 步长加浓直到达标。0 档不填色，见 `journey_tier_line`。
     fn journey_tier_color(&self, level: u8) -> Rgba {
+        rgb(self.journey_tier_hex(level))
+    }
+
+    /// 1–3 档实心格的实际色值（对比度实算与单测共用）。
+    fn journey_tier_hex(&self, level: u8) -> u32 {
         let t = self.theme();
         let paper = glow_core::theme::color(&t.paper).unwrap_or(0xFF_FF_FF);
         let ink = glow_core::theme::color(&t.text).unwrap_or(0x00_00_00);
-        if level == 0 {
-            return rgb(glow_core::theme::blend_over(ink, 0.10, paper));
-        }
-        let mut alpha = [0.0_f32, 0.34, 0.62, 0.92][usize::from(level.min(3))];
+        let mut alpha = [0.0_f32, 0.34, 0.62, 0.92][usize::from(level.clamp(1, 3))];
         while alpha < 1.0
             && glow_core::theme::contrast_u32(
                 glow_core::theme::blend_over(ink, alpha, paper),
@@ -178,7 +196,20 @@ impl ReadingApp {
         {
             alpha += 0.04;
         }
-        rgb(glow_core::theme::blend_over(ink, alpha, paper))
+        glow_core::theme::blend_over(ink, alpha, paper)
+    }
+
+    /// 河流 0 档（「这一天存在过」）：不填色，只画 1px 的 12% 墨色结构线，
+    /// 与 1–3 档的实心格在形态上就能区分（round4 P1-7）。
+    fn journey_tier_line(&self) -> Rgba {
+        rgb(self.journey_tier_line_hex())
+    }
+
+    fn journey_tier_line_hex(&self) -> u32 {
+        let t = self.theme();
+        let paper = glow_core::theme::color(&t.paper).unwrap_or(0xFF_FF_FF);
+        let ink = glow_core::theme::color(&t.text).unwrap_or(0x00_00_00);
+        glow_core::theme::blend_over(ink, 0.12, paper)
     }
 
     fn journey_section_title(&self, zh: &'static str, en: &'static str) -> Div {
@@ -282,15 +313,15 @@ impl ReadingApp {
             .into_any_element()
     }
 
-    /// ③ 时间河流：只画密度档位。每一天都画，0 分钟只是最淡的一档，不留洞、不标断签。
+    /// ③ 时间河流：只画密度档位。每一天都画，0 分钟只留一圈 1px 结构线，不留洞、不标断签。
     fn journey_river(&self, snapshot: &glow_core::journey::JourneySnapshot) -> AnyElement {
         let t = self.theme();
         let colors = [
-            self.journey_tier_color(0),
             self.journey_tier_color(1),
             self.journey_tier_color(2),
             self.journey_tier_color(3),
         ];
+        let line = self.journey_tier_line();
         let mut rows = v_flex()
             .id("journey-river")
             .debug_selector(|| "journey-river".into())
@@ -310,15 +341,20 @@ impl ReadingApp {
             let mut cells = h_flex().gap(px(2.)).items_center();
             for (day_index, day) in month.days.iter().enumerate() {
                 let selector = format!("journey-river-{month_index}-{day_index}");
-                cells = cells.child(
-                    div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .w(px(8.))
-                        .h(px(20.))
-                        .rounded(px(2.))
-                        .bg(colors[usize::from(day.tier.level())]),
-                );
+                let level = usize::from(day.tier.level());
+                let mut cell = div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector.clone())
+                    .w(px(8.))
+                    .h(px(20.))
+                    .rounded(px(2.));
+                cell = if level == 0 {
+                    // 0 档：不填色，只画 1px 结构线。
+                    cell.border_1().border_color(line)
+                } else {
+                    cell.bg(colors[level.min(3) - 1])
+                };
+                cells = cells.child(cell);
             }
             rows = rows.child(
                 h_flex()
@@ -855,6 +891,128 @@ mod journey_ui_tests {
                 "锁态不得查询或渲染：{selector}"
             );
         }
+    }
+
+    #[gpui::test]
+    fn locked_journal_never_touches_the_next_year_file_on_entry(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = journey_store_with_data(dir.path());
+        store.state.journal_locked = true;
+        let note_path = dir.path().join(JOURNEY_NOTE_FILE);
+        fs::write(&note_path, "去年写给明年的一句。").unwrap();
+        let before = fs::metadata(&note_path).unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::OpenJourney, window, cx);
+            assert_eq!(app.page, Page::Journey);
+            assert!(
+                app.journey.note_input.is_none(),
+                "锁态不得创建输入框（建框即取数）"
+            );
+            assert!(
+                app.journey.note_saved.is_none(),
+                "锁态不得把磁盘内容取进内存"
+            );
+        });
+        let after = fs::metadata(&note_path).unwrap();
+        assert_eq!(
+            before.modified().ok(),
+            after.modified().ok(),
+            "锁态进入旅程页不得触碰 journey-next-year.txt"
+        );
+        assert_eq!(
+            fs::read_to_string(&note_path).unwrap(),
+            "去年写给明年的一句。",
+            "锁态进入旅程页不得改写磁盘内容"
+        );
+        let _ = take_rendered_journey_text();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("journey-locked").is_some());
+        assert!(
+            cx.debug_bounds("journey-next-year").is_none(),
+            "锁态不得渲染「写给明年」区"
+        );
+        let rendered = take_rendered_journey_text();
+        for text in &rendered {
+            for leaked in ["第一句真实划线", "旧日的书", "在读的书", "去年写给明年"]
+            {
+                assert!(
+                    !text.contains(leaked),
+                    "锁态不得渲染任何阅读数据：`{leaked}` 出现在 `{text}`"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn locking_the_journal_drops_journey_and_journal_derived_caches(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = journey_store_with_data(dir.path());
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::OpenJourney, window, cx);
+            assert!(app.journey.note_input.is_some());
+            app.journey.note_saved = Some("写给明年的一句。".into());
+            *app.journal_prompt_line.borrow_mut() = Some(None);
+            *app.journal_draft_disk.borrow_mut() = Some("写了一半的话".into());
+            app.invalidate_sensitive_state_on_lock(window, cx);
+            assert!(app.journey.note_saved.is_none(), "上锁即清 note_saved");
+            assert!(app.journey.note_input.is_none(), "上锁即弃输入框");
+            assert!(
+                app.journal_prompt_line.borrow().is_none(),
+                "上锁即清派生提示"
+            );
+            assert!(
+                app.journal_draft_disk.borrow().is_none(),
+                "上锁即清草稿磁盘缓存"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn locked_journal_refuses_to_save_a_line_for_next_year(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = journey_store_with_data(dir.path());
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::OpenJourney, window, cx);
+            let input = app.journey.note_input.clone().expect("未锁时建输入框");
+            input.update(cx, |state, cx| {
+                state.set_value("锁上之后不许写。", window, cx)
+            });
+            app.store.state.journal_locked = true;
+            app.save_journey_note(cx);
+            assert!(app.journey.note_saved.is_none(), "锁态不得落盘");
+        });
+        assert!(
+            !dir.path().join(JOURNEY_NOTE_FILE).exists(),
+            "锁态不得写出 journey-next-year.txt"
+        );
+    }
+
+    #[gpui::test]
+    fn river_tiers_meet_the_graphical_contrast_floor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.state.privacy_seen = true;
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.read_with(cx, |app, _| {
+            let paper = glow_core::theme::color(&app.theme().paper).unwrap();
+            for level in 1..=3u8 {
+                let ratio = glow_core::theme::contrast_u32(app.journey_tier_hex(level), paper);
+                assert!(
+                    ratio >= 3.0,
+                    "{level} 档对纸面只有 {ratio:.2}:1，不得低于 3:1"
+                );
+            }
+            // 0 档不填色：1px 结构线不承载数据，不参与图形对比度门槛。
+            let line = glow_core::theme::contrast_u32(app.journey_tier_line_hex(), paper);
+            assert!(line < 3.0, "0 档应当是结构线而不是实心墨色（{line:.2}:1）");
+        });
     }
 
     #[gpui::test]

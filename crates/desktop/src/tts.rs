@@ -87,6 +87,37 @@ pub struct TtsBarSync {
     pub sleep_remaining_secs: Option<u32>,
 }
 
+/// 状态条的三条提示（按当前 locale 给 zh/en 两版，与宿主 `tr(zh, en)` 机制一致）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtsHint {
+    /// 预取没赶上，这一句正在准备。
+    Slow,
+    /// 连续失败达上限，整本朗读已停止。
+    Stopped,
+    /// 单段合成失败，已跳过继续往下读。
+    Skipped,
+}
+
+/// 取当前 locale 下的提示文案。
+pub fn tts_hint(en: bool, hint: TtsHint) -> String {
+    let (zh, en_text) = match hint {
+        TtsHint::Slow => (
+            "合成稍慢，这一句正在准备…",
+            "Synthesis is a little slow; this line is on its way…",
+        ),
+        TtsHint::Stopped => ("朗读已停止", "Reading has stopped"),
+        TtsHint::Skipped => (
+            "有一句没能合成，已跳过，继续往下读。",
+            "One line could not be synthesized and was skipped; reading on.",
+        ),
+    };
+    if en {
+        en_text.to_owned()
+    } else {
+        zh.to_owned()
+    }
+}
+
 /// 状态条与容错所需的附加信息（核心 `TtsStatus` 之外的字段）。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TtsExtra {
@@ -191,6 +222,8 @@ struct SynthOutcome {
 struct SharedTtsStatus {
     inner: Mutex<(TtsStatus, TtsExtra)>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// 状态条提示的语言（宿主按当前 locale 设置；默认中文）。
+    english: AtomicBool,
 }
 
 impl SharedTtsStatus {
@@ -198,6 +231,7 @@ impl SharedTtsStatus {
         Self {
             inner: Mutex::new((TtsStatus::default(), TtsExtra::default())),
             on_change,
+            english: AtomicBool::new(false),
         }
     }
 }
@@ -250,6 +284,11 @@ impl TtsPlayer {
             stop_signal,
             gap_ms,
         }
+    }
+
+    /// 状态条提示的语言（宿主在每次开始朗读前按当前 locale 设置）。
+    pub fn set_english(&self, en: bool) {
+        self.status.english.store(en, Ordering::Relaxed);
     }
 
     pub fn status(&self) -> TtsStatus {
@@ -664,7 +703,10 @@ fn tts_worker_loop(
                 pb.degraded_flagged = true;
                 update_state(&shared, |_, e| {
                     e.degraded = true;
-                    e.hint = Some("合成稍慢，这一句正在准备…".into());
+                    e.hint = Some(tts_hint(
+                        shared.english.load(Ordering::Relaxed),
+                        TtsHint::Slow,
+                    ));
                 });
             }
             continue;
@@ -710,7 +752,12 @@ fn tts_worker_loop(
                     s.engine_label = engine_label.into();
                     s.error = None;
                     e.degraded = false;
-                    if e.hint.as_deref() == Some("合成稍慢，这一句正在准备…") {
+                    if e.hint.as_deref()
+                        == Some(
+                            tts_hint(shared.english.load(Ordering::Relaxed), TtsHint::Slow)
+                                .as_str(),
+                        )
+                    {
                         e.hint = None;
                     }
                 });
@@ -730,7 +777,10 @@ fn tts_worker_loop(
                             "连续 {MAX_CONSECUTIVE_FAILURES} 段合成失败，已停止朗读：{err}"
                         ));
                         e.skipped = skipped;
-                        e.hint = Some("朗读已停止".into());
+                        e.hint = Some(tts_hint(
+                            shared.english.load(Ordering::Relaxed),
+                            TtsHint::Stopped,
+                        ));
                     });
                     continue;
                 }
@@ -750,7 +800,10 @@ fn tts_worker_loop(
                     s.loading = true;
                     e.skipped = skipped;
                     e.degraded = false;
-                    e.hint = Some("有一句没能合成，已跳过，继续往下读。".into());
+                    e.hint = Some(tts_hint(
+                        shared.english.load(Ordering::Relaxed),
+                        TtsHint::Skipped,
+                    ));
                 });
             }
         }
