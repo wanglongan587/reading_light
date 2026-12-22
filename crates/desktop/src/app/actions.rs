@@ -667,6 +667,8 @@ impl ReadingApp {
                 }
             }
             BridgeEvent::Palette {} | BridgeEvent::ZenAction { .. } => {}
+            // 「正在读」条控件：只入队，分发在 features.rs::tick_features（那边有 window）。
+            BridgeEvent::TtsControl { action } => self.tts_pending_control = Some(action),
         }
     }
     fn theme_draft_is_dirty(&self, cx: &App) -> bool {
