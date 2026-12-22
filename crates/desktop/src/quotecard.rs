@@ -513,6 +513,80 @@ impl Canvas {
         }
     }
 
+    /// 实心圆（纸签打孔、印章圆点），按距离场抗锯齿。
+    fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], alpha: f32) {
+        let x0 = ((cx - r - 1.0).floor() as i32).max(0);
+        let x1 = ((cx + r + 1.0).ceil() as i32).min(self.w as i32 - 1);
+        let y0 = ((cy - r - 1.0).floor() as i32).max(0);
+        let y1 = ((cy + r + 1.0).ceil() as i32).min(self.h as i32 - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+                let cov = (0.5 - (d - r)).clamp(0.0, 1.0);
+                if cov > 0.001 {
+                    self.blend_px(x, y, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// 圆环描边（邮戳的双圈）。
+    fn stroke_circle(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        thickness: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let reach = r + thickness + 2.0;
+        let x0 = ((cx - reach).floor() as i32).max(0);
+        let x1 = ((cx + reach).ceil() as i32).min(self.w as i32 - 1);
+        let y0 = ((cy - reach).floor() as i32).max(0);
+        let y1 = ((cy + reach).ceil() as i32).min(self.h as i32 - 1);
+        let half = thickness * 0.5 + 1.0;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = (x as f32 + 0.5 - cx).hypot(y as f32 + 0.5 - cy);
+                let cov = (half - (d - r).abs()).clamp(0.0, 1.0);
+                if cov > 0.001 {
+                    self.blend_px(x, y, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// 正弦波纹线（邮戳的销票波浪线）：逐列按波高取覆盖，不写任何文字。
+    fn stroke_wave(
+        &mut self,
+        x0: f32,
+        x1: f32,
+        y: f32,
+        amp: f32,
+        wavelength: f32,
+        thickness: f32,
+        color: [u8; 3],
+        alpha: f32,
+    ) {
+        let half = thickness * 0.5 + 1.0;
+        let xi0 = (x0.floor() as i32).max(0);
+        let xi1 = (x1.ceil() as i32).min(self.w as i32 - 1);
+        for x in xi0..=xi1 {
+            let px = x as f32 + 0.5;
+            let phase = (px - x0) / wavelength.max(1.0) * std::f32::consts::TAU;
+            let yy = y + amp * phase.sin();
+            let y_lo = ((yy - half).floor() as i32).max(0);
+            let y_hi = ((yy + half).ceil() as i32).min(self.h as i32 - 1);
+            for py in y_lo..=y_hi {
+                let cov = (half - (py as f32 + 0.5 - yy).abs()).clamp(0.0, 1.0);
+                if cov > 0.001 {
+                    self.blend_px(x, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
     fn fill_horizontal_gradient_bar(
         &mut self,
         rx: i32,
@@ -1260,8 +1334,14 @@ fn draw_text_block(
     paint_fitted(canvas, ctx, &fitted, rect, &style, role)
 }
 
-/// 导出前的版式闸门：字号不低于 12px、每段文字都在光学安全区内且确实落下了墨迹。
-fn ensure_safe_area(trace: &[TracedText], label: &str, height: usize) -> Result<()> {
+/// 导出前的版式闸门（按画布尺寸与光学边距参数化：新模板的画布不再是 960 宽）。
+fn ensure_safe_area_in(
+    trace: &[TracedText],
+    label: &str,
+    width: usize,
+    height: usize,
+    margin: i32,
+) -> Result<()> {
     for t in trace {
         ensure!(
             t.font_px >= 12,
@@ -1270,10 +1350,10 @@ fn ensure_safe_area(trace: &[TracedText], label: &str, height: usize) -> Result<
             t.font_px
         );
         ensure!(
-            t.box_x >= SAFE_MARGIN_X
-                && t.box_x + t.box_w <= WIDTH as i32 - SAFE_MARGIN_X
-                && t.box_y >= SAFE_MARGIN_Y
-                && t.box_y + t.box_h <= height as i32 - SAFE_MARGIN_Y,
+            t.box_x >= margin
+                && t.box_x + t.box_w <= width as i32 - margin
+                && t.box_y >= margin
+                && t.box_y + t.box_h <= height as i32 - margin,
             "{label} 的 {} 排版盒越出光学安全区",
             t.role
         );
@@ -1282,16 +1362,21 @@ fn ensure_safe_area(trace: &[TracedText], label: &str, height: usize) -> Result<
                 .ink
                 .with_context(|| format!("{label} 的 {} 未能落下任何文字像素", t.role))?;
             ensure!(
-                x0 >= SAFE_MARGIN_X
-                    && x1 <= WIDTH as i32 - SAFE_MARGIN_X
-                    && y0 >= SAFE_MARGIN_Y
-                    && y1 <= height as i32 - SAFE_MARGIN_Y,
+                x0 >= margin
+                    && x1 <= width as i32 - margin
+                    && y0 >= margin
+                    && y1 <= height as i32 - margin,
                 "{label} 的 {} 墨迹越出光学安全区",
                 t.role
             );
         }
     }
     Ok(())
+}
+
+/// 既有 960 宽卡片的版式闸门（保持原判定口径不变）。
+fn ensure_safe_area(trace: &[TracedText], label: &str, height: usize) -> Result<()> {
+    ensure_safe_area_in(trace, label, WIDTH, height, SAFE_MARGIN_X)
 }
 
 pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
@@ -2146,9 +2231,16 @@ pub fn save_ticket_png(draft: &CompletionTicketDraft, path: &Path) -> Result<()>
     glow_core::store::atomic_write(path, &bytes).context("无法保存完读纪念票根 PNG")
 }
 
-fn resolve_font_family<'a>(db: &fontdb::Database, requested: &'a str) -> Family<'a> {
-    let candidates: &[&str] = match requested {
-        "KaiTi" => &[
+/// 正文字族角色（DESIGN §2.3 正文/摘录角色）：优先内嵌或已安装的霞鹜文楷与思源宋体，
+/// 缺失时回退到既有书摘卡的 KaiTi 链——「已内嵌」与「未内嵌」两种情况都能正确解析。
+const BODY_FONT_ROLE: &str = "GlowBody";
+/// 界面字族角色（与既有卡片同一条解析路径）。
+const UI_FONT_ROLE: &str = "Microsoft YaHei UI";
+
+/// 字族候选链：按顺序取第一个在字体库里真实存在的字族。
+fn font_candidates<'a>(requested: &'a str) -> Vec<&'a str> {
+    match requested {
+        "KaiTi" => vec![
             "KaiTi",
             "STKaiti",
             "Kaiti SC",
@@ -2162,7 +2254,27 @@ fn resolve_font_family<'a>(db: &fontdb::Database, requested: &'a str) -> Family<
             "AR PL UKai CN",
             "DejaVu Serif",
         ],
-        "Microsoft YaHei UI" => &[
+        BODY_FONT_ROLE => vec![
+            "LXGW WenKai",
+            "LXGW WenKai GB",
+            "霞鹜文楷",
+            "Source Han Serif SC",
+            "Source Han Serif CN",
+            "KaiTi",
+            "STKaiti",
+            "Kaiti SC",
+            "Songti SC",
+            "STZhongsong",
+            "Noto Serif CJK SC",
+            "Noto Sans CJK SC",
+            "PingFang SC",
+            "Microsoft YaHei UI",
+            "Microsoft YaHei",
+            "WenQuanYi Micro Hei",
+            "AR PL UKai CN",
+            "DejaVu Serif",
+        ],
+        UI_FONT_ROLE => vec![
             "Microsoft YaHei UI",
             "Microsoft YaHei",
             "PingFang SC",
@@ -2172,7 +2284,7 @@ fn resolve_font_family<'a>(db: &fontdb::Database, requested: &'a str) -> Family<
             "WenQuanYi Micro Hei",
             "DejaVu Sans",
         ],
-        "Consolas" => &[
+        "Consolas" => vec![
             "Consolas",
             "SF Mono",
             "Menlo",
@@ -2181,25 +2293,38 @@ fn resolve_font_family<'a>(db: &fontdb::Database, requested: &'a str) -> Family<
             "Noto Sans Mono",
             "Liberation Mono",
         ],
-        _ => &[
+        _ => vec![
             requested,
             "Noto Sans CJK SC",
             "PingFang SC",
             "Microsoft YaHei UI",
             "DejaVu Sans",
         ],
-    };
-    for &name in candidates {
+    }
+}
+
+/// 按候选顺序取第一个可用字族；可用性由 `is_available` 判定（生产路径查 fontdb，
+/// 回归测试传合成字族表，覆盖「已内嵌 / 未内嵌」两条分支）。
+fn first_available<'a, F>(candidates: &[&'a str], is_available: F) -> Option<&'a str>
+where
+    F: Fn(&str) -> bool,
+{
+    candidates.iter().copied().find(|name| is_available(name))
+}
+
+fn resolve_font_family<'a>(db: &fontdb::Database, requested: &'a str) -> Family<'a> {
+    let picked = first_available(&font_candidates(requested), |name| {
         let query = fontdb::Query {
             families: &[fontdb::Family::Name(name)],
             ..Default::default()
         };
-        if db.query(&query).is_some() {
-            return Family::Name(name);
-        }
+        db.query(&query).is_some()
+    });
+    if let Some(name) = picked {
+        return Family::Name(name);
     }
     match requested {
-        "KaiTi" => Family::Serif,
+        "KaiTi" | BODY_FONT_ROLE => Family::Serif,
         "Consolas" => Family::Monospace,
         _ => Family::SansSerif,
     }
@@ -2421,6 +2546,1160 @@ fn zlib_compress_fixed_rle(data: &[u8]) -> Vec<u8> {
     let mut out = bw.finish();
     out.extend_from_slice(&adler32(data).to_be_bytes());
     out
+}
+
+// ── 书摘卡模板（纸签 / 明信片 / 夜色）与长图（R13 S3：一手验证的分享与付费点）──
+
+/// 新模板共用的光学安全边距（与既有 960 宽卡片的 72px 同值）。
+const TEMPLATE_SAFE_MARGIN: i32 = 72;
+/// 单卡摘录字数上限（R13 S3：单卡默认 ≤ 300 字，超出改走长图）。
+const TEMPLATE_EXCERPT_MAX_CHARS: usize = 300;
+/// 批注字数上限（与既有信笺版式一致）。
+const TEMPLATE_NOTE_MAX_CHARS: usize = 180;
+
+/// 纸签画布：竖长书签比例 9:16。
+const SLIP_WIDTH: usize = 1080;
+const SLIP_HEIGHT: usize = 1920;
+/// 明信片画布：横版 5:4（把 R13 S3 的 4:5 竖版尺寸转 90°）。
+const POSTCARD_WIDTH: usize = 1350;
+const POSTCARD_HEIGHT: usize = 1080;
+/// 夜色画布：4:5。
+const NIGHT_WIDTH: usize = 1080;
+const NIGHT_HEIGHT: usize = 1350;
+
+/// 长图固定宽度（R13 S3：宽度固定 1080，按段落数纵向拼接）。
+pub const LONG_IMAGE_WIDTH: usize = 1080;
+/// 长图允许的划线条数下限 / 上限。
+pub const LONG_IMAGE_MIN_HIGHLIGHTS: usize = 3;
+pub const LONG_IMAGE_MAX_HIGHLIGHTS: usize = 8;
+const LONG_CARD_X: i32 = 90;
+const LONG_CARD_W: i32 = 900;
+const LONG_CARD_PAD: i32 = 56;
+/// 卡片之间的呼吸留白。
+const LONG_CARD_GAP: i32 = 48;
+/// 单条划线在长图卡片里的最大正文高度（超出则缩字号、再截断为 `……`）。
+const LONG_BODY_MAX_H: i32 = 520;
+const LONG_OUTER_PAD: i32 = 96;
+const LONG_BLOCK_GAP: i32 = 56;
+
+/// 书摘卡模板：`Classic` 是既有 960 宽信笺版式（行为不变），其余三套是新增版式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteCardTemplate {
+    /// 既有版式：960×(960|1240) 竖版信笺。
+    Classic,
+    /// 纸签：竖长书签式，带打孔与书签带。
+    PaperSlip,
+    /// 明信片：横版，带邮戳区与地址线隐喻。
+    Postcard,
+    /// 夜色：深色卡，暗色纸 + 暖光边。
+    Nightfall,
+}
+
+impl QuoteCardTemplate {
+    pub const ALL: [Self; 4] = [
+        Self::Classic,
+        Self::PaperSlip,
+        Self::Postcard,
+        Self::Nightfall,
+    ];
+
+    pub fn label_for(self, en: bool) -> &'static str {
+        match (self, en) {
+            (Self::Classic, false) => "信笺",
+            (Self::PaperSlip, false) => "纸签",
+            (Self::Postcard, false) => "明信片",
+            (Self::Nightfall, false) => "夜色",
+            (Self::Classic, true) => "Stationery",
+            (Self::PaperSlip, true) => "Paper Slip",
+            (Self::Postcard, true) => "Postcard",
+            (Self::Nightfall, true) => "Nightfall",
+        }
+    }
+}
+
+/// 模板导出结果的画布尺寸（供调用方与回归测试核对，不写死像素）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TemplateLayout {
+    pub width: usize,
+    pub height: usize,
+}
+
+/// 长图草稿：同一本书的 3–8 条划线 + 书名与作者页眉。
+#[derive(Clone, Debug)]
+pub struct QuoteLongImageDraft {
+    pub book_title: String,
+    pub author: String,
+    pub highlights: Vec<String>,
+    pub style: QuoteCardStyle,
+    pub inherited_palette: Option<QuoteCardPalette>,
+    pub english: bool,
+}
+
+impl QuoteLongImageDraft {
+    pub fn resolved_palette(&self) -> QuoteCardPalette {
+        if self.style == QuoteCardStyle::Active
+            && let Some(palette) = &self.inherited_palette
+        {
+            return palette.clone();
+        }
+        QuoteCardPalette::from_style(self.style)
+    }
+}
+
+/// 夜色模板的调色板：草稿空间本身是暗色时沿用其令牌；亮色空间改用「雨夜灯笼巷」
+/// （现有九套空间之一，暗色纸 + 暖琥珀强调色）。不新造颜色、不写死单主题色（DESIGN §2.2）。
+fn nightfall_palette(card: &QuoteCardDraft) -> QuoteCardPalette {
+    let palette = card.resolved_palette();
+    if palette.is_dark {
+        palette
+    } else {
+        QuoteCardPalette::from_style(QuoteCardStyle::Lantern)
+    }
+}
+
+/// 按模板渲染书摘卡 PNG。
+pub fn render_template_png(card: &QuoteCardDraft, template: QuoteCardTemplate) -> Result<Vec<u8>> {
+    let mut font_system = shared_font_system()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("字体渲染系统锁已损坏"))?;
+    let (png, _, _) = render_template_traced(card, template, &mut font_system)?;
+    Ok(png)
+}
+
+pub fn save_template_png(
+    card: &QuoteCardDraft,
+    template: QuoteCardTemplate,
+    path: &Path,
+) -> Result<()> {
+    let bytes = render_template_png(card, template)?;
+    glow_core::store::atomic_write(path, &bytes).context("无法保存微光书摘卡模板 PNG")
+}
+
+/// 渲染长图 PNG（同一本书的 3–8 条划线，页眉书名与作者，页脚「微光阅读」）。
+pub fn render_long_png(draft: &QuoteLongImageDraft) -> Result<Vec<u8>> {
+    let mut font_system = shared_font_system()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("字体渲染系统锁已损坏"))?;
+    let (png, _, _) = render_long_traced(draft, &mut font_system)?;
+    Ok(png)
+}
+
+pub fn save_long_png(draft: &QuoteLongImageDraft, path: &Path) -> Result<()> {
+    let bytes = render_long_png(draft)?;
+    glow_core::store::atomic_write(path, &bytes).context("无法保存微光书摘长图 PNG")
+}
+
+fn render_template_traced(
+    card: &QuoteCardDraft,
+    template: QuoteCardTemplate,
+    font_system: &mut FontSystem,
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+    match template {
+        QuoteCardTemplate::Classic => {
+            let (png, trace, layout) = render_quote_traced(card, font_system)?;
+            Ok((
+                png,
+                trace,
+                TemplateLayout {
+                    width: WIDTH,
+                    height: layout.height,
+                },
+            ))
+        }
+        QuoteCardTemplate::PaperSlip => render_slip_traced(card, font_system),
+        QuoteCardTemplate::Postcard => render_postcard_traced(card, font_system),
+        QuoteCardTemplate::Nightfall => render_nightfall_traced(card, font_system),
+    }
+}
+
+/// 纸面卡片：外侧软阴影 + 纸面 + 结构边线。颜色全部来自 palette，不写死单主题色。
+fn paint_paper_card(
+    canvas: &mut Canvas,
+    rect: BoxRect,
+    radius: f32,
+    palette: &QuoteCardPalette,
+    card_alpha: f32,
+) {
+    let paper = QuoteCardPalette::rgb_bytes(palette.paper_hex);
+    let border = QuoteCardPalette::rgb_bytes(palette.border_hex);
+    let shadow = QuoteCardPalette::rgb_bytes(if palette.is_dark {
+        glow_core::theme::blend_over(0x080c12, 0.55, palette.bg_hex)
+    } else {
+        palette.text_hex
+    });
+    for layer in 0..6 {
+        let spread = (layer + 1) * 5;
+        let shadow_alpha = if palette.is_dark {
+            0.09 - layer as f32 * 0.012
+        } else {
+            0.042 - layer as f32 * 0.0055
+        };
+        canvas.fill_rounded_rect(
+            BoxRect::new(
+                rect.x - spread / 2,
+                rect.y + spread,
+                rect.w + spread,
+                rect.h + spread / 2,
+            ),
+            radius + 4.0,
+            shadow,
+            shadow_alpha.max(0.005),
+        );
+    }
+    canvas.fill_rounded_rect(rect, radius, paper, card_alpha);
+    canvas.stroke_rounded_rect(rect, radius, 2.0, border, 0.55);
+}
+
+/// 页眉胶囊：装饰圆点 + 实测文字宽度（与既有信笺版式同一套几何）。
+fn draw_header_pill(
+    canvas: &mut Canvas,
+    ctx: &mut TextCtx<'_>,
+    text: &str,
+    x: i32,
+    y: i32,
+    accent: [u8; 3],
+    accent_text: [u8; 3],
+) -> i32 {
+    let style = TextStyle {
+        font_family: UI_FONT_ROLE,
+        max_font_px: 19,
+        min_font_px: 19,
+        weight: 600,
+        color: accent_text,
+        single_line: true,
+    };
+    let attrs = attrs_for(ctx.font_system, &style);
+    let text_w = measure_text_width(&mut *ctx.font_system, text, 19, &attrs).ceil() as i32;
+    let pill_w = text_w + PILL_TEXT_INSET + PILL_TRAILING_PAD;
+    canvas.fill_rounded_rect(BoxRect::new(x, y, pill_w, PILL_HEIGHT), 18.0, accent, 0.14);
+    canvas.fill_rounded_rect(BoxRect::new(x + 16, y + 14, 8, 8), 4.0, accent, 0.92);
+    draw_text_block(
+        canvas,
+        ctx,
+        text,
+        BoxRect::new(x + PILL_TEXT_INSET, y + 5, text_w, 28),
+        style,
+        "header_tag",
+    );
+    pill_w
+}
+
+/// 引号装饰 + 正文 + 可选批注：整组在给定区域内垂直居中（与既有信笺版式同一套节奏）。
+#[allow(clippy::too_many_arguments)]
+fn draw_quote_group(
+    canvas: &mut Canvas,
+    ctx: &mut TextCtx<'_>,
+    region: BoxRect,
+    quote: &str,
+    note: Option<&str>,
+    body_style: TextStyle<'_>,
+    note_style: TextStyle<'_>,
+    accent: [u8; 3],
+    accent_text: [u8; 3],
+    note_bg: [u8; 3],
+    english: bool,
+) -> i32 {
+    let note_text = note
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| normalize_card_text(n, TEMPLATE_NOTE_MAX_CHARS));
+    let note_fitted = note_text.as_ref().map(|n| {
+        fit_text(
+            ctx,
+            n,
+            BoxRect::new(region.x + 24, 0, region.w - 48, 120),
+            &note_style,
+        )
+    });
+    let note_box_h = note_fitted
+        .as_ref()
+        .map(|f| (f.height + 64).clamp(108, 184))
+        .unwrap_or(0);
+    let note_block_h = if note_fitted.is_some() {
+        NOTE_GAP + note_box_h
+    } else {
+        0
+    };
+    let body_box_h = (region.h - QUOTE_ACCENT_H - QUOTE_ACCENT_GAP - note_block_h).max(120);
+    let body_fitted = fit_text(
+        ctx,
+        quote,
+        BoxRect::new(region.x, 0, region.w, body_box_h),
+        &body_style,
+    );
+    let group_h = QUOTE_ACCENT_H + QUOTE_ACCENT_GAP + body_fitted.height + note_block_h;
+    let group_y = region.y + ((region.h - group_h).max(0)) / 2;
+
+    draw_quote_accent(canvas, region.x, group_y, accent);
+    let body_y = group_y + QUOTE_ACCENT_H + QUOTE_ACCENT_GAP;
+    paint_fitted(
+        canvas,
+        ctx,
+        &body_fitted,
+        BoxRect::new(region.x, body_y, region.w, body_box_h),
+        &body_style,
+        "quote_body",
+    );
+
+    if let Some(fitted) = note_fitted.as_ref() {
+        let box_y = body_y + body_fitted.height + NOTE_GAP;
+        canvas.fill_rounded_rect(
+            BoxRect::new(region.x, box_y, region.w, note_box_h),
+            18.0,
+            note_bg,
+            0.92,
+        );
+        canvas.fill_rounded_rect(
+            BoxRect::new(region.x, box_y + 14, 5, note_box_h - 28),
+            2.5,
+            accent,
+            0.90,
+        );
+        draw_text_block(
+            canvas,
+            ctx,
+            if english { "Reader Note" } else { "读时批注" },
+            BoxRect::new(region.x + 24, box_y + 16, region.w - 48, 26),
+            TextStyle {
+                font_family: UI_FONT_ROLE,
+                max_font_px: 17,
+                min_font_px: 17,
+                weight: 600,
+                color: accent_text,
+                single_line: true,
+            },
+            "note_label",
+        );
+        paint_fitted(
+            canvas,
+            ctx,
+            fitted,
+            BoxRect::new(region.x + 24, box_y + 48, region.w - 48, note_box_h - 62),
+            &note_style,
+            "note_body",
+        );
+    }
+    group_h
+}
+
+/// 出处：短横 + 单行省略（长书名不与分隔线相撞）。
+fn draw_attribution(
+    canvas: &mut Canvas,
+    ctx: &mut TextCtx<'_>,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    muted: [u8; 3],
+    accent: [u8; 3],
+) {
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    canvas.fill_rounded_rect(BoxRect::new(x, y + 14, 34, 3), 1.5, accent, 0.85);
+    draw_text_block(
+        canvas,
+        ctx,
+        &single,
+        BoxRect::new(x + 48, y, w - 48, 34),
+        TextStyle {
+            font_family: UI_FONT_ROLE,
+            max_font_px: 23,
+            min_font_px: 23,
+            weight: 500,
+            color: muted,
+            single_line: true,
+        },
+        "attribution",
+    );
+}
+
+/// 页脚：印章 + 「微光阅读」+ 一句说明（不含任何编号、统计或排名）。
+fn draw_brand(
+    canvas: &mut Canvas,
+    ctx: &mut TextCtx<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    ink: [u8; 3],
+    muted: [u8; 3],
+    accent: [u8; 3],
+    on_accent: [u8; 3],
+    english: bool,
+) {
+    canvas.fill_rounded_rect(BoxRect::new(x, y, 46, 46), 13.0, accent, 0.92);
+    draw_text_block(
+        canvas,
+        ctx,
+        if english { "G" } else { "微" },
+        BoxRect::new(x + 8, y + 8, 30, 30),
+        TextStyle {
+            font_family: UI_FONT_ROLE,
+            max_font_px: 24,
+            min_font_px: 20,
+            weight: 600,
+            color: on_accent,
+            single_line: true,
+        },
+        "seal_glyph",
+    );
+    draw_text_block(
+        canvas,
+        ctx,
+        if english { "Glow Reading" } else { "微光阅读" },
+        BoxRect::new(x + 60, y + 2, w - 60, 28),
+        TextStyle {
+            font_family: UI_FONT_ROLE,
+            max_font_px: 21,
+            min_font_px: 21,
+            weight: 600,
+            color: ink,
+            single_line: true,
+        },
+        "brand",
+    );
+    draw_text_block(
+        canvas,
+        ctx,
+        if english {
+            "A quiet lamp, an open page"
+        } else {
+            "一盏灯，一本书 · 把触动留给时间"
+        },
+        BoxRect::new(x + 60, y + 27, w - 60, 24),
+        TextStyle {
+            font_family: UI_FONT_ROLE,
+            max_font_px: 16,
+            min_font_px: 16,
+            weight: 400,
+            color: muted,
+            single_line: true,
+        },
+        "tagline",
+    );
+}
+
+fn template_body_style(ink: [u8; 3]) -> TextStyle<'static> {
+    TextStyle {
+        font_family: BODY_FONT_ROLE,
+        max_font_px: BODY_MAX_FONT_PX,
+        min_font_px: BODY_MIN_FONT_PX,
+        weight: 400,
+        color: ink,
+        single_line: false,
+    }
+}
+
+fn template_note_style(ink: [u8; 3]) -> TextStyle<'static> {
+    TextStyle {
+        font_family: UI_FONT_ROLE,
+        max_font_px: 21,
+        min_font_px: 17,
+        weight: 400,
+        color: ink,
+        single_line: false,
+    }
+}
+
+/// 纸签：竖长书签式，顶部打孔 + 书签带（带子从画布上缘穿过纸签，从打孔处透出）。
+fn render_slip_traced(
+    card: &QuoteCardDraft,
+    font_system: &mut FontSystem,
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+    ensure!(
+        font_system.db().faces().next().is_some(),
+        "未找到可用系统字体，无法渲染纸签文字，已中止导出以免生成空白图片。"
+    );
+    let mut ctx = TextCtx::new(font_system);
+    let palette = card.resolved_palette();
+    let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
+    let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
+    let inks = resolve_inks(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let surfaces = card_surfaces(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let bg_top = QuoteCardPalette::rgb_bytes(bg_top_hex);
+    let bg_mid = QuoteCardPalette::rgb_bytes(palette.bg_hex);
+    let bg_bot = QuoteCardPalette::rgb_bytes(bg_bot_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
+    let card_border = QuoteCardPalette::rgb_bytes(palette.border_hex);
+    let note_bg = QuoteCardPalette::rgb_bytes(palette.note_bg_hex);
+    let ink = QuoteCardPalette::rgb_bytes(inks.body);
+    let muted = QuoteCardPalette::rgb_bytes(inks.muted);
+    let accent_text = QuoteCardPalette::rgb_bytes(inks.accent_text);
+    let on_accent = QuoteCardPalette::rgb_bytes(inks.on_accent);
+    // 书签带与装饰线：对纸面 ≥ 3:1（必要图形门槛），颜色仍由 palette.accent 推导。
+    let ribbon = QuoteCardPalette::rgb_bytes(contrast_safe(
+        palette.accent_hex,
+        &surfaces,
+        GRAPHIC_CONTRAST_MIN,
+    ));
+
+    let mut canvas = Canvas::new(SLIP_WIDTH, SLIP_HEIGHT);
+    canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_mid), (1.0, bg_bot)]);
+    canvas.fill_radial_glow(
+        240.0,
+        240.0,
+        300.0,
+        QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+            palette.paper_hex,
+            0.55,
+            palette.bg_hex,
+        )),
+        if palette.is_dark { 0.16 } else { 0.34 },
+    );
+    canvas.fill_radial_glow(
+        840.0,
+        SLIP_HEIGHT as f32 - 260.0,
+        320.0,
+        accent,
+        if palette.is_dark { 0.14 } else { 0.12 },
+    );
+
+    let slip = BoxRect::new(200, 170, 680, 1580);
+    let hole_cx = 540.0f32;
+    let hole_cy = 268.0f32;
+    let hole_r = 26.0f32;
+    // 书签带：画在纸签之下，打孔处透出。
+    canvas.fill_rounded_rect(
+        BoxRect::new(hole_cx as i32 - 23, 0, 46, hole_cy as i32 + 40),
+        0.0,
+        ribbon,
+        1.0,
+    );
+    paint_paper_card(&mut canvas, slip, 12.0, &palette, card_alpha);
+    canvas.stroke_rounded_rect(
+        BoxRect::new(slip.x + 16, slip.y + 16, slip.w - 32, slip.h - 32),
+        8.0,
+        1.2,
+        accent,
+        0.25,
+    );
+    canvas.fill_circle(hole_cx, hole_cy, hole_r, ribbon, 1.0);
+    canvas.stroke_circle(hole_cx, hole_cy, hole_r, 2.0, card_border, 0.75);
+
+    let pad_x = slip.x + 60;
+    let content_w = slip.w - 120;
+    let pill_y = slip.y + 128;
+    draw_header_pill(
+        &mut canvas,
+        &mut ctx,
+        &palette.header_tag(card.english),
+        pad_x,
+        pill_y,
+        accent,
+        accent_text,
+    );
+
+    let attr_y = slip.y + slip.h - 196;
+    let region_top = pill_y + PILL_HEIGHT + 56;
+    let region = BoxRect::new(pad_x, region_top, content_w, attr_y - 40 - region_top);
+    let quote = normalize_card_text(&card.text, TEMPLATE_EXCERPT_MAX_CHARS);
+    draw_quote_group(
+        &mut canvas,
+        &mut ctx,
+        region,
+        &quote,
+        card.note.as_deref(),
+        template_body_style(ink),
+        template_note_style(ink),
+        accent,
+        accent_text,
+        note_bg,
+        card.english,
+    );
+
+    draw_attribution(
+        &mut canvas,
+        &mut ctx,
+        &card.attribution,
+        pad_x,
+        attr_y,
+        content_w,
+        muted,
+        accent,
+    );
+    draw_brand(
+        &mut canvas,
+        &mut ctx,
+        pad_x,
+        slip.y + slip.h - 118,
+        content_w,
+        ink,
+        muted,
+        accent,
+        on_accent,
+        card.english,
+    );
+
+    ensure!(
+        ctx.requested_chars == 0 || ctx.drawn_pixels > 0,
+        "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白纸签。"
+    );
+    ensure_safe_area_in(
+        &ctx.trace,
+        "纸签",
+        SLIP_WIDTH,
+        SLIP_HEIGHT,
+        TEMPLATE_SAFE_MARGIN,
+    )?;
+    Ok((
+        encode_png_rgb(SLIP_WIDTH as u32, SLIP_HEIGHT as u32, &canvas.rgb),
+        ctx.trace,
+        TemplateLayout {
+            width: SLIP_WIDTH,
+            height: SLIP_HEIGHT,
+        },
+    ))
+}
+
+/// 明信片：横版；左半是留言区（摘录），右半是邮票位 + 邮戳 + 地址线隐喻。
+/// 邮戳与邮票位只画几何，**不写日期、编号、面值等任何数据**（零绩效）。
+fn render_postcard_traced(
+    card: &QuoteCardDraft,
+    font_system: &mut FontSystem,
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+    ensure!(
+        font_system.db().faces().next().is_some(),
+        "未找到可用系统字体，无法渲染明信片文字，已中止导出以免生成空白图片。"
+    );
+    let mut ctx = TextCtx::new(font_system);
+    let palette = card.resolved_palette();
+    let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
+    let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
+    let inks = resolve_inks(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let surfaces = card_surfaces(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let bg_top = QuoteCardPalette::rgb_bytes(bg_top_hex);
+    let bg_mid = QuoteCardPalette::rgb_bytes(palette.bg_hex);
+    let bg_bot = QuoteCardPalette::rgb_bytes(bg_bot_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
+    let card_border = QuoteCardPalette::rgb_bytes(palette.border_hex);
+    let note_bg = QuoteCardPalette::rgb_bytes(palette.note_bg_hex);
+    let ink = QuoteCardPalette::rgb_bytes(inks.body);
+    let muted = QuoteCardPalette::rgb_bytes(inks.muted);
+    let accent_text = QuoteCardPalette::rgb_bytes(inks.accent_text);
+    let on_accent = QuoteCardPalette::rgb_bytes(inks.on_accent);
+    let decor = QuoteCardPalette::rgb_bytes(contrast_safe(
+        palette.accent_hex,
+        &surfaces,
+        GRAPHIC_CONTRAST_MIN,
+    ));
+
+    let mut canvas = Canvas::new(POSTCARD_WIDTH, POSTCARD_HEIGHT);
+    canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_mid), (1.0, bg_bot)]);
+    canvas.fill_radial_glow(
+        240.0,
+        200.0,
+        300.0,
+        QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+            palette.paper_hex,
+            0.55,
+            palette.bg_hex,
+        )),
+        if palette.is_dark { 0.16 } else { 0.32 },
+    );
+    canvas.fill_radial_glow(
+        POSTCARD_WIDTH as f32 - 240.0,
+        POSTCARD_HEIGHT as f32 - 220.0,
+        320.0,
+        accent,
+        if palette.is_dark { 0.14 } else { 0.12 },
+    );
+
+    let card_rect = BoxRect::new(70, 70, 1210, 940);
+    paint_paper_card(&mut canvas, card_rect, 18.0, &palette, card_alpha);
+    canvas.stroke_rounded_rect(
+        BoxRect::new(card_rect.x + 16, card_rect.y + 16, card_rect.w - 32, card_rect.h - 32),
+        12.0,
+        1.2,
+        accent,
+        0.28,
+    );
+
+    // 左右分栏线
+    let divider_x = 760;
+    canvas.fill_rounded_rect(
+        BoxRect::new(divider_x, card_rect.y + 72, 2, card_rect.h - 144),
+        1.0,
+        card_border,
+        0.45,
+    );
+
+    // 左：留言区
+    let pad_x = card_rect.x + 68;
+    let content_w = divider_x - 56 - pad_x;
+    let pill_y = card_rect.y + 56;
+    draw_header_pill(
+        &mut canvas,
+        &mut ctx,
+        &palette.header_tag(card.english),
+        pad_x,
+        pill_y,
+        accent,
+        accent_text,
+    );
+    let attr_y = card_rect.y + card_rect.h - 130;
+    let region_top = pill_y + PILL_HEIGHT + 48;
+    let region = BoxRect::new(pad_x, region_top, content_w, attr_y - 40 - region_top);
+    let quote = normalize_card_text(&card.text, TEMPLATE_EXCERPT_MAX_CHARS);
+    draw_quote_group(
+        &mut canvas,
+        &mut ctx,
+        region,
+        &quote,
+        card.note.as_deref(),
+        template_body_style(ink),
+        template_note_style(ink),
+        accent,
+        accent_text,
+        note_bg,
+        card.english,
+    );
+    draw_attribution(
+        &mut canvas,
+        &mut ctx,
+        &card.attribution,
+        pad_x,
+        attr_y,
+        content_w,
+        muted,
+        accent,
+    );
+
+    // 右：邮票位 + 邮戳（纯几何，不含日期与编号）+ 地址线
+    let right_x = divider_x + 56;
+    let right_w = card_rect.x + card_rect.w - 68 - right_x;
+    let stamp = BoxRect::new(right_x + right_w - 150, card_rect.y + 64, 150, 184);
+    canvas.stroke_rounded_rect(stamp, 6.0, 2.0, decor, 0.85);
+    canvas.stroke_rounded_rect(
+        BoxRect::new(stamp.x + 12, stamp.y + 12, stamp.w - 24, stamp.h - 24),
+        4.0,
+        1.2,
+        decor,
+        0.45,
+    );
+    let pm_cx = stamp.x as f32 - 30.0;
+    let pm_cy = stamp.y as f32 + 92.0;
+    canvas.stroke_circle(pm_cx, pm_cy, 58.0, 3.0, decor, 0.85);
+    canvas.stroke_circle(pm_cx, pm_cy, 42.0, 1.5, decor, 0.65);
+    for k in 0..4 {
+        let wave_y = pm_cy - 30.0 + k as f32 * 20.0;
+        canvas.stroke_wave(pm_cx - 190.0, pm_cx - 66.0, wave_y, 4.0, 44.0, 2.0, decor, 0.7);
+    }
+    for k in 0..4 {
+        let line_y = card_rect.y + 400 + k * 78;
+        canvas.fill_rounded_rect(BoxRect::new(right_x, line_y, right_w, 2), 1.0, card_border, 0.5);
+    }
+
+    draw_brand(
+        &mut canvas,
+        &mut ctx,
+        right_x,
+        card_rect.y + card_rect.h - 116,
+        right_w,
+        ink,
+        muted,
+        accent,
+        on_accent,
+        card.english,
+    );
+
+    ensure!(
+        ctx.requested_chars == 0 || ctx.drawn_pixels > 0,
+        "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白明信片。"
+    );
+    ensure_safe_area_in(
+        &ctx.trace,
+        "明信片",
+        POSTCARD_WIDTH,
+        POSTCARD_HEIGHT,
+        TEMPLATE_SAFE_MARGIN,
+    )?;
+    Ok((
+        encode_png_rgb(POSTCARD_WIDTH as u32, POSTCARD_HEIGHT as u32, &canvas.rgb),
+        ctx.trace,
+        TemplateLayout {
+            width: POSTCARD_WIDTH,
+            height: POSTCARD_HEIGHT,
+        },
+    ))
+}
+
+/// 夜色：深色纸 + 暖光边（描边与上下光带都由该空间的 accent 推导，不写死颜色）。
+fn render_nightfall_traced(
+    card: &QuoteCardDraft,
+    font_system: &mut FontSystem,
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+    ensure!(
+        font_system.db().faces().next().is_some(),
+        "未找到可用系统字体，无法渲染夜色卡文字，已中止导出以免生成空白图片。"
+    );
+    let mut ctx = TextCtx::new(font_system);
+    let palette = nightfall_palette(card);
+    let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
+    let card_alpha = 0.96;
+    let inks = resolve_inks(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let surfaces = card_surfaces(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let bg_top = QuoteCardPalette::rgb_bytes(bg_top_hex);
+    let bg_mid = QuoteCardPalette::rgb_bytes(palette.bg_hex);
+    let bg_bot = QuoteCardPalette::rgb_bytes(bg_bot_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
+    let card_border = QuoteCardPalette::rgb_bytes(palette.border_hex);
+    let note_bg = QuoteCardPalette::rgb_bytes(palette.note_bg_hex);
+    let ink = QuoteCardPalette::rgb_bytes(inks.body);
+    let muted = QuoteCardPalette::rgb_bytes(inks.muted);
+    let accent_text = QuoteCardPalette::rgb_bytes(inks.accent_text);
+    let on_accent = QuoteCardPalette::rgb_bytes(inks.on_accent);
+    let edge = QuoteCardPalette::rgb_bytes(contrast_safe(
+        palette.accent_hex,
+        &surfaces,
+        GRAPHIC_CONTRAST_MIN,
+    ));
+
+    let mut canvas = Canvas::new(NIGHT_WIDTH, NIGHT_HEIGHT);
+    canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_mid), (1.0, bg_bot)]);
+    // 背景上的光晕强度 ≤ 4%（DESIGN §2.2：外侧页角静态暖晕，强度 ≤ 4%）。
+    canvas.fill_radial_glow(210.0, 190.0, 320.0, edge, 0.04);
+    canvas.fill_radial_glow(NIGHT_WIDTH as f32 - 210.0, NIGHT_HEIGHT as f32 - 200.0, 340.0, edge, 0.04);
+
+    let card_rect = BoxRect::new(70, 70, 940, 1210);
+    paint_paper_card(&mut canvas, card_rect, 26.0, &palette, card_alpha);
+    // 暖光边：三层由实到虚的描边（外两层落在背景上，形成光晕）+ 上下两道光带。
+    canvas.stroke_rounded_rect(card_rect, 26.0, 2.5, edge, 0.92);
+    canvas.stroke_rounded_rect(
+        BoxRect::new(card_rect.x - 7, card_rect.y - 7, card_rect.w + 14, card_rect.h + 14),
+        32.0,
+        2.0,
+        edge,
+        0.42,
+    );
+    canvas.stroke_rounded_rect(
+        BoxRect::new(card_rect.x - 14, card_rect.y - 14, card_rect.w + 28, card_rect.h + 28),
+        38.0,
+        1.5,
+        edge,
+        0.20,
+    );
+    let beam_edge = QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+        palette.accent_hex,
+        0.42,
+        palette.paper_hex,
+    ));
+    let beam_stops: &[(f32, [u8; 3])] = &[(0.0, beam_edge), (0.5, accent), (1.0, beam_edge)];
+    canvas.fill_horizontal_gradient_bar(
+        card_rect.x + 42,
+        card_rect.y + 2,
+        card_rect.w - 84,
+        5,
+        beam_stops,
+        0.92,
+    );
+    canvas.fill_horizontal_gradient_bar(
+        card_rect.x + 42,
+        card_rect.y + card_rect.h - 7,
+        card_rect.w - 84,
+        4,
+        beam_stops,
+        0.68,
+    );
+
+    let pad_x = card_rect.x + 68;
+    let content_w = card_rect.w - 136;
+    let pill_y = card_rect.y + 56;
+    draw_header_pill(
+        &mut canvas,
+        &mut ctx,
+        &palette.header_tag(card.english),
+        pad_x,
+        pill_y,
+        accent,
+        accent_text,
+    );
+    let footer_div_y = card_rect.y + card_rect.h - 138;
+    let attr_y = footer_div_y - 46;
+    let region_top = card_rect.y + 150;
+    let region = BoxRect::new(pad_x, region_top, content_w, attr_y - 40 - region_top);
+    let quote = normalize_card_text(&card.text, TEMPLATE_EXCERPT_MAX_CHARS);
+    draw_quote_group(
+        &mut canvas,
+        &mut ctx,
+        region,
+        &quote,
+        card.note.as_deref(),
+        template_body_style(ink),
+        template_note_style(ink),
+        accent,
+        accent_text,
+        note_bg,
+        card.english,
+    );
+    draw_attribution(
+        &mut canvas,
+        &mut ctx,
+        &card.attribution,
+        pad_x,
+        attr_y,
+        content_w,
+        muted,
+        accent,
+    );
+    canvas.fill_rounded_rect(
+        BoxRect::new(pad_x, footer_div_y, content_w, 2),
+        1.0,
+        card_border,
+        0.45,
+    );
+    draw_brand(
+        &mut canvas,
+        &mut ctx,
+        pad_x,
+        footer_div_y + 30,
+        content_w,
+        ink,
+        muted,
+        accent,
+        on_accent,
+        card.english,
+    );
+
+    ensure!(
+        ctx.requested_chars == 0 || ctx.drawn_pixels > 0,
+        "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白夜色卡。"
+    );
+    ensure_safe_area_in(
+        &ctx.trace,
+        "夜色",
+        NIGHT_WIDTH,
+        NIGHT_HEIGHT,
+        TEMPLATE_SAFE_MARGIN,
+    )?;
+    Ok((
+        encode_png_rgb(NIGHT_WIDTH as u32, NIGHT_HEIGHT as u32, &canvas.rgb),
+        ctx.trace,
+        TemplateLayout {
+            width: NIGHT_WIDTH,
+            height: NIGHT_HEIGHT,
+        },
+    ))
+}
+
+/// 长图：页眉（书名 + 作者）→ 3–8 张划线卡（卡间呼吸留白）→ 页脚「微光阅读」。
+/// 全文不出现编号、条数、时长、排名或任何统计（零绩效）。
+fn render_long_traced(
+    draft: &QuoteLongImageDraft,
+    font_system: &mut FontSystem,
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+    ensure!(
+        font_system.db().faces().next().is_some(),
+        "未找到可用系统字体，无法渲染长图文字，已中止导出以免生成空白图片。"
+    );
+    let highlights: Vec<String> = draft
+        .highlights
+        .iter()
+        .map(|h| normalize_card_text(h, TEMPLATE_EXCERPT_MAX_CHARS))
+        .filter(|h| !h.is_empty())
+        .collect();
+    ensure!(
+        (LONG_IMAGE_MIN_HIGHLIGHTS..=LONG_IMAGE_MAX_HIGHLIGHTS).contains(&highlights.len()),
+        "长图需要 {LONG_IMAGE_MIN_HIGHLIGHTS}–{LONG_IMAGE_MAX_HIGHLIGHTS} 条划线，当前 {} 条",
+        highlights.len()
+    );
+
+    let mut ctx = TextCtx::new(font_system);
+    let palette = draft.resolved_palette();
+    let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
+    let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
+    let inks = resolve_inks(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    // 页眉与页脚直接落在背景上（不在纸卡里），墨色按背景合成面重新推导。
+    let bg_surfaces = [bg_top_hex, palette.bg_hex, bg_bot_hex];
+    let header_ink = QuoteCardPalette::rgb_bytes(contrast_safe(
+        palette.text_hex,
+        &bg_surfaces,
+        BODY_CONTRAST_MIN,
+    ));
+    let header_muted = QuoteCardPalette::rgb_bytes(contrast_safe(
+        palette.muted_hex,
+        &bg_surfaces,
+        AUX_CONTRAST_MIN,
+    ));
+    let bg_top = QuoteCardPalette::rgb_bytes(bg_top_hex);
+    let bg_mid = QuoteCardPalette::rgb_bytes(palette.bg_hex);
+    let bg_bot = QuoteCardPalette::rgb_bytes(bg_bot_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
+    let ink = QuoteCardPalette::rgb_bytes(inks.body);
+    let on_accent = QuoteCardPalette::rgb_bytes(inks.on_accent);
+
+    let pad_x = LONG_CARD_X + LONG_CARD_PAD;
+    let content_w = LONG_CARD_W - LONG_CARD_PAD * 2;
+
+    let title = if draft.english {
+        draft.book_title.trim().to_owned()
+    } else {
+        format!("《{}》", draft.book_title.trim())
+    };
+    let title_style = TextStyle {
+        font_family: BODY_FONT_ROLE,
+        max_font_px: 44,
+        min_font_px: 28,
+        weight: 400,
+        color: header_ink,
+        single_line: false,
+    };
+    let title_fitted = fit_text(
+        &mut ctx,
+        &normalize_card_text(&title, 60),
+        BoxRect::new(pad_x, 0, content_w, 132),
+        &title_style,
+    );
+    let author_style = TextStyle {
+        font_family: UI_FONT_ROLE,
+        max_font_px: 22,
+        min_font_px: 18,
+        weight: 500,
+        color: header_muted,
+        single_line: true,
+    };
+    let author_fitted = fit_text(
+        &mut ctx,
+        draft.author.trim(),
+        BoxRect::new(pad_x, 0, content_w, 34),
+        &author_style,
+    );
+
+    let body_style = TextStyle {
+        font_family: BODY_FONT_ROLE,
+        max_font_px: 30,
+        min_font_px: 20,
+        weight: 400,
+        color: ink,
+        single_line: false,
+    };
+    let bodies: Vec<Fitted> = highlights
+        .iter()
+        .map(|h| {
+            fit_text(
+                &mut ctx,
+                h,
+                BoxRect::new(pad_x, 0, content_w, LONG_BODY_MAX_H),
+                &body_style,
+            )
+        })
+        .collect();
+    let card_heights: Vec<i32> = bodies
+        .iter()
+        .map(|f| (f.height + LONG_CARD_PAD * 2).max(200))
+        .collect();
+
+    let header_top = LONG_OUTER_PAD;
+    let header_h = title_fitted.height + 16 + author_fitted.height;
+    let cards_top = header_top + header_h + LONG_BLOCK_GAP;
+    let cards_h: i32 = card_heights.iter().sum::<i32>()
+        + LONG_CARD_GAP * (card_heights.len() as i32 - 1).max(0);
+    let footer_top = cards_top + cards_h + LONG_BLOCK_GAP;
+    let footer_h = 46;
+    let height = (footer_top + footer_h + LONG_OUTER_PAD) as usize;
+
+    let mut canvas = Canvas::new(LONG_IMAGE_WIDTH, height);
+    canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_mid), (1.0, bg_bot)]);
+
+    // 页眉：短横 + 书名 + 作者
+    canvas.fill_rounded_rect(
+        BoxRect::new(pad_x, header_top - 26, 34, 3),
+        1.5,
+        accent,
+        0.85,
+    );
+    paint_fitted(
+        &mut canvas,
+        &mut ctx,
+        &title_fitted,
+        BoxRect::new(pad_x, header_top, content_w, title_fitted.height),
+        &title_style,
+        "long_header_title",
+    );
+    paint_fitted(
+        &mut canvas,
+        &mut ctx,
+        &author_fitted,
+        BoxRect::new(pad_x, header_top + title_fitted.height + 16, content_w, 34),
+        &author_style,
+        "long_header_author",
+    );
+
+    // 划线卡：卡间留白 = LONG_CARD_GAP；卡内左侧一道 accent 竖线，无编号。
+    let mut y = cards_top;
+    for (fitted, card_h) in bodies.iter().zip(card_heights.iter()) {
+        let rect = BoxRect::new(LONG_CARD_X, y, LONG_CARD_W, *card_h);
+        paint_paper_card(&mut canvas, rect, 20.0, &palette, card_alpha);
+        canvas.fill_rounded_rect(
+            BoxRect::new(LONG_CARD_X + 28, y + 28, 4, *card_h - 56),
+            2.0,
+            accent,
+            0.85,
+        );
+        paint_fitted(
+            &mut canvas,
+            &mut ctx,
+            fitted,
+            BoxRect::new(pad_x, y + LONG_CARD_PAD, content_w, fitted.height),
+            &body_style,
+            "long_body",
+        );
+        y += *card_h + LONG_CARD_GAP;
+    }
+
+    // 页脚：印章 + 「微光阅读」字样
+    canvas.fill_rounded_rect(BoxRect::new(pad_x, footer_top, 46, 46), 13.0, accent, 0.92);
+    draw_text_block(
+        &mut canvas,
+        &mut ctx,
+        if draft.english { "G" } else { "微" },
+        BoxRect::new(pad_x + 8, footer_top + 8, 30, 30),
+        TextStyle {
+            font_family: UI_FONT_ROLE,
+            max_font_px: 24,
+            min_font_px: 20,
+            weight: 600,
+            color: on_accent,
+            single_line: true,
+        },
+        "long_footer_seal",
+    );
+    draw_text_block(
+        &mut canvas,
+        &mut ctx,
+        if draft.english {
+            "Glow Reading"
+        } else {
+            "微光阅读"
+        },
+        BoxRect::new(pad_x + 60, footer_top + 8, content_w - 60, 30),
+        TextStyle {
+            font_family: UI_FONT_ROLE,
+            max_font_px: 22,
+            min_font_px: 22,
+            weight: 600,
+            color: header_ink,
+            single_line: true,
+        },
+        "long_footer_brand",
+    );
+
+    ensure!(
+        ctx.requested_chars == 0 || ctx.drawn_pixels > 0,
+        "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白长图。"
+    );
+    ensure_safe_area_in(
+        &ctx.trace,
+        "长图",
+        LONG_IMAGE_WIDTH,
+        height,
+        TEMPLATE_SAFE_MARGIN,
+    )?;
+    Ok((
+        encode_png_rgb(LONG_IMAGE_WIDTH as u32, height as u32, &canvas.rgb),
+        ctx.trace,
+        TemplateLayout {
+            width: LONG_IMAGE_WIDTH,
+            height,
+        },
+    ))
 }
 
 #[cfg(test)]
