@@ -12,3 +12,6 @@
 
 
 /web/shots/
+
+# pi-subagents runtime state
+/.pi/
