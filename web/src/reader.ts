@@ -122,6 +122,14 @@ let markerSyncRaf=0;
 const PULSE_HIGHLIGHT='glow-locate-pulse';
 const PULSE_FADE_MS=1500;
 const PULSE_STATIC_MS=2000;
+// The mark holds at full ink for the first 87% of the pulse and then steps down. Chromium 159
+// does not animate ::highlight() (no animation object is created for it), and animating an
+// inherited custom property on <html> recalculated the whole chapter document on every frame
+// (210 style recalcs per pulse, measured). The fade is therefore approximated with four discrete
+// steps - one style recalc each - and the removal itself is the fifth change.
+const PULSE_STEP_START_MS=Math.round(PULSE_FADE_MS*0.87);
+const PULSE_STEP_ALPHAS=[0.8,0.6,0.4,0.2];
+const PULSE_STEP_MS=(PULSE_FADE_MS-PULSE_STEP_START_MS)/(PULSE_STEP_ALPHAS.length+1);
 // The wall clock is only a watchdog for a dead frame clock: it may release a fading pulse once no
 // frame callback has run for PULSE_STALL_MS, and it looks every PULSE_BACKSTOP_POLL_MS. Frames
 // arrive every ~16ms while anything is on screen, so a live frame clock never reaches the stall
@@ -133,6 +141,10 @@ let pulseTimer:ReturnType<typeof setTimeout>|undefined;
 let pulseRaf=0;
 let pulseLastTickAt=0;
 let pulseDoc:Document|null=null;
+let pulseStepsApplied=0;
+function applyPulseStep(doc:Document,step:number){
+ try{doc.documentElement?.setAttribute('data-glow-pulse-step',String(step));}catch{}
+}
 // Product-side timeline of the last locate pulse, surfaced through __glowDebug. The visual fade is
 // PULSE_FADE_MS; the "gone within 1.6s" contract is a property of this clock, so it has to be
 // observable here instead of being inferred from how fast a probe can round-trip into the frame.
@@ -149,6 +161,8 @@ const pulseTimeline={
  // PULSE_STALL_MS, so ticks > 0 with no timeout means the animation clock released the mark.
  ticks:0,
  checks:0,
+ // Discrete alpha steps applied to the mark so far (see PULSE_STEP_ALPHAS).
+ steps:0,
 };
 
 type AnchorSnapshot={
@@ -181,7 +195,6 @@ const marginMarkers=document.querySelector<HTMLElement>('#margin-markers')!;
 const readingProgress=document.querySelector<HTMLProgressElement>('#reading-progress')!;
 const status=document.querySelector<HTMLElement>('#status')!;
 const liveFeedback=document.querySelector<HTMLElement>('#live-feedback');
-const ambientLight=document.querySelector<HTMLElement>('#ambient-light');
 const footnoteMissDesc=document.querySelector<HTMLElement>('#footnote-miss-desc');
 const pill=document.querySelector<HTMLElement>('#selection-pill')!;
 const hlPalette=document.querySelector<HTMLElement>('.hl-palette');
@@ -234,47 +247,17 @@ function announceLive(message:string){
  void liveFeedback.offsetWidth;
  liveFeedback.textContent=message;
 }
-// Finite ambient breathing (WCAG 2.2 SC 2.2.2 / DESIGN §6.3). The paper-edge light drifts for a
-// bounded number of cycles after the book opens or the reader scrolls / turns a page, then the
-// animation is cancelled and the layer rests as a static gradient until the next interaction.
-// Reduced motion, a hidden window and the system reduce-motion setting keep it static always.
-const AMBIENT_CYCLE_MS=54000;
-const AMBIENT_CYCLES=3;
-const AMBIENT_KEYFRAMES:Keyframe[]=[
- {transform:'translate3d(-1.5%,-1%,0) scale(1.02)'},
- {transform:'translate3d(1.5%,1%,0) scale(1.08)'},
-];
-let ambientBreath:Animation|undefined;
-function ambientMotionAllowed(){
- if(!ambientLight||document.hidden||theme?.reduced_motion)return false;
- return !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-}
-function stopAmbientBreath(){
- if(ambientBreath){
-  ambientBreath.onfinish=null;
-  try{ambientBreath.cancel();}catch{}
-  ambientBreath=undefined;
- }
- ambientLight?.classList.remove('is-breathing');
-}
-function wakeAmbientBreath(){
- if(!ambientLight)return;
- if(!ambientMotionAllowed()){stopAmbientBreath();return;}
- // A running breath keeps its remaining cycles; only a finished one is woken again.
- if(ambientBreath&&ambientBreath.playState==='running')return;
- stopAmbientBreath();
- ambientLight.classList.add('is-breathing');
- ambientBreath=ambientLight.animate(AMBIENT_KEYFRAMES,{
-  duration:AMBIENT_CYCLE_MS,
-  iterations:AMBIENT_CYCLES,
-  direction:'alternate',
-  easing:'ease-in-out',
- });
- ambientBreath.onfinish=()=>{
-  ambientBreath=undefined;
-  ambientLight.classList.remove('is-breathing');
- };
-}
+// Ambient light (WCAG 2.2 SC 2.2.2 / DESIGN §6.3 静止态严格 0 FPS): the drift is scroll-driven in
+// reader.css (`animation-timeline: --glow-scroll`, hoisted to <body> with `timeline-scope`), so it
+// produces no frame at all while the reader is not scrolling and there is nothing to start, stop
+// or schedule from here. The attribute only records which branch the runtime took.
+const ambientScrollDriven=typeof CSS!=='undefined'
+ &&CSS.supports('animation-timeline','scroll()')
+ &&CSS.supports('timeline-scope','--glow-scroll');
+document.documentElement.dataset.ambient=ambientScrollDriven?'scroll':'static';
+// `.epub-container` only registers the scroll timeline in scrolled mode; a paginated container
+// has no scroll range, so the light must not be scrubbed by a page turn.
+function syncModeAttribute(){document.documentElement.dataset.glowMode=mode;}
 function toolbarItems(toolbar:HTMLElement){
  return Array.from(toolbar.querySelectorAll<HTMLButtonElement>('button')).filter(btn=>!btn.hidden&&!btn.disabled);
 }
@@ -611,11 +594,22 @@ function nudgeScrolledContainerForOverlay(deltaScrollY:number):boolean{
  }
  return Math.abs(container.scrollTop-prevTop)>=1;
 }
+// Micro-ink bar geometry (DESIGN §4.1, R03 §S1 #12/#13). Six constants, one place: the gap to the
+// selection, the safe edge to all four viewport sides, the clearance kept from the selection
+// handle when the bar flips below, and the width ceiling. The remaining two are CSS-side and
+// mirrored in reader.css: PILL_WRAP (the bar wraps as a whole instead of clipping a button) and
+// PILL_EXIT_MS (100ms fade-out on selection loss, scroll, Esc or a pointer press outside).
+const PILL_GAP_PX=10;
+const PILL_SAFE_PX=8;
+const PILL_HANDLE_PX=24;
+const PILL_MAX_WIDTH_PX=520;
+const PILL_MAX_WIDTH_VW=0.92;
 function positionSelectionPill(geom:SelectionGeometry,allowScrollNudge=true):SelectionGeometry{
- const margin=10,gap=10;
+ const margin=PILL_SAFE_PX,gap=PILL_GAP_PX;
  const place=(g:SelectionGeometry)=>{
   const {vw,vh}=viewportBounds();
-  const pillW=pill.offsetWidth||280;
+  const maxW=Math.min(vw*PILL_MAX_WIDTH_VW,PILL_MAX_WIDTH_PX);
+  const pillW=Math.min(pill.offsetWidth||280,maxW);
   const pillH=pill.offsetHeight||44;
   const centerX=Math.max(margin,Math.min(vw-pillW-margin,(g.union.left+g.union.right)/2-pillW/2));
   const obstacles=g.lineAbove?[...g.lines,g.lineAbove]:g.lines;
@@ -625,8 +619,10 @@ function positionSelectionPill(geom:SelectionGeometry,allowScrollNudge=true):Sel
   // 1. Preferred above the selected sentence (DESIGN §4.1)
   const above=makeBox(centerX,g.union.top-pillH-gap,centerX+pillW,g.union.top-gap);
   if(fitsClean(above))return above;
-  // 2. Flip below when space above is insufficient
-  const below=makeBox(centerX,g.union.bottom+gap,centerX+pillW,g.union.bottom+gap+pillH);
+  // 2. Flip below when space above is insufficient; the selection handle sits at the active end,
+  //    so the bar keeps PILL_HANDLE_PX clear of it.
+  const belowTop=g.union.bottom+gap+PILL_HANDLE_PX;
+  const below=makeBox(centerX,belowTop,centerX+pillW,belowTop+pillH);
   if(fitsClean(below))return below;
   // 3. Try left/right of selection if vertical space is exhausted
   const rightX=g.union.right+gap;
@@ -649,7 +645,7 @@ function positionSelectionPill(geom:SelectionGeometry,allowScrollNudge=true):Sel
   const {vh}=viewportBounds();
   const pillH=pill.offsetHeight||44;
   const neededAbove=(pillH+gap+margin)-currentGeom.union.top;
-  const neededBelow=(currentGeom.union.bottom+gap+pillH+margin)-vh;
+  const neededBelow=(currentGeom.union.bottom+gap+PILL_HANDLE_PX+pillH+margin)-vh;
   const delta=neededAbove>0&&neededAbove<=neededBelow?-neededAbove:(neededBelow>0?neededBelow:0);
   if(delta&&nudgeScrolledContainerForOverlay(delta)){
    const refreshed=getVisibleSelectionGeometry(activeSelectionDoc,activeSelectionContent);
@@ -661,13 +657,14 @@ function positionSelectionPill(geom:SelectionGeometry,allowScrollNudge=true):Sel
  }
  if(!chosen){
   const {vw,vh}=viewportBounds();
-  const pillW=pill.offsetWidth||280;
+  const maxW=Math.min(vw*PILL_MAX_WIDTH_VW,PILL_MAX_WIDTH_PX);
+  const pillW=Math.min(pill.offsetWidth||280,maxW);
   const pillH=pill.offsetHeight||44;
   const centerX=Math.max(margin,Math.min(vw-pillW-margin,(currentGeom.union.left+currentGeom.union.right)/2-pillW/2));
   const aboveSpace=currentGeom.union.top-margin;
   const belowSpace=(vh-margin)-currentGeom.union.bottom;
   const fallbackY=belowSpace>=aboveSpace
-   ?Math.max(margin,Math.min(vh-pillH-margin,currentGeom.union.bottom+gap))
+   ?Math.max(margin,Math.min(vh-pillH-margin,currentGeom.union.bottom+gap+PILL_HANDLE_PX))
    :Math.max(margin,Math.min(vh-pillH-margin,currentGeom.union.top-pillH-gap));
   chosen=makeBox(centerX,fallbackY,centerX+pillW,fallbackY+pillH);
  }
@@ -806,10 +803,21 @@ function failure(reason?:unknown){
 function recoverNavigation(){
  if(readerFailed){readerFailed=false;setStatus('');send({kind:'opened'});}
 }
+// Page-turn settle (DESIGN §6.3 只动位移/透明度, §7.2 逐帧无空白): no displacement, only a 6%
+// dissolve held for half of the settle budget, so the whole settle stays <=120ms and <=100ms under
+// reduced motion instead of the instant darkening a `transition:none` settle produced. The release
+// is a timer rather than a frame callback so a frozen frame clock can never leave the surface dim.
+const PAGE_SETTLE_MS=60;
+const PAGE_SETTLE_REDUCED_MS=50;
+let pageSettleTimer:ReturnType<typeof setTimeout>|undefined;
 function triggerPageTransition(){
- if(theme?.reduced_motion)return;
+ const reduced=Boolean(theme?.reduced_motion)||Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+ if(pageSettleTimer!==undefined){clearTimeout(pageSettleTimer);pageSettleTimer=undefined;}
  reader.classList.add('page-settling');
- requestAnimationFrame(()=>requestAnimationFrame(()=>reader.classList.remove('page-settling')));
+ pageSettleTimer=setTimeout(()=>{
+  pageSettleTimer=undefined;
+  reader.classList.remove('page-settling');
+ },reduced?PAGE_SETTLE_REDUCED_MS:PAGE_SETTLE_MS);
 }
 // Opt-in phase timeline for the open path (window.__glowPhases). Costs one array push per phase.
 const phaseLog:{label:string;at:number}[]=[];
@@ -1199,12 +1207,12 @@ function styleText(){
   `@supports not (scrollbar-color:auto){html{scrollbar-width:auto}::-webkit-scrollbar{width:10px;height:10px;background:var(--glow-paper) !important}::-webkit-scrollbar-thumb{background:var(--glow-sb-thumb) !important;border-radius:999px;border:2px solid var(--glow-paper)}}`,
   `@media (prefers-contrast:more){html{scrollbar-width:auto;scrollbar-color:auto}}`,
   `@media (forced-colors:active){html,body{background:Canvas !important;color:CanvasText !important;scrollbar-width:auto;scrollbar-color:auto}body *:not(pre):not(code):not(blockquote){color:CanvasText !important;background-color:transparent !important}a{color:LinkText !important}}`,
-  // Locate pulse: a one-shot ink mark painted through the CSS Custom Highlight API. The alpha is
-  // driven by a registered custom property so the mark can fade without touching text or layout.
+  // Locate pulse: a one-shot ink mark painted through the CSS Custom Highlight API. The alpha is a
+  // registered custom property so the mark can step down without touching text or layout; it is
+  // never animated per frame (see PULSE_STEP_ALPHAS).
   `@property --glow-pulse-alpha{syntax:'<number>';inherits:true;initial-value:0}`,
-  `@keyframes glow-locate-pulse{0%,87%{--glow-pulse-alpha:1}100%{--glow-pulse-alpha:0}}`,
-  `html[data-glow-pulse="fade"]{animation:glow-locate-pulse ${PULSE_FADE_MS}ms linear forwards}`,
-  `html[data-glow-pulse="static"]{--glow-pulse-alpha:1}`,
+  `html[data-glow-pulse="fade"],html[data-glow-pulse="static"]{--glow-pulse-alpha:1}`,
+  ...PULSE_STEP_ALPHAS.map((alpha,index)=>`html[data-glow-pulse="fade"][data-glow-pulse-step="${index+1}"]{--glow-pulse-alpha:${alpha}}`),
   `::highlight(${PULSE_HIGHLIGHT}){background-color:color-mix(in oklab,var(--glow-accent) calc(var(--glow-pulse-alpha)*32%),transparent)}`,
  ].join('\n');
  return `${base}\n${extra}`;
@@ -1413,7 +1421,7 @@ async function applyTheme(inPlaceOnly=false){
  document.documentElement.dataset.dark=dark?'yes':'no';
  document.documentElement.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
  document.documentElement.dataset.warmFilter=theme.warm_filter?'yes':'no';
- if(!ambientMotionAllowed())stopAmbientBreath();
+ syncModeAttribute();
  const focus=Boolean(theme.focus_mode);
  document.documentElement.dataset.focus=focus?'yes':'no';
  zenBar.hidden=!focus;
@@ -2527,7 +2535,6 @@ function mountRendition(){
       if(isManualPopoverOpen(pill)||!echo.hidden)hideEcho();
       captureStableAnchorFromViewport();
      }
-     wakeAmbientBreath();
     }
     scheduleMarginMarkersSync();
     scheduleScrollSettleCapture();
@@ -2546,6 +2553,7 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  readerFailed=false;pendingReflow=false;pendingModeRemount=false;pendingLocationSync=false;anchorPinActive=false;pendingResizeAfterReflow=false;queuedConfigure=null;savedHiddenAnchor=null;lastStableState=null;lastStableAnchor=null;lastProgrammaticScroll=null;userScrollSeq++;lastReadableSpineIdx=-1;activeEndSelectionCfi='';activeSelectionReversed=false;
  const own=++generation;clearOpenWatchdog();
  theme=cmd.theme!;mode=cmd.mode||'scrolled';
+ syncModeAttribute();
  applyLocale();
  openWatchdog=setTimeout(()=>failure(new Error(t('打开书籍超时','Book open timed out'))),75000);
  setStatus(t('正在铺开这一页…','Opening page...'));hideEcho();
@@ -2608,7 +2616,6 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
   lastStableState={cfi:currentCfi,endCfi:currentEndCfi,href:currentHref,theme:{...theme},mode};
  }
  setStatus('');clearOpenWatchdog();phase('open:opened');send({kind:'opened'});
- wakeAmbientBreath();
  void generateLocations(own);
 }
 async function captureLocation(preserveStableAnchor=false){
@@ -2730,6 +2737,7 @@ function applyInPlaceViewLayout(manager:any,targetMode:Mode,activeView:any,w:num
  const axis=isPaginated?'horizontal':'vertical';
  const flow=isPaginated?'paginated':'scrolled';
  mode=targetMode;
+ syncModeAttribute();
  rendition.settings.flow=isPaginated?'paginated':'scrolled-doc';
  rendition.settings.manager=isPaginated?'default':'continuous';
  manager.name=isPaginated?'default':'continuous';
@@ -2822,7 +2830,7 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
   if(!savedHiddenAnchor){
    savedHiddenAnchor=captureAnchorSnapshot(currentCfi);
   }
-  if(modeChanged){mode=effectiveMode;pendingModeRemount=true;}
+  if(modeChanged){mode=effectiveMode;pendingModeRemount=true;syncModeAttribute();}
   pendingReflow=true;
   await applyTheme(true);
   return;
@@ -2858,7 +2866,7 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
    if(isReaderHidden()||w<=0||h<=0){
     savedHiddenAnchor=anchor;
     pendingReflow=true;
-    if(effectiveMode!==mode){mode=effectiveMode;pendingModeRemount=true;}
+    if(effectiveMode!==mode){mode=effectiveMode;pendingModeRemount=true;syncModeAttribute();}
     return;
    }
    lastObservedW=w;
@@ -2876,7 +2884,7 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
     document.documentElement.dataset.dark=dark?'yes':'no';
     document.documentElement.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
     document.documentElement.dataset.warmFilter=theme.warm_filter?'yes':'no';
-    if(!ambientMotionAllowed())stopAmbientBreath();
+    syncModeAttribute();
     const focus=Boolean(theme.focus_mode);
     document.documentElement.dataset.focus=focus?'yes':'no';
     zenBar.hidden=!focus;zenBar.inert=!focus;zenBottomBar.hidden=!focus;zenBottomBar.inert=!focus;
@@ -3064,6 +3072,7 @@ type PulseWindow=Window&{
 function clearLocatePulse(reason='sync'){
  if(pulseTimer!==undefined){clearTimeout(pulseTimer);pulseTimer=undefined;}
  if(pulseRaf){cancelAnimationFrame(pulseRaf);pulseRaf=0;}
+ pulseStepsApplied=0;
  const doc=pulseDoc;
  pulseDoc=null;
  if(doc){
@@ -3077,6 +3086,7 @@ function clearLocatePulse(reason='sync'){
   view?.CSS?.highlights?.delete(PULSE_HIGHLIGHT);
  }catch{}
  try{doc.documentElement?.removeAttribute('data-glow-pulse');}catch{}
+ try{doc.documentElement?.removeAttribute('data-glow-pulse-step');}catch{}
 }
 // Last resort for a fade whose frame callbacks stopped arriving. It never releases a pulse while
 // the frame clock is alive: each look either defers to the animation again or, after
@@ -3183,25 +3193,32 @@ function applyLocatePulse(text:string,cfi?:string){
   pulseTimeline.reason='';
   pulseTimeline.ticks=0;
   pulseTimeline.checks=0;
+  pulseTimeline.steps=0;
   doc.documentElement.setAttribute('data-glow-pulse',reduced?'static':'fade');
-  // The fade is a 1500ms time-driven animation, so the release follows the same clock instead of a
-  // wall-clock timer that can be delayed by whatever the main thread is doing. The CSS animation
-  // starts on the first frame after the attribute lands, so the frame callback below releases the
-  // highlight on the first frame at or after 1500ms - that can be a frame early relative to the
-  // paint, never late. The wall clock only gets a say when the frame clock goes silent (hidden
-  // tab, suspended frame callbacks, no animation frames at all), which is what armPulseWatchdog
-  // below detects; while frames flow it can only defer to the animation and re-check.
+  // The release follows the frame clock, never a wall-clock timer that whatever the main thread is
+  // doing could delay: the frame callback below releases the highlight on the first frame at or
+  // after 1500ms - that can be a frame early relative to the paint, never late - and the last 13%
+  // steps the ink down instead of animating it. The wall clock only gets a say when the frame
+  // clock goes silent (hidden tab, suspended frame callbacks, no animation frames at all), which
+  // is what armPulseWatchdog below detects; while frames flow it can only defer and re-check.
+  // A dedicated WAAPI clock element was measured and rejected: a running animation costs one
+  // style recalc per frame (95 recalcs per pulse against 10 without it).
   if(reduced){
    pulseTimer=setTimeout(()=>clearLocatePulse('static-timeout'),PULSE_STATIC_MS);
   }else{
    const startedAt=pulseTimeline.appliedAt;
+   pulseStepsApplied=0;
    pulseLastTickAt=startedAt;
    const tick=()=>{
     pulseRaf=0;
     if(pulseDoc!==doc)return;
     pulseTimeline.ticks+=1;
     pulseLastTickAt=performance.now();
-    if(pulseLastTickAt-startedAt>=PULSE_FADE_MS){clearLocatePulse('animation-end');return;}
+    const elapsed=Math.max(0,pulseLastTickAt-startedAt);
+    const due=Math.min(PULSE_STEP_ALPHAS.length,Math.floor((elapsed-PULSE_STEP_START_MS)/PULSE_STEP_MS));
+    for(let step=pulseStepsApplied+1;step<=due;step++)applyPulseStep(doc,step);
+    if(due>pulseStepsApplied){pulseStepsApplied=due;pulseTimeline.steps=due;}
+    if(elapsed>=PULSE_FADE_MS){clearLocatePulse('animation-end');return;}
     pulseRaf=requestAnimationFrame(tick);
    };
    pulseRaf=requestAnimationFrame(tick);
@@ -3259,7 +3276,6 @@ window.glowReceive=(cmd)=>{
      recoverNavigation();
      if(originCfi&&originCfi!==currentCfi)showJumpBack({cfi:originCfi,chapter:originChapter});
      if(cmd.pulse)applyLocatePulse(cmd.pulse,cmd.cfi);
-     wakeAmbientBreath();
     }
     break;
    }
@@ -3276,7 +3292,6 @@ window.glowReceive=(cmd)=>{
      try{await rendition.next();}finally{relocating=false;}
      await captureLocation();
      recoverNavigation();
-     wakeAmbientBreath();
     }
     break;
    case 'prev':
@@ -3292,7 +3307,6 @@ window.glowReceive=(cmd)=>{
      try{await rendition.prev();}finally{relocating=false;}
      await captureLocation();
      recoverNavigation();
-     wakeAmbientBreath();
     }
     break;
    case 'restore':await reflow(cmd);break;
@@ -3468,7 +3482,7 @@ new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{
  queue=queue.then(()=>{failureContext='cmd=resize-restore';return reflow({version:1,session,request_id:0,kind:'restore'});}).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 },24);}).observe(reader);
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden){stopAmbientBreath();return;}
+ if(document.hidden)return;
  if(!rendition)return;
  if(pendingReflow||pendingModeRemount){
   queue=queue.then(()=>{failureContext='cmd=visibility-restore';return reflow({version:1,session,request_id:0,kind:'restore'});}).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});

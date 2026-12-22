@@ -2299,68 +2299,73 @@ test('a locate pulse marks the occurrence at the locate target, announces once, 
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
 });
 
-test('the ambient light breathes for a bounded number of cycles, then rests static until the next interaction',async({page})=>{
+test('the ambient light is scroll-driven: no frames at rest, drifts with scroll, static under reduced motion and when hidden',async({page})=>{
  await open(page,'scrolled','/book.epub',{...theme,reduced_motion:false});
+ const cdp=await page.context().newCDPSession(page);
+ await cdp.send('Performance.enable',{timeDomain:'timeTicks'});
+ const metrics=async()=>Object.fromEntries((await cdp.send('Performance.getMetrics')).metrics.map(m=>[m.name,m.value]));
  const ambient=()=>page.evaluate(()=>{
   const el=document.querySelector('#ambient-light')!;
   const anims=document.getAnimations().filter(a=>(a.effect as any)?.target===el);
   const cs=getComputedStyle(el);
   return {
    count:anims.length,
-   playStates:anims.map(a=>a.playState),
-   iterations:anims.map(a=>a.effect!.getComputedTiming().iterations),
-   durations:anims.map(a=>a.effect!.getComputedTiming().duration),
+   timelines:anims.map(a=>a.timeline?.constructor?.name??''),
+   timeDriven:anims.filter(a=>a.timeline===document.timeline).length,
    cssAnimationName:cs.animationName,
-   willChange:cs.willChange,
    transform:cs.transform,
    background:cs.backgroundImage,
-   breathing:el.classList.contains('is-breathing'),
+   mode:document.documentElement.dataset.glowMode,
+   branch:document.documentElement.dataset.ambient,
   };
  });
 
- // Open: one bounded breath, never an infinite CSS animation
- await expect.poll(async()=>(await ambient()).count).toBe(1);
- const running=await ambient();
- expect(running.playStates[0]).toBe('running');
- expect(running.iterations[0]).toBe(3);
- expect(running.durations[0]).toBe(54000);
- expect(running.cssAnimationName).toBe('none');
- expect(running.willChange).toBe('transform');
- expect(running.background).toContain('radial-gradient');
-
- // After the last cycle the layer is static: no animation, no will-change, gradient unchanged
- await page.evaluate(()=>{
-  for(const a of document.getAnimations()){
-   if((a.effect as any)?.target?.id==='ambient-light')a.finish();
-  }
- });
- await expect.poll(async()=>(await ambient()).count).toBe(0);
+ // At rest: exactly one scroll-timeline animation, nothing time-driven, and no style or layout work
+ // while the reader is not scrolling (DESIGN §6.3 静止态严格 0 FPS).
  const resting=await ambient();
- expect(resting.breathing).toBe(false);
- expect(resting.willChange).toBe('auto');
- expect(resting.transform).toBe('none');
- expect(resting.background).toBe(running.background);
+ expect(resting.branch).toBe('scroll');
+ expect(resting.mode).toBe('scrolled');
+ expect(resting.count).toBe(1);
+ expect(resting.timelines).toEqual(['ScrollTimeline']);
+ expect(resting.timeDriven).toBe(0);
+ expect(resting.cssAnimationName).toBe('glow-ambient-drift');
+ expect(resting.background).toContain('radial-gradient');
+ const before=await metrics();
+ await page.waitForTimeout(1500);
+ const after=await metrics();
+ expect(after.RecalcStyleCount-before.RecalcStyleCount).toBeLessThanOrEqual(2);
+ expect(after.LayoutCount-before.LayoutCount).toBe(0);
+ expect((await ambient()).transform).toBe(resting.transform);
 
- // A page turn wakes a new bounded breath
- await command(page,{version:1,session:'test',request_id:2,kind:'next'});
- await expect.poll(async()=>(await ambient()).count).toBe(1);
- expect((await ambient()).iterations[0]).toBe(3);
+ // Scrolling scrubs the light (it is a scroll timeline, not a timer)
+ await page.evaluate(()=>{
+  const container=document.querySelector<HTMLElement>('.epub-container')!;
+  container.scrollTop=Math.round(container.scrollHeight*0.6);
+ });
+ await expect.poll(async()=>(await ambient()).transform).not.toBe(resting.transform);
 
- // Reduced motion keeps it static
- await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,reduced_motion:true},mode:'scrolled'});
+ // Reduced motion keeps it a static gradient with no animation at all
+ await command(page,{version:1,session:'test',request_id:2,kind:'configure',theme:{...theme,reduced_motion:true},mode:'scrolled'});
  await expect.poll(async()=>(await ambient()).count).toBe(0);
- expect((await ambient()).breathing).toBe(false);
+ const reduced=await ambient();
+ expect(reduced.cssAnimationName).toBe('none');
+ expect(reduced.transform).toBe('none');
 
- // A hidden window stops the running breath
- await command(page,{version:1,session:'test',request_id:4,kind:'configure',theme:{...theme,reduced_motion:false},mode:'scrolled'});
- await command(page,{version:1,session:'test',request_id:5,kind:'next'});
+ // A hidden window has nothing to stop and nothing running: the layer is still scroll-bound only
+ await command(page,{version:1,session:'test',request_id:3,kind:'configure',theme:{...theme,reduced_motion:false},mode:'scrolled'});
  await expect.poll(async()=>(await ambient()).count).toBe(1);
  await page.evaluate(()=>{
   Object.defineProperty(document,'hidden',{configurable:true,get:()=>true});
   document.dispatchEvent(new Event('visibilitychange'));
  });
- await expect.poll(async()=>(await ambient()).count).toBe(0);
- expect((await ambient()).breathing).toBe(false);
+ const hidden=await ambient();
+ expect(hidden.timeDriven).toBe(0);
+ expect(hidden.timelines).toEqual(['ScrollTimeline']);
+ const hiddenBefore=await metrics();
+ await page.waitForTimeout(600);
+ const hiddenAfter=await metrics();
+ expect(hiddenAfter.RecalcStyleCount-hiddenBefore.RecalcStyleCount).toBeLessThanOrEqual(2);
+ expect(hiddenAfter.LayoutCount-hiddenBefore.LayoutCount).toBe(0);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
 });
 
