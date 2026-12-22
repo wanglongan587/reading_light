@@ -810,7 +810,9 @@ test('phase4: color-scheme sync, semantic progress, tabular-nums, popover keyboa
  expect(await frame.evaluate(()=>document.documentElement.style.colorScheme)).toBe('dark');
 
  // 2. Semantic <progress> + tabular-nums + localized iframe title + pre/code/blockquote background preservation
- await expect(page.locator('progress#reading-progress')).toHaveCount(1);
+ // The whole-book progress has exactly one home: the host footer. The reading surface keeps no
+ // second indicator (DESIGN §1.2 / AGENTS §5.2).
+ await expect(page.locator('progress#reading-progress')).toHaveCount(0);
  const pctNum=await page.locator('#zen-pct').evaluate(el=>getComputedStyle(el).fontVariantNumeric);
  expect(pctNum).toContain('tabular-nums');
  await expect(page.locator('#reader iframe').first()).toHaveAttribute('title',/测试书名/);
@@ -862,7 +864,7 @@ test('phase4: color-scheme sync, semantic progress, tabular-nums, popover keyboa
 test('phase4: en-US locale exposes localized progress, iframe title, live feedback, and zero Chinese in error alerts',async({page})=>{
  await open(page,'scrolled','/book.epub',{...theme,id:'forest',locale:'en-US',reduced_motion:true,book_title:'Test Book'});
  await expect(page.locator('html')).toHaveAttribute('lang','en-US');
- await expect(page.locator('#reading-progress')).toHaveAttribute('aria-label','Reading progress');
+ await expect(page.locator('progress')).toHaveCount(0);
  await expect(page.locator('#reader iframe').first()).toHaveAttribute('title',/Test Book/);
 
  const frame=page.frames().find(f=>f.parentFrame()!==null)!;
@@ -1162,7 +1164,7 @@ test('stage04 P0-14: long-chapter mid-passage, backward multi-line selection act
  expect(ch3Start.cfi).toMatch(/^epubcfi\(\/6\/6!/);
  expect(ch3Start.progress).toBeLessThan(1);
  expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(false);
- expect(await page.locator('#reading-progress').getAttribute('aria-valuetext')).not.toBe('100%');
+ expect(await page.locator('#zen-pct').textContent()).not.toBe('100%');
 
  // 3. Switch to scrolled and scroll all the way to the true final line -> progress === 1 and atBookEnd === true
  const locCh3Scroll=await eventCount(page,'location');
@@ -1177,7 +1179,7 @@ test('stage04 P0-14: long-chapter mid-passage, backward multi-line selection act
  });
  await expect.poll(async()=>(await latestLocation(page))?.progress,{timeout:8000}).toBe(1);
  expect(await page.evaluate(()=>(window as any).__glowDebug().atBookEnd)).toBe(true);
- expect(await page.locator('#reading-progress').getAttribute('aria-valuetext')).toBe('100%');
+ expect(await page.locator('#zen-pct').textContent()).toBe('100%');
 
  // 4. Scroll back up away from final line -> progress drops strictly below 1 again.
  // The scroll is retried inside the poll: epub.js throttles `relocated`, and a single jump from
@@ -1539,7 +1541,7 @@ test('stage04 P0-14/P1-03: non-last long-chapter end (章末) stays anchored acr
    const cur=await latestLocation(page);
    expect(cur.cfi).toMatch(/^epubcfi\(\/6\/4!/);
    expect(cur.progress).toBeLessThan(1);
-   expect(await page.locator('#reading-progress').getAttribute('aria-valuetext')).not.toBe('100%');
+   expect(await page.locator('#zen-pct').textContent()).not.toBe('100%');
    if(step.requireP21)expect(await isParagraphVisible('p21')).toBe(true);
    if(preStepAnchorId)expect(await isParagraphVisible(preStepAnchorId)).toBe(true);
    const check=await page.evaluate(([pre,m])=>(window as any).__glowCheckRestore(pre,m),[preStepLoc.cfi,step.mode]);
@@ -1902,7 +1904,7 @@ test('a jump offers a temporary way back to the line the reader left',async({pag
  await expect(page.locator('#jump-back')).toBeHidden();
 });
 
-test('book style indents and justifies body paragraphs, keeps headings, centred, quoted, listed and opening paragraphs flush, and hot-switches',async({page})=>{
+test('book style indents and justifies every body paragraph (opening one included), keeps headings, centred, quoted and listed paragraphs flush, and hot-switches',async({page})=>{
  const readStyle=async()=>{
   const frame=page.frames().find(f=>f.parentFrame()!==null)!;
   return frame.evaluate(()=>{
@@ -1942,7 +1944,10 @@ test('book style indents and justifies body paragraphs, keeps headings, centred,
  expect(book.second.justify).toBe('inter-character');
  expect(book.second.marginBottom).toBe(0);
  expect(book.last.indent).toBeCloseTo(book.fontSize*2,1);
- for(const key of ['first','inlineCenter','classCenter','quote','li','heading'] as const){
+ // One indent convention per section: the opening paragraph is indented like every other one
+ // (round-4 visual audit: the first paragraph used to sit flush next to indented siblings).
+ expect(book.first.indent).toBeCloseTo(book.fontSize*2,1);
+ for(const key of ['inlineCenter','classCenter','quote','li','heading'] as const){
   expect(book[key].indent,`${key} must stay flush`).toBe(0);
  }
  expect(book.inlineCenter.align).toBe('center');

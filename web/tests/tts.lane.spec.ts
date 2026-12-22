@@ -28,10 +28,10 @@ async function command(page: Page, value: Record<string, unknown>) {
   );
 }
 
-async function open(page: Page) {
+async function open(page: Page, locale: 'zh-CN' | 'en-US' = 'zh-CN', focusMode = false) {
   await page.goto('/index.html?session=test');
   await expect.poll(() => page.evaluate(() => (window as any).__events?.some((e: any) => e.kind === 'ready'))).toBeTruthy();
-  await command(page, { kind: 'open', url: '/book.epub', theme, mode: 'scrolled' });
+  await command(page, { kind: 'open', url: '/book.epub', theme: { ...theme, locale, focus_mode: focusMode }, mode: 'scrolled' });
   await expect.poll(() => page.evaluate(() => (window as any).__events?.some((e: any) => e.kind === 'opened'))).toBeTruthy();
 }
 
@@ -107,12 +107,21 @@ test('「正在读」条只在听书时出现，控件把 tts_control 发给宿�
   await expect(page.locator('#tts-bar-sleep')).toHaveText('01:30');
   await expect(page.locator('#tts-bar-hint')).toHaveText('合成稍慢，这一句正在准备…');
 
-  // 双语可访问名称
-  await expect(page.locator('#tts-bar')).toHaveAttribute('aria-label', '正在读 / Now reading');
-  await expect(page.locator('#tts-bar-play')).toHaveAttribute('aria-label', '暂停朗读 / Pause reading');
-  await expect(page.locator('#tts-bar-prev')).toHaveAttribute('aria-label', '上一句 / Previous sentence');
-  await expect(page.locator('#tts-bar-next')).toHaveAttribute('aria-label', '下一句 / Next sentence');
-  await expect(page.locator('#tts-bar-close')).toHaveAttribute('aria-label', '停止朗读 / Stop reading');
+  // 可访问名称只显示当前语言（zh-CN）：名称与 title 都由 applyLocale() 写入，不并列双语。
+  await expect(page.locator('#tts-bar')).toHaveAttribute('aria-label', '正在读');
+  await expect(page.locator('#tts-bar-play')).toHaveAttribute('aria-label', '暂停朗读');
+  await expect(page.locator('#tts-bar-play')).toHaveAttribute('title', '暂停朗读');
+  await expect(page.locator('#tts-bar-prev')).toHaveAttribute('aria-label', '上一句');
+  await expect(page.locator('#tts-bar-next')).toHaveAttribute('aria-label', '下一句');
+  await expect(page.locator('#tts-bar-rate-down')).toHaveAttribute('aria-label', '减慢语速');
+  await expect(page.locator('#tts-bar-rate-up')).toHaveAttribute('aria-label', '加快语速');
+  await expect(page.locator('#tts-bar-close')).toHaveAttribute('aria-label', '停止朗读');
+  await expect(page.locator('#tts-bar-sleep')).toHaveAttribute('role', 'timer');
+  const zhNames = await page.locator('#tts-bar [aria-label], #tts-bar[aria-label]').evaluateAll((els) =>
+    els.map((el) => `${el.getAttribute('aria-label')}|${el.getAttribute('title') ?? ''}`),
+  );
+  expect(zhNames.length).toBeGreaterThan(0);
+  for (const name of zhNames) expect(name).not.toMatch(/[A-Za-z]{3,}/);
 
   // 控件 → 宿主上行事件
   await page.locator('#tts-bar-play').click();
@@ -162,13 +171,58 @@ test('状态条随播放状态刷新，tts_clear 收起状态条并清掉临时�
     state: 'paused',
     rate: 1,
   });
-  await expect(page.locator('#tts-bar-play')).toHaveAttribute('aria-label', '播放朗读 / Play reading');
+  await expect(page.locator('#tts-bar-play')).toHaveAttribute('aria-label', '播放朗读');
   const after = await paragraphOnScreen(page, FAR_PARAGRAPH_ID);
   expect(after.visible).toBe(before.visible);
 
   await command(page, { kind: 'tts_clear' });
   await expect(page.locator('#tts-bar')).toBeHidden();
   await expect.poll(() => page.evaluate(() => Boolean(document.querySelector('g.glow-tts-active')))).toBe(false);
+});
+
+test('en-US locale 下状态条的可访问名称与提示只显示英文', async ({ page }) => {
+  await open(page, 'en-US');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en-US');
+
+  await command(page, {
+    kind: 'tts_highlight',
+    text: FAR_SENTENCE,
+    chapter: '第一章 窗边',
+    index: 90,
+    total: 111,
+    state: 'playing',
+    rate: 1,
+    sleep_remaining_secs: 90,
+  });
+
+  await expect(page.locator('#tts-bar')).toBeVisible();
+  await expect(page.locator('#tts-bar')).toHaveAttribute('aria-label', 'Now reading');
+  await expect(page.locator('#tts-bar-play')).toHaveAttribute('aria-label', 'Pause reading');
+  await expect(page.locator('#tts-bar-play')).toHaveAttribute('title', 'Pause reading');
+  await expect(page.locator('#tts-bar-prev')).toHaveAttribute('aria-label', 'Previous sentence');
+  await expect(page.locator('#tts-bar-next')).toHaveAttribute('aria-label', 'Next sentence');
+  await expect(page.locator('#tts-bar-rate-down')).toHaveAttribute('aria-label', 'Slower');
+  await expect(page.locator('#tts-bar-rate-up')).toHaveAttribute('aria-label', 'Faster');
+  await expect(page.locator('#tts-bar-close')).toHaveAttribute('aria-label', 'Stop reading');
+  await expect(page.locator('#tts-bar-sleep')).toHaveAttribute('aria-label', 'Sleep timer remaining');
+
+  const enNames = await page.locator('#tts-bar [aria-label], #tts-bar[aria-label]').evaluateAll((els) =>
+    els.map((el) => `${el.getAttribute('aria-label')}|${el.getAttribute('title') ?? ''}`),
+  );
+  expect(enNames.length).toBeGreaterThan(0);
+  for (const name of enNames) expect(name).not.toMatch(/[\u4e00-\u9fff]/);
+
+  // 暂停态同样只显示英文
+  await command(page, {
+    kind: 'tts_highlight',
+    text: FAR_SENTENCE,
+    chapter: '第一章 窗边',
+    index: 90,
+    total: 111,
+    state: 'paused',
+    rate: 1,
+  });
+  await expect(page.locator('#tts-bar-play')).toHaveAttribute('aria-label', 'Play reading');
 });
 
 test('用户正在选区时不打断：不滚动、不换页、选区保留', async ({ page }) => {

@@ -289,6 +289,31 @@ export class RadioUiController {
     this.bindBackdropLuma();
     this.updateClock();
     this.syncRangeVisuals();
+    this.scheduleFontWarmup();
+  }
+
+  /**
+   * The embedded 13.8 MB CJK face is only needed by the lyric card, and parsing + rasterizing it
+   * stalls the main thread for 20-25 s under software GL. Warming it up before the first frame
+   * (a <link rel="preload"> used to do exactly that) pushed that stall in front of `ready`, so the
+   * warm-up waits for the first painted frame and then for an idle slot. The lyric line keeps
+   * font-display: swap, so it paints in the fallback face and swaps once the face has landed.
+   */
+  private scheduleFontWarmup(): void {
+    const warm = () => {
+      const fonts = document.fonts as FontFaceSet | undefined;
+      if (!fonts?.load) return;
+      const sample = getCopy(this.locale).defaultLyricLine;
+      void fonts.load(`500 20px "LXGW WenKai"`, sample).catch(() => undefined);
+      void fonts.load(`400 20px "LXGW WenKai"`, sample).catch(() => undefined);
+    };
+    const afterFirstFrame = () => {
+      const idle = (window as Window & { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+        .requestIdleCallback;
+      if (typeof idle === 'function') idle(warm, { timeout: 4000 });
+      else window.setTimeout(warm, 1200);
+    };
+    requestAnimationFrame(() => requestAnimationFrame(afterFirstFrame));
   }
 
   private loadFxPrefs(): void {
@@ -492,7 +517,10 @@ export class RadioUiController {
     this.applyCardGlassFloor();
 
     this.pureGlowPill.hidden = !state.pure_glow;
+    // Two "back" pills side by side read as the same control twice. With a book open the primary
+    // back goes to the reader; the shelf stays reachable from the native sidebar and the palette.
     this.btnBackReader.hidden = !state.can_back_to_reader;
+    this.btnBackShelf.hidden = state.can_back_to_reader;
     this.btnToggleSidebar.setAttribute('aria-pressed', String(state.sidebar_hidden));
     this.btnPureGlow.setAttribute('aria-pressed', String(state.pure_glow));
     this.btnPlayPause.setAttribute('aria-pressed', String(state.playing && !state.paused));
@@ -501,8 +529,13 @@ export class RadioUiController {
     const isPlaying = state.playing && !state.paused;
     this.btnPlayPause.setAttribute('aria-label', isPlaying ? copy.pause : copy.play);
     this.btnPlayPause.title = isPlaying ? copy.pause : copy.play;
-    this.btnToggleSidebar.setAttribute('aria-label', state.sidebar_hidden ? copy.showSidebar : copy.hideSidebar);
-    this.btnToggleSidebar.title = state.sidebar_hidden ? copy.showSidebar : copy.hideSidebar;
+    const sidebarLabel = state.sidebar_hidden ? copy.showSidebar : copy.hideSidebar;
+    this.btnToggleSidebar.setAttribute('aria-label', sidebarLabel);
+    this.btnToggleSidebar.title = sidebarLabel;
+    // The pill carries its label on screen (WCAG 2.5.3: the accessible name contains the visible
+    // text), so it can never read as an unlabelled round button.
+    const sidebarText = this.btnToggleSidebar.querySelector('.btn-text');
+    if (sidebarText && sidebarText.textContent !== sidebarLabel) sidebarText.textContent = sidebarLabel;
 
     if (typeof state.sleep_remaining_secs === 'number' && state.sleep_remaining_secs > 0) {
       const mins = Math.max(1, Math.ceil(state.sleep_remaining_secs / 60));
@@ -648,6 +681,18 @@ export class RadioUiController {
       if (typeof val === 'string') {
         el.setAttribute('title', val);
       }
+    }
+
+    // A control that doubles as its own shortcut hint names the shortcut in its title and in its
+    // accessible name (the visible keycap text has to be part of the name, WCAG 2.5.3). Both were
+    // just rewritten from the copy above, so the suffix can never accumulate.
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-shortcut]'))) {
+      const shortcut = el.dataset.shortcut;
+      if (!shortcut) continue;
+      const title = el.getAttribute('title');
+      if (title) el.setAttribute('title', `${title}（${shortcut}）`);
+      const aria = el.getAttribute('aria-label');
+      if (aria) el.setAttribute('aria-label', `${aria}（${shortcut}）`);
     }
 
     this.slotNameInput.placeholder = copy.visualSlotNamePlaceholder;
@@ -1727,6 +1772,15 @@ export class RadioUiController {
           return;
         }
         this.emitAction('escape');
+        return;
+      }
+
+      // Ctrl+K opens the command palette from the radio page too (DESIGN §1: every page is
+      // reachable from the keyboard). It is handled before the editable guard so it also works
+      // while a text field has focus, exactly like the reading surface does.
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        this.emitAction('open_palette');
         return;
       }
 

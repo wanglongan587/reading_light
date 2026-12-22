@@ -9,14 +9,26 @@
 @font-face{font-family:"LXGW WenKai";src:url("fonts/Newsreader16pt-Medium.ttf") format("truetype");font-weight:500;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
 @font-face{font-family:"Newsreader";src:url("fonts/Newsreader16pt-Regular.ttf") format("truetype");font-weight:400;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
 @font-face{font-family:"Newsreader";src:url("fonts/Newsreader16pt-Medium.ttf") format("truetype");font-weight:500;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
-:root{color-scheme:light dark;--paper:#f8fcff;--ink:#1a324c;--muted-ink:#4a627a;--accent:#1f66a6;--sb-thumb:#497aa8;--font:"Newsreader","LXGW WenKai","Source Han Serif SC","Songti SC","Noto Serif CJK SC",serif;--size:19px;--leading:1.85;--width:680px;--progress:0%;--hl-amber:#9e5e16;--hl-sage:#2c7352;--hl-rose:#af4556;--hl-prism:#4d5e91;/* Motion tokens: --ease-out is the fade-in curve, --ease-move carries an ease-in segment and is
+:root{color-scheme:light dark;--paper:#f8fcff;--ink:#1a324c;--muted-ink:#4a627a;--accent:#1f66a6;--font:"Newsreader","LXGW WenKai","Source Han Serif SC","Songti SC","Noto Serif CJK SC",serif;--size:19px;--leading:1.85;--width:680px;--progress:0%;--hl-amber:#9e5e16;--hl-sage:#2c7352;--hl-rose:#af4556;--hl-prism:#4d5e91;/* Motion tokens: --ease-out is the fade-in curve, --ease-move carries an ease-in segment and is
    for displacement, --ease-exit accelerates out. A closed overlay declares the exit parameters in
    its base state and the open state declares the enter parameters, because a CSS transition uses
    the transition of the state it is changing *to*. */--ease-out:cubic-bezier(.22,1,.36,1);--ease-move:cubic-bezier(.2,0,.38,.9);--ease-exit:cubic-bezier(.2,0,1,.9);--dur-enter:140ms;--dur-exit:100ms}
 html[data-dark="yes"]{--muted-ink:#b4c2bc;--hl-amber:#e0a854;--hl-sage:#6cc096;--hl-rose:#df8a97;--hl-prism:#92a8d6}
 *{box-sizing:border-box}
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--paper);color:var(--ink);font-family:"Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;-webkit-font-smoothing:antialiased;scrollbar-width:thin;scrollbar-color:var(--sb-thumb) var(--paper)}
+/* The scrollbar thumb is a quiet ink wash, never the accent (AGENTS §1.2: one functional accent,
+   and a permanently painted scrollbar must not compete with the text). */
+:root{--sb-thumb:color-mix(in oklab,var(--ink) 22%,transparent)}
 #reader{width:100%;height:100%;position:relative;opacity:1;transition:opacity 60ms var(--ease-out);scrollbar-width:thin;scrollbar-color:var(--sb-thumb) var(--paper)}
+/* A freshly mounted book stays veiled until the CFI restore has settled: the first paint of a
+   new WebView used to land at an ~110px scroll offset (a chapter title cut in half by the host
+   header) and corrected itself a moment later. Layout is untouched, so nothing reflows. */
+#reader[data-boot="yes"]{visibility:hidden}
+/* 12px paper fades at the top and bottom edges, so a line that is scrolled against the host
+   header / footer dims into the paper instead of being cut through the middle of its glyphs. */
+body::before,body::after{content:"";position:fixed;inset-inline:0;block-size:12px;pointer-events:none;z-index:30}
+body::before{inset-block-start:0;background:linear-gradient(to bottom,var(--paper),color-mix(in oklab,var(--paper) 0%,transparent))}
+body::after{inset-block-end:0;background:linear-gradient(to top,var(--paper),color-mix(in oklab,var(--paper) 0%,transparent))}
 .epub-container{scrollbar-width:thin;scrollbar-color:var(--sb-thumb) var(--paper);overflow-x:hidden!important;overscroll-behavior-x:none}
 /* The scrollable EPUB region is keyboard reachable (WCAG 2.1.1); keep the ring inside the
    reading surface so it never shifts the page or clips against the window edge. */
@@ -26,10 +38,6 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--paper
    instant darkening the old `transition:none` produced (see the reduced-motion block below). */
 #reader.page-settling{opacity:.94}
 #reader iframe{border:0!important}
-#reading-progress{position:fixed;inset-block-start:0;inset-inline:0;inline-size:100%;block-size:2px;margin:0;border:0 solid;appearance:none;overflow:clip;pointer-events:none;z-index:42;background:color-mix(in oklab,var(--ink) 6%,transparent);accent-color:var(--accent)}
-#reading-progress::-webkit-progress-bar{background:color-mix(in oklab,var(--ink) 6%,transparent)}
-#reading-progress::-webkit-progress-value{background:var(--accent)}
-#reading-progress::-moz-progress-bar{background:var(--accent)}
 #paper-vignette{position:fixed;inset:0;pointer-events:none;z-index:26;opacity:0}
 /* Healing ambient: a window light over the paper edges. It never reaches the reading column
    (the centre stays transparent), so text contrast is untouched. The drift is scroll-driven, not
@@ -162,6 +170,8 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
  html,body,#reader,.epub-container{scrollbar-width:auto}
  html::-webkit-scrollbar,#reader::-webkit-scrollbar,.epub-container::-webkit-scrollbar{width:10px;height:10px;background:var(--paper)}
  html::-webkit-scrollbar-thumb,#reader::-webkit-scrollbar-thumb,.epub-container::-webkit-scrollbar-thumb{background:var(--sb-thumb);border-radius:999px;border:2px solid var(--paper)}
+ /* The native scrollbar buttons (the little triangles) are not part of the reading surface. */
+ html::-webkit-scrollbar-button,#reader::-webkit-scrollbar-button,.epub-container::-webkit-scrollbar-button{display:none;width:0;height:0}
 }
 @media (prefers-contrast:more){
  html,body,#reader,.epub-container{scrollbar-width:auto;scrollbar-color:auto}
@@ -169,9 +179,7 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
 @media (forced-colors:active){
  html,body,#reader,.epub-container{scrollbar-width:auto;scrollbar-color:auto;background:Canvas;color:CanvasText}
  #paper-vignette,#warm-filter{display:none}
- #reading-progress{background:Canvas;border-bottom:1px solid CanvasText}
- #reading-progress::-webkit-progress-bar{background:Canvas}
- #reading-progress::-webkit-progress-value,#reading-progress::-moz-progress-bar{background:Highlight}
+ body::before,body::after{display:none}
  #zen-bar,#zen-bottom-bar,#selection-pill,#footnote-card,#status,#jump-back{background:Canvas;color:CanvasText;border:1px solid CanvasText;box-shadow:none}
  .zen-btn,.pill-action,#fn-close,#jump-back-go,#jump-back-close,#jump-back-pin{background:ButtonFace;color:ButtonText;border:1px solid ButtonText;forced-color-adjust:auto}
  .zen-btn-primary{background:Highlight;color:HighlightText;border-color:Highlight}
@@ -192,9 +200,11 @@ html[data-reduced-motion="yes"] .zen-btn:active,html[data-reduced-motion="yes"] 
    gradient with no timeline at all. */
 html[data-reduced-motion="yes"] #reader{transition:opacity 50ms linear!important}
 @media (prefers-reduced-motion:reduce){#reader{transition:opacity 50ms linear!important}#ambient-light{animation:none!important}}
-/* 「正在读」条：只在听书时出现（#tts-bar 缺省带 hidden），贴底居中，不进入专注模式工具条。 */
-#tts-bar{position:fixed;left:50%;bottom:16px;transform:translate(-50%,8px);z-index:57;display:flex;align-items:center;gap:6px;max-width:min(94vw,760px);padding:6px 8px 6px 14px;border-radius:999px;border:1px solid color-mix(in oklab,var(--ink) 14%,transparent);background:color-mix(in oklab,var(--paper) 96%,var(--ink) 4%);box-shadow:0 10px 26px color-mix(in oklab,var(--ink) 12%,transparent);opacity:0;pointer-events:none;transition:opacity 180ms cubic-bezier(.22,1,.36,1),transform 180ms cubic-bezier(.22,1,.36,1);font:500 12.5px/1.2 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}
-#tts-bar.is-visible{opacity:1;transform:translate(-50%,0);pointer-events:auto}
+/* 「正在读」条：只在听书时出现（#tts-bar 缺省带 hidden），贴底居中；专注态整条隐藏，
+   专注面只留正文与单处进度（DESIGN §1.2 专注 ≤ 2）。进出参数走 v2.5 令牌表。 */
+#tts-bar{position:fixed;left:50%;bottom:16px;transform:translate(-50%,8px);z-index:57;display:flex;align-items:center;gap:6px;max-width:min(94vw,760px);padding:6px 8px 6px 14px;border-radius:999px;border:1px solid color-mix(in oklab,var(--ink) 14%,transparent);background:color-mix(in oklab,var(--paper) 96%,var(--ink) 4%);box-shadow:0 10px 26px color-mix(in oklab,var(--ink) 12%,transparent);opacity:0;pointer-events:none;transition:opacity var(--dur-exit) var(--ease-exit),transform var(--dur-exit) var(--ease-exit);font:500 12.5px/1.2 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}
+#tts-bar.is-visible{opacity:1;transform:translate(-50%,0);pointer-events:auto;transition:opacity var(--dur-enter) var(--ease-out),transform var(--dur-enter) var(--ease-move)}
+html[data-focus="yes"] #tts-bar{display:none}
 .tts-bar-text{min-width:0;max-width:min(38vw,320px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
 .tts-bar-btn{display:inline-flex;align-items:center;justify-content:center;min-inline-size:32px;min-block-size:32px;padding:0 6px;border:1px solid color-mix(in oklab,var(--ink) 12%,transparent);border-radius:999px;background:transparent;color:var(--ink);cursor:pointer;font:inherit;line-height:1}
 .tts-bar-btn svg{width:16px;height:16px}
@@ -204,7 +214,7 @@ html[data-reduced-motion="yes"] #reader{transition:opacity 50ms linear!important
 .tts-bar-rate{display:inline-flex;align-items:center;gap:2px}
 #tts-bar-rate{min-width:44px;text-align:center;color:var(--accent);font-weight:600;font-variant-numeric:tabular-nums}
 #tts-bar-sleep{color:var(--muted-ink);font-variant-numeric:tabular-nums;white-space:nowrap}
-#tts-bar-hint{max-width:26ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted-ink);font-size:12px}
+#tts-bar-hint{max-width:min(44ch,40%);overflow-wrap:anywhere;white-space:normal;color:var(--muted-ink);font-size:12px;line-height:1.35}
 #tts-bar-hint:empty{display:none}
 html[data-reduced-motion="yes"] #tts-bar,html[data-reduced-motion="yes"] .tts-bar-btn{transition:none!important}
 @media (prefers-reduced-motion:reduce){#tts-bar,.tts-bar-btn{transition:none!important}.tts-bar-btn:active{transform:none!important}}
