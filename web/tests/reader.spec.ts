@@ -1976,7 +1976,7 @@ test('a locate pulse marks the target line once, fades out, and leaves no DOM or
   }
   return null;
  };
- const pulseTimeline=()=>page.evaluate(()=>(window as any).__glowDebug().pulse as {count:number;mode:string;appliedAt:number;appliedAtWall:number;removedAt:number|null;removedAtWall:number|null;reason:string;ticks:number});
+ const pulseTimeline=()=>page.evaluate(()=>(window as any).__glowDebug().pulse as {count:number;mode:string;appliedAt:number;appliedAtWall:number;removedAt:number|null;removedAtWall:number|null;reason:string;ticks:number;checks:number});
  // The contract is a lifetime, so it is read from the reader's monotonic clock; the wall-clock
  // stamps stay in the timeline for diagnostics but are not asserted on (a system clock step during
  // the fade must not be able to move the gate).
@@ -2019,12 +2019,12 @@ test('a locate pulse marks the target line once, fades out, and leaves no DOM or
  const settled=await pulseTimeline();
  expect(settled.count).toBe(1);
  expect(settled.removedAtWall).not.toBeNull();
- // Frame callbacks have to be what watches the pulse: a reader that went back to relying only on a
- // wall-clock timer records no frame at all. Which of the two then wins the last frame is a race
- // that depends on load, so the reason is only required to be one of them - the lifetime bound
- // below is the actual contract.
+ // The fade animation is what releases the mark, and that is now deterministic: the frame clock
+ // ticks throughout the fade (a wall-clock-only reader records no tick at all) and the wall-clock
+ // watchdog looked at least once and deferred every time instead of racing the animation.
  expect(settled.ticks).toBeGreaterThan(0);
- expect(['animation-end','timeout']).toContain(settled.reason);
+ expect(settled.checks).toBeGreaterThan(0);
+ expect(settled.reason).toBe('animation-end');
  const visibleFor=pulseLifetime(settled);
  expect(visibleFor,`pulse stayed ${visibleFor}ms (product clock)`).toBeGreaterThanOrEqual(1450);
  expect(visibleFor,`pulse stayed ${visibleFor}ms (product clock)`).toBeLessThanOrEqual(1600);
@@ -2054,12 +2054,63 @@ test('a locate pulse marks the target line once, fades out, and leaves no DOM or
  expect(replaced.count).toBe(2);
  expect(replaced.removedAtWall).not.toBeNull();
  expect(replaced.ticks).toBeGreaterThan(0);
- expect(['animation-end','timeout']).toContain(replaced.reason);
+ expect(replaced.checks).toBeGreaterThan(0);
+ expect(replaced.reason).toBe('animation-end');
  const replacedFor=pulseLifetime(replaced);
  expect(replacedFor,`second pulse stayed ${replacedFor}ms (product clock)`).toBeGreaterThanOrEqual(1450);
  expect(replacedFor,`second pulse stayed ${replacedFor}ms (product clock)`).toBeLessThanOrEqual(1600);
  expect(await registrySize()).toBe(baselineHighlights);
  expect(await page.evaluate(()=>(window as any).__events.filter((e:any)=>e.kind==='error').length)).toBe(0);
+});
+
+test('when the frame clock dies mid-fade the wall-clock watchdog is the only thing that may release the pulse, and it still stays inside 1.6s',async({page})=>{
+ await open(page,'scrolled','/book.epub',{...theme,reduced_motion:false});
+ const entries=await page.evaluate(()=>(window as any).__events.find((e:any)=>e.kind==='toc').entries);
+ const target=entries.at(-1)!;
+ const findPulse=async()=>{
+  for(const frame of page.frames().filter(f=>f.parentFrame()!==null)){
+   const probe=await frame.evaluate(()=>Boolean((window as any).CSS?.highlights?.get?.('glow-locate-pulse'))).catch(()=>null);
+   if(probe)return true;
+  }
+  return false;
+ };
+ const timeline=()=>page.evaluate(()=>(window as any).__glowDebug().pulse as {appliedAt:number;removedAt:number|null;removedAtWall:number|null;reason:string;ticks:number;checks:number});
+
+ await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:target.href,pulse:'希望像 一粒种子'});
+ await expect.poll(findPulse).toBe(true);
+ // The pulse is live and its frame callback chain is running; now the frame clock dies (a hidden
+ // tab or a suspended renderer does exactly this). The chain can not reschedule itself any more.
+ await page.evaluate(()=>{
+  (window as any).__glowRafBeforeWatchdog=window.requestAnimationFrame;
+  window.requestAnimationFrame=(()=>0) as typeof window.requestAnimationFrame;
+ });
+ try{
+  await expect.poll(findPulse,{timeout:2000,intervals:[40]}).toBe(false);
+  const released=await timeline();
+  expect(released.reason).toBe('timeout');
+  expect(released.checks).toBeGreaterThan(0);
+  expect(released.removedAt).not.toBeNull();
+  const lifetime=(released.removedAt as number)-released.appliedAt;
+  // Frames stopped right after the first tick, so the watchdog needs ~400ms of silence: the pulse
+  // must be gone long before 1.6s and never before it was actually shown.
+  expect(lifetime,`watchdog released after ${lifetime}ms`).toBeGreaterThanOrEqual(350);
+  expect(lifetime,`watchdog released after ${lifetime}ms`).toBeLessThanOrEqual(1600);
+  for(const frame of page.frames().filter(f=>f.parentFrame()!==null)){
+   const after=await frame.evaluate(()=>({
+    registered:Boolean((window as any).CSS?.highlights?.get?.('glow-locate-pulse')),
+    attr:document.documentElement.getAttribute('data-glow-pulse'),
+    registrySize:Number((window as any).CSS?.highlights?.size??0),
+   }));
+   expect(after.registered).toBe(false);
+   expect(after.attr).toBeNull();
+   expect(after.registrySize).toBe(0);
+  }
+ }finally{
+  await page.evaluate(()=>{
+   const restore=(window as any).__glowRafBeforeWatchdog;
+   if(restore)window.requestAnimationFrame=restore;
+  });
+ }
 });
 
 test('a locate pulse under reduced motion stays static and is removed after two seconds',async({page})=>{
