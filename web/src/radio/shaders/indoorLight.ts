@@ -1,5 +1,6 @@
 // 思路参考：docs/research/round3/R07-webgl-ambient-shaders.md §6 提案 1/2/4（叶影窗光 / 茶烟 / 烛影屏风）；
-// 实现为本项目自写，未复用任何第三方着色器代码（噪声只用 ./common.ts 里本项目自写的 valueNoise / fbm3）。
+// 实现为本项目自研（written for this project），未复用任何第三方着色器代码
+// （噪声只用 ./common.ts 里的 valueNoise / fbm3）。
 //
 // Three more single-pass healing scenes, all "a small light in a room":
 //  - leaf_shadows  — afternoon foliage shadows drifting over a sunlit patch of paper;

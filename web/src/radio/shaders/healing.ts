@@ -1,3 +1,5 @@
+// 来源声明：本文件的 8 个治愈场景着色器均为本项目自研（written for this project），
+// 未拷贝任何第三方着色器代码；噪声与色调辅助函数来自 ./common.ts。
 import {
   GLSL_COMMON_HELPERS,
   GLSL_HEADER,
