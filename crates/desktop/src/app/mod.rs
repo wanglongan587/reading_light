@@ -1140,6 +1140,13 @@ pub struct ReadingApp {
     journal_breathing_open: bool,
     mood: String,
     mood_input: Entity<TextareaState>,
+    /// 手账草稿自动保存（journal lane）：去抖代数、已知磁盘内容与一次性会话引导的完成位。
+    journal_draft_gen: std::cell::Cell<u64>,
+    journal_draft_disk: std::cell::RefCell<Option<String>>,
+    journal_bootstrap_started: std::cell::Cell<bool>,
+    journal_bootstrap_done: std::cell::Cell<bool>,
+    /// 本次会话从本机 FTS5 取到的那一条派生提示；外层 `None` 表示尚未查询。
+    journal_prompt_line: std::cell::RefCell<Option<Option<glow_core::journal_prompts::PromptLine>>>,
     breathing_started: Option<Instant>,
     focus_timer_started: Option<Instant>,
     /// Wall-clock start of the current ordinary reading session. Kept timer-free
@@ -1955,6 +1962,11 @@ impl ReadingApp {
             journal_breathing_open: false,
             mood: String::new(),
             mood_input,
+            journal_draft_gen: std::cell::Cell::new(0),
+            journal_draft_disk: std::cell::RefCell::new(None),
+            journal_bootstrap_started: std::cell::Cell::new(false),
+            journal_bootstrap_done: std::cell::Cell::new(false),
+            journal_prompt_line: std::cell::RefCell::new(None),
             breathing_started: None,
             focus_timer_started: None,
             reader_session_started: None,

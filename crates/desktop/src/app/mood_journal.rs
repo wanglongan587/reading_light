@@ -259,28 +259,10 @@ pub(super) fn breath_room_safety_note() -> (&'static str, &'static str) {
     )
 }
 
-// ── Blank-state writing prompts (R11 §S3 / §D1) ──
-
-/// Concrete question-or-example prompts, shown one at a time on the blank page. Never steers
-/// toward trauma or distant memories, never pre-writes comfort, never scores a mood tag.
-pub(super) const WRITER_PROMPTS: [(&str, &str); 3] = [
-    (
-        "今天哪一句话让你停了一下？它在哪一页？",
-        "Which line made you pause today? On which page?",
-    ),
-    (
-        "今天有哪一刻你想慢一点？当时你正在做什么？",
-        "When today did you want to slow down? What were you doing?",
-    ),
-    (
-        "今天读到的一个具体例子，和你的哪件事有点像？",
-        "Which concrete example you read today resembles something in your own life?",
-    ),
-];
-
-pub(super) fn writer_prompt(index: usize) -> (&'static str, &'static str) {
-    WRITER_PROMPTS[index % WRITER_PROMPTS.len()]
-}
+// ── Blank-state writing prompt (R14 §S2) ──
+// 空态提示只来自读者自己手边的材料：本机 FTS5 索引里最近的一条真实划线（见
+// `glow_core::journal_prompts`）。没有划线就不显示任何提示——不再投放通用问题，
+// 不预写安慰，不调用模型。
 
 /// Mechanism parameters from Frattaroli 2006 (R11 §D1): kept private / never handed in,
 /// 15 minutes or more per session, at least three sessions.
@@ -289,6 +271,42 @@ pub(super) fn writer_mechanism_note() -> (&'static str, &'static str) {
         "只保存在本机，不上传、不上交。研究里的做法是：一次写满 15 分钟，至少写三次。",
         "Saved on this device only — never uploaded or handed in. In the research, sessions ran 15 minutes or more, at least three times.",
     )
+}
+
+// ── Draft autosave (R14 §S1、DESIGN §3.3「已有草稿原样续写」) ──
+
+/// 草稿只落在数据目录的这一个纯文本文件里：不进 `state.json`、不进同步快照、
+/// 不进 `.glowbackup`、不进任何导出；不联网。
+pub(super) const JOURNAL_DRAFT_FILE_NAME: &str = "journal-draft.txt";
+
+/// 输入停顿多久后落盘。
+pub(super) const JOURNAL_DRAFT_AUTOSAVE_DELAY: Duration = Duration::from_millis(800);
+
+pub(super) fn journal_draft_path(root: &std::path::Path) -> PathBuf {
+    root.join(JOURNAL_DRAFT_FILE_NAME)
+}
+
+/// 读回草稿；文件不存在或只有空白时返回 `None`。
+pub(super) fn read_journal_draft(root: &std::path::Path) -> Option<String> {
+    let text = fs::read_to_string(journal_draft_path(root)).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// 原子写入草稿；空文本等价于清除。
+pub(super) fn write_journal_draft(root: &std::path::Path, text: &str) -> anyhow::Result<()> {
+    if text.is_empty() {
+        return clear_journal_draft(root);
+    }
+    glow_core::store::atomic_write(&journal_draft_path(root), text.as_bytes())
+}
+
+/// 删除草稿文件；文件本就不存在不算失败。
+pub(super) fn clear_journal_draft(root: &std::path::Path) -> anyhow::Result<()> {
+    match fs::remove_file(journal_draft_path(root)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Returns visible countdown seconds `1..=5` while `now < deadline`, or `None` once expired.
@@ -882,6 +900,155 @@ impl ReadingApp {
                 Err(err)
             }
         }
+    }
+
+    // ── 草稿自动保存（R14 §S1）──
+
+    /// 磁盘上的草稿；锁态下不读（DESIGN §5「锁先于渲染和查询」）。
+    #[cfg(test)]
+    pub(super) fn journal_draft_on_disk(&self) -> Option<String> {
+        if self.store.state.journal_locked {
+            return None;
+        }
+        read_journal_draft(&self.store.root)
+    }
+
+    /// 把给定文本落盘或清除；与已知磁盘内容一致时不重复写。锁态下不写。
+    fn persist_journal_draft(&self, text: &str) -> bool {
+        if self.store.state.journal_locked {
+            return false;
+        }
+        let mut known = self.journal_draft_disk.borrow_mut();
+        if known.as_deref() == Some(text) {
+            return false;
+        }
+        if write_journal_draft(&self.store.root, text).is_err() {
+            return false;
+        }
+        *known = Some(text.to_owned());
+        true
+    }
+
+    /// 把输入框当前内容落盘；锁态下不写。
+    pub(super) fn flush_journal_draft(&self, cx: &App) -> bool {
+        if self.store.state.journal_locked {
+            return false;
+        }
+        let draft = self.mood_input.read(cx).value().to_string();
+        self.persist_journal_draft(&draft)
+    }
+
+    /// 保存成条目或清空输入时调用：顶掉未到期的去抖任务，并按给定文本落盘（空串即清除）。
+    pub(super) fn settle_journal_draft(&self, text: &str) {
+        self.journal_draft_gen
+            .set(self.journal_draft_gen.get().wrapping_add(1));
+        let _ = self.persist_journal_draft(text);
+    }
+
+    /// 重新打开手账时把磁盘草稿读回输入框：锁态不读，输入框已有内容时不覆盖。
+    pub(super) fn restore_journal_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.state.journal_locked {
+            return;
+        }
+        if !self.mood_input.read(cx).value().is_empty() {
+            return;
+        }
+        let Some(text) = read_journal_draft(&self.store.root) else {
+            return;
+        };
+        *self.journal_draft_disk.borrow_mut() = Some(text.clone());
+        self.mood_input
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+
+    /// 输入停顿 800ms 后落盘；每次内容变化都会顶掉上一次未到期的任务。
+    fn schedule_journal_draft_autosave(&self, cx: &Context<Self>) {
+        if self.store.state.journal_locked || !self.journal_bootstrap_done.get() {
+            return;
+        }
+        let draft = self.mood_input.read(cx).value().to_string();
+        if self.journal_draft_disk.borrow().as_deref() == Some(draft.as_str()) {
+            return;
+        }
+        let draft_gen = self.journal_draft_gen.get().wrapping_add(1);
+        self.journal_draft_gen.set(draft_gen);
+        if cfg!(test) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            futures_timer::Delay::new(JOURNAL_DRAFT_AUTOSAVE_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.journal_draft_gen.get() != draft_gen {
+                    return;
+                }
+                this.flush_journal_draft(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 每次会话首次进入未上锁的手账时跑一次：读回草稿，并从本机 FTS5 取一条派生提示。
+    /// 锁态下既不读草稿也不查询；查询结果在落地前再复查一次锁。
+    fn schedule_journal_bootstrap(&self, cx: &Context<Self>) {
+        if self.journal_bootstrap_started.get() || self.store.state.journal_locked {
+            return;
+        }
+        self.journal_bootstrap_started.set(true);
+        if cfg!(test) {
+            self.journal_bootstrap_done.set(true);
+            return;
+        }
+        let Some(handle) = cx
+            .active_window()
+            .or_else(|| cx.windows().into_iter().next())
+        else {
+            self.journal_bootstrap_done.set(true);
+            return;
+        };
+        let db_path = self.store.root.join("glow.db");
+        cx.spawn(async move |this, cx| {
+            let locked = this
+                .read_with(cx, |app, _| app.store.state.journal_locked)
+                .unwrap_or(true);
+            if locked {
+                // 锁态不读草稿、不派生；解锁后的下一次渲染再跑一次。
+                let _ = this.update(cx, |app, _| app.journal_bootstrap_started.set(false));
+                return;
+            }
+            let line = glow_core::journal_prompts::recent_highlight_lines(
+                &db_path,
+                glow_core::journal_prompts::RECENT_HIGHLIGHT_LIMIT,
+            )
+            .ok()
+            .and_then(|candidates| glow_core::journal_prompts::pick_prompt_line(&candidates, &[]));
+            let _ = handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |app, cx| {
+                    if app.store.state.journal_locked {
+                        app.journal_bootstrap_started.set(false);
+                        return;
+                    }
+                    *app.journal_prompt_line.borrow_mut() = Some(line);
+                    app.restore_journal_draft(window, cx);
+                    app.journal_bootstrap_done.set(true);
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    /// 本次会话取到的那一条派生提示；尚未查询或锁态下为 `None`。
+    fn journal_prompt_line_text(&self, en: bool) -> Option<String> {
+        if self.store.state.journal_locked {
+            return None;
+        }
+        let borrowed = self.journal_prompt_line.borrow();
+        let line = borrowed.as_ref()?.as_ref()?;
+        Some(glow_core::journal_prompts::prompt_line_text(
+            line,
+            &today_ymd(),
+            en,
+        ))
     }
 
     pub(super) fn close_journal_secondary_layers(&mut self) {
@@ -1995,6 +2162,10 @@ impl ReadingApp {
         let postcard_open = self.spoilers.contains("__journal_drawer_postcard");
         let more_open = self.spoilers.contains("__journal_more_open");
 
+        // 每次会话首次进入未上锁的手账：读回草稿 + 取一条派生提示；之后按去抖落盘。
+        self.schedule_journal_bootstrap(cx);
+        self.schedule_journal_draft_autosave(cx);
+
         // Top quiet header: title + single "More" button (strictly within D §1.2 <= 5 budget)
         let header = h_flex()
             .w_full()
@@ -2034,7 +2205,8 @@ impl ReadingApp {
         let input_count = trimmed_draft.chars().count();
         let is_editing = input_count > 0;
         let (mechanism_zh, mechanism_en) = writer_mechanism_note();
-        let (prompt_zh, prompt_en) = writer_prompt(self.store.state.journal.len());
+        // 空态提示只来自读者自己的划线；没有划线（或已关闭）时不显示任何提示。
+        let derived_prompt = self.journal_prompt_line_text(en);
         let writer_prompt_hidden = self.spoilers.contains(WRITER_PROMPT_HIDDEN_FLAG);
         let mood_picker_open = self.spoilers.contains("__journal_mood_picker_open");
         let mood_chosen = !self.mood.trim().is_empty();
@@ -2071,38 +2243,47 @@ impl ReadingApp {
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(mechanism_zh, mechanism_en)),
                     )
-                    .when(!is_editing && !writer_prompt_hidden, |el| {
-                        el.child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(TEXT_SM))
-                                        .font_family(self.editorial_font())
-                                        .text_color(rgb(hex(&t.text)).opacity(0.86))
-                                        .child(self.tr(prompt_zh, prompt_en)),
-                                )
-                                .child(self.journal_inline_button(
-                                    "journal-writer-prompt-hide",
-                                    "journal-writer-prompt-hide",
-                                    self.tr("不再提示", "Hide"),
-                                    None,
-                                    |this, _, _, cx| {
-                                        this.spoilers
-                                            .insert(WRITER_PROMPT_HIDDEN_FLAG.to_owned());
-                                        cx.notify();
-                                    },
-                                    cx,
-                                )),
-                        )
-                    })
+                    .when_some(
+                        (!is_editing && !writer_prompt_hidden)
+                            .then(|| derived_prompt.clone())
+                            .flatten(),
+                        |el, prompt| {
+                            el.child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.editorial_font())
+                                            .text_color(rgb(hex(&t.text)).opacity(0.86))
+                                            .child(prompt),
+                                    )
+                                    .child(self.journal_inline_button(
+                                        "journal-writer-prompt-hide",
+                                        "journal-writer-prompt-hide",
+                                        self.tr("不再提示", "Hide"),
+                                        None,
+                                        |this, _, _, cx| {
+                                            this.spoilers
+                                                .insert(WRITER_PROMPT_HIDDEN_FLAG.to_owned());
+                                            cx.notify();
+                                        },
+                                        cx,
+                                    )),
+                            )
+                        },
+                    )
                     .child(
                         Textarea::new(&self.mood_input)
                             .aria_label(self.tr("手账随笔", "Journal note"))
+                            // 与时间线卡片同一套正文字体角色（DESIGN §2.3），中英回退一致：
+                            // 写的字与回看的字是同一种。
+                            .font_family(self.editorial_font())
+                            .text_size(px(TEXT_HEADING))
                             .w_full(),
                     )
                     .when(mood_picker_open, |el| {
@@ -2206,6 +2387,7 @@ impl ReadingApp {
                                                 this.mood.clear();
                                                 this.spoilers.remove("__journal_mood_chosen");
                                                 this.spoilers.remove("__journal_mood_picker_open");
+                                                this.settle_journal_draft("");
                                                 cx.notify();
                                             },
                                             cx,
@@ -2296,6 +2478,8 @@ impl ReadingApp {
                                                             .remove("__journal_mood_chosen");
                                                         this.spoilers
                                                             .remove("__journal_mood_picker_open");
+                                                        // 保存成条目后清空磁盘草稿。
+                                                        this.settle_journal_draft("");
                                                         this.error = None;
                                                     }
                                                     Err(err) => {
@@ -3519,30 +3703,6 @@ mod mood_journal_breathing_and_prompt_tests {
     }
 
     #[test]
-    fn writer_prompts_are_concrete_bilingual_and_never_steer_to_trauma() {
-        assert!(WRITER_PROMPTS.len() >= 2);
-        for (index, (zh, en)) in WRITER_PROMPTS.iter().enumerate() {
-            assert_clean_bilingual(zh, en, "writer prompt");
-            assert!(
-                zh.contains('？'),
-                "prompt {index} must ask a concrete question"
-            );
-            assert!(
-                en.contains('?'),
-                "prompt {index} must ask a concrete question"
-            );
-            for word in ["童年", "很久以前", "创伤", "痛苦", "伤害"] {
-                assert!(!zh.contains(word), "prompt {index} steers toward `{word}`");
-            }
-            for word in ["childhood", "long ago", "trauma", "pain"] {
-                assert!(!en.to_lowercase().contains(word), "prompt {index}: {en}");
-            }
-        }
-        assert_eq!(writer_prompt(0), WRITER_PROMPTS[0]);
-        assert_eq!(writer_prompt(WRITER_PROMPTS.len()), WRITER_PROMPTS[0]);
-    }
-
-    #[test]
     fn writer_mechanism_note_states_private_fifteen_minutes_and_three_sessions() {
         let (zh, en) = writer_mechanism_note();
         assert_clean_bilingual(zh, en, "writer mechanism note");
@@ -4001,6 +4161,233 @@ mod reading_log_tests {
             assert!(
                 app.reading_log_view().is_none(),
                 "locked journal must not query or expose sessions"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod journal_draft_and_prompt_tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use glow_core::journal_prompts::{
+        PROMPT_LINE_MAX_CHARS, PromptLine, clip_line, pick_prompt_line, prompt_line_text,
+        recent_highlight_lines, usable_lines,
+    };
+
+    fn line(id: &str, excerpt: &str, created_at: &str) -> PromptLine {
+        PromptLine {
+            entry_id: id.to_owned(),
+            excerpt: excerpt.to_owned(),
+            book_title: "在林间，慢慢来".to_owned(),
+            created_at: created_at.to_owned(),
+        }
+    }
+
+    #[test]
+    fn draft_round_trips_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            read_journal_draft(root).is_none(),
+            "没有草稿文件时不得凭空恢复"
+        );
+
+        write_journal_draft(root, "今天读到的一句。").unwrap();
+        assert_eq!(
+            read_journal_draft(root).as_deref(),
+            Some("今天读到的一句。")
+        );
+        assert!(journal_draft_path(root).ends_with(JOURNAL_DRAFT_FILE_NAME));
+        assert!(
+            !root.join("state.json").exists(),
+            "草稿不得进 state.json（也就不会进同步快照与备份）"
+        );
+
+        clear_journal_draft(root).unwrap();
+        assert!(read_journal_draft(root).is_none());
+        clear_journal_draft(root).unwrap();
+
+        write_journal_draft(root, "   \n").unwrap();
+        assert!(read_journal_draft(root).is_none(), "空白草稿等价于没有草稿");
+
+        write_journal_draft(root, "还有下半句。").unwrap();
+        write_journal_draft(root, "").unwrap();
+        assert!(read_journal_draft(root).is_none(), "空文本写入即清除");
+    }
+
+    #[test]
+    fn prompt_takes_the_most_recent_usable_line_once_and_dedupes() {
+        let candidates = vec![
+            line("a", "的", "2026-12-18T10:00:00Z"),
+            line("b", "他把灯留在窗台上。", "2026-12-17T10:00:00Z"),
+            line("c", "他把灯留在窗台上。", "2026-12-16T10:00:00Z"),
+            line("d", "雪落在没有人的长椅上。", "2026-12-15T10:00:00Z"),
+        ];
+
+        let usable = usable_lines(&candidates, &[]);
+        assert_eq!(usable.len(), 2, "重复与不成句的候选都要去掉：{usable:?}");
+        assert_eq!(usable[0].entry_id, "b");
+        assert_eq!(usable[1].entry_id, "d");
+
+        let picked = pick_prompt_line(&candidates, &[]).expect("有划线就必须能取到一句");
+        assert_eq!(picked.entry_id, "b", "一次一条，取时间上最近的一条");
+
+        let seen = vec!["他把灯留在窗台上。".to_owned()];
+        assert_eq!(
+            pick_prompt_line(&candidates, &seen).unwrap().entry_id,
+            "d",
+            "已提示过的句子不再出现"
+        );
+
+        assert!(
+            pick_prompt_line(&[], &[]).is_none(),
+            "没有划线时不显示任何提示"
+        );
+        // 中文短句不得被字符数阈值误杀（R15 §A8）。
+        assert_eq!(
+            usable_lines(&[line("s", "灯还亮着。", "2026-12-18T10:00:00Z")], &[]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn prompt_text_says_yesterday_only_when_it_was_yesterday() {
+        let yesterday = line("b", "他把灯留在窗台上。", "2026-12-18T10:00:00Z");
+
+        let zh = prompt_line_text(&yesterday, "2026-12-19", false);
+        assert!(zh.starts_with("你昨天划的那一句："), "{zh}");
+        assert!(zh.contains("「他把灯留在窗台上。」"), "{zh}");
+        let en = prompt_line_text(&yesterday, "2026-12-19", true);
+        assert!(
+            en.starts_with("The line you highlighted yesterday: "),
+            "{en}"
+        );
+
+        let today = prompt_line_text(&yesterday, "2026-12-18", false);
+        assert!(today.starts_with("你今天划的那一句："), "{today}");
+
+        let older = prompt_line_text(&yesterday, "2026-12-25", false);
+        assert!(older.starts_with("你在 12 月 18 日划的那一句："), "{older}");
+
+        let broken = line("z", "他把灯留在窗台上。", "not-a-date");
+        assert!(
+            prompt_line_text(&broken, "2026-12-19", false).starts_with("你划过的这一句："),
+            "日期不可解析时不得编造「昨天」"
+        );
+    }
+
+    #[test]
+    fn prompt_clip_keeps_a_whole_sentence_and_never_fabricates() {
+        assert_eq!(
+            clip_line("  他   把灯  留在窗台上。 "),
+            "他 把灯 留在窗台上。"
+        );
+        let long = format!("{}{}", "很长的一句话，".repeat(20), "结尾。");
+        let clipped = clip_line(&long);
+        assert!(
+            clipped.chars().count() <= PROMPT_LINE_MAX_CHARS + 2,
+            "{clipped}"
+        );
+        assert!(
+            clipped.ends_with('。') || clipped.ends_with("……"),
+            "{clipped}"
+        );
+    }
+
+    #[test]
+    fn prompt_lines_come_from_real_local_highlights_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let mut store = Store::open(root.clone()).unwrap();
+        store.install_sample().unwrap();
+        let db_path = root.join("glow.db");
+        assert!(
+            recent_highlight_lines(&db_path, 8).unwrap().is_empty(),
+            "没有划线时不显示任何提示"
+        );
+
+        let book_id = store.state.books[0].id.clone();
+        store
+            .add_highlight(
+                &book_id,
+                "他把灯留在窗台上。".into(),
+                "epubcfi(/6/4!/4/2,/1:0,/1:8)".into(),
+            )
+            .unwrap();
+
+        let lines = recent_highlight_lines(&db_path, 8).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].excerpt, "他把灯留在窗台上。");
+        assert!(!lines[0].book_title.is_empty());
+
+        let missing = dir.path().join("nope").join("glow.db");
+        assert!(recent_highlight_lines(&missing, 8).unwrap().is_empty());
+        assert!(!missing.exists(), "查询不得创建数据库");
+    }
+}
+
+#[cfg(all(test, feature = "ui-test"))]
+mod journal_draft_lock_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[gpui::test]
+    fn locked_journal_neither_reads_nor_writes_the_draft(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        write_journal_draft(dir.path(), "锁着的时候不许读。").unwrap();
+
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.store.state.journal_locked = true;
+            assert!(app.journal_draft_on_disk().is_none(), "锁态下不读草稿");
+            app.restore_journal_draft(window, cx);
+            assert!(
+                app.mood_input.read(cx).value().is_empty(),
+                "锁态下不得把草稿恢复进输入框"
+            );
+            assert!(!app.flush_journal_draft(cx), "锁态下不写草稿");
+        });
+        assert_eq!(
+            read_journal_draft(dir.path()).as_deref(),
+            Some("锁着的时候不许读。"),
+            "锁态下磁盘草稿原样保留"
+        );
+    }
+
+    #[gpui::test]
+    fn unlocked_journal_restores_the_draft_and_clears_it_after_saving(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        write_journal_draft(dir.path(), "写了一半的话").unwrap();
+
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.restore_journal_draft(window, cx);
+            assert_eq!(
+                app.mood_input.read(cx).value().as_str(),
+                "写了一半的话",
+                "重新打开手账时恢复草稿"
+            );
+
+            app.mood_input.update(cx, |state, cx| {
+                state.set_value("写了一半的话，还有下半。", window, cx)
+            });
+            assert!(app.flush_journal_draft(cx), "输入变化后落盘");
+            assert_eq!(
+                read_journal_draft(&app.store.root).as_deref(),
+                Some("写了一半的话，还有下半。")
+            );
+
+            app.settle_journal_draft("");
+            assert!(
+                read_journal_draft(&app.store.root).is_none(),
+                "保存成条目后清空草稿"
             );
         });
     }
