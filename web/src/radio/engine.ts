@@ -1,7 +1,11 @@
 import type { RadioBridgeState } from '../bridge.generated';
 import { RADIO_TELEMETRY_INDEX } from '../bridge.generated';
 import {
+  AMBIENT_IDLE_MIN_INTERVAL_MS,
+  AMBIENT_IDLE_TIME_SCALE,
   RadioFallback2DRenderer,
+  measureBackdropLuma,
+  publishBackdropLuma,
   resolveRadioScene,
   type RadioSceneKind,
 } from './fallback2d';
@@ -36,12 +40,21 @@ import { MOONLIT_CAUSTICS_FRAG_SHADER } from './shaders/moonlitCaustics';
 import { RAIN_GLASS_FRAG_SHADER, RAIN_MASK_FRAG_SHADER } from './shaders/rainGlass';
 import { fullscreenScene } from './scenes';
 
-/** Paused audio: the window keeps breathing at this fraction of the normal time scale. */
-const AMBIENT_IDLE_TIME_SCALE = 0.45;
-/** Paused audio: repaint at most this often (20 fps) so a paused radio stays cheap. */
-const AMBIENT_IDLE_MIN_INTERVAL_MS = 50;
-
 export type RadioRendererKind = 'webgl2' | 'canvas2d';
+
+/**
+ * Renderer strings that mean "no GPU": SwiftShader / llvmpipe today, and Microsoft WARP or the
+ * Basic Render Driver once Chromium replaces the SwiftShader WebGL fallback (Chrome Platform
+ * Status: "Remove SwiftShader fallback", desktop milestone 139, plus the Windows WARP experiment).
+ * `softwareGl` only ever lowers quality, so a false positive costs glass, never correctness.
+ */
+const SOFTWARE_RENDERER_RE =
+  /swiftshader|llvmpipe|softpipe|lavapipe|software|basic render|\bwarp\b|microsoft basic/i;
+
+/** Pure so a test can cover the renderer strings without a live context. */
+export function isSoftwareRendererName(name: string): boolean {
+  return SOFTWARE_RENDERER_RE.test(name);
+}
 
 export interface RadioTextRect {
   x: number; // WebGL UV bottom-left origin [0..1]
@@ -65,8 +78,14 @@ export interface RadioDebugSnapshot {
   frozen: boolean;
   backdropKind: string;
   stateRev: number;
-  /** True when WebGL runs on a software rasteriser (SwiftShader / llvmpipe): CSS glass stays in soft mode. */
+  /** True when WebGL runs on a software rasteriser (SwiftShader / llvmpipe / WARP): CSS glass stays in soft mode. */
   softwareGl: boolean;
+  /** Raw UNMASKED_RENDERER_WEBGL string, or "unavailable" when the debug extension is blocked. */
+  rendererString: string;
+  /** EWMA of the GPU fence latency in ms (the governor input); 0 on the Canvas2D fallback. */
+  gpuFrameMs: number;
+  /** 95th-percentile relative luminance of the backdrop picture, or null when none is showing. */
+  backdropLuma: number | null;
   /** Read-only Stage 08 diagnostics for zero-idle & video switching verification. */
   rafCount: number;
   videoState: 'idle' | 'loading' | 'ready' | 'error';
@@ -216,7 +235,6 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private hasExplicitResize = false;
 
   // Performance governor
-  private ewmaFrameMs = 16.0;
   private governorSamples = 0;
   private fastStreak = 0;
 
@@ -315,6 +333,10 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private linkOk = true;
   private lastGlError = 0;
   private softwareGl = false;
+  private rendererString = 'unavailable';
+  /** 95th-percentile relative luminance of the backdrop picture behind the glass (null = none). */
+  private backdropLuma: number | null = null;
+  private lastVideoLumaAt = 0;
 
   // WebGL2 GPU resources
   private uboData = new Float32Array(UBO_FLOAT_COUNT);
@@ -430,14 +452,29 @@ class WebGL2RadioRenderer implements RadioRenderer {
       const name = String(
         dbg ? this.gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : this.gl.getParameter(this.gl.RENDERER)
       );
-      this.softwareGl = /swiftshader|llvmpipe|software|basic render/i.test(name);
+      this.rendererString = name;
+      this.softwareGl = isSoftwareRendererName(name);
     } catch {
+      // The debug extension can be blocked by privacy settings: an unknown renderer is treated as
+      // hardware, and the GPU-fence governor is what protects the stage in that case.
+      this.rendererString = 'unavailable';
       this.softwareGl = false;
     }
   }
 
   get kind(): RadioRendererKind {
     return this.fallback ? 'canvas2d' : 'webgl2';
+  }
+
+  /**
+   * Measure the backdrop picture and publish it on the stage canvas, where `ui.ts` picks it up to
+   * size the lyric card mask. A picture that cannot be read is reported as "no backdrop", which
+   * keeps the cheap dark-stage floor.
+   */
+  private publishLuma(source: CanvasImageSource | null): void {
+    const luma = source ? measureBackdropLuma(source) : null;
+    this.backdropLuma = luma;
+    publishBackdropLuma(this.canvas, luma);
   }
 
   /** Backdrop modes rendered procedurally (no media texture). */
@@ -489,10 +526,22 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.warmed = true;
     try {
       this.ensurePrograms(this.getResolvedScene());
+      this.sampleGlError();
     } catch {
       // A failed warm-up must never break the stage: renderFrame retries lazily.
       this.warmed = false;
     }
+  }
+
+  /**
+   * `gl.getError()` flushes the pipeline and round-trips to the GPU process (MDN: an effect similar
+   * to `glFinish()`), so it is called only at warm-up, right after a program is linked, on context
+   * restore and by the debug snapshot — never once per frame.
+   */
+  private sampleGlError(): void {
+    if (this.contextLost || this.fallback) return;
+    const err = this.gl.getError();
+    this.lastGlError = err === this.gl.NO_ERROR ? 0 : err;
   }
 
   private getTimeScale(): number {
@@ -708,6 +757,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.hasBackdropTex = false;
       this.backdropKind = this.proceduralBackdrop() ?? 'none';
       this.uploadFallbackImagePixel();
+      this.publishLuma(null);
       this.syncLoopState();
       return;
     }
@@ -743,6 +793,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       if (!this.contextLost && !this.fallback) {
         this.uploadBitmapToTexture(bmp);
       }
+      this.publishLuma(bmp);
       this.syncLoopState();
     } catch (err) {
       if (
@@ -758,6 +809,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.hasBackdropTex = false;
       this.backdropKind = 'none';
       this.uploadFallbackImagePixel();
+      this.publishLuma(null);
       this.options.onBackdropError?.(err instanceof Error ? err.message : String(err));
       this.syncLoopState();
     }
@@ -787,6 +839,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.videoCommittedReadyState = 0;
       this.videoErrorCode = 0;
       this.uploadFallbackImagePixel();
+      this.publishLuma(null);
       this.syncLoopState();
       return;
     }
@@ -834,6 +887,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.videoErrorCode = errCode;
       this.videoLoadMs = Math.round(performance.now() - this.videoLoadStartedAt);
       this.uploadFallbackImagePixel();
+      this.publishLuma(null);
       this.options.onBackdropError?.(reason);
       this.syncLoopState();
     };
@@ -877,6 +931,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.backdropKind = this.proceduralBackdrop() ?? 'custom_video';
       this.videoLastTime = video.currentTime;
       this.videoHasNewFrame = false;
+      this.publishLuma(video);
+      this.lastVideoLumaAt = performance.now();
       this.recordVideoEvent(`ready:${eventName}:${vw}x${vh}:${this.videoLoadMs}ms`);
       this.syncLoopState();
       this.syncVideoPlayback();
@@ -1029,6 +1085,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.fallback.releaseMedia();
     } else if (!this.contextLost) {
       this.uploadFallbackImagePixel();
+      this.publishLuma(null);
     }
   }
 
@@ -1073,12 +1130,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       return this.fallback.getDebugSnapshot();
     }
     this.applyTelemetryWatchdog(performance.now(), 0);
-    if (!this.contextLost) {
-      const err = this.gl.getError();
-      if (err !== this.gl.NO_ERROR) {
-        this.lastGlError = err;
-      }
-    }
+    this.sampleGlError();
     const stopped =
       this.isReducedMotion() ||
       this.frozen ||
@@ -1100,6 +1152,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
       backdropKind: this.backdropKind,
       stateRev: this.stateRev,
       softwareGl: this.softwareGl,
+      rendererString: this.rendererString,
+      gpuFrameMs: this.gpuFrameMsEwma,
+      backdropLuma: this.backdropLuma,
       rafCount: this.rafCount,
       videoState: this.videoState,
       videoReadyState: this.videoEl?.readyState ?? 0,
@@ -1203,6 +1258,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     } else if (this.currentBitmap) {
       this.uploadBitmapToTexture(this.currentBitmap);
     }
+    this.sampleGlError();
     this.syncLoopState();
   };
 
@@ -1225,6 +1281,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
     const fresh = this.canvas.cloneNode(false) as HTMLCanvasElement;
     this.canvas.replaceWith(fresh);
     this.canvas = fresh;
+    // cloneNode copies attributes: the fresh canvas must not inherit the previous picture's luma.
+    this.publishLuma(null);
 
     const fb = new RadioFallback2DRenderer(fresh, this.options, this.contextLostCount);
     this.fallback = fb;
@@ -1302,6 +1360,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       gl.deleteProgram(program);
       return null;
     }
+    this.sampleGlError();
 
     const blockIdx = gl.getUniformBlockIndex(program, 'RadioUniforms');
     if (blockIdx !== gl.INVALID_INDEX) {
@@ -1721,9 +1780,21 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
   /** Fence of the frame currently in the GPU pipeline (null when the pipeline is idle). */
   private gpuFence: WebGLSync | null = null;
+  /** Wall clock at which the current fence was issued (start of the GPU frame-time sample). */
+  private fenceIssuedAt = 0;
+  /** EWMA of the GPU fence latency in ms: how long the GPU needed to finish a submitted frame. */
+  private gpuFrameMsEwma = 16.0;
+  /** EWMA of the animation-frame interval in ms (the display cadence the stage must keep up with). */
+  private rafIntervalMs = 16.7;
+  private lastPollAt = 0;
   /** Wall clock of the last frame rendered while the audio was paused (ambient throttle). */
   private lastAmbientFrameAt = 0;
 
+  /**
+   * True while the previous frame is still in the GPU pipeline. The first poll that sees the fence
+   * signalled closes the sample: the elapsed time since the fence was issued is the GPU frame time
+   * the governor needs (JS submission time says nothing about a GPU-bound stage).
+   */
   private gpuBusy(): boolean {
     if (!this.gpuFence) return false;
     const gl = this.gl;
@@ -1731,6 +1802,19 @@ class WebGL2RadioRenderer implements RadioRenderer {
     if (status === gl.TIMEOUT_EXPIRED) return true;
     gl.deleteSync(this.gpuFence);
     this.gpuFence = null;
+    const ms = performance.now() - this.fenceIssuedAt;
+    // A hidden or parked stage stops polling altogether, so a stale fence would report the whole
+    // away time as one frame: only a sample taken while the stage is really animating counts.
+    if (
+      ms > 0 &&
+      ms < 500 &&
+      this.active &&
+      !this.frozen &&
+      !this.isReducedMotion() &&
+      !this.isPageHidden()
+    ) {
+      this.gpuFrameMsEwma = this.gpuFrameMsEwma * (1 - EWMA_ALPHA) + ms * EWMA_ALPHA;
+    }
     return false;
   }
 
@@ -1739,6 +1823,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     const gl = this.gl;
     if (this.gpuFence) gl.deleteSync(this.gpuFence);
     this.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    this.fenceIssuedAt = performance.now();
     gl.flush();
   }
 
@@ -1763,6 +1848,15 @@ class WebGL2RadioRenderer implements RadioRenderer {
     if (this.destroyed || this.contextLost || this.fallback) return;
     const videoStarvationGuard = this.softwareGl && this.videoLoading;
     if (this.parked || this.isPageHidden() || videoStarvationGuard) return;
+    // Display cadence: the fence is polled once per animation frame, so this is the unit the GPU
+    // frame time is compared against.
+    if (this.lastPollAt > 0) {
+      const interval = now - this.lastPollAt;
+      if (interval > 0 && interval < 250) {
+        this.rafIntervalMs = this.rafIntervalMs * (1 - EWMA_ALPHA) + interval * EWMA_ALPHA;
+      }
+    }
+    this.lastPollAt = now;
     if (this.firstPaintPending) {
       // Allow the station text and controls to paint before the GPU driver
       // links the first scene. Some Windows drivers block the JS thread here.
@@ -1807,11 +1901,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
     this.applyTelemetryWatchdog(now, dt);
 
-    const t0 = performance.now();
     this.renderFrame(dt);
     this.markGpuFrame();
-    const frameCpuMs = performance.now() - t0;
-    this.stepPerformanceGovernor(frameCpuMs);
+    this.stepPerformanceGovernor();
 
     if (
       !this.destroyed &&
@@ -1825,15 +1917,21 @@ class WebGL2RadioRenderer implements RadioRenderer {
     }
   };
 
-  private stepPerformanceGovernor(frameCpuMs: number): void {
+  /**
+   * Render-scale governor. Its input is the GPU fence latency (`gpuFrameMsEwma`), not the JS time
+   * spent submitting commands: a GPU-bound stage submits in 1-3 ms and would never scale down.
+   * The fence is polled once per animation frame, so a healthy GPU reads at least one display
+   * interval and both thresholds are expressed relative to the measured cadence.
+   */
+  private stepPerformanceGovernor(): void {
     if (this.options.renderScaleLock !== undefined) return;
     this.governorSamples += 1;
-    this.ewmaFrameMs = this.ewmaFrameMs * (1 - EWMA_ALPHA) + frameCpuMs * EWMA_ALPHA;
+    const gpuMs = this.gpuFrameMsEwma;
 
-    if (this.ewmaFrameMs > 22.0) {
+    if (gpuMs > Math.max(24.0, this.rafIntervalMs * 1.5)) {
       // Extremely slow frames (software GL, overloaded GPU) converge in a few frames, not 20
-      const urgent = this.ewmaFrameMs > 80 || this.softwareGl;
-      const needed = urgent ? 3 : this.ewmaFrameMs > 40 ? 8 : 20;
+      const urgent = gpuMs > 80 || this.softwareGl;
+      const needed = urgent ? 3 : gpuMs > 40 ? 8 : 20;
       if (this.governorSamples < needed) {
         return;
       }
@@ -1842,7 +1940,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       if (idx !== -1) {
         idx = Math.min(RENDER_SCALE_STEPS.length - 1, idx + steps - 1);
         this.renderScale = RENDER_SCALE_STEPS[idx];
-        this.ewmaFrameMs = 16.0;
+        this.gpuFrameMsEwma = this.rafIntervalMs;
         this.governorSamples = 0;
         this.fastStreak = 0;
         this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
@@ -1852,12 +1950,13 @@ class WebGL2RadioRenderer implements RadioRenderer {
       return;
     }
 
-    if (frameCpuMs < 13.0) {
+    // GPU finishes inside one display frame: safe to give resolution back, conservatively.
+    if (gpuMs < this.rafIntervalMs * 1.25) {
       this.fastStreak += 1;
       if (this.fastStreak >= 90 && this.renderScale < 1.0) {
         this.renderScale = Math.min(1.0, Math.round((this.renderScale + 0.1) * 100) / 100);
         this.fastStreak = 0;
-        this.ewmaFrameMs = 12.0;
+        this.gpuFrameMsEwma = this.rafIntervalMs;
         this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
         this.renderFrame(0);
       }
@@ -2063,6 +2162,13 @@ class WebGL2RadioRenderer implements RadioRenderer {
         this.videoHasNewFrame = false;
         this.videoLastTime = this.videoEl.currentTime;
         this.uploadVideoToTexture(this.videoEl);
+        // A video can brighten after its first frame; re-measure at most every 2 s so the card
+        // mask follows the picture without turning the probe into per-frame work.
+        const nowMs = performance.now();
+        if (nowMs - this.lastVideoLumaAt > 2000) {
+          this.lastVideoLumaAt = nowMs;
+          this.publishLuma(this.videoEl);
+        }
       }
     }
 
@@ -2296,29 +2402,59 @@ class WebGL2RadioRenderer implements RadioRenderer {
         gl.bindTexture(gl.TEXTURE_2D, null);
       }
     }
-
-    const err = gl.getError();
-    this.lastGlError = err === gl.NO_ERROR ? 0 : err;
   }
 }
 
 export function createRadioRenderer(
   canvas: HTMLCanvasElement,
   options: RadioRendererOptions = {}
-): RadioRenderer {  const gl = canvas.getContext('webgl2', {
-    alpha: false,
-    antialias: false,
-    depth: false,
-    stencil: false,
-    preserveDrawingBuffer: true,
-    powerPreference: 'high-performance',
-  });
+): RadioRenderer {
+  // Context attributes, checked against MDN's WebGL best practices:
+  //  - alpha: true. MDN asks for this ("Avoid alpha:false, which can be expensive") because an RGB
+  //    back buffer may have to be emulated on an RGBA surface. Every pass that draws to the canvas
+  //    writes alpha 1.0 (shaders/*.ts final passes; only the FBO-only particle and mask passes write
+  //    0.0), so the stage stays a full-window opaque surface.
+  //  - preserveDrawingBuffer: true, kept on purpose. Nothing in the product reads the WebGL buffer
+  //    (the host captures the native window), but the verification harness samples the canvas from a
+  //    later animation frame; with `false` the buffer is already cleared there and every probe reads
+  //    black. The cost is a copy per presented frame, which MDN does not list as a hot spot.
+  //  - powerPreference: 'default', not 'high-performance'. The stage is a healing backdrop that can
+  //    run for hours and mostly idles at 20 fps; asking for the discrete GPU would trade battery for
+  //    nothing. Degradation is the governor's job (GPU fence latency -> renderScale).
+  let gl: WebGL2RenderingContext | null = null;
+  try {
+    gl = canvas.getContext('webgl2', {
+      alpha: true,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: true,
+      powerPreference: 'default',
+    });
+  } catch {
+    gl = null;
+  }
 
+  // Chromium is removing the automatic SwiftShader fallback (Chrome Platform Status, milestone
+  // 139), so context creation can simply fail on a machine without a GPU: the Canvas2D renderer is
+  // then the only stage, never a black window.
   if (!gl) {
     options.onRendererKindChange?.('canvas2d');
     return new RadioFallback2DRenderer(canvas, options, 0);
   }
 
-  options.onRendererKindChange?.('webgl2');
-  return new WebGL2RadioRenderer(canvas, gl, options);
+  try {
+    const renderer = new WebGL2RadioRenderer(canvas, gl, options);
+    options.onRendererKindChange?.('webgl2');
+    return renderer;
+  } catch (err) {
+    // A context that exists but cannot be initialised (allocation failure, driver quirk) must not
+    // take the whole page down with it. A canvas keeps its first context type forever, so the
+    // Canvas2D stage needs a fresh element in the same place.
+    console.error('[RadioWebGL2] WebGL2 stage init failed, falling back to Canvas2D', err);
+    const fresh = canvas.cloneNode(false) as HTMLCanvasElement;
+    canvas.replaceWith(fresh);
+    options.onRendererKindChange?.('canvas2d');
+    return new RadioFallback2DRenderer(fresh, options, 0);
+  }
 }

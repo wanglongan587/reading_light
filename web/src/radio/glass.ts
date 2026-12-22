@@ -149,7 +149,9 @@ export function createGlass(root: HTMLElement = document.documentElement): Glass
     for (const b of bindings) {
       if (mode === 'dispersion' && supported) {
         updateMap(b);
-        b.element.style.setProperty(STYLE_PROP, `url(#${b.id}) saturate(1)`);
+        // The displacement only bends the bevel; the interior still needs the frosted blur, or the
+        // panel shows a sharp picture and its text has to fight it with the mask alone.
+        b.element.style.setProperty(STYLE_PROP, `url(#${b.id}) blur(10px) saturate(1.2)`);
       } else {
         b.element.style.removeProperty(STYLE_PROP);
       }

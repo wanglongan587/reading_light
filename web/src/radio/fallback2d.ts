@@ -147,6 +147,68 @@ const SCENE_POOL: readonly RadioSceneKind[] = [
   'moonlit_caustics',
 ];
 
+/**
+ * Paused audio: the stage keeps breathing at this fraction of the normal time scale instead of
+ * freezing into a still (DESIGN §6.3). Shared by both renderers so Canvas2D and WebGL2 pause alike.
+ */
+export const AMBIENT_IDLE_TIME_SCALE = 0.45;
+/** Paused audio: repaint at most this often (20 fps) so a paused radio stays cheap (DESIGN §6.3). */
+export const AMBIENT_IDLE_MIN_INTERVAL_MS = 50;
+
+/** WCAG relative luminance of an sRGB triple, as specified in DESIGN §2.2. */
+export function relativeLuminance(rgb: readonly [number, number, number]): number {
+  const linear = (channel: number): number => {
+    const c = Math.min(1, Math.max(0, channel / 255));
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2]);
+}
+
+/** WCAG contrast ratio of two relative luminances (order-independent). */
+export function contrastRatio(a: number, b: number): number {
+  const lighter = Math.max(a, b);
+  const darker = Math.min(a, b);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/**
+ * 95th-percentile relative luminance of a backdrop picture, or null when it cannot be read
+ * (tainted source, allocation failure). The radio chrome publishes it on the stage canvas so the
+ * lyric card can raise its mask to whatever the picture behind it actually needs.
+ */
+export function measureBackdropLuma(source: CanvasImageSource): number | null {
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 32;
+    probe.height = 18;
+    const ctx = probe.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return null;
+    ctx.drawImage(source, 0, 0, probe.width, probe.height);
+    const data = ctx.getImageData(0, 0, probe.width, probe.height).data;
+    const samples: number[] = [];
+    for (let i = 0; i < data.length; i += 4) {
+      samples.push(relativeLuminance([data[i], data[i + 1], data[i + 2]]));
+    }
+    if (samples.length === 0) return null;
+    samples.sort((a, b) => a - b);
+    return samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Publish (or clear) the measured backdrop luminance on the stage canvas. `ui.ts` observes the
+ * attribute instead of polling, so no timer is involved.
+ */
+export function publishBackdropLuma(canvas: HTMLCanvasElement, luma: number | null): void {
+  if (luma === null || !Number.isFinite(luma)) {
+    delete canvas.dataset.backdropLuma;
+    return;
+  }
+  canvas.dataset.backdropLuma = luma.toFixed(3);
+}
+
 function stableFnv1a32(s: string): number {
   let hash = 2166136261;
   for (let i = 0; i < s.length; i++) {
@@ -234,6 +296,8 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   private animTime = 0;
   private lastStepTimeDelta = 0;
   private lastRafAt = 0;
+  /** Wall clock of the last frame drawn while the audio was paused (ambient throttle). */
+  private lastAmbientFrameAt = 0;
   private rafId: number | null = null;
   private rafCount = 0;
   private destroyed = false;
@@ -272,6 +336,8 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   private videoEvents: string[] = [];
 
   private contextLostCount = 0;
+  /** 95th-percentile relative luminance of the backdrop picture behind the glass (null = none). */
+  private backdropLuma: number | null = null;
   private densityScale = 1.0;
   private particles: Particle2D[] = [];
   private rainDrops: RainDrop2D[] = [];
@@ -377,15 +443,30 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     this.lastRippleTime = this.animTime;
   }
 
+  /**
+   * Measure the backdrop picture and publish it on the stage canvas, where `ui.ts` picks it up to
+   * size the lyric card mask (same contract as the WebGL2 stage).
+   */
+  private publishLuma(source: CanvasImageSource | null): void {
+    const luma = source ? measureBackdropLuma(source) : null;
+    this.backdropLuma = luma;
+    publishBackdropLuma(this.canvas, luma);
+  }
+
   private isReducedMotion(): boolean {
     return Boolean(this.state?.reduced_motion || this.osReducedMotionQuery?.matches);
   }
 
-  private isPausedIdle(): boolean {
+  /**
+   * True when the audio is not playing. Like the WebGL2 stage (DESIGN §6.3) the Canvas2D fallback
+   * does not freeze on a paused radio: it keeps breathing at AMBIENT_IDLE_TIME_SCALE, with audio
+   * drive and video backdrops switched off. Reduced motion, the freeze toggle, a parked stage and
+   * a hidden page still stop everything.
+   */
+  private isAmbientIdle(): boolean {
     if (!this.state) return true;
     const playing = Boolean(this.state.playing && !this.state.paused);
-    const breathe478 = this.state.lamp_mode === 'breathe_478';
-    return !playing && !breathe478;
+    return !playing && this.state.lamp_mode !== 'breathe_478';
   }
 
   private isPageHidden(): boolean {
@@ -400,13 +481,12 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   }
 
   private getTimeScale(): number {
-    if (this.isReducedMotion() || this.frozen || !this.active || this.isPausedIdle() || this.isPageHidden()) {
+    if (this.isReducedMotion() || this.frozen || !this.active || this.isPageHidden()) {
       return 0;
     }
     const preset = this.state?.visual.mood_preset ?? 'balanced';
-    if (preset === 'calm') return 0.55;
-    if (preset === 'expressive') return 1.35;
-    return 1.0;
+    const base = preset === 'calm' ? 0.55 : preset === 'expressive' ? 1.35 : 1.0;
+    return this.isAmbientIdle() ? base * AMBIENT_IDLE_TIME_SCALE : base;
   }
 
   setState(state: RadioBridgeState, stateRev: number): void {
@@ -422,7 +502,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     }
     this.syncLoopState();
     this.syncVideoPlayback();
-    if (this.isReducedMotion() || this.frozen || this.isPausedIdle() || !this.active) {
+    if (this.isReducedMotion() || this.frozen || !this.active) {
       this.lastStepTimeDelta = 0;
       if (!this.isPageHidden()) {
         this.drawFrame(0);
@@ -531,6 +611,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.bitmap?.close();
       this.bitmap = null;
       this.backdropKind = this.state?.visual.backdrop_mode === 'fluid' ? 'fluid' : 'none';
+      this.publishLuma(null);
       this.drawFrame(0);
       return;
     }
@@ -557,6 +638,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.bitmap?.close();
       this.bitmap = bmp;
       this.backdropKind = isCustom ? 'custom_image' : 'station_image';
+      this.publishLuma(bmp);
       this.drawFrame(0);
     } catch (err) {
       if (
@@ -570,6 +652,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.bitmap?.close();
       this.bitmap = null;
       this.backdropKind = 'none';
+      this.publishLuma(null);
       this.options.onBackdropError?.(err instanceof Error ? err.message : String(err));
     }
   }
@@ -584,6 +667,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
 
     if (!url) {
       this.backdropKind = this.state?.visual.backdrop_mode === 'fluid' ? 'fluid' : 'none';
+      this.publishLuma(null);
       this.drawFrame(0);
       return;
     }
@@ -613,6 +697,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.backdropKind = 'none';
       this.videoState = 'error';
       this.videoErrorCode = errCode;
+      this.publishLuma(null);
       this.videoLoadMs = Math.round(performance.now() - this.videoLoadStartedAt);
       this.options.onBackdropError?.(reason);
       this.drawFrame(0);
@@ -642,6 +727,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.videoFramesPresented += 1;
       this.backdropKind =
         this.state?.visual.backdrop_mode === 'fluid' ? 'fluid' : 'custom_video';
+      this.publishLuma(video);
       this.syncVideoPlayback();
       this.drawFrame(0);
     };
@@ -666,7 +752,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
   private syncVideoPlayback(): void {
     const video = this.videoEl;
     if (!video || !this.videoReady) return;
-    if (this.active && !this.isPageHidden() && !this.frozen && !this.isReducedMotion() && !this.isPausedIdle()) {
+    if (this.active && !this.isPageHidden() && !this.frozen && !this.isReducedMotion() && !this.isAmbientIdle()) {
       void video.play().catch(() => {
         // Autoplay restriction ignored for muted loop; first decoded frame still renders
       });
@@ -701,6 +787,7 @@ export class RadioFallback2DRenderer implements RadioRenderer {
     this.bitmap?.close();
     this.bitmap = null;
     this.backdropKind = this.state?.visual.backdrop_mode === 'fluid' ? 'fluid' : 'none';
+    this.publishLuma(null);
   }
 
   resize(width: number, height: number, dpr: number): void {
@@ -721,7 +808,6 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.isReducedMotion() ||
       this.frozen ||
       !this.active ||
-      this.isPausedIdle() ||
       this.isPageHidden();
     return {
       renderer: 'canvas2d',
@@ -739,6 +825,9 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       backdropKind: this.backdropKind,
       stateRev: this.stateRev,
       softwareGl: true,
+      rendererString: 'canvas2d',
+      gpuFrameMs: 0,
+      backdropLuma: this.backdropLuma,
       rafCount: this.rafCount,
       videoState: this.videoState,
       videoReadyState: this.videoEl?.readyState ?? 0,
@@ -767,8 +856,14 @@ export class RadioFallback2DRenderer implements RadioRenderer {
 
   private syncLoopState(): void {
     if (this.destroyed) return;
+    // A paused radio is not a frozen radio (DESIGN §6.3): only reduced motion, the freeze toggle,
+    // a parked stage, a hidden page and a state-less stage stop the loop.
     const shouldAnimate =
-      this.active && !this.isPageHidden() && !this.frozen && !this.isReducedMotion() && !this.isPausedIdle();
+      this.state !== null &&
+      this.active &&
+      !this.isPageHidden() &&
+      !this.frozen &&
+      !this.isReducedMotion();
     if (!shouldAnimate) {
       this.lastStepTimeDelta = 0;
       if (this.rafId !== null) {
@@ -794,11 +889,17 @@ export class RadioFallback2DRenderer implements RadioRenderer {
       this.isPageHidden() ||
       this.frozen ||
       this.isReducedMotion() ||
-      this.isPausedIdle()
+      this.state === null
     ) {
       this.lastStepTimeDelta = 0;
       return;
     }
+    // Paused audio: keep the window breathing, but at ~20 fps (same throttle as the WebGL2 stage).
+    if (this.isAmbientIdle() && now - this.lastAmbientFrameAt < AMBIENT_IDLE_MIN_INTERVAL_MS) {
+      this.rafId = requestAnimationFrame(this.onRaf);
+      return;
+    }
+    this.lastAmbientFrameAt = now;
     this.rafCount += 1;
     const dt = Math.min(0.05, Math.max(0.001, (now - this.lastRafAt) / 1000));
     this.lastRafAt = now;
