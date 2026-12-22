@@ -407,7 +407,10 @@ enum Action {
     RadioPickCustomBackdrop,
     RadioClearCustomBackdrop,
     // Phase 1 V1.0 Core Experience
+    // 首启不再有遮罩：这两个动作保留给旧状态迁移与测试，不再构造。
+    #[allow(dead_code)]
     OnboardingStep(u8),
+    #[allow(dead_code)]
     OnboardingPickCatalog(String),
     ShelfTab(ShelfTab),
     ShelfMoodPick(String),
@@ -4722,10 +4725,12 @@ impl Render for ReadingApp {
         {
             root = root.child(toast);
         }
-        // Blocking root-level Onboarding locks sidebar and entire shell
+        // 首启隐私说明是就地便签（不阻塞）：它排在弹层之下，弹层照常渲染，
+        // 所以首启期间命令面板、阅读空间等弹层依然可用。
         if !self.store.state.privacy_seen {
             root = root.child(self.render_welcome(&t, cx));
-        } else if let Some(modal) = &self.active_modal {
+        }
+        if let Some(modal) = &self.active_modal {
             let modal_el = match modal {
                 ActiveModal::Confirm(confirm) => self.render_confirm(&t, confirm, cx),
                 ActiveModal::QuoteCard(draft) => self.quote_card_modal(draft, cx),

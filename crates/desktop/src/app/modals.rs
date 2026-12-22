@@ -132,303 +132,60 @@ impl ReadingApp {
         )
     }
 
+    /// 首启的就地隐私说明（不阻塞）。
+    ///
+    /// 首屏即书房：进入程序就看到书房与示范短篇，这条说明只是书房右上角一张可关闭的便签，
+    /// 不盖住内容、不阻断点击。点「知道了」写入 `privacy_seen`（跳过语义与状态迁移不变）。
+    /// 只在书房页、且没有弹层时出现；正在读书或开着弹层时不打扰。
     #[inline(never)]
     pub(super) fn render_welcome(&self, t: &ReadingTheme, cx: &Context<Self>) -> AnyElement {
-        let step = self.onboarding_step.min(2);
-        let mut steps_bar = h_flex().gap_2().items_center();
-        for (idx, label_zh, label_en) in [
-            (0u8, "1 · 选书房", "1 · Space"),
-            (1u8, "2 · 挑一本书", "2 · Pick a Book"),
-            (2u8, "3 · 安心启程", "3 · Local-First"),
-        ] {
-            let active = step == idx;
-            steps_bar = steps_bar.child(self.pill_button(
-                self.tr(label_zh, label_en),
-                None,
-                active,
-                Action::OnboardingStep(idx),
-                cx,
-            ));
+        if self.page != Page::Shelf || self.active_modal.is_some() {
+            return div().into_any_element();
         }
-
-        let step_body = match step {
-            0 => v_flex()
-                .gap_4()
-                .child(self.heading(
-                    self.tr("30 秒布置你的微光书房", "Set up your reading room in 30 seconds"),
-                    self.tr("挑一间今晚想待着的书房。", "Choose a room for tonight’s reading."),
-                    self.tr(
-                        "每一套都是原创微光空间，带专属配色与纸张氛围，随时可一键切换。",
-                        "Each original Glow Space pairs custom paper tones and atmosphere, switch anytime.",
-                    ),
-                ))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(self.pill_button(
-                            self.tr("晴空旧书房 · 蓝天流云", "Sunlit Study · Clouds"),
-                            Some(IconName::Cloud),
-                            t.id == "forest",
-                            Action::PickTheme(0),
-                            cx,
-                        ))
-                        .child(self.pill_button(
-                            self.tr("夏风樟树下 · 林荫", "Camphor Shade · Breeze"),
-                            Some(IconName::Leaf),
-                            t.id == "totoro",
-                            Action::PickTheme(4),
-                            cx,
-                        ))
-                        .child(self.pill_button(
-                            self.tr("浅海晚风号 · 黄昏", "Evening Tide · Dusk"),
-                            Some(IconName::BookOpen),
-                            t.id == "spirited",
-                            Action::PickTheme(5),
-                            cx,
-                        ))
-                        .child(self.pill_button(
-                            self.tr("雨夜灯笼巷 · 暖灯", "Lantern Alley · Rain"),
-                            Some(IconName::Flame),
-                            t.id == "lantern",
-                            Action::PickTheme(8),
-                            cx,
-                        ))
-                        .child(self.pill_button(
-                            self.tr("月夜星砂 · 暗夜沉思", "Moonlit Slate · Night"),
-                            Some(IconName::Moon),
-                            t.id == "prism",
-                            Action::PickTheme(3),
-                            cx,
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .flex_wrap()
-                        .child(
-                            self.button_with_icon(
-                                self.tr("下一步：挑一本书", "Next: Pick a Book"),
-                                IconName::ChevronRight,
-                                Action::OnboardingStep(1),
-                                cx,
-                            )
-                            .primary(),
-                        )
-                        .child(self.button_with_icon(
-                            self.tr("知道了，先坐一会儿", "Skip for Now"),
-                            IconName::BookOpen,
-                            Action::Privacy,
-                            cx,
-                        )),
-                )
-                .into_any_element(),
-            1 => {
-                let mut picks = h_flex().gap_2p5().flex_wrap();
-                for book in catalog::all_books().iter().take(4) {
-                    let cid = book.id.to_owned();
-                    picks = picks.child(
-                        v_flex()
-                            .id(SharedString::from(format!("onboard-book-{cid}")))
-                            .cursor_pointer()
-                            .w(px(266.))
-                            .p_3p5()
-                            .gap_1p5()
-                            .rounded_xl()
-                            .bg(rgb(hex(&t.background)).opacity(0.68))
-                            .border_1()
-                            .border_color(self.border_subtle())
-                            .hover(|s| s.border_color(rgb(hex(&t.accent)).opacity(0.65)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.act(
-                                    Action::OnboardingPickCatalog(cid.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_BODY))
-                                            .font_family(self.display_font())
-                                            .child(if self.locale().is_english() {
-                                                book.title.to_owned()
-                                            } else {
-                                                format!("《{}》", book.title)
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&t.accent)))
-                                            .child(if self.locale().is_english() {
-                                                format!("~{} min", book.minutes)
-                                            } else {
-                                                format!("约 {} 分钟", book.minutes)
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(format!("{} · {}", book.author, book.era)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .line_height(relative(1.5))
-                                    .text_color(rgb(hex(&t.text)).opacity(0.84))
-                                    .child(book.tagline),
-                            ),
-                    );
-                }
-                v_flex()
-                    .gap_4()
-                    .child(self.heading(
-                        self.tr("微光公版馆", "Glow public classics"),
-                        self.tr("点一本立即翻开，不必空着书架。", "Open a classic right away, with zero setup."),
-                        self.tr(
-                            "全部内置离线公版/原创作品，点击即可直接进入书页开始慢读。",
-                            "Built-in offline classics and original essays. Click any book to start reading.",
-                        ),
-                    ))
-                    .child(picks)
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .flex_wrap()
-                            .child(self.button(
-                                self.tr("上一步", "Back"),
-                                Action::OnboardingStep(0),
-                                cx,
-                            ))
-                            .child(
-                                self.button_with_icon(
-                                    self.tr("下一步：隐私承诺", "Next: Privacy Promise"),
-                                    IconName::ChevronRight,
-                                    Action::OnboardingStep(2),
-                                    cx,
-                                )
-                                .primary(),
-                            )
-                            .child(self.button(
-                                self.tr("稍后自己导入", "Import My Own Later"),
-                                Action::Privacy,
-                                cx,
-                            )),
-                    )
-                    .into_any_element()
-            }
-            _ => v_flex()
-                .gap_4()
-                .child(self.heading(
-                    self.tr("本地优先", "Local-First"),
-                    self.tr("你的书与心事，只留在你手里。", "Your books and thoughts stay strictly yours."),
-                    self.tr(
-                        "书库、划线、手账与全文检索全部保存在本机离线存储；无广告、无强制登录、无打卡焦虑。",
-                        "Library, highlights, journal, and full-text search stay strictly local offline: no ads, no forced accounts, no streaks.",
-                    ),
-                ))
-                .child(
-                    div()
-                        .p_4()
-                        .rounded_xl()
-                        .bg(rgb(hex(&t.background)).opacity(0.62))
-                        .border_1()
-                        .border_color(self.border_subtle())
-                        .text_size(px(TEXT_BODY))
-                        .font_family(self.ui_font())
-                        .line_height(relative(1.7))
-                        .text_color(rgb(hex(&t.muted)))
-                        .child(self.tr(
-                            "仅当你主动触发 AI 共读、纸边释义或完读信润色时，才将当次最小片段发送给你配置的模型（支持本地 Ollama 完全离线）；平时零联网上传。",
-                            "Only when you explicitly invoke AI reflection, footnotes, or completion letters is the minimal excerpt sent to your chosen model (supports 100% offline Ollama).",
-                        )),
-                )
-                .child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .child(self.button(
-                            self.tr("上一步", "Back"),
-                            Action::OnboardingStep(1),
-                            cx,
-                        ))
-                        .child(
-                            self.button_with_icon(
-                                self.tr("进入我的微光书房", "Enter My Reading Room"),
-                                IconName::BookOpen,
-                                Action::Privacy,
-                                cx,
-                            )
-                            .primary(),
-                        ),
-                )
-                .into_any_element(),
-        };
-
         v_flex()
-            .id("welcome-onboarding-overlay")
-            .debug_selector(|| "welcome-onboarding-overlay".into())
-            .occlude()
+            .id("first-run-privacy-note")
+            .debug_selector(|| "first-run-privacy-note".into())
             .absolute()
-            .inset_0()
-            .size_full()
-            .p_6()
-            .items_center()
-            .justify_center()
-            .bg(self.modal_scrim())
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .top_6()
+            .right_6()
+            .w(px(320.))
+            .max_w_full()
+            .p_4()
+            .gap_2p5()
+            .rounded(px(8.))
+            .bg(rgb(hex(&t.paper)).opacity(0.98))
+            .border_1()
+            .border_color(self.border_strong())
+            .shadow_lg()
             .child(
-                v_flex()
-                    .id("welcome-onboarding-dialog")
-                    .occlude()
-                    .w(px(640.))
-                    .max_w_full()
-                    .max_h_full()
-                    .overflow_y_scroll()
-                    .p_7()
-                    .gap_5()
-                    .rounded_2xl()
-                    .bg(rgb(hex(&t.paper)).opacity(0.98))
-                    .border_1()
-                    .border_color(self.border_strong())
-                    .shadow_lg()
-                    .child(self.specular_line())
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        img("glow-icon.png")
-                                            .size(px(48.))
-                                            .object_fit(ObjectFit::Contain)
-                                            .rounded_2xl(),
-                                    )
-                                    .child(div()),
-                            )
-                            .child(steps_bar),
+                div()
+                    .text_size(px(TEXT_BODY))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.text)))
+                    .child(self.tr("本地优先", "Local-First")),
+            )
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .line_height(relative(1.6))
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(self.tr(
+                        "书库、划线、手账和检索都存在这台电脑上。只有你主动触发 AI 共读、纸边释义或完读信时，才把当次那一小段发给你的模型。",
+                        "Library, highlights, journal, and search stay on this machine. Only when you trigger AI reading, a footnote, or a completion letter is that one passage sent to your model.",
+                    )),
+            )
+            .child(
+                h_flex().w_full().justify_end().child(
+                    self.button_with_icon(
+                        self.tr("知道了", "Got it"),
+                        IconName::Check,
+                        Action::Privacy,
+                        cx,
                     )
-                    .child(step_body),
+                    .primary(),
+                ),
             )
             .into_any_element()
     }
@@ -3621,5 +3378,59 @@ impl ReadingApp {
                     .text_color(rgb(hex(&t.muted)))
                     .child(meta),
             )
+    }
+}
+
+#[cfg(all(test, feature = "ui-test"))]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn test_app(store: Store, window: &mut Window, cx: &mut Context<ReadingApp>) -> ReadingApp {
+        let mut app = ReadingApp::new(store, window, cx);
+        app.custom_mood_worker_override = true;
+        app.mood_worker = |text, _| {
+            Ok(EchoResult {
+                quotes: vec![],
+                reply: format!("测试回答：{text}"),
+                demo: false,
+            })
+        };
+        app
+    }
+
+    /// 隐私说明是就地便签：只在书房页、没有弹层时出现；点「知道了」写入 `privacy_seen`。
+    #[gpui::test]
+    fn privacy_note_is_in_place_dismissible_and_never_blocks(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+        // 首启：便签在书房里，没有遮罩；书房内容照常可点。
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("first-run-privacy-note").is_some());
+        assert!(cx.debug_bounds("welcome-onboarding-overlay").is_none());
+        assert!(cx.debug_bounds("shelf-empty-state").is_some());
+
+        // 开着弹层时不打扰：命令面板照常打开（首启不再锁住外壳）。
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::TogglePalette, window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("palette-overlay").is_some());
+        assert!(cx.debug_bounds("first-run-privacy-note").is_none());
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::TogglePalette, window, cx);
+        });
+
+        // 跳过语义不变：Action::Privacy 写入 privacy_seen，便签消失。
+        app.update_in(cx, |app, window, cx| {
+            assert!(!app.store.state.privacy_seen);
+            app.act(Action::Privacy, window, cx);
+            assert!(app.store.state.privacy_seen);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("first-run-privacy-note").is_none());
     }
 }
