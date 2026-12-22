@@ -1160,7 +1160,7 @@ function syncIframeCssVars(doc:Document){
  root.style.setProperty('--glow-ink',theme.text);
  root.style.setProperty('--glow-accent',theme.accent);
  root.style.setProperty('--glow-sb-thumb',thumb);
- root.style.setProperty('--glow-font',theme.font);
+ root.style.setProperty('--glow-font',bodyFontStack());
  root.style.setProperty('--glow-font-size',`${theme.font_size}px`);
  root.style.setProperty('--glow-line-height',`${theme.line_height}`);
  root.style.setProperty('--glow-width',`${theme.width}px`);
@@ -1170,7 +1170,11 @@ function syncIframeCssVars(doc:Document){
 function styles(){
  const value:Record<string,Record<string,string>>={
   'html':{'background':'var(--glow-paper) !important','scrollbar-color':'var(--glow-sb-thumb) var(--glow-paper)','scrollbar-width':'thin'},
-  'body':{'color':'var(--glow-ink) !important','background':'var(--glow-paper) !important','font-family':'var(--glow-font) !important','font-size':'var(--glow-font-size) !important','line-height':'var(--glow-line-height) !important','padding':'28px 36px !important','max-width':'min(var(--glow-width), 44em)','margin':'0 auto !important','overflow-wrap':'break-word','text-wrap':'pretty'},
+  'body':{'color':'var(--glow-ink) !important','background':'var(--glow-paper) !important','font-family':'var(--glow-font) !important','font-size':'var(--glow-font-size) !important','line-height':'var(--glow-line-height) !important','padding':'28px 36px !important','max-width':'min(var(--glow-width), 44em)','margin':'0 auto !important','overflow-wrap':'break-word','text-wrap':'pretty',
+   // Typographic discipline (R08): strict line-breaking rules, no punctuation squeezing, no
+   // synthetic bold / italic, real kerning. "chws" is switched off explicitly because Chromium
+   // applies the font's default chws and LXGW WenKai v1.53x has an out-of-bounds chws bug (#192).
+   'line-break':'strict','text-spacing-trim':'space-all','font-synthesis':'none','font-kerning':'normal','font-feature-settings':'"chws" 0'},
   'body *:not(pre):not(code):not(blockquote)':{'color':'var(--glow-ink) !important','background-color':'transparent !important','font-family':'inherit !important'},
   'p':{'line-height':'var(--glow-line-height) !important','margin-bottom':'0.95em !important'},
   'h1':{'font-size':'1.35em !important','font-weight':'500','margin':'1.6em 0 !important'},
@@ -1439,7 +1443,7 @@ async function applyTheme(inPlaceOnly=false){
  document.documentElement.style.setProperty('--muted-ink',mutedInk);
  document.documentElement.style.setProperty('--accent',theme.accent);
  document.documentElement.style.setProperty('--sb-thumb',thumb);
- document.documentElement.style.setProperty('--font',theme.font);
+ document.documentElement.style.setProperty('--font',bodyFontStack());
  document.documentElement.style.setProperty('--size',`${theme.font_size}px`);
  document.documentElement.style.setProperty('--leading',`${theme.line_height}`);
  document.documentElement.style.setProperty('--width',`${theme.width}px`);
@@ -1468,29 +1472,75 @@ function markBookStyleAlignment(doc:Document){
   else el.removeAttribute('data-glow-align');
  }
 }
+// Embedded reading fonts (assets/fonts, served at /fonts/<file> by the desktop shell). They are
+// declared under the family names the stacks already use, so a stack that only names
+// "LXGW WenKai" still gets Newsreader for Latin. General Punctuation (U+2000-206F) stays with the
+// CJK face on purpose: Chinese books need the full-width “” —— … forms.
+const EMBEDDED_LATIN_RANGE='U+0000-024F,U+1E00-1EFF';
+const EMBEDDED_CJK_RANGE='U+2000-27BF,U+2E00-2EFF,U+3000-30FF,U+3100-312F,U+3200-4DBF,U+4E00-9FFF,U+F900-FAFF,U+FE30-FE4F,U+FF00-FFEF,U+20000-2A6DF';
+const EMBEDDED_FONT_FILES=[
+ {file:'LXGWWenKaiLite-Regular.ttf',weight:400,latin:false},
+ {file:'LXGWWenKaiLite-Medium.ttf',weight:500,latin:false},
+ {file:'Newsreader16pt-Regular.ttf',weight:400,latin:true},
+ {file:'Newsreader16pt-Medium.ttf',weight:500,latin:true},
+] as const;
+const EMBEDDED_KAI_FAMILY='LXGW WenKai';
+const EMBEDDED_LATIN_FAMILY='Newsreader';
+function plainFamily(stack:string|undefined):string{
+ return (stack||'').split(',')[0].trim().replace(/^["']|["']$/g,'').toLowerCase();
+}
+// A font the reader imported (theme.font_url) keeps its own name; if that name collides with the
+// embedded family we must not shadow it with our faces.
+function embeddedKaiAllowed():boolean{
+ return !(theme?.font_url&&plainFamily(theme.font)===EMBEDDED_KAI_FAMILY.toLowerCase());
+}
+function embeddedFontCss():string{
+ const base=document.baseURI;
+ const rules:string[]=[];
+ for(const f of EMBEDDED_FONT_FILES){
+  const url=new URL(`fonts/${f.file}`,base).href;
+  const range=f.latin?EMBEDDED_LATIN_RANGE:EMBEDDED_CJK_RANGE;
+  const face=(family:string)=>`@font-face{font-family:"${family}";src:url("${url}") format("truetype");font-weight:${f.weight};font-display:swap;unicode-range:${range}}`;
+  if(embeddedKaiAllowed())rules.push(face(EMBEDDED_KAI_FAMILY));
+  if(f.latin)rules.push(face(EMBEDDED_LATIN_FAMILY));
+ }
+ return rules.join('\n');
+}
+function fontFormat(url:string):string{
+ return /\.woff2?($|\?)/i.test(url)?'woff2':(/\.otf($|\?)/i.test(url)?'opentype':'truetype');
+}
+// Body stack: the embedded Newsreader (Latin) + 霞鹜文楷 (CJK) lead, then whatever the host sent.
+// A font the reader imported (theme.font_url) stays first, exactly as before.
+function bodyFontStack():string{
+ const base=theme?.font||'serif';
+ if(theme?.font_url)return base;
+ return `"${EMBEDDED_LATIN_FAMILY}","${EMBEDDED_KAI_FAMILY}",${base}`;
+}
 async function syncIframeFont(doc:Document){
+ const rules=[embeddedFontCss()];
  if(theme?.font_url){
-  let style=doc.querySelector<HTMLStyleElement>('#glow-font');
-  if(!style){style=doc.createElement('style');style.id='glow-font';doc.head.append(style);}
-  const rule=`@font-face{font-family:"${theme.font}";src:url("${theme.font_url}")}`;
-  if(style.textContent!==rule){
-   style.textContent=rule;
-   if(doc.fonts){
-    const fontLoad=doc.fonts.load(`${theme.font_size}px "${theme.font}"`);
-    try{
-     await withTimeout(fontLoad,2500,t('字体','Font'));
-    }catch{
-     fontLoad.then(()=>{
-      if(!disposed&&rendition&&!relocating&&!isReaderHidden()){
-       const c=(rendition.getContents?.()||[]).find((item:any)=>item?.document===doc);
-       if(c)stabilizeAfterLateAsset(c);
-      }
-     }).catch(()=>{});
-    }
+  rules.push(`@font-face{font-family:"${theme.font}";src:url("${theme.font_url}") format("${fontFormat(theme.font_url)}");font-display:swap}`);
+ }
+ const css=rules.join('\n');
+ let style=doc.querySelector<HTMLStyleElement>('#glow-font');
+ if(!style){style=doc.createElement('style');style.id='glow-font';doc.head.append(style);}
+ if(style.textContent===css)return;
+ style.textContent=css;
+ if(!doc.fonts)return;
+ // Sample text spans both unicode ranges so both faces of the composite family are fetched.
+ const families=[EMBEDDED_LATIN_FAMILY,EMBEDDED_KAI_FAMILY,...(theme?.font_url?[theme.font]:[])];
+ const fontLoad=Promise.all(families.map(family=>doc.fonts.load(`${theme?.font_size??19}px "${family}"`,'微光阅读 Glow')));
+ try{
+  await withTimeout(fontLoad,2500,t('字体','Font'));
+ }catch{
+  // A font that arrives late (or never) must never block the page: keep the fallback rendering
+  // and only re-stabilise the layout if it does show up.
+  fontLoad.then(()=>{
+   if(!disposed&&rendition&&!relocating&&!isReaderHidden()){
+    const c=(rendition.getContents?.()||[]).find((item:any)=>item?.document===doc);
+    if(c)stabilizeAfterLateAsset(c);
    }
-  }
- }else{
-  doc.querySelector('#glow-font')?.remove();
+  }).catch(()=>{});
  }
 }
 async function prepareContent(content:any){
@@ -2889,7 +2939,7 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
     document.documentElement.style.setProperty('--muted-ink',mutedInk);
     document.documentElement.style.setProperty('--accent',theme.accent);
     document.documentElement.style.setProperty('--sb-thumb',thumb);
-    document.documentElement.style.setProperty('--font',theme.font);
+    document.documentElement.style.setProperty('--font',bodyFontStack());
     document.documentElement.style.setProperty('--size',`${theme.font_size}px`);
     document.documentElement.style.setProperty('--leading',`${theme.line_height}`);
     document.documentElement.style.setProperty('--width',`${theme.width}px`);

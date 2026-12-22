@@ -1,3 +1,50 @@
+/* Embedded stage fonts (assets/fonts, served at /fonts/<file>). The host sets --font-editorial at
+   runtime and always names "LXGW WenKai" first, so the Latin faces are declared under that family
+   too: the lyric card renders Latin in Newsreader and CJK in 霞鹜文楷 without touching the host
+   stack, and a font the user imported keeps its place ahead of both. */
+@font-face {
+  font-family: "LXGW WenKai";
+  src: url("fonts/LXGWWenKaiLite-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+2000-27BF, U+2E00-2EFF, U+3000-30FF, U+3100-312F, U+3200-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+20000-2A6DF;
+}
+@font-face {
+  font-family: "LXGW WenKai";
+  src: url("fonts/LXGWWenKaiLite-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-display: swap;
+  unicode-range: U+2000-27BF, U+2E00-2EFF, U+3000-30FF, U+3100-312F, U+3200-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FE30-FE4F, U+FF00-FFEF, U+20000-2A6DF;
+}
+@font-face {
+  font-family: "LXGW WenKai";
+  src: url("fonts/Newsreader16pt-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+0000-024F, U+1E00-1EFF;
+}
+@font-face {
+  font-family: "LXGW WenKai";
+  src: url("fonts/Newsreader16pt-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-display: swap;
+  unicode-range: U+0000-024F, U+1E00-1EFF;
+}
+@font-face {
+  font-family: "Newsreader";
+  src: url("fonts/Newsreader16pt-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+  unicode-range: U+0000-024F, U+1E00-1EFF;
+}
+@font-face {
+  font-family: "Newsreader";
+  src: url("fonts/Newsreader16pt-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-display: swap;
+  unicode-range: U+0000-024F, U+1E00-1EFF;
+}
+
 :root {
   color-scheme: dark;
   --bg-walnut: #16110e;
@@ -17,7 +64,7 @@
   --dur-ui: 160ms;
   --dur-popover: 180ms;
   --font-ui: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
-  --font-editorial: "LXGW WenKai", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "Noto Serif CJK SC", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  --font-editorial: "Newsreader", "LXGW WenKai", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "Noto Serif CJK SC", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
   --card-glass-alpha: 0.52;
 }
 

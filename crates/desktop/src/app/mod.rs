@@ -1793,9 +1793,26 @@ impl ReadingApp {
         };
         #[cfg(feature = "smoke-test")]
         let smoke = std::env::args().any(|a| a == "--smoke-test");
+        // Register the embedded reading fonts (assets/fonts) before the family list is read, so
+        // editorial text renders the same on every machine instead of whatever the system has.
+        // Skipped when the family is already known: every `App` would otherwise re-parse 28 MB.
+        if !cx
+            .text_system()
+            .all_font_names()
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(platform::EMBEDDED_EDITORIAL_FAMILY))
+        {
+            let _ = cx.text_system().add_fonts(
+                platform::EMBEDDED_FONTS
+                    .iter()
+                    .map(|(_, bytes)| std::borrow::Cow::Borrowed(*bytes))
+                    .collect(),
+            );
+        }
         let available_fonts = cx.text_system().all_font_names();
         let editorial_candidates: &[&str] = if cfg!(target_os = "windows") {
             &[
+                platform::EMBEDDED_EDITORIAL_FAMILY,
                 "LXGW WenKai",
                 "Source Han Serif SC",
                 "Noto Serif SC",
@@ -1805,6 +1822,7 @@ impl ReadingApp {
             ]
         } else if cfg!(target_os = "macos") {
             &[
+                platform::EMBEDDED_EDITORIAL_FAMILY,
                 "LXGW WenKai",
                 "Source Han Serif SC",
                 "Noto Serif SC",
@@ -1813,6 +1831,7 @@ impl ReadingApp {
             ]
         } else {
             &[
+                platform::EMBEDDED_EDITORIAL_FAMILY,
                 "LXGW WenKai",
                 "Source Han Serif SC",
                 "Noto Serif SC",
