@@ -34,6 +34,13 @@ html[data-dark="yes"][data-warm-filter="yes"] #warm-filter{opacity:1;background:
 .margin-mark[data-color="sage"]::before{background:var(--hl-sage)}
 .margin-mark[data-color="rose"]::before{background:var(--hl-rose)}
 .margin-mark[data-color="prism"]::before{background:var(--hl-prism)}
+/* Ink identity is never colour-only (WCAG 1.4.1 / DESIGN §2.2): amber keeps the pill, sage is a
+   square block, rose a triangle, dusk a diamond. The two clipped shapes lose the ring that
+   clip-path would cut away, so the button itself carries a hairline that follows the outline. */
+.margin-mark[data-color="sage"]::before{inline-size:6px;block-size:12px;border-radius:0}
+.margin-mark[data-color="rose"]::before{inline-size:9px;block-size:12px;border-radius:0;clip-path:polygon(50% 0,100% 100%,0 100%)}
+.margin-mark[data-color="prism"]::before{inline-size:9px;block-size:16px;border-radius:0;clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)}
+.margin-mark[data-color="rose"],.margin-mark[data-color="prism"]{filter:drop-shadow(0 0 1px color-mix(in oklab,var(--ink) 45%,transparent))}
 .margin-mark:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 /* Pure-CSS zero-reflow Zen Focus Mode floating micro-bars */
 #zen-bar{position:fixed;top:12px;left:50%;transform:translate(-50%,-12px);z-index:60;display:flex;align-items:center;justify-content:space-between;gap:16px;max-width:min(760px,calc(100vw - 28px));padding:6px 12px 6px 16px;border-radius:8px;border:1px solid color-mix(in oklab,var(--ink) 12%,transparent);background:color-mix(in oklab,var(--paper) 97%,var(--ink) 3%);box-shadow:0 8px 24px color-mix(in oklab,var(--ink) 10%,transparent);opacity:0;pointer-events:none;transition:opacity 160ms cubic-bezier(.22,1,.36,1),transform 160ms cubic-bezier(.22,1,.36,1);font:500 12.5px/1.2 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif}
@@ -62,7 +69,9 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
 #jump-back[hidden]{display:none}
 #jump-back-go{min-block-size:32px;max-width:min(70vw,440px);padding:5px 12px;border:0;border-radius:999px;background:transparent;color:var(--ink);font:inherit;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #jump-back-close{flex:none;display:inline-grid;place-items:center;min-inline-size:32px;min-block-size:32px;border:0;border-radius:999px;background:transparent;color:var(--muted-ink);font-size:15px;line-height:1;cursor:pointer}
-#jump-back-go:focus-visible,#jump-back-close:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+#jump-back-pin{flex:none;min-block-size:32px;padding:5px 10px;border:0;border-radius:999px;background:transparent;color:var(--muted-ink);font:inherit;cursor:pointer}
+#jump-back-pin[aria-pressed="true"]{color:var(--accent)}
+#jump-back-go:focus-visible,#jump-back-close:focus-visible,#jump-back-pin:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .sr-only{position:absolute;inline-size:1px;block-size:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;border:0}
 /* Tier 1: Micro-Ink Selection Bar (strictly 3 groups: 4 ink dots, offline footnote, margin echo) */
 #selection-pill{position:fixed;inset:auto;margin:0;z-index:55;display:none;align-items:center;gap:4px;padding:4px 8px;border-radius:8px;border:1px solid color-mix(in oklab,var(--ink) 14%,transparent);background:var(--paper);color:var(--ink);box-shadow:0 10px 28px color-mix(in oklab,var(--ink) 14%,transparent),0 1px 4px color-mix(in oklab,var(--ink) 8%,transparent);opacity:0;transform:translateY(4px) scale(.98);transition:opacity 140ms cubic-bezier(.22,1,.36,1),transform 140ms cubic-bezier(.22,1,.36,1),overlay 140ms allow-discrete,display 140ms allow-discrete;font:500 13px/1.2 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif}
@@ -77,6 +86,12 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
 .hl-dot[data-color="sage"]::before{background:var(--hl-sage)}
 .hl-dot[data-color="rose"]::before{background:var(--hl-rose)}
 .hl-dot[data-color="prism"]::before{background:var(--hl-prism)}
+/* Same four shapes as the margin marks, so a colour-blind, forced-colour or monochrome reader
+   can tell the inks apart without relying on hue. */
+.hl-dot[data-color="sage"]::before{border-radius:3px}
+.hl-dot[data-color="rose"]::before{border-radius:0;border:0;box-shadow:none;clip-path:polygon(50% 2%,98% 96%,2% 96%)}
+.hl-dot[data-color="prism"]::before{border-radius:0;border:0;box-shadow:none;clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)}
+.hl-dot[data-color="rose"],.hl-dot[data-color="prism"]{filter:drop-shadow(0 0 1px color-mix(in oklab,var(--ink) 45%,transparent))}
 .hl-dot:active::before{transform:scale(.94)}
 .pill-sep{display:block;inline-size:0;block-size:18px;border-inline-start:1px solid color-mix(in oklab,var(--ink) 12%,transparent);margin:0 2px}
 .pill-action{display:inline-flex;align-items:center;gap:5px;min-inline-size:32px;min-block-size:32px;border:0;border-radius:6px;background:transparent;color:var(--ink);padding:5px 9px;cursor:pointer;font:500 12.5px/1 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;letter-spacing:.01em;transition:background-color 140ms ease,color 140ms ease,transform 100ms ease}
@@ -109,12 +124,12 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
  .zen-btn-primary:hover{background:color-mix(in oklab,var(--accent) 88%,var(--ink) 12%);border-color:var(--accent)}
  .hl-dot:hover::before{transform:scale(1.16);box-shadow:0 0 0 3px color-mix(in oklab,var(--accent) 22%,transparent)}
  .pill-action:hover,#fn-close:hover{background:color-mix(in oklab,var(--accent) 12%,transparent)}
- .margin-mark:hover::before{inline-size:5px;opacity:1}
+ .margin-mark:hover::before{opacity:1;transform:scaleX(1.4)}
 }
 @media (pointer:coarse){
  .hl-dot,.margin-mark{min-inline-size:44px;min-block-size:44px}
  .zen-btn,.pill-action,#fn-close{min-block-size:44px;padding-inline:14px}
- #jump-back-go,#jump-back-close{min-block-size:44px;min-inline-size:44px}
+ #jump-back-go,#jump-back-close,#jump-back-pin{min-block-size:44px;min-inline-size:44px}
 }
 @supports not (scrollbar-color:auto){
  html,body,#reader,.epub-container{scrollbar-width:auto}
@@ -131,14 +146,17 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
  #reading-progress::-webkit-progress-bar{background:Canvas}
  #reading-progress::-webkit-progress-value,#reading-progress::-moz-progress-bar{background:Highlight}
  #zen-bar,#zen-bottom-bar,#selection-pill,#footnote-card,#status,#jump-back{background:Canvas;color:CanvasText;border:1px solid CanvasText;box-shadow:none}
- .zen-btn,.pill-action,#fn-close,#jump-back-go,#jump-back-close{background:ButtonFace;color:ButtonText;border:1px solid ButtonText;forced-color-adjust:auto}
+ .zen-btn,.pill-action,#fn-close,#jump-back-go,#jump-back-close,#jump-back-pin{background:ButtonFace;color:ButtonText;border:1px solid ButtonText;forced-color-adjust:auto}
  .zen-btn-primary{background:Highlight;color:HighlightText;border-color:Highlight}
  .pill-action svg{color:ButtonText}
  .pill-sep{border-inline-start-color:CanvasText}
  .hl-dot,.margin-mark{border:1px solid ButtonText;background:ButtonFace}
  .hl-dot::before,.margin-mark::before{forced-color-adjust:none;border-color:CanvasText;box-shadow:none}
- .pill-action:focus-visible,.hl-dot:focus-visible,.zen-btn:focus-visible,.margin-mark:focus-visible,#fn-close:focus-visible,#jump-back-go:focus-visible,#jump-back-close:focus-visible{outline:2px solid Highlight;outline-offset:2px}
+ /* The clipped triangle / diamond lose their hairline to clip-path, so the system text colour
+    outlines them here; the four shapes stay distinguishable without any author ink colour. */
+ .hl-dot[data-color="rose"],.hl-dot[data-color="prism"],.margin-mark[data-color="rose"],.margin-mark[data-color="prism"]{filter:drop-shadow(0 0 1px CanvasText)}
+ .pill-action:focus-visible,.hl-dot:focus-visible,.zen-btn:focus-visible,.margin-mark:focus-visible,#fn-close:focus-visible,#jump-back-go:focus-visible,#jump-back-close:focus-visible,#jump-back-pin:focus-visible{outline:2px solid Highlight;outline-offset:2px}
 }
 html[data-reduced-motion="yes"] *,html[data-reduced-motion="yes"] *::before,html[data-reduced-motion="yes"] *::after{transition:none!important;animation:none!important}
-html[data-reduced-motion="yes"] .zen-btn:active,html[data-reduced-motion="yes"] .pill-action:active,html[data-reduced-motion="yes"] .hl-dot:hover::before,html[data-reduced-motion="yes"] .hl-dot:active::before{transform:none!important}
-@media (prefers-reduced-motion:reduce){#reader,#warm-filter,#selection-pill,#footnote-card,.pill-action,.hl-dot,.hl-dot::before,.margin-mark,.margin-mark::before,#zen-bar,#zen-bottom-bar,.zen-btn,#jump-back{transition:none!important}.zen-btn:active,.pill-action:active,.hl-dot:hover::before,.hl-dot:active::before{transform:none!important}}
+html[data-reduced-motion="yes"] .zen-btn:active,html[data-reduced-motion="yes"] .pill-action:active,html[data-reduced-motion="yes"] .hl-dot:hover::before,html[data-reduced-motion="yes"] .hl-dot:active::before,html[data-reduced-motion="yes"] .margin-mark:hover::before{transform:none!important}
+@media (prefers-reduced-motion:reduce){#reader,#warm-filter,#selection-pill,#footnote-card,.pill-action,.hl-dot,.hl-dot::before,.margin-mark,.margin-mark::before,#zen-bar,#zen-bottom-bar,.zen-btn,#jump-back{transition:none!important}.zen-btn:active,.pill-action:active,.hl-dot:hover::before,.hl-dot:active::before,.margin-mark:hover::before{transform:none!important}}
