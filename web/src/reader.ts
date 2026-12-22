@@ -1868,7 +1868,7 @@ async function prepareContent(content:any){
 }
 function onKey(e:KeyboardEvent){
  // "Where am I" must win over the plain Ctrl+K palette shortcut (Thorium's Shift+Ctrl+K).
- if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='k'){e.preventDefault();announceWhereAmI();return;}
+ if((e.ctrlKey||e.metaKey)&&e.shiftKey&&(e.key.toLowerCase()==='k'||e.code==='KeyK')){e.preventDefault();announceWhereAmI();return;}
  if(e.key==='Escape'){
   // 「正在读」条可见时 Esc 关闭它（停止朗读），不叠加宿主 escape。
   if(ttsBarVisible){
@@ -1911,8 +1911,8 @@ function onKey(e:KeyboardEvent){
   }
   return;
  }
- if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();hideEcho();send({kind:'palette'});return;}
- if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='f'){e.preventDefault();hideEcho();send({kind:'zen_action',action:'search'});return;}
+ if((e.ctrlKey||e.metaKey)&&(e.key.toLowerCase()==='k'||e.code==='KeyK')){e.preventDefault();hideEcho();send({kind:'palette'});return;}
+ if((e.ctrlKey||e.metaKey)&&(e.key.toLowerCase()==='f'||e.code==='KeyF')){e.preventDefault();hideEcho();send({kind:'zen_action',action:'search'});return;}
  if(theme?.focus_mode&&(e.key==='F6'||(e.altKey&&e.key.toLowerCase()==='z'))){
   e.preventDefault();
   zenBar.querySelector<HTMLButtonElement>('.zen-btn')?.focus();
