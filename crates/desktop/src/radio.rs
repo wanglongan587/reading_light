@@ -367,7 +367,7 @@ pub fn stable_fnv1a(s: &str) -> u64 {
 pub fn station_default_scene(station_id: &str) -> &'static str {
     match station_id {
         "lofi-rain" | "offline-piano-rain" => "rain_glass",
-        "glow-night-talk" => "dust_particles",
+        "glow-night-talk" => "rain_glass",
         "deep-space-sleep" => "planet",
         "local-tape-fm" => "vinyl_orbit",
         "midnight-jazz" => "hearth_ember",
@@ -2992,7 +2992,7 @@ mod tests {
             station_default_scene("classical-nocturne"),
             "moonlit_caustics"
         );
-        assert_eq!(station_default_scene("glow-night-talk"), "dust_particles");
+        assert_eq!(station_default_scene("glow-night-talk"), "rain_glass");
         assert_eq!(station_default_scene("deep-space-sleep"), "planet");
         assert_eq!(station_default_scene("local-tape-fm"), "vinyl_orbit");
         for scene in [
@@ -3011,6 +3011,9 @@ mod tests {
             "pure_glass",
             "hearth_ember",
             "moonlit_caustics",
+            "leaf_shadows",
+            "tea_steam",
+            "candle_screen",
         ] {
             assert!(
                 glow_core::valid_radio_scene(scene),

@@ -109,6 +109,12 @@ export interface RadioCopy {
   sceneJellyfishDriftDesc: string;
   sceneSakuraDrift: string;
   sceneSakuraDriftDesc: string;
+  sceneLeafShadows: string;
+  sceneLeafShadowsDesc: string;
+  sceneTeaSteam: string;
+  sceneTeaSteamDesc: string;
+  sceneCandleScreen: string;
+  sceneCandleScreenDesc: string;
   moodLabel: string;
   moodCalm: string;
   moodBalanced: string;
@@ -272,6 +278,12 @@ const ZH_COPY: RadioCopy = {
   sceneJellyfishDriftDesc: '水母缓游 · 微光呼吸',
   sceneSakuraDrift: '樱落',
   sceneSakuraDriftDesc: '花瓣缓落 · 随风轻旋',
+  sceneLeafShadows: '叶影窗光',
+  sceneLeafShadowsDesc: '午后树影 · 纸面摇光',
+  sceneTeaSteam: '茶烟',
+  sceneTeaSteamDesc: '杯口三缕 · 缓慢散开',
+  sceneCandleScreen: '烛影屏风',
+  sceneCandleScreenDesc: '屏后烛火 · 竖格漏光',
   moodLabel: '时间张力',
   moodCalm: '微澜',
   moodBalanced: '匀息',
@@ -435,6 +447,12 @@ const EN_COPY: RadioCopy = {
   sceneJellyfishDriftDesc: 'Jellyfish pulsing in deep water',
   sceneSakuraDrift: 'Sakura Drift',
   sceneSakuraDriftDesc: 'Petals falling, slowly turning',
+  sceneLeafShadows: 'Leaf Shadows',
+  sceneLeafShadowsDesc: 'Afternoon foliage on sunlit paper',
+  sceneTeaSteam: 'Tea Steam',
+  sceneTeaSteamDesc: 'Three wisps rising from the cup',
+  sceneCandleScreen: 'Candle Screen',
+  sceneCandleScreenDesc: 'A candle behind a slatted screen',
   moodLabel: 'Motion cadence',
   moodCalm: 'Calm',
   moodBalanced: 'Balanced',

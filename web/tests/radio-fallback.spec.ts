@@ -210,7 +210,7 @@ test.describe('Living Sanctuary Radio Canvas2D Fallback', () => {
         (btn) => btn.dataset.scene ?? '',
       ),
     );
-    expect(allScenes).toHaveLength(24);
+    expect(allScenes).toHaveLength(27);
     const scenes = allScenes.filter((s) => s !== 'auto');
     for (let i = 0; i < scenes.length; i++) {
       const scene = scenes[i];

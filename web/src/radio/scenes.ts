@@ -9,6 +9,11 @@ import {
   SNOWFALL_HUSH_FRAG_SHADER,
   TIDE_LULL_FRAG_SHADER,
 } from './shaders/healing';
+import {
+  CANDLE_SCREEN_FRAG_SHADER,
+  LEAF_SHADOWS_FRAG_SHADER,
+  TEA_STEAM_FRAG_SHADER,
+} from './shaders/indoorLight';
 
 /**
  * Registry of the single-pass "healing" scenes.
@@ -32,6 +37,9 @@ export const FULLSCREEN_SCENES: Partial<Record<RadioSceneKind, FullscreenSceneDe
   tide_lull: { frag: TIDE_LULL_FRAG_SHADER, uniforms: ['uBackdropTex'] },
   jellyfish_drift: { frag: JELLYFISH_DRIFT_FRAG_SHADER, uniforms: ['uBackdropTex'] },
   sakura_drift: { frag: SAKURA_DRIFT_FRAG_SHADER, uniforms: ['uBackdropTex'] },
+  leaf_shadows: { frag: LEAF_SHADOWS_FRAG_SHADER, uniforms: ['uBackdropTex'] },
+  tea_steam: { frag: TEA_STEAM_FRAG_SHADER, uniforms: ['uBackdropTex'] },
+  candle_screen: { frag: CANDLE_SCREEN_FRAG_SHADER, uniforms: ['uBackdropTex'] },
 };
 
 export const FULLSCREEN_SCENE_KINDS = Object.keys(FULLSCREEN_SCENES) as RadioSceneKind[];

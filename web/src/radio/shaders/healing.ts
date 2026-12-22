@@ -54,7 +54,7 @@ vec3 hzFinish(vec3 col) {
 }
 `;
 
-function healingShader(body: string): string {
+export function healingShader(body: string): string {
   return `${GLSL_HEADER}
 ${GLSL_RADIO_UBO}
 ${GLSL_COMMON_HELPERS}
