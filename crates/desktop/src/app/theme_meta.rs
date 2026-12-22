@@ -221,18 +221,6 @@ impl ReadingApp {
             .opacity(if self.is_dark() { 0.34 } else { 0.24 })
             .into()
     }
-    /// Theme-derived book spine highlight seam (replaces hardcoded pure white).
-    pub(super) fn spine_highlight_color(&self) -> Hsla {
-        let t = self.theme();
-        let tint = if self.is_dark() {
-            hex(&t.text)
-        } else {
-            hex(&t.paper)
-        };
-        rgb(tint)
-            .opacity(if self.is_dark() { 0.16 } else { 0.24 })
-            .into()
-    }
     /// Unified theme-derived modal backdrop scrim (replaces scattered hardcoded dark overlays).
     pub(super) fn modal_scrim(&self) -> Hsla {
         let t = self.theme();
@@ -936,6 +924,12 @@ impl ReadingApp {
         let track_bg = Hsla::from(rgb(self.input_border_hex()).opacity(0.40));
         let track_border = Hsla::from(rgb(self.input_border_hex()).opacity(0.85));
         let fill_color = Hsla::from(rgb(hex(&t.accent)));
+        // 0% 的滑块拇指降到 `--muted-ink` 40%，只有非 0 才用强调色（round4 视觉·氛围浮层）。
+        let thumb_color = if frac > 0.0 {
+            fill_color
+        } else {
+            Hsla::from(rgb(hex(&t.muted)).opacity(0.40))
+        };
         let thumb_halo = Hsla::from(rgb(hex(&t.paper)));
         let ring_color = Hsla::from(rgb(hex(&t.accent)).opacity(0.32));
         let focus_for_click = focus_handle.clone();
@@ -1067,7 +1061,7 @@ impl ReadingApp {
                                 size(px(kr * 2.0), px(kr * 2.0)),
                             ),
                             corner_radii: Corners::all(px(kr)),
-                            background: fill_color.into(),
+                            background: thumb_color.into(),
                             border_widths: Edges::all(px(2.0)),
                             border_color: thumb_halo,
                             border_style: BorderStyle::Solid,
@@ -1214,19 +1208,21 @@ impl ReadingApp {
     ) -> Div {
         let t = self.theme();
         let accent_hex = hex(&t.accent);
+        // 选中态：文字强调色 + accent 8% 极浅底 + 1px 强调色左缘；
+        // 实心填充只留给「接着读」这类唯一主操作（round4 视觉·侧栏）。
         let foreground: Hsla = if active {
-            rgb(hex(&t.paper)).into()
+            rgb(accent_hex).into()
         } else {
             rgb(hex(&t.text)).into()
         };
         let background: Hsla = rgb(hex(&t.paper)).opacity(0.0).into();
         let hover: Hsla = if active {
-            shift_rgb(accent_hex, if self.is_dark() { 0.08 } else { -0.07 }).into()
+            rgb(accent_hex).opacity(0.12).into()
         } else {
             self.hover_surface()
         };
         let pressed: Hsla = if active {
-            shift_rgb(accent_hex, if self.is_dark() { -0.08 } else { -0.14 }).into()
+            rgb(accent_hex).opacity(0.18).into()
         } else {
             self.active_surface()
         };
@@ -1263,26 +1259,12 @@ impl ReadingApp {
             .relative()
             .w_full()
             .rounded(px(10.))
-            .border_1()
-            .border_color(if active {
-                rgb(accent_hex).opacity(0.85)
-            } else {
-                rgb(0x000000).opacity(0.0)
-            })
-            .when(active, |this| this.bg(rgb(accent_hex)).shadow_xs())
-            .child(button)
             .when(active, |this| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(5.))
-                        .top(px(10.))
-                        .w(px(3.))
-                        .h(px(18.))
-                        .rounded_full()
-                        .bg(rgb(hex(&t.paper)).opacity(0.92)),
-                )
+                this.bg(rgb(accent_hex).opacity(0.08))
+                    .border_l_1()
+                    .border_color(rgb(accent_hex))
             })
+            .child(button)
     }
     #[allow(dead_code)]
     pub(super) fn mood_button(&self, mood: &str, active: bool, cx: &Context<Self>) -> Div {
@@ -1361,7 +1343,8 @@ impl ReadingApp {
                 div()
                     .text_size(px(TEXT_DISPLAY))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .font_family(self.editorial_font())
+                    // 同级页面标题统一用 `display_font()`（与手账、旅程、书列标题一致）。
+                    .font_family(self.display_font())
                     .line_height(relative(1.28))
                     .text_color(rgb(hex(&self.theme().text)))
                     .child(title.to_owned()),

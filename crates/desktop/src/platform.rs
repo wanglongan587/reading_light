@@ -730,17 +730,29 @@ fn reader_builder(
                 }
                 _ => ("text/plain", None),
             };
+            // 字体也要每次回源校验：`max-age=3600` 会让应用升级后 WebView 继续用旧字体最多一小时
+            // （round4 P2-11）。改成 `no-cache` + 内容 ETag。
             let cache_control = if path.starts_with("fonts/") {
-                "public, max-age=3600"
+                "no-cache"
             } else {
                 "no-store"
             };
-            wry::http::Response::builder()
+            let etag = data.as_ref().map(|bytes| {
+                use sha2::{Digest, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(bytes.as_ref());
+                format!("\"{:x}\"", hasher.finalize())
+            });
+            let mut response = wry::http::Response::builder()
                 .status(if data.is_some() { 200 } else { 404 })
                 .header("Content-Type", mime)
                 .header("Access-Control-Allow-Origin", origin())
                 .header("Cache-Control", cache_control)
-                .header("X-Content-Type-Options", "nosniff")
+                .header("X-Content-Type-Options", "nosniff");
+            if let Some(etag) = etag {
+                response = response.header("ETag", etag);
+            }
+            response
                 .body(data.unwrap_or(Cow::Borrowed(&[])))
                 .expect("constant headers")
         })

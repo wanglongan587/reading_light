@@ -345,41 +345,34 @@ impl ReadingApp {
                 .into_any_element(),
         };
 
-        let swatches = h_flex()
-            .gap_1p5()
-            .items_center()
-            .child(
-                div()
-                    .size(px(12.))
-                    .rounded_full()
-                    .bg(rgb(hex(&t.background)))
-                    .border_1()
-                    .border_color(self.border_subtle()),
-            )
-            .child(
-                div()
-                    .size(px(12.))
-                    .rounded_full()
-                    .bg(rgb(hex(&t.paper)))
-                    .border_1()
-                    .border_color(self.border_subtle()),
-            )
-            .child(
-                div()
-                    .size(px(12.))
-                    .rounded_full()
-                    .bg(rgb(hex(&t.accent)))
-                    .border_1()
-                    .border_color(self.border_subtle()),
-            )
-            .child(
-                div()
-                    .size(px(12.))
-                    .rounded_full()
-                    .bg(rgb(hex(&t.text)))
-                    .border_1()
-                    .border_color(self.border_subtle()),
-            );
+        // 四颗色点里最浅的两颗加 1px `--muted-ink` 描边（round4 视觉·偏好设置）：
+        // 否则浅色点在卡底上实测只有 1.0–1.2:1，「四色」读成两色。
+        let swatch_colors = [
+            hex(&t.background),
+            hex(&t.paper),
+            hex(&t.accent),
+            hex(&t.text),
+        ];
+        let mut by_lightness = [0usize, 1, 2, 3];
+        by_lightness.sort_by(|a, b| {
+            let la = glow_core::theme::relative_luminance(swatch_colors[*a]);
+            let lb = glow_core::theme::relative_luminance(swatch_colors[*b]);
+            lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let lightest = [by_lightness[0], by_lightness[1]];
+        let muted_ink = rgb(hex(&active_theme.muted));
+        let swatches =
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .children(swatch_colors.iter().enumerate().map(|(index, color)| {
+                    let dot = div().size(px(12.)).rounded_full().bg(rgb(*color));
+                    if lightest.contains(&index) {
+                        dot.border_1().border_color(muted_ink)
+                    } else {
+                        dot.border_1().border_color(self.border_subtle())
+                    }
+                }));
 
         let mut footer_row = h_flex()
             .justify_between()
@@ -533,7 +526,7 @@ impl ReadingApp {
                 SettingsTab::SyncBackup,
                 "settings-tab-sync",
                 self.tr("同步与备份", "Sync & Backup"),
-                IconName::Database,
+                IconName::RefreshCw,
             ),
             (
                 SettingsTab::General,
@@ -620,6 +613,22 @@ impl ReadingApp {
                         h_flex()
                             .gap_2()
                             .items_center()
+                            // 页眉补一颗「返回 / 完成」（round4 视觉·偏好设置）。
+                            .child(
+                                self.button_with_icon_id(
+                                    "settings-back",
+                                    self.tr("完成", "Done"),
+                                    IconName::ArrowLeft,
+                                    Action::Page(Page::Shelf),
+                                    cx,
+                                )
+                                .ghost()
+                                .debug_selector(|| "settings-back".into()),
+                            )
+                            .child(
+                                h_flex()
+                            .gap_2()
+                            .items_center()
                             .px_3()
                             .py_1p5()
                             .rounded_full()
@@ -633,7 +642,8 @@ impl ReadingApp {
                                 div()
                                     .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&active_theme.accent)))
+                                    // 徽标文字用 --ink：强调色对胶囊底只有 4.01:1，不过 AA。
+                                    .text_color(rgb(hex(&active_theme.text)))
                                     .child({
                                         let report = glow_core::theme::audit_theme(active_theme);
                                         let ratio = report.text_on_paper;
@@ -645,6 +655,7 @@ impl ReadingApp {
                                     }),
                             ),
                     ),
+            ),
             )
             .child(tab_strip);
 
@@ -686,16 +697,6 @@ impl ReadingApp {
                                             .font_family(self.ui_font())
                                             .text_color(rgb(hex(&active_theme.text)))
                                             .child(self.tr("微光空间画廊", "Glow Space Gallery")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(hex(&active_theme.muted)))
-                                            .child(self.tr(
-                                                "晴空旧书房、夏风樟树下、浅海晚风号、山谷秘密花园、海港烘焙屋与雨夜灯笼巷 · 均满足高对比度护眼阅读",
-                                                "Sunlit Study, Camphor Shade, Evening Tide, Meadow Breeze, Harbor Bakery & Lantern Alley · WCAG calibrated",
-                                            )),
                                     ),
                             )
                             .child(scenic_row),

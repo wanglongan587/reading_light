@@ -728,7 +728,9 @@ impl ModalVoice {
     /// A mode whose period is shorter than the contact time simply is not driven hard,
     /// which is what makes strike hardness a contact time rather than a volume.
     fn excitation(&mut self) -> f64 {
-        if self.excite_age >= self.excite_len {
+        // release 期间不激励：此时 `self.spec` 已经是新敲击的 taps/amp，
+        // 再用旧的 excite_age/excite_len 驱动旧模态组会串音（round4 P2-1）。
+        if self.releasing || self.excite_age >= self.excite_len {
             return 0.0;
         }
         let k = self.excite_age;

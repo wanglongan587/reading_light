@@ -8,14 +8,12 @@ impl ReadingApp {
         snap: MotionSnapshot,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let dark = self.is_dark();
         let en = self.locale().is_english();
         let is_prism = self.is_prism();
         let active_mix = self.active_soundscape_mix();
         let audio_on = self.audio.is_some();
         let radio_on = self.radio_status.playing && !self.radio_status.paused;
         let mixer_open = self.is_mixer_open();
-        let theme_dot_color = hex(&t.accent);
 
         let ambient_label = if radio_on && self.page != Page::Radio {
             if !en && !self.radio_status.station_name.is_empty() {
@@ -182,28 +180,22 @@ impl ReadingApp {
             ));
         }
 
-        // Single Compact Bottom Ambient Status Capsule (Sound + Space Popover | Direct Late-Night Radio)
-        let ambient_capsule =
+        // 底部两行同一种行样式（round4 视觉·侧栏）：「静默氛围」与「偏好设置」都是裸行，
+        // 开关状态只用一颗强调色实心 / 空心点表达。
+        let ambient_row =
             h_flex()
                 .id("sidebar-ambient-capsule")
                 .debug_selector(|| "sidebar-ambient-capsule".into())
                 .w_full()
-                .min_h(px(36.))
-                .items_center()
+                .min_h(px(34.))
+                .px_2p5()
+                .py_1p5()
                 .rounded(px(8.))
-                .bg(if ambient_active {
-                    rgb(hex(&t.accent))
-                        .opacity(if dark { 0.18 } else { 0.11 })
-                        .into()
-                } else {
-                    self.subtle_surface()
-                })
-                .border_1()
-                .border_color(if ambient_active {
-                    Hsla::from(rgb(hex(&t.accent)).opacity(0.55))
-                } else {
-                    self.border_subtle()
-                })
+                .flex()
+                .items_center()
+                .gap_2()
+                .hover(|s| s.bg(self.hover_surface()))
+                .active(|s| s.bg(self.active_surface()))
                 .child(
                     h_flex()
                         .id("mixer-trigger")
@@ -218,13 +210,8 @@ impl ReadingApp {
                         .cursor_pointer()
                         .flex_1()
                         .min_w_0()
-                        .min_h(px(34.))
-                        .px_2()
-                        .gap_1p5()
+                        .gap_2()
                         .items_center()
-                        .rounded_l(px(7.))
-                        .hover(|s| s.bg(self.hover_surface()))
-                        .active(|s| s.bg(self.active_surface()))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
@@ -234,14 +221,8 @@ impl ReadingApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.act(Action::ToggleMixer, window, cx);
                         }))
-                        .child(
-                            div()
-                                .size(px(7.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(rgb(theme_dot_color)),
-                        )
-                        .child(Icon::new(ambient_icon).size(px(13.)).text_color(
+                        .child(self.ambient_state_dot(ambient_active))
+                        .child(Icon::new(ambient_icon).size(px(14.)).text_color(
                             if ambient_active {
                                 rgb(hex(&t.accent))
                             } else {
@@ -264,7 +245,6 @@ impl ReadingApp {
                                 .child(ambient_label),
                         ),
                 )
-                .child(div().w(px(1.)).h(px(18.)).bg(self.border_subtle()))
                 .child(
                     div()
                         .id("radio-trigger")
@@ -273,16 +253,11 @@ impl ReadingApp {
                         .aria_label(self.tr("深夜电台", "Late-Night Radio").to_owned())
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .size(px(34.))
-                        .rounded_r(px(7.))
+                        .size(px(26.))
+                        .rounded(px(6.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(if self.page == Page::Radio || radio_on {
-                            Hsla::from(rgb(hex(&t.accent)).opacity(if dark { 0.24 } else { 0.14 }))
-                        } else {
-                            Hsla::transparent_black()
-                        })
                         .hover(|s| s.bg(self.hover_surface()))
                         .active(|s| s.bg(self.active_surface()))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -297,58 +272,71 @@ impl ReadingApp {
                         )),
                 );
 
-        // Single Preferences row below the capsule
-        let settings_row = div()
-            .id("settings-trigger")
-            .debug_selector(|| "主题与设置".into())
-            .role(Role::Button)
-            .aria_label(self.tr("偏好设置", "Settings").to_owned())
-            .cursor_pointer()
-            .w_full()
-            .min_h(px(34.))
-            .px_2p5()
-            .py_1p5()
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .gap_2()
-            .bg(if self.page == Page::Themes {
-                Hsla::from(rgb(hex(&t.accent)).opacity(if dark { 0.20 } else { 0.12 }))
-            } else {
-                Hsla::transparent_black()
-            })
-            .hover(|s| s.bg(self.hover_surface()))
-            .active(|s| s.bg(self.active_surface()))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.act(Action::Page(Page::Themes), window, cx);
-            }))
-            .child(Icon::new(IconName::Settings2).size(px(14.)).text_color(
-                if self.page == Page::Themes {
-                    rgb(hex(&t.accent))
-                } else {
-                    rgb(hex(&t.muted))
-                },
-            ))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(TEXT_SM))
-                    .font_weight(FontWeight::MEDIUM)
-                    .font_family(self.ui_font())
-                    .text_ellipsis()
-                    .text_color(if self.page == Page::Themes {
+        // 偏好设置：与「静默氛围」同一种行样式；选中态与导航项一致。
+        let settings_active = self.page == Page::Themes;
+        let settings_row =
+            div()
+                .id("settings-trigger")
+                .debug_selector(|| "主题与设置".into())
+                .role(Role::Button)
+                .aria_label(self.tr("偏好设置", "Settings").to_owned())
+                .cursor_pointer()
+                .w_full()
+                .min_h(px(34.))
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .when(settings_active, |this| {
+                    this.bg(rgb(hex(&t.accent)).opacity(0.08))
+                        .border_l_1()
+                        .border_color(rgb(hex(&t.accent)))
+                })
+                .hover(|s| s.bg(self.hover_surface()))
+                .active(|s| s.bg(self.active_surface()))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.act(Action::Page(Page::Themes), window, cx);
+                }))
+                .child(Icon::new(IconName::Settings2).size(px(14.)).text_color(
+                    if settings_active {
                         rgb(hex(&t.accent))
                     } else {
-                        rgb(hex(&t.text))
-                    })
-                    .child(self.tr("偏好设置", "Settings")),
-            );
+                        rgb(hex(&t.muted))
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(TEXT_SM))
+                        .font_weight(FontWeight::MEDIUM)
+                        .font_family(self.ui_font())
+                        .text_ellipsis()
+                        .text_color(if settings_active {
+                            rgb(hex(&t.accent))
+                        } else {
+                            rgb(hex(&t.text))
+                        })
+                        .child(self.tr("偏好设置", "Settings")),
+                );
 
         sidebar
             .child(div().flex_1())
-            .child(ambient_capsule)
+            .child(ambient_row)
             .child(settings_row)
+    }
+
+    /// 氛围开关状态点：开 = 强调色实心，关 = 1px 强调色空心环（不用绿色、不用第二种颜色）。
+    pub(super) fn ambient_state_dot(&self, active: bool) -> Div {
+        let accent = rgb(hex(&self.theme().accent));
+        let dot = div().size(px(8.)).flex_shrink_0().rounded_full();
+        if active {
+            dot.bg(accent)
+        } else {
+            dot.border_1().border_color(accent)
+        }
     }
 
     #[inline(never)]
