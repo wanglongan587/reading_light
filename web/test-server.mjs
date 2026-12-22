@@ -871,7 +871,10 @@ http
       const target = path.join(fontsDir, name);
       try {
         const bytes = await readFile(target);
-        res.writeHead(200, corsHeaders(req, mimeForExt(target)));
+        // Test-only long cache: one browser context renders several chapter iframes and reopens the
+        // book, and re-reading 27.8 MB of embedded fonts per iframe pushed the reopen path past the
+        // 30 s reader-project timeout. The desktop shell serves the same bytes from memory.
+        res.writeHead(200, { ...corsHeaders(req, mimeForExt(target)), 'cache-control': 'public, max-age=3600' });
         if (req.method === 'HEAD') {
           res.end();
         } else {

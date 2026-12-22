@@ -39,7 +39,10 @@ export default defineConfig({
     {
       name: 'reader',
       testMatch: /reader\.spec\.ts/,
-      timeout: 30000,
+      // 60 s: the reopen/resize cases render several chapter iframes with the embedded 27.8 MB
+      // fonts served over HTTP by the test server (the desktop shell serves the same bytes from
+      // memory), which pushed the slowest case to ~29.5 s against the old 30 s budget.
+      timeout: 60000,
       use: {
         launchOptions: launchWithArgs(),
       },
