@@ -97,3 +97,28 @@
 - soundscape 听感（只有数值验证）。
 - 电台页在软件 GL 下加载内嵌字体的 20–25 s 卡顿（未在真机验证）。
 - shelf-craft / journey / journal 的原生窗口截图（各 lane 均未产出，本轮也未补拍）。
+
+
+## 6. 报告与最终状态的差异
+
+各 lane 报告（`docs/lanes/<key>.md`）写于合并前，与合并并过门禁后的最终状态有出入。本节只做对照，**不重写任何 lane 报告**。
+
+| lane 报告 | 报告里的说法 | 最终状态（2026-12-22 门禁后） |
+|---|---|---|
+| `quotecard.md` | 单测 / 样张 / 对比度复算三项均【已放弃】；UI 未接线 | 单测已由 resume 补齐并**跑通**（门禁 5：27 passed + 1 条样张导出用例默认忽略）；**样张仍未产出、对比度仍未人工复算、UI 仍未接线**——报告的这三项结论依然成立 |
+| `shelf-craft.md` | 3 条新测试红（2 条无 WebView2、1 条幻影 `import_btn`）；栈溢出「是否基线既有未验证」；`specular_line` 变成 dead code | 两条改为断言「动作已派发 / 入库正确」，幻影按钮改为按需构造，**三条全绿**；栈溢出**已判定为基线既有**（`4b65205` 与 main 在 1.75 MB 溢出 / 2 MB 通过，阈值相同），并在 `Taskfile::test:ui` 与 CI `gpui-ui` 显式设 `RUST_MIN_STACK=8388608`；`specular_line` 保留实现 + `#[allow(dead_code)]` 并写明理由 |
+| `journey.md` | 桌面 ui-test 5 条「已写未跑」；入口 B（`Ctrl+K`）未做；无截图 | 5 条**已跑通**（门禁 5），其中「Esc 恢复滚动位置」补了 40 条手账夹具；**`Ctrl+K`「手账 · 阅读旅程」已补**（`modals.rs`）；仍**无原生窗口截图** |
+| `journal.md` | 删除 3 条静态提示后「无划线时手账空态不显示任何提示」 | 保留「不预写鸡汤」行为，并**补了一句不含情绪引导的说明**（中英同步）；`journal_draft_on_disk` 的 cfg 收窄为 `all(test, feature = "ui-test")` |
+| `tts.md` | 600 ms 压低斜坡未落地 | **仍未落地**（声景只有布尔压低接口）；桥接的 6 个可选字段与 `BridgeEvent::TtsControl` 已登记进 DESIGN §7.1 |
+| `soundscape.md` | 全部改动只有统计 / 数值验证 | 结论不变（**听感待人工试听**）；另：`Mode` 里从未被读的 `freq/t60/gain` 已删除（报告未提） |
+| `radio-bugs.md` | 调速器未做真机验证；Canvas2D 回退与 WebGL2 暂停语义不一致 | 调速器**仍未做真机验证**；Canvas2D 回退**已与 WebGL2 对齐**（`fallback2d.ts` 的 `AMBIENT_IDLE_TIME_SCALE`），DESIGN §6.3 的「实现落差」条目按此标注为已被取代 |
+| `radio-scenes.md` | 着色器来源声明待补；`check-shader-origin` 曾因此红 | 声明**已补齐**（含 `common.ts`），门禁 9 通过（7 个文件齐全、0 违规） |
+| `typo.md` | 「需要别人配合」：`web/test-server.mjs` 没有 `/fonts/` 路由 | **已补**（`font/ttf`，从 `web/dist/fonts/` 提供）；6 张 reader 视觉基线随之更新并逐张看过 |
+| `reader-a11y.md` / `reader-motion.md` | `--project=reader` 全量回归未跑（lane 超时） | **已补跑**（门禁 8，三次完整全 project 运行中 `reader` 均通过） |
+| `shell.md` | Mica 未上线；窗口状态记忆已实现 | 结论不变（Mica 默认 Opaque）；窗口状态记忆由门禁 5 的 `window_state_tests::*` 覆盖，**真机恢复未验** |
+| `tooling.md` | `check-shader-origin` 在补声明前是红的 | 合并后**绿**；`verify-skills` 只有脚本入口，未收进 `Taskfile.yml` |
+
+**文档阶段的补充说明（2026-12-22）**
+
+- `DESIGN.md` 版本号常量（`crates/core/src/online.rs` 的 `DESIGN_SSOT_VERSION = "2.4"` 与两处 v2.4 文案）**本轮未动**，留作后续单独一条改动（改它需要同步改代码并重跑 core / ui 门禁）；因此 `DESIGN.md` 首行仍为 `v2.4`，正文按「v2.4 首行 + v2.5 就地修订」表述。
+- `AGENTS.md` 与 `.agents/skills/glow-design/SKILL.md` 已核对：原先在动效曲线上互相矛盾（`AGENTS.md` §2.1 写单一曲线，技能写位移 / 淡入两条曲线），已按 DESIGN §6.3 的 v2.5 令牌表统一；其余条文无冲突。仓库内的 `.agents/skills/` 不在 `scripts/verify-skills.mjs` 的基线范围内（基线只覆盖 `~/.agents/skills` 与 `~/.pi/agent/skills`），改动后该门禁仍为绿。

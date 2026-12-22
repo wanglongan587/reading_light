@@ -12,16 +12,25 @@
 - **书海门禁**：网络加固（单文件 ≤ 32MB、解压总量 ≤ 100MB、重定向 ≤ 3 且逐跳重验、仅 HTTPS、连接 ≤ 10s、总 ≤ 45s）与 `DESIGN.md` v2.4 未**同时**完成前，在线搜索与下载在命令层硬禁用并返回中文错误。
 - **慢读箱（Slow-Read Inbox）**：内置网页长文提纯剪藏器（自动剥离广告与侧边栏）、RSS 2.0 / Atom 1.0 慢读订阅、离线原创示范慢读流，以及逐篇勾选合订「微光周末慢读小报」EPUB。
 - **书架管理与定制**：支持阅读状态流转（想读 / 在读 / 已完读 / 搁置）、标签书单、内联书目编辑与自定义更换封面。
+- **首启零遮罩与空状态三条路径（第四轮）**：首启不再有三步遮罩，进入即书房，右上角一张可关闭的就地隐私便签；空库 / 首启首帧排印随包示范短篇，并给三条可执行路径（读这一段 / 载入公版示例 / 导入书籍）；公版馆新增「今晚想被怎样对待」四个情绪入口（只过滤不重排，不占书房首屏预算）。
+- **窗口状态记忆、封面工艺与去材质总开关（第四轮）**：位置 / 最大化 / 全屏 / 显示器记忆到 `window-state.json`（恢复前校验窗口完整落在某台显示器内，否则回退居中 1280×820）；封面圆角 6px、装订侧阴影与外侧暖晕各 ≤ 4%；主题「减少动效」、系统 `App::reduce_motion()` 与 `GLOW_EINK=1` 任一为真时封面材质全部不生成。**Mica 未上线**（默认 Opaque）。
 
 ### 2. 沉浸阅读、纸边注脚与防剧透共读
 - **九套原创「微光空间」主题**：含六套原创水彩阅读空间与三套经典光影空间，支持昼夜自然光影随动、护眼暖光滤镜、DIY 实时 WCAG 对比度检验及 `.glowtheme` 主题包安全预检导入/导出。
 - **阅读器核心体验**：全书检索（`Ctrl+F`）、多色持久化划线与批注、书签、实时排版调音台、专注模式与 30 秒冷启动治愈引导。
+- **内嵌字体与排版纪律（第四轮）**：正文与电台内嵌霞鹜文楷 Lite v1.530 与 Newsreader 16pt（Regular / Medium，**OFL-1.1**，许可文本 `assets/fonts/OFL-LXGWWenKai.txt` / `OFL-Newsreader.txt`，共 27.8 MB，不子集化），不依赖系统字体；正文统一 `line-break: strict`、`text-spacing-trim: space-all`、`font-synthesis: none`、`font-kerning: normal`、`font-feature-settings: "chws" 0`。
+- **阅读面可访问性与动效（第四轮）**：墨条键盘可达（`Alt+M` / `Shift+F10`）、键盘选文（`Alt+Shift+方向键`）、`Shift+Ctrl+K`「我在哪」播报、四色墨痕除颜色外各有形状、失败走 `role="alert"`；进 / 出分离曲线令牌（进入 140ms / 退出 100ms）、环境光改滚动驱动（不滚动 0 帧）、定位脉冲改离散台阶。
 - **纸边注脚与跨书记忆**：内置 112 词条离线文学与哲学词典（含古典意象与英文文学高频词）+ 纸边防剧透释义；选文回响通过本地 SQLite FTS5（CJK Bigram + BM25）离线召回跨书历史划线与手账记忆。
 - **防剧透 AI 共读（BYOK & 离线本地模型）**：支持 DeepSeek / 通义千问 / 硅基流动 / OpenAI / 本机离线 Ollama / LM Studio / llama.cpp 及自定义兼容 URL；严格按已读进度截断未来章节，提供前情提要、动态人物关系图谱、段落共读与完读信润色。
 
 ### 3. 声音、手账与知识流转
 - **双轨合规听书引擎**：离线系统语音 + 用户自配置的合规 `/audio/speech`（云端或本地 Kokoro）双轨伴听，支持分段磁盘缓存 `tts_cache/`、书页逐句高亮同步、智能压低声景与睡前 60 秒柔缓熄灯。
 - **6 轨程序化自然声景混音台 & 深夜电台**：纯本地实时音频合成（细雨 / 壁炉 / 微风 / 星穹 / 海轨 / 琴韵）与原创程序化治愈电台 + 本地私藏音频目录 + 自定义流 URL。
+- **听书逐句跟随与「正在读」状态条（第四轮）**：逐句跟随、下一句预取、单段容错（连续 3 段失败才停整本书）、句间 350 ms 静音；状态条仅听书时出现，不占书页常驻预算。**已知差距：600 ms 压低斜坡未落地。**
+- **声景（第四轮）**：Poisson 事件、频率相关衰减、风铃 5 模态合成、采样率感知粉噪。**只有统计 / 数值验证，听感待人工试听。**
+- **电台三新场景与舞台修正（第四轮）**：新增叶影窗光 / 茶烟 / 烛影屏风三个治愈场景（着色器为本项目自研并带来源声明），`auto` 在 `glow-night-talk` 落到 `rain_glass`；词卡遮罩按实测底景亮度求解到卡上文字 ≥ 4.5:1，Canvas2D 回退与 WebGL2 的暂停语义对齐。**调速器真机未验证。**
+- **手账草稿、提示语与阅读旅程（第四轮）**：草稿 800 ms 去抖自动保存（`<data>/journal-draft.txt`，不进 `state.json` / 同步 / 备份 / 导出，锁态不读不写）；提示语只来自本机最近的真实划线，无划线时只显示一句不含情绪引导的说明；新增**阅读旅程**回顾页（一句话开头、书脊墙、时间河流、句子墙、写给明年；零绩效数字、锁态不查询不渲染、`Esc` 原路返回），入口为手账「更多」与 `Ctrl+K`。**旅程导出已放弃。**
+- **书摘卡三模板与长图（第四轮）**：纸签 / 明信片 / 夜色三套模板与长图导出 API 已实现并有单测，但**未接线 UI、无人工样张**，本轮不作为可用能力。
 - **素纸微光手账与知识流转**：采用「左侧素纸即写 + 右侧纯净记忆时间线」双栏自适应布局（不强制前置情绪标签，屏蔽预写鸡汤模板，支持 5 秒删除撤销），将静读月历、4-7-8 呼吸室、跨时空重逢明信片、手账隐私锁收纳至右上角二级入口；全书末章底部内联展开「合上书，留一句话」完读纸签仪式（点选划线或手写寄语，生成零绩效编号纪念票根 PNG）；支持一键导出 **Obsidian Vault**、单书 Markdown 与 **Notion CSV**。
 - **全界面中英双语（ZH-CN / EN-US）**：书房、阅读器与全部抽屉、手账、设置卡、引导/票根/主题预检弹窗及 WebView 划词浮层均支持一键中英切换。
 
@@ -30,9 +39,9 @@
 - **本地健康诊断与完整备份中心**：内置 SQLite 完整性校验（`PRAGMA quick_check`）、FTS5 记忆索引重建、`VACUUM` 与冗余目录清理；支持一键导出/无损恢复便携式 `.glowbackup` 完整备份包（有同步密钥时自动全包加密）以及零隐私泄露的脱敏诊断报告 `.json`。
 - **移动端伴侣 C-ABI 内核桥（`crates/mobile-ffi`）**：零额外依赖的 panic-safe C-ABI + JSON 信封动态/静态库（`rlib`/`cdylib`/`staticlib`）与 C 头文件 `include/glow_mobile.h`，直接为 iOS (Swift)、Android (Kotlin/JNI) 与 Flutter (`dart:ffi`) 提供书架进度、通勤听书分段、离线纸边注脚、手账检索、每日重逢明信片小组件与零知识 E2EE 同步合并能力。
 
-## 生产设计基准与桌面架构（`DESIGN.md` v2.4）
+## 生产设计基准与桌面架构（`DESIGN.md` v2.4 首行 + v2.5 就地修订）
 
-**[`DESIGN.md`](DESIGN.md)（v2.4）是微光阅读唯一的生产视觉与交互规格基准**，配合 [`docs/UI_TRIAGE_CONTRACT.md`](docs/UI_TRIAGE_CONTRACT.md)（34 项功能留存契约）与 `crates/core/src/bridge.rs`（冻结 v1 Rust ↔ WebView 桥接契约）约束全仓生产代码：
+**[`DESIGN.md`](DESIGN.md)（首行 `v2.4` + v2.5 就地修订）是微光阅读唯一的生产视觉与交互规格基准**（首行版本号是 `crates/core/src/online.rs` 的在线找书门禁判据，改它须同步改代码常量并重跑 core / ui 门禁），配合 [`docs/UI_TRIAGE_CONTRACT.md`](docs/UI_TRIAGE_CONTRACT.md)（34 项功能留存契约）与 `crates/core/src/bridge.rs`（冻结 v1 Rust ↔ WebView 桥接契约）约束全仓生产代码：
 
 - **渲染边界与 0 FPS 静止态**：书房（`shelf.rs`）、手账（`mood_journal.rs`）、184px 精简侧栏（`sidebar.rs`）、偏好设置及所有原生抽屉与纸签全部由纯 Rust GPUI 渲染，静止态严格 0 FPS；正文独占单个 EPUB WebView，原生纸签与抽屉在 WebView 矩形之外分配互不相交的区域；深夜电台（`radio_view.rs` + `web/src/radio/`）独占全屏 `Page::Radio`，离开或遮挡时停帧且仅保留后台音频。
 - **书房 · 纸页续读**：184px 侧栏（进入书页自动收起，`Alt+M` / 左上角边缘按钮随时召回）+ 左下角统一氛围胶囊 + 真实连续原文续读纸页（空库首帧展示内置短篇可读首段），无统计横幅与重复书卡。
@@ -41,7 +50,7 @@
 
 ### 历史交互评审原型（`web/prototype/`）
 
-前期「一窗一页」体验评审原型保留在 `web/prototype/`（纯前端静态演示，不连接真实书库、AI 或账号），仅供历史设计脉络参考；**全部生产视觉与交互验收均以根目录 `DESIGN.md` v2.4 为唯一基准**。
+前期「一窗一页」体验评审原型保留在 `web/prototype/`（纯前端静态演示，不连接真实书库、AI 或账号），仅供历史设计脉络参考；**全部生产视觉与交互验收均以根目录 `DESIGN.md`（v2.4 首行 + v2.5 就地修订）为唯一基准**。
 
 ```bash
 cd web
@@ -80,6 +89,12 @@ task test:ui            # GPUI UI 回归测试（glow-reading --features ui-test
 task test:web           # WebView 阅读面 Playwright 套件（支持 GLOW_E2E_PORT / PW_CHROMIUM_PATH）
 task test:e2e           # glow-e2e 回环 Stub + 重启恢复集成测试
 task check:contracts    # Rust ↔ WebView 桥接契约漂移门禁（web/src/bridge.generated.ts）
+task check:web-dist     # web/dist 与 web/src 的一致性门禁（重建后逐字节比对）
+task check:shaders      # 电台着色器来源声明门禁（node scripts/check-shader-origin.mjs）
+task check:tokens-build # 令牌生成物是否与 design/tokens/glow.tokens.json 一致
+task check:contrast     # WCAG 2.2 对比度门禁
+task check:tokens       # 手写 Rust 颜色常量与令牌真源的漂移门禁
+node scripts/verify-skills.mjs   # 本机 skills 基线校验（漂移即退出码 1；未收进 Taskfile）
 task smoke:win          # Windows 原生冒烟测试（--features smoke-test，产物归档到 target/smoke-check/artifacts）
 task test:all           # 以上全部
 ```
@@ -93,6 +108,12 @@ cargo test -p glow-mobile-ffi --locked
 cargo test -p glow-reading --features ui-test --locked
 cargo test -p glow-e2e --locked
 cargo run -p glow-core --example export_bridge -- web/src/bridge.generated.ts && git diff --exit-code -- web/src/bridge.generated.ts
+node scripts/tokens-build.mjs --check
+node scripts/check-contrast.mjs
+node scripts/check-token-drift.mjs
+node scripts/check-shader-origin.mjs
+node scripts/verify-skills.mjs
+node scripts/check-generated-sync.mjs -- web/dist
 cargo build -p glow-reading --locked
 cargo run -p glow-core --example fixtures -- target/fixtures
 cd web && npm ci && npm run build && npx playwright install chromium && npm test
@@ -108,13 +129,17 @@ GitHub Actions CI（`.github/workflows/ci.yml`）按路径过滤拆成 `rust-cra
 - `crates/desktop`：GPUI 原生界面（模块化 `app/` 子模块）、WebView 桥接、双轨听书、程序化声景与深夜电台、AI 客户端、E2EE 同步客户端与 GPUI UI 回归测试。
 - `web`：TypeScript 阅读面、`epub.js` 渲染、划词浮层（双语）与位置/高亮/主题同步；`src/bridge.generated.ts` 由 `crates/core/src/bridge.rs` 经 ts-rs 生成，两端共享同一份桥接契约。
 - `e2e`：`glow-e2e` 集成测试 crate（`publish = false`）：本地回环 HTTP Stub + 真实客户端覆盖 E2EE 同步、防剧透 AI、TTS/OPDS/RSS 以及进程级重启（单实例锁、`state.json` → `glow.db` 迁移、`.glowbackup` 恢复）。
-- `assets`：原创短篇与场景插图、引用语料及来源说明。
+- `assets`：原创短篇与场景插图、引用语料及来源说明；`assets/fonts/` 为内嵌字体（霞鹜文楷 Lite / Newsreader 16pt，OFL-1.1，附许可文本）。
+- `.agents/skills/glow-design/SKILL.md`：项目级设计技能，是 `DESIGN.md` 的可执行摘要；与任何通用设计技能冲突时以 `DESIGN.md` 为准（`AGENTS.md` §0）。
+- `scripts/dev/capture-window.ps1`：原生窗口截图脚本（改原生面后按 `AGENTS.md` §6 用它真的看图，1280×820 与 1024×720 两档）。
 - `docs/ROADMAP.md`：Glow Reading 2.0 产品战略与演进蓝图。
 - `docs/research/`：治愈系阅读软件全网研究总纲与 9 份专题报告（产品、视觉、电台/听书、阅读器工程、AI 隐私、设计工作流、Skills/MCP、无障碍、中文阅读产品）。
 
 ### 设计研究、Skills 与 MCP
 
-- 研究总纲：[`docs/research/README.md`](docs/research/README.md)。
+- 研究总纲：[`docs/research/README.md`](docs/research/README.md)；第三轮总纲与本轮 13 条 lane 的落地状态见 [`docs/research/round3/README.md`](docs/research/round3/README.md)，门禁与裁决见 [`docs/lanes/GATES.md`](docs/lanes/GATES.md)。
+- **项目级技能**：[`.agents/skills/glow-design/SKILL.md`](.agents/skills/glow-design/SKILL.md) 是 `DESIGN.md` 的可执行摘要（组件树、首屏预算、令牌、0 FPS、门禁），任何改动 UI / 文案 / 动效 / 排版 / 颜色 / 图标 / 布局的任务先读它；它与 `AGENTS.md` 一致，冲突时以 `DESIGN.md` 为准。
+- **内嵌字体许可**：霞鹜文楷 Lite 与 Newsreader 16pt 均为 SIL OFL 1.1，许可文本随包（`assets/fonts/OFL-LXGWWenKai.txt`、`OFL-Newsreader.txt`）；字体不子集化、沿用原家族名。
 - 已在本机 Pi 环境安装全局设计 Skills：`frontend-design`（Anthropic，Apache-2.0）与 `ui-ux-pro-max` 系列（MIT）；它们位于 `~/.agents/skills/`，新会话自动发现。
 - 已在本机 `~/.pi/agent/mcp-adapter.json` 配置并验证两个本地 MCP 服务器：`playwright`（`@playwright/mcp@0.0.87`，25 tools）与 `chrome-devtools`（`chrome-devtools-mcp@1.16.0`，37 tools，已关闭遥测与 CrUX 上报）。`node "$HOME/.pi/agent/npm/node_modules/pi-mcp-adapter/cli.js" doctor` 显示全部 `ok`；运行中的旧会话需重启或 `/reload` 后出现。
 

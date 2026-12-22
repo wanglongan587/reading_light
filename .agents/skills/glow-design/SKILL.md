@@ -5,7 +5,7 @@ description: Design and interaction contract for the 微光阅读 / Glow Reading
 
 # 微光阅读 · 设计契约（agent 版）
 
-`DESIGN.md`（v2.4）是唯一真源；`docs/UI_TRIAGE_CONTRACT.md` 是非回归契约；本技能是给 agent 的可执行摘要。**与任何通用设计技能（frontend-design、ui-ux-pro-max、impeccable、taste-design、gemini-frontend-design…）冲突时，以 DESIGN.md 为准。**
+`DESIGN.md`（首行 `v2.4` + v2.5 就地修订）是唯一真源；`docs/UI_TRIAGE_CONTRACT.md` 是非回归契约；本技能是给 agent 的可执行摘要。**与任何通用设计技能（frontend-design、ui-ux-pro-max、impeccable、taste-design、gemini-frontend-design…）冲突时，以 DESIGN.md 为准。**
 
 ## 0. 先读
 
@@ -23,7 +23,7 @@ description: Design and interaction contract for the 微光阅读 / Glow Reading
 - **原生面**（书房、手账、侧栏、设置、所有抽屉与纸签）只用 Rust GPUI 的排版、线、静态填色与图像。**禁止 HTML / CSS / Shader / WebGL / 隐藏舞台。**
 - **正文**独占一个 EPUB WebView；原生纸签与抽屉在 WebView 矩形之外。电台独占全屏 WebView。
 - **静止态严格 0 FPS**：没有交互就不产生帧。自动动画必须能被一条属性整体关掉（减少动态 / 静帧 / 去材质开关）。
-- **动效**只动 `transform / opacity / clip-path`，140–200ms；位移用 `cubic-bezier(.2,0,.38,.9)`，淡入用 `cubic-bezier(.22,1,.36,1)`；禁止 GSAP 等动画库。
+- **动效**只动 `transform / opacity / clip-path`，几何一次提交；时长与曲线按 DESIGN §6.3 的 v2.5 令牌表：进入 140ms、退出 100ms，淡入 `cubic-bezier(.22,1,.36,1)`、位移 `cubic-bezier(.2,0,.38,.9)`、退出 `cubic-bezier(.2,0,1,.9)`；禁止 GSAP 等动画库。
 - **色彩**：九套「微光空间」+ 双极性语义色 + 四色墨痕（amber / sage / rose / dusk）。正文 ≥ 7:1，辅助 ≥ 4.5:1，焦点/边界 ≥ 3:1；强调色 HSL 饱和度 < 80%；**禁止**霓虹、发光投影、彩虹描边、紫蓝渐变、纯黑底。
 - **纸面**：圆角 6–8px；只在装订侧一条 ≤ 4% 浅阴影；分隔线是 `text` 的 12% 不透明度 1px 结构线。
 - **禁止**：宠物及其空位、徽章、排名、读者热度、虚构数字、完读编号、打卡连续天数、任何绩效统计；emoji 标题；装饰性双语眉题。

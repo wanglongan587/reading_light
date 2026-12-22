@@ -2,7 +2,7 @@
 
 给 coding agent 的项目契约。顺序：读本文件 → 读 `DESIGN.md` 相关章节 → 动手 → 跑第 6 节的门禁。
 
-**优先级**　用户当前指令 > `DESIGN.md` v2.4 > `docs/UI_TRIAGE_CONTRACT.md` > 本文件 > 任何 skill / MCP / 通用最佳实践。
+**优先级**　用户当前指令 > `DESIGN.md`（首行 `v2.4` + v2.5 就地修订） > `docs/UI_TRIAGE_CONTRACT.md` > 本文件 > 任何 skill / MCP / 通用最佳实践。
 
 ## 0　真源与生成物
 
@@ -10,6 +10,7 @@
 2. `crates/core/src/bridge.rs` 是冻结的 v1 契约（DESIGN §7.1）。不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`；既有结构上追加可选字段必须按 §7.1 的三个条件执行并重新生成契约。
 3. 生成物不得手改：`web/src/bridge.generated.ts`、`web/src/tokens.generated.css`、`crates/core/src/tokens.generated.rs`、`web/dist`。
 4. 结论必须来自真实渲染或原生窗口。读源码推断、类型检查通过、计数器代替实际帧，都不算证据（`docs/DESIGN_REVIEW.md` §4）。
+5. **项目级技能**　`.agents/skills/glow-design/SKILL.md` 是 `DESIGN.md` 的可执行摘要（组件树、首屏预算、令牌、0 FPS、门禁），任何改动 UI / 文案 / 动效 / 排版 / 颜色 / 图标 / 布局的任务先读它。它与本文件同源、条文一致；**两者冲突时以 `DESIGN.md` 为准**（本文件与该技能都不私自改规格）。已核对：本文件 §1–§7 与该技能无相互矛盾的条文，动效曲线一条已按 DESIGN §6.3 的 v2.5 令牌表对齐（见 §2.1）。
 
 ## 1　不许改的品牌识别
 
@@ -22,7 +23,7 @@
 
 ## 2　动效
 
-1. 只动 `transform` / `opacity` / `clip-path`；140–200ms，`cubic-bezier(0.22, 1, 0.36, 1)`；几何一次提交。
+1. 只动 `transform` / `opacity` / `clip-path`；几何一次提交。**曲线与时长以 DESIGN §6.3 的 v2.5 令牌表为准**：进入 140ms、退出 100ms，淡入 `--ease-out: cubic-bezier(.22,1,.36,1)`、位移 `--ease-move: cubic-bezier(.2,0,.38,.9)`、退出 `--ease-exit: cubic-bezier(.2,0,1,.9)`；本条原先的「140–200ms + 单一曲线」是 v2.4 之前的摘要，已被令牌表取代。
 2. 禁止 `transition: all`、逐帧改宽高 / 边距、呼吸式骨架、装饰光标、持续指针追踪、无条件自调度。
 3. 静止态严格 0 FPS（DESIGN §6.3，唯一例外是电台前台暂停呼吸）。减动时取消位移与缩放，只留 ≤ 100ms 淡入或立即呈现。
 4. 禁止引入 GSAP、anime.js、framer-motion、Lottie 等动效库（GSAP 是 no-charge 非开源许可，且与 §6.3 冲突）。

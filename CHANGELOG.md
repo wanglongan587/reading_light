@@ -4,17 +4,36 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 
 ## [Unreleased] · M2 书海
 
-### Added & Improved (2026-12-22, 第四轮：13 条 lane 落地并过全量门禁)
+### Added & Improved (2026-12-22, 第四轮：纸上有光)
 
-- **阅读字体内嵌（typo）**：正文与电台内嵌霞鹜文楷 / Newsreader（均为 OFL），`web/src/reader.css` 6 条 `@font-face`；测试服务器补上 `/fonts/` 静态路由后，Playwright 全部 project 与视觉基线都用真实字体渲染（`web/tests/__screenshots__/visual/` 的 6 张 reader 基线随之更新）。
-- **首启零遮罩 + 空状态三条路径（shelf-craft）**：三步遮罩改为书房右上角可关闭的就地隐私便签；空库 / 首启排印随包示范短篇与三条可执行路径（读这一段 / 载入公版示例 / 导入书籍）；公版馆新增「今晚想被怎样对待」四个情绪入口（只过滤不重排，不占书房首屏预算）。
-- **阅读旅程（journey）**：新增阶段回顾页——一句话开头、书脊墙、时间河流、句子墙、写给明年；零绩效数字、锁态不查询不渲染、Esc 原路返回并恢复手账滚动位置。入口：手账「更多」与 `Ctrl+K`「手账 · 阅读旅程」。
-- **手账（journal）**：书写区与时间线同用正文字体角色；草稿 800ms 去抖自动保存（`<data>/journal-draft.txt`，不进 `state.json` / 同步 / 备份 / 导出，锁态不读不写）；提示语只来自本机最近的真实划线，没有划线时只显示一句「还没有划线。读到想留下的一句，选中它，划线。」
-- **听书（tts）**：逐句跟随、下一句预取、单段容错与「正在读」状态条。**已知差距：600ms 压低斜坡未落地**（声景只有布尔压低接口），本轮不当作已实现。
-- **声景（soundscape）**：Poisson 事件、频率相关衰减、模态合成、采样率感知粉噪。**全部改动只有统计 / 数值验证，听感待人工试听。**
-- **书摘卡（quotecard）**：新增纸签 / 明信片 / 夜色三套模板与长图导出 API，quotecard 单测 27 条通过（尺寸、安全区、零绩效、实拍像素对比度；另有 1 条样张导出用例默认忽略）。**界面未接线、无人工看过的样张**，本轮不作为可用能力。
-- **电台（radio-scenes / radio-bugs）**：三个新治愈场景（默认舞台改雨窗）、舞台玻璃与词卡可读性、调速器修正。
-- **阅读面可访问性与动效（reader-a11y / reader-motion）**：墨条键盘可达、键盘选文、形状反馈、警报播报；进 / 出分离曲线令牌、环境光滚动驱动、脉冲去逐帧重算。
+13 条 lane 合并进 `main` 后的用户可见变化。每条写明「做了什么 / 落在哪个文件·函数 / 验证证据来自哪条门禁」；门禁编号、真实输出与已知差距见 [`docs/lanes/GATES.md`](docs/lanes/GATES.md)。本节取代此前同日的「13 条 lane 落地并过全量门禁」简报（内容并入，无删减）。
+
+- **设计门禁接线（tooling）**：设计门禁接进 `Taskfile.yml` 与 `.github/workflows/ci.yml`；新增 `scripts/check-shader-origin.mjs`（着色器来源声明 + 第三方特征否定断言）、`scripts/verify-skills.mjs`（本机技能基线校验），`scripts/check-generated-sync.mjs` 增加生成物与 HEAD / index 的逐字节比对（内嵌 TTF 按 `attr/-text` 只做字节比对，不套 EOL 归一化）；`AGENTS.md` 写下 agent 契约（真源顺序、门禁表、skills 使用边界）。证据：门禁 9 五条全绿（`check-contrast` 218 对 0 failing、`check-token-drift` 70 槽位 0 漂移、`check-shader-origin` 7 个着色器文件声明齐全、`verify-skills` 110 个技能 0 漂移）与门禁 10（`check-generated-sync -- web/dist` exit 0）。
+- **阅读字体内嵌与排版纪律（typo）**：正文与电台内嵌霞鹜文楷 Lite v1.530 与 Newsreader 16pt（Regular / Medium，OFL-1.1，许可文本在 `assets/fonts/`），`web/src/reader.css` 与 `web/src/radio/radio.css` 各 6 条 `@font-face`；正文补 `line-break: strict`、`text-spacing-trim: space-all`、`font-synthesis: none`、`font-kerning: normal`、`font-feature-settings: "chws" 0`；`web/test-server.mjs` 补 `/fonts/` 静态路由（`font/ttf`），Playwright 全部 project 用真实字体渲染。证据：门禁 8（`npm run build` + 全部 project 103 passed；`--project=visual` 的 6 张 reader 基线随之更新）。
+- **进 / 出分离曲线、环境光滚动驱动、脉冲离散台阶（reader-motion）**：`web/src/reader.css` 新增 `--ease-out` / `--ease-move` / `--ease-exit` 与 `--dur-enter: 140ms` / `--dur-exit: 100ms`；`web/src/reader.ts` 的 `ambientScrollDriven`（环境光改由滚动进度 scrub，不滚动 0 帧）与 `PULSE_STEP_ALPHAS`（定位脉冲改离散台阶 + 帧时钟释放，1.5s 语义与减动静态 2s 不变）；翻页 settle 改 6% 溶解 ≤ 120ms（减动 ≤ 100ms）。证据：门禁 8（`--project=reader` 与 `reader-motion.lane.spec.ts`）。
+- **墨条键盘可达、键盘选文、形状反馈、警报播报（reader-a11y）**：`web/src/reader.ts` 的 `Alt+M` / `Shift+F10`（焦点送进微墨条）、`Alt+Shift+←/→/↑/↓`（逐词 / 逐行选文）、`Shift+Ctrl+K`（「我在哪」礼貌播报，不新增可见控件）；`web/src/index.html` 的 `#status` 恒带 `aria-atomic="true"`，失败时切 `role="alert"`；四色墨痕除颜色外各有形状（`web/src/reader.css` 的 `.hl-dot[data-color]` / `.margin-mark[data-color]`）；回退条倒计时在悬停 / 聚焦时暂停并新增「不再自动消失」开关（`#jump-back-pin`）。证据：门禁 8（`--project=reader`、`--project=a11y`、`reader-a11y.lane.spec.ts`）。
+- **听书逐句跟随、预取、单段容错与「正在读」状态条（tts）**：`crates/core/src/bridge.rs` 的 `BridgeCommand::TtsHighlight` 追加 6 个可选字段（`index` / `total` / `state` / `rate` / `hint` / `sleep_remaining_secs`）与可选事件 `BridgeEvent::TtsControl`（线上 `tts_control`），均缺省不传、不改信封与 `BRIDGE_PROTOCOL_VERSION`；`web/src/index.html` 的 `#tts-bar`「正在读」条按需出现（仅听书时、不占书页常驻预算、不新增第二处进度）。证据：门禁 3（core 213 passed，含 `generated_typescript_bindings_are_up_to_date`）、门禁 7（契约零漂移）、门禁 8（`--project=reader` 与 `tts.lane.spec.ts`）。
+- **声景 Poisson 事件、频率相关衰减、模态合成、采样率感知粉噪（soundscape）**：`crates/desktop/src/soundscape.rs` 的 `poisson_gap_frames()`（事件按速率而非固定帧数触发）、频率相关衰减（van den Doel `d = 0.043f + 0.0014f^1.5`）、风铃 5 模态合成与「敲击硬度＝接触时长」、采样率无关的 `PinkFilter` 粉噪。证据：门禁 5（219 passed，含 soundscape 的统计 / 数值用例）。**听感待人工试听，见下方「未上线 / 已知差距」。**
+- **书摘卡三套模板与长图导出 API（quotecard）**：`crates/desktop/src/quotecard.rs` 新增纸签 / 明信片 / 夜色三套模板与 `render_template_png()` / `save_template_png()` / `render_long_png()` / `save_long_png()`（长图 3–8 条硬约束，超出直接报错不静默截断）。证据：门禁 5（quotecard 单测 27 passed + 1 条样张导出用例默认忽略）。**未接线 UI，见下方「未上线 / 已知差距」。**
+- **窗口状态记忆、封面工艺、去材质总开关（shell）**：`crates/desktop/src/main.rs` 的 `window-state.json`（version 1：`native` blob + `bounds` + `maximized` + `fullscreen` + `display_uuid`，恢复前校验窗口完整落在某台显示器内，否则回退居中 1280×820）；`crates/desktop/src/app/shelf.rs` 的 `cover_craft()`（封面圆角 6px、装订侧阴影与外侧暖晕各 ≤ 4%、暖晕锚点 `COVER_WARM_ANCHOR`）与 `cover_materials()`（主题「减少动效」/ `App::reduce_motion()` / `GLOW_EINK=1` 任一为真即不生成任何封面材质）。证据：门禁 5（`window_state_tests::*`、`shelf_cover_*`）与门禁 2（clippy `-D warnings`）。
+- **手账书写区字体、草稿自动保存、来自划线的提示语（journal）**：`crates/desktop/src/app/mood_journal.rs`（书写区改用正文角色；草稿 800ms 去抖落 `<data>/journal-draft.txt`，不进 `state.json` / 同步 / 备份 / 导出，锁态不读不写）与 `crates/core/src/journal_prompts.rs`（提示语只来自本机最近的真实划线，本地 FTS5、不联网、不调用模型、不预写安慰）。证据：门禁 5（`journal_draft_*` / `prompt_*` 用例）与门禁 3（core）。
+- **首启就地隐私便签、空状态三条路径、今晚选书行（shelf-craft）**：`crates/desktop/src/app/modals.rs` 的 `first-run-privacy-note`（书房右上角可关闭的就地便签，取代三步遮罩）；`crates/desktop/src/app/shelf.rs` 的 `open_demo_passage()` / `shelf-demo-read` / `shelf-demo-load-samples`（空库与首启的三条可执行路径：读这一段 / 载入公版示例 / 导入书籍）与 `tonight_pick()`（公版馆「今晚想被怎样对待」四个情绪入口，只过滤不重排、不占书房首屏预算）。证据：门禁 5（shelf 与 modals 用例，219 passed）。
+- **阅读旅程回顾页（journey）**：`crates/core/src/journey.rs`（五段数据：一句话开头、书脊墙、时间河流、句子墙、写给明年）与 `crates/desktop/src/app/journey.rs`（`open_journey()` / `return_from_journey()` / `journey_tier_color()`；零绩效数字、锁态不查询不渲染、`Esc` 原路返回并恢复手账滚动位置）；入口为手账「更多 → 阅读旅程」（`mood_journal.rs`）与 `Ctrl+K`「手账 · 阅读旅程」（`modals.rs`）。证据：门禁 3（core journey 用例）与门禁 5（`journey_ui_tests` 5 条）。
+- **电台三个新治愈场景与默认舞台改雨窗（radio-scenes）**：`web/src/radio/shaders/{leaf_shadows,tea_steam,candle_screen}.ts`（本项目自研，来源声明已补）、`web/src/radio/scenes.ts` 与 `web/src/radio/index.html` 的三个场景按钮；`auto` 在 `glow-night-talk` 落到 `rain_glass`（原 `dust_particles`）。证据：门禁 8（`--project=radio-webgl` / `radio-fallback` / `radio-scenes.lane.spec.ts`）与门禁 9（`check-shader-origin` 7 文件声明齐全、0 违规）。
+- **电台舞台玻璃、词卡可读性、调速器修正（radio-bugs）**：`web/src/radio/engine.ts` 与 `fallback2d.ts` 的 `AMBIENT_IDLE_TIME_SCALE`（Canvas2D 回退与 WebGL2 的暂停语义对齐）、`measureBackdropLuma()`；`web/src/radio/ui.ts` 的 `requiredCardMaskAlpha()` / `applyCardGlassFloor()`（词卡遮罩按实测底景亮度求解到卡上文字 ≥ 4.5:1）与 `applyFrozenState()`（静帧时停止时钟、歌词过渡改瞬时）。证据：门禁 8（`--project=radio-webgl` / `radio-fallback` / `radio-bugs.lane.spec.ts`）。**调速器真机未验证，见下方「未上线 / 已知差距」。**
+
+#### 未上线 / 已知差距
+
+- **书摘卡三模板与长图（quotecard）**：已实现但**未接线 UI**（`app/actions.rs` / `app/features.rs` 仍只调用既有 `save_png` / `save_ticket_png`，界面上不可达）；**样张未产出**（`dump_quotecard_shots` 默认忽略，从未用 `read` 看过任何图片）；**对比度未做人工复算**（只有单测里的实拍像素断言，深色「夜色」模板的合成表面列表未独立核对）。本轮不作为可用能力。
+- **旅程导出（journey）**：**已放弃**（R15 §S4-9 与文件所有权）。
+- **Mica 材质（shell）**：**未上线**（默认 Opaque；`GLOW_MICA=1` 仅供评估、`GLOW_NO_MICA=1` 强制关闭）。理由：根层不透明 → 无视觉收益；与静态 Backdrop / 对比度基线冲突；且实测与窗口状态恢复互斥。
+- **听书 600ms 压低斜坡（tts）**：**未落地**（声景侧只有布尔压低接口）。
+- **声景（soundscape）**：全部改动只有统计 / 数值验证，**听感待人工试听**。
+- **手账空态（journal）**：删除 3 条静态通用提示后，无划线时不再显示任何情绪引导；已补一句不含情绪引导的说明「还没有划线。读到想留下的一句，选中它，划线。」/「No highlights yet. When a line stays with you, select it and highlight it.」（`crates/desktop/src/app/mood_journal.rs`）。派生提示每进程会话只取一次、跨零点时「昨天」可能偏差数小时，未修。
+- **电台调速器（radio-bugs）**：**真机未验证**（只在软件 GL / Playwright 下跑过）。
+- **手账锁态通知面（journal）**：仅登记规格（锁态下通知不得显示手账正文、摘要、照片、条数或日期），本轮无通知实现。
+- **测试环境现象**：电台页在软件 GL（SwiftShader）下加载内嵌字体时主线程会卡 20–25 s（`web/tests/radio.spec.ts` 的 P1-13 `ready` 期限已放到 60s，断言未变）；真机 GPU 未验证。
+- **无原生窗口截图**：shelf-craft / journey / journal 三条 lane 均未产出截图，本轮也未补拍。
 
 ### Fixed & Improved (2026-12-22, 搜索命中可连续跳转)
 

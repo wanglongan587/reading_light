@@ -1,5 +1,7 @@
 # 微光阅读 · Glow Reading 交互设计规格 v2.4
 
+**2026-12-22　v2.5 就地修订（来源：第四轮 13 条 lane 落地）**　**首行版本号保持 `v2.4`**：`crates/core/src/online.rs` 的 `DESIGN_SSOT_VERSION = "2.4"` 与单测 `design_ssot_version_matches_design_md_first_line` 以**首行版本号**作为在线找书门禁判据（见 §3.4.10 与留存契约 S-12），改首行必须同步改代码常量与两处 v2.4 文案并重跑 core / ui 门禁，因此本轮不动首行；本文件版本按「v2.4 首行 + v2.5 就地修订」理解。已有条目与编号原样保留，本次只做三件事：① 按实现修订 §1.2 首启与空库构成、§2.2 墨痕形状与封面材质、§2.3 内嵌字体、§2.4 排版纪律、§3.1 空库三条路径、§3.2 状态消息与「我在哪」、§3.3 草稿 / 提示语 / 旅程入口、§3.5 回退条、§4.1 键盘契约、§6.1–§6.3 电台舞台与时间线、§7.1 桥接登记、§8 第 17 / 18 / 19 项；② 新增 §3.6「阅读旅程 · 阶段回顾页」与 §8 第 35 项；③ 把本轮**未落地**的增量（听书 600ms 压低斜坡、书摘卡接线、旅程导出、Mica 材质、手账锁态通知面）如实登记为待实现，不写成已实现。逐条裁决、证据与已知差距见 [`docs/lanes/GATES.md`](docs/lanes/GATES.md)。未修订之处仍以 v2.3 / v2.4 条文为准。
+
 **2026-12-13　桌面架构与交互验收基线**　简体中文 `zh-CN` 与英语 `en-US` 同等可用。本文规定下一步的实现与验收，不代表已有功能通过实测。能力编号对齐[留存契约 §4](docs/UI_TRIAGE_CONTRACT.md)，协议以 `crates/core/src/bridge.rs` 为准。尺寸均为逻辑 px，时间从触发事件起算。
 
 **2026-12-18　v2.4 就地修订（来源：M2「书海」落地）**　v2.3 的全部条目与编号原样保留。本次只新增 §1.2 的「书海入口」说明、§3.1 标签数量的一句修订与 §3.4「书海 · 在线找书」，并按 2026-12-18 实测合规证据收窄在线来源边界。未修订之处仍以 v2.3 条文为准。
@@ -38,6 +40,8 @@ GPUI Window
 ### 1.2　首屏预算与入口
 
 完成引导，无悬停、选文、展开层时，逐个计独立操作、输入、内容集合及进度。集合内每条只有一个展开目标。宽屏不加项，激活后出现的次级工具失焦即退。首次 `privacy_seen` 门控保留选空间、选书、隐私说明与跳过，跳过即见真实内容。
+
+**v2.5 就地修订（首启零遮罩 + 空库构成，以实现为准）**　首启不再有遮罩：进入即书房，右上角一张可关闭的**就地隐私便签**（`crates/desktop/src/app/modals.rs` 的 `first-run-privacy-note`，仅书房页且无弹层时出现，`Action::Privacy` 写 `privacy_seen` 后消失），原三步遮罩的 `welcome-onboarding-overlay` 不再存在；选空间移出首启（进入书房后从氛围胶囊 / 菜单 → 阅读空间 / `Ctrl+K`）。空库首屏为「菜单、示范卡、读这一段、载入公版示例、导入书籍、浏览微光公版馆」= **6**；首启为「菜单、示范卡、读这一段、载入公版示例、导入书籍、隐私便签」= **6**（首启不显示浏览公版馆）。公版馆新增「今晚想被怎样对待」四个情绪入口（`shelf.rs::tonight_pick`，公版馆内、只过滤不重排、不占书房首屏预算）。既有条文里「空库仅菜单、示范首段、导入、浏览公版馆」与「唯一主键『导入书籍』」按本条改写。
 
 | 场景 | 硬上限 | 默认构成 |
 |---|---:|---|
@@ -95,6 +99,10 @@ GPUI Window
 - 正文 `text/paper` **≥ 7.0:1**（AAA），辅助字、淡页眉页脚、强调字 **≥ 4.5:1**，`accent` 对 `paper` 和 `background` 均 ≥ 4.5:1，实心主键反用 `paper` 作字色。焦点、输入边界、滑块、滚动条与必要图形 **≥ 3:1**。对暖光、透明层、墨痕、悬停、禁用提示与退让后的最终合成色逐一验。先降装饰填色强度，再改用合格语义色或实底，仍失败阻止应用并列明不合格色对。不得直接降低辅助字到阈值以下。
 - 纸面圆角 `6–8px`，分隔用 `text` 的 12% 不透明度 `1px` 结构线，不能代替交互边界。仅装订侧一条浅阴影，外侧页角静态暖晕，均在文字区外、强度 ≤ 4%，强制颜色下移除。块间距 16px，不嵌套描边卡片。四色填充从亮 0.24 / 暗 0.30 起按对比回退，重叠不叠色，色标有名称及形状反馈。
 
+- **v2.5 就地修订（墨痕形状）**　四色除颜色外各有形状：琥珀＝圆 / 胶囊、苔藓＝方、干玫＝三角、暮蓝＝菱形；微墨条墨点与页边色标同形（`web/src/reader.css` 的 `.hl-dot[data-color]` 与 `.margin-mark[data-color]`），强制颜色下形状与系统描边必须保留，颜色不得作为唯一提示。
+- **v2.5 就地修订（封面工艺）**　书房封面外层圆角统一 6px；装订侧阴影与外侧暖晕各 ≤ 4%，暖晕色锚点 `0xd8a65a`（不随主题，`shelf.rs::COVER_WARM_ANCHOR`）；`crates/desktop/src/app/shelf.rs::cover_craft()` 按 DESIGN 的 ≤ 4% 执行，不采用更强的外部建议值。兜底封面上那条书脊压暗带按「书脊是封面图形、阴影是纸面材质」处理，本轮未改。
+- **v2.5 就地修订（去材质总开关）**　主题「减少动效」、系统 `App::reduce_motion()`、`GLOW_EINK=1` 三者任一为真时，封面阴影与暖晕**全部不生成**（`shelf.rs::cover_materials()`）：一条判断控制全部材质，不留半开状态。
+
 ### 2.3　排版与控件
 
 | 用途 | 字体与规格 | 约束 |
@@ -102,6 +110,8 @@ GPUI Window
 | 导航、表单、标签 | 系统无衬线，苹方 / 微软雅黑 UI / Noto Sans CJK SC，拉丁 Geist | 页题 24/600，分题 17/600，正文 14/400–500，辅助 13/500。首屏不小于 13px，其余不小于 12px |
 | 正文、切片、摘录、票根 | 霞鹜文楷或思源宋体，拉丁 Newsreader，回退 Songti SC / STZhongsong / Noto Serif CJK SC | 默认 19px、行距 1.85、版心 680px。范围 16–32px、1.5–2.2、540–820px。可用空间更小时收至实际宽度，不横向裁字 |
 | 时间戳、字数、进度、倒计时、频率与全部音频参数 | Web `font-variant-numeric: tabular-nums`，GPUI 用等宽数字特性或固定数字位宽 | 位数变化预留最大宽度。仅书内代码与原始地址、密钥输入可用等宽字族 |
+
+**v2.5 就地修订（内嵌字体，以实现为准）**　正文与电台的中文 / 拉丁字体**随程序内嵌**（`assets/fonts/`，OFL-1.1，许可文本 `OFL-LXGWWenKai.txt` / `OFL-Newsreader.txt`），不依赖系统字体：霞鹜文楷 **Lite** v1.530 与 Newsreader 16pt 的 Regular / Medium 静态 TTF，共 27.8 MB，不做子集化、沿用原家族名（Lite 不含谚文与较不常用汉字，生僻字回落系统字体）。`web/src/reader.css` 与 `web/src/radio/radio.css` 各 6 条 `@font-face`；通用标点 U+2000-206F 由中文字体负责（中文书里的引号、破折号、省略号保持全角），拉丁区间 U+0000-024F / U+1E00-1EFF 由 Newsreader 负责。原生侧以 `include_bytes!` 只内嵌一次，Web 协议 `/fonts/<file>` 与 `cx.text_system().add_fonts` 共用同一份常量。
 
 仅两套界面字体角色。禁用 Inter、SimSun、Times New Roman、Georgia、Garamond、Palatino。标题和提示只显示当前语言，英语用句首大写，说明不超过 65ch。禁装饰双语眉题、表情、宠物及其空位、火花、拖尾、虚构热度、统计徽章、读者排名和任何完读编号。
 
@@ -119,6 +129,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 | 断行 | 正文统一 `overflow-wrap: break-word` 与 `text-wrap: pretty` | 禁止 `overflow-wrap: anywhere` 与 `word-break: break-all`（会把英文单词从中间腰斩） |
 | 书籍体例 `book_style` | `BridgeTheme.book_style`（可选布尔，缺省不传即关闭）是唯一开关：开启时正文段落首行缩进 2em、两端对齐、段间距归零；关闭时保持 §2.3 的段距与左对齐 | 禁止体例改动字号、行距、版心、墨色与对比度；禁止为体例新增常驻控件或首屏项 |
 | 切换方式 | 与 §7.2「排版零闪白」同路：Rust 用 `configure` 下发完整 `theme`，正文原地更新 CSS 变量，保留 DOM、墨痕与 CFI | 禁止重新 `open`、清空容器、销毁 iframe 或另建正文 |
+| 排版纪律（v2.5 新增） | 正文统一 `line-break: strict`、`text-spacing-trim: space-all`、`font-synthesis: none`、`font-kerning: normal`、`font-feature-settings: "chws" 0`（关闭 `chws`：R08 记录其越界缺陷）；断行仍是 `overflow-wrap: break-word` + `text-wrap: pretty` | 禁止为排版纪律新增常驻控件或首屏项；禁止改动字号 / 行距 / 版心范围 |
 
 - 开关属于工具 → 排版调音台内的既有控件位，不新增首屏项，不进专注工具条。体例只影响正文段落，不改 `pre / code / blockquote` 的可读背景，也不改标题层级。
 - **实现状态（如实记录）**　已落地：`crates/core/src/bridge.rs` 的 `BridgeTheme.book_style`（可选、缺省不传）；桌面 `crates/desktop/src/app/mod.rs::bridge_theme` 按 `State::reader_book_style` 发送 `book_style: Some(...)`（`crates/desktop/src/app/mod.rs:2703`），切换走既有 `configure` 零闪白路径；正文 `web/src/reader.ts` 的 `syncIframeCssVars()` 消费该字段并写 `html[data-book-style="yes"|"no"]`（`web/src/reader.ts:1040`，体例规则见 `web/src/reader.ts:1058-1064`）。缺省 / `false` 时行为与 v2.3 完全一致。**开关的实际位置**是「偏好设置 → 阅读空间」的「书籍体例」卡片（`crates/desktop/src/app/features.rs::settings_reading_card`，挂载点 `crates/desktop/src/app/themes_view.rs` 的 `SettingsTab::Spaces` 分支），不在排版调音台；留存契约 §6 N-02 的入口路径已按实现改写，本节上一条「工具 → 排版调音台」的位置表述是否随之改写待主会话裁决。回归：`crates/desktop/src/app/tests.rs::book_style_toggle_persists_and_reaches_bridge_theme`、`web/tests/reader.spec.ts` 的 `book style indents and justifies body paragraphs, keeps headings, centred, quoted, listed and opening paragraphs flush, and hot-switches`。可达路径与非回归条件见 [留存契约 §6 N-02](docs/UI_TRIAGE_CONTRACT.md)。
@@ -136,6 +147,8 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 | 空库 | 首帧直接排印随包内置示范短篇的标题、作者与可读第一段，无需联网、入库、点击或等待动画 | 唯一主键「导入书籍」，次级「浏览微光公版馆」打开找书并选中公版馆，仍可切慢读箱和 OPDS。示范不计入书库和阅读史，加载真实书时不能拿它占位 |
 | 找书、搜索或筛选中 | 收起切片，让位给唯一结果集。找书展开同级下划线标签「我的书架 / 微光公版馆 / 慢读箱 / OPDS 书源」，v2.4 起在末位追加第 5 项「书海」（见 §3.4） | 搜索书名、作者、标签，按全部 / 在读 / 想读 / 完读 / 搁置筛选，当前书回归结果。筛空可一键重置。离开恢复切片和滚动锚点 |
 
+**v2.5 就地修订（空库三条路径，以实现为准）**　空库不再只有一个主键：首帧排印随包示范短篇的示范卡与可读第一段，下方给**三条可执行路径**——「读这一段」（`shelf.rs::open_demo_passage()`，把随包示范书装入书房后打开）、「载入公版示例」、「导入书籍」，另有次级「浏览微光公版馆」。**与本节既有条文「示范不计入书库和阅读史」的冲突如实登记**：当前实现必须先入库才能打开示范书；裁决见 `docs/lanes/GATES.md`（本轮不改代码、不改本条既有表述，倾向由 core / reader 提供不入库、不写进度与划线的临时示范会话后再改回）。
+
 书列每行一个打开目标，封面无覆盖物，书名至多两行、作者和至多一行真实状态。聚焦或悬停出现更多，右击、触屏长按同路。公版馆分类改变成员，心情只稳定重排同一集合，清除后复原。无重复书卡、今日分钟或情绪推荐墙。
 
 ### 3.2　书页 · 边缘工具与前情
@@ -146,6 +159,9 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 - **容量**　主区可用宽 W ≥ 972px 时，普通资料抽屉 356px，间距 16px，正文至少 600px。更窄时目录、搜索、划线、伴读和听书临时替换正文区域，保留原 WebView、CFI 与焦点，返回恢复。紧凑排版用 ≤ 148px 底部控制区，正文持续可见。回响纸条例外，见 §4。
 - **久别重逢**　读取本次打开前最后阅读时间，间隔严格 **> 72 小时** 且可续读、未完读时自动展示一次，不以进度百分比代替时间。恰好 72 小时、缺时间、时钟倒退或已收起均不自动展开。以本书及本次重开为作用域，转场、电台返回、改排版不重复触发。在恢复位置的首个可见段落上方预留原生纸签，正文保持原锚点。显示上一章位、已读关键句与可证人物状态，缺项省略，无安全内容仅留位置。点「前情唤醒」查看本地预览，点「收起」一次移除，工具 → 久别重逢和更多 → 伴读 → 前情提要可重开。不弹窗、不自动请求模型。
 
+- **v2.5 就地修订（状态消息）**　失败走 `role="alert"` + `aria-live="assertive"` + `aria-atomic="true"`；信息类保持 `role="status"` + `polite`；`web/src/index.html` 的 `#status` 恒带 `aria-atomic="true"`（`web/src/reader.ts` 按是否警报切换 `role`）。
+- **v2.5 就地修订（「我在哪」）**　`Shift+Ctrl+K` 在礼貌播报区输出一行「章节 / 小节 / 进度」（`web/src/reader.ts::announceWhereAmI()`），**不新增可见控件**、不占首屏预算；它优先于正文里普通的 `Ctrl+K` 命令面板转发。
+
 ### 3.3　手账 · 左纸面即写，右时间线
 
 扣除页边距后的宽度 ≥ 840px 时，以 24px 留白隔开，余宽按 **4∶6** 分配。更窄时先书写后时间线，单一纵向滚动，保留光标、筛选和首个可见条目。左侧素纸打开即可输入，已有草稿原样续写。编辑后才显示字数、可选心情与取消。空白禁保存，成功后再清本次已保存文本，失败留稿可重试。保存不触发模型。
@@ -153,6 +169,8 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 右侧按发生时间倒序混排随笔、真实划线、阅读回响与完读纸签，同一来源去重，同刻按稳定 ID 排序。先正文再时间与来源，展开才显示收藏、回书、书摘卡、票根或删除等适用动作。锁定前先收回派生内容。搜索无结果原位重置，空历史留写作入口。禁情绪按钮墙、光谱平铺、月历常驻和统计条。
 
 右上角「更多」点击、触控或键盘展开，第一行仅两个带名称的线性图标，分别为阅读记录（月度静读日历）与呼吸室。各开独立二级抽屉，互斥，关闭还原时间线。其下列搜索与筛选、心情回顾、重逢明信片、私密锁、导出、管理。月历和最近 14 条情绪光谱只在对应抽屉展开后查询。呼吸只有这一处图形入口，命令面板复用同一动作。
+
+**v2.5 就地修订（手账，以实现为准）**　① 「更多」第二行新增第 3 项「阅读旅程」（入口 A，`mood_journal.rs`；另有 `Ctrl+K` 的「手账 · 阅读旅程」，见 §3.6），第一行仍严格两个带名称线性图标。② 书写区与时间线卡片共用正文角色（§2.3）；书写区 17px（在 16–32px 范围内），时间线卡片仍为 14px，是否把时间线也提到 ≥ 16px **待裁决**。③ 草稿 800ms 去抖自动保存到数据目录 `journal-draft.txt`（`JOURNAL_DRAFT_FILE_NAME` / `JOURNAL_DRAFT_AUTOSAVE_DELAY`），**不进 `state.json`、同步快照、`.glowbackup` 与任何导出**，锁态下不读、不写、不恢复，保存成条目或清空输入即删除。④ 书写区空态提示**只来自本机最近的真实划线**（`crates/core/src/journal_prompts.rs`，本地 FTS5、不联网、不调用模型、不预写安慰），一次一条、可关闭；**没有划线时不显示任何提示**，只显示一句不含情绪引导的说明「还没有划线。读到想留下的一句，选中它，划线。」/「No highlights yet. When a line stays with you, select it and highlight it.」。⑤ **待实现**：开启手账隐私锁后，系统通知、桌面提醒、桌面小组件与日历摘要一律不得显示手账正文、摘要、照片、条数或日期（锁态通知只允许「手账有一条新记录」）——本轮无通知实现，仅登记规格。
 
 **删除**　单条删除须明确确认，提交后提供完整 5 秒「撤销」，恢复原 ID、正文、时间、收藏、来源、关联和排序，冲突不得覆盖后续编辑。取消确认不算撤销。窗口内延迟最终删除及同步墓碑，按条目隔离，使用一次性到期事件。锁定即隐藏详情，期间不得旁路访问。清空走更多 → 管理 → 清空全部手账，明确范围并单独确认。移书、删除主题、移除自定义台及丢弃修改均用明确动词确认。
 
@@ -272,7 +290,22 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 - **可达与读屏**　容器 `role="group"` 并带名称；主按钮文案与 `aria-label` 带原章节名（「回到『…』」，无章节名时为「回到原处」），随语言切换；出现与回到原处各播报一次 polite live region；桌面命中区 ≥ 32px、触控 ≥ 44px；焦点环 2px 不改变布局。
 - **动效与强制颜色**　只动 `opacity` 与 `transform`，160ms `cubic-bezier(0.22, 1, 0.36, 1)`；减动时无过渡，立即呈现。强制颜色下用系统画布、文字与真实边框，阴影移除。
 - **边界**　原地重定位、前后 CFI 相同或 `open` 换书时不出现；回到原处后按 §7.2 正常提交 `location`，不额外写存档。
-- **实现状态（如实记录）**　已在基线落地：`web/src/index.html` 的 `#jump-back` / `#jump-back-go` / `#jump-back-close`，`web/src/reader.ts` 的 `showJumpBack` / `hideJumpBack` / `returnToJumpOrigin` / `JUMP_BACK_MS = 15000`，`web/src/reader.css` 的 `#jump-back`，回归用例见 `web/tests/reader.spec.ts`。**已知缺口**：无，两处均已补齐。① 容器与关闭钮的可访问名称已随语言切换：`web/src/reader.ts` 的 `applyLocale()`（`web/src/reader.ts:1225-1227`）按当前语言写入 `#jump-back` 的 `aria-label`（跳转回退 / Jump back）与 `#jump-back-close` 的 `aria-label` + `title`（关闭回退条 / Close jump back bar）；② 关闭钮桌面命中区已是 32×32：`web/src/reader.css:64` 的 `min-inline-size:32px;min-block-size:32px`（触控 `pointer: coarse` 下 44×44，见 `web/src/reader.css:117`）。**遗留**：现有回归用例 `web/tests/reader.spec.ts` 的 `a jump offers a temporary way back to the line the reader left` 未断言语言切换与命中区尺寸，建议后续补断言。可达路径与非回归条件见 [留存契约 §6 N-01](docs/UI_TRIAGE_CONTRACT.md)。
+- **实现状态（如实记录）**　已在基线落地：`web/src/index.html` 的 `#jump-back` / `#jump-back-go` / `#jump-back-close`，`web/src/reader.ts` 的 `showJumpBack` / `hideJumpBack` / `returnToJumpOrigin` / `JUMP_BACK_MS = 15000`，`web/src/reader.css` 的 `#jump-back`，回归用例见 `web/tests/reader.spec.ts`。**已知缺口**：无，两处均已补齐。① 容器与关闭钮的可访问名称已随语言切换：`web/src/reader.ts` 的 `applyLocale()`（`web/src/reader.ts:1225-1227`）按当前语言写入 `#jump-back` 的 `aria-label`（跳转回退 / Jump back）与 `#jump-back-close` 的 `aria-label` + `title`（关闭回退条 / Close jump back bar）；② 关闭钮桌面命中区已是 32×32：`web/src/reader.css:64` 的 `min-inline-size:32px;min-block-size:32px`（触控 `pointer: coarse` 下 44×44，见 `web/src/reader.css:117`）。**遗留**：现有回归用例 `web/tests/reader.spec.ts` 的 `a jump offers a temporary way back to the line the reader left` 未断言语言切换与命中区尺寸，建议后续补断言。
+
+**v2.5 就地修订（回退条，以实现为准）**　① 15 秒倒计时在**指针悬停或键盘聚焦时暂停**（`jumpBackHover` / `jumpBackFocus` / `jumpBackRemaining`）；② 新增「不再自动消失」开关（`#jump-back-pin`，`aria-pressed` 双向可切换，文案「不再自动消失 / Keep open」），`prefers-reduced-motion` 与应用内「减少动态」默认开启；③ 关闭钮可访问名称包含其可见文字「×」（`aria-label="× 关闭回退条"`）；④ 曲线按 §6.3 的 v2.5 令牌改为进入 140ms / 退出 100ms（原文的 160ms `cubic-bezier(0.22, 1, 0.36, 1)` 由令牌表取代）。可达路径与非回归条件见 [留存契约 §6 N-01](docs/UI_TRIAGE_CONTRACT.md)。
+
+### 3.6　阅读旅程 · 阶段回顾页（v2.5 就地新增）
+
+旅程页是手账的**阶段回顾**，不是统计页：只回望读者自己的时间、读完的书与停下的句子，**零绩效数字、零排名、零打卡语义**。
+
+- **五段单列**：一句话开头（取读者自己最早的一句真实划线，不报任何计数）、书脊墙、时间河流、句子墙（最近 12 条真实划线，按时间倒序）、写给明年（存本机数据目录 `journey-next-year.txt`，不进 `state.json`、不参与同步）。
+- **入口与返回**：手账 → 更多 → 阅读旅程；`Ctrl+K` → 「手账 · 阅读旅程」。`Esc` 原路返回并恢复手账滚动位置（`crates/desktop/src/app/journey.rs::open_journey()` / `return_from_journey()`）。
+- **锁态**：先于渲染与查询，锁态不查询、不渲染任何阅读数据（§5）。
+- **0 FPS 与动效**：静止态 0 FPS，仅页面切换淡入（≤ 200ms）。
+- **时间河流口径（v2.5 裁决）**：一自然月一行、行内横轴为日、墨色为密度档（月份在纵轴），每天都有点、无空格子、无断签、无连续性语义；1–3 档自校验对纸面 ≥ 3:1。
+- **河流 0 档墨色（v2.5 裁决，如实登记）**　当天没读的一天用约 10% 墨色，对纸面约 **1.3:1，低于 §2.2 的必要图形 3:1**。本轮裁决按「非必要图形」保留（它只表达「这一天存在过」，数据由 1–3 档承载）；**若评审判定为必要图形，必须把 0 档提到 3:1**（会明显变深、削弱疏密感），本轮未改代码。
+- **书脊配色**：取该书阅读时的空间 accent；该 accent 对**当前**纸面 < 3:1 时回落当前 accent（否则换空间后书脊不可辨）。
+- **未落地**：导出**已放弃**；书脊竖排书名用 `v_flex` 逐字堆叠（无 `writing-mode`），长外文书名观感未眼验。
 
 ## 4　双阶墨痕选文心流
 
@@ -289,6 +322,8 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 | 失选、重新选文、换书或退出 | 清除旧浮层与瞬态选区。原句仍有效时回焦原句或边标，未保存批注先保留或明确放弃 | 迟到的结果不能写入新选区、其他书或已锁手账 |
 
 **第一阶仅三组（摘录已裁决并入回响动作组）**　四色墨点、纸边注脚、页边回响（该动作组内含「摘录」）。复制走系统选区菜单或 `Ctrl/Cmd+C`。新批注走回响的一行输入，既有划线批注从工具 → 划线编辑。不得扩出第四组。**裁决（主会话，第三轮）**：「摘录」并入既有动作组——`web/src/index.html` 的 `#excerpt-btn` 位于 `#echo` 之后、不新增分隔符，微墨条仍是三组结构；摘录沿用既有 `BridgeEvent::Copy { text, cfi }`，不新增桥接变体。因此 `web/tests/reader.spec.ts` 中 `#selection-pill .pill-action` 的守卫断言由 2 改为 3 是**规格变更**（同组内新增一个动作），不是放松：`.hl-dot` 仍为 4、`.pill-sep` 仍为 1，并新增断言 `#excerpt-btn` 的前一个兄弟节点是 `#echo`。正文工具条使用手动 Popover 或等价无阻塞回退，指针、`selectionchange`、`keyup` 合并去重，悬停只绑定支持悬停的设备。非空但无有效 CFI 时保留复制，提示重新定位，禁止错写。
+
+**v2.5 就地修订（键盘契约，以实现为准）**　① 选区成立时 `Alt+M` / `Shift+F10` 把焦点送进微墨条第一个墨点；`Esc`、选墨色、摘录、回响之后焦点回到选区起点（临时 `tabindex="-1"`，失焦即移除）；**墨条出现时仍不抢焦点**。② 键盘选文：`Alt+Shift+←/→` 逐词、`Alt+Shift+↑/↓` 逐行；裸方向键不得被选区逻辑拦截（分页模式的翻页语义不变）。③ 微墨条几何：`max-inline-size: min(92vw, 520px)`、整组换行不裁切、退出 100ms（选区消失、滚动、`Esc`、点击外部）。
 
 ### 4.2　第二阶 · 夹书旧纸条
 
@@ -338,7 +373,9 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 
 - `rain_glass`（本项目自研珠粒/细流场，不含第三方着色器代码）保留珠滴、双层滑落、擦雾轨迹、折射与灯缘，控制雨势、雾气、折射率。Mineradio **纯黑**底仅限电台点云画布，36,864 点，保留音频响应、切场形变、避让歌词区。预设为 `dust_particles`、`cover_mosaic`、`star_river`、`eclipse_halo`、`neon_drizzle`、`prism_flock`、`abyssal_bloom`、`sonic_topography`、`vinyl_orbit`、`tunnel_drum`、`planet`。另有 `pure_glass`、`hearth_ember`、`moonlit_caustics`，共 15 场景加 `auto`，不启用 `liquid_vinyl`。
 - 背景 `pure` 默认，另有 `fluid`、`station`、`custom` 图片或 H.264 MP4（2 MiB Range）。灯色 `amber`、`ember`、`starry`、`rose`。电台专属胡桃底 `#16110E`、灯琥珀 `#D9944E`、纸字 `#F4EBDD`，只由电台令牌提供。歌词、调频带和控制台用玻璃表面。`uTextRect` 避开歌词，纯享置零。支持时开启 SVG 色散，软件渲染、减动、`renderScale < 0.8` 或用户关闭时回退普通磨砂并准确呈现开关状态。WebGL2 不可用降到电台内 Canvas2D，再失败由 GPUI 提供静态可操作电台，不复刻特效。
-- 顶栏可静帧或纯享，空闲 4s 后收敛，焦点或悬停恢复。右侧控制台含双列场景、三级密度、`calm / balanced / expressive` 时间倍率 0.55 / 1 / 1.35、三个独立预设槽。`[` / `]` 换场，`G` 切色散。底部 FM 支持拖动、滚轮与键盘，松开提交，音量为真滑块。严格 CSP，不用 `unsafe-inline` 或裸 `serif`。全场亮度调制 ≤ 0.7Hz、振幅 ≤ 12%，瞬态提亮 ≤ 20% 且面积 < 25%。
+- **v2.5 就地修订（舞台，以实现为准）**　① 场景数由「共 15 场景加 `auto`」改为 **26 场景加 `auto`**：新增三个单 pass、无新纹理 / FBO 的治愈场景 `leaf_shadows`（叶影窗光）/ `tea_steam`（茶烟）/ `candle_screen`（烛影屏风），着色器为本项目自研且带来源声明（`web/src/radio/shaders/`，门禁 `node scripts/check-shader-origin.mjs`）。② **默认舞台**：首次进入且无保存偏好时，`auto` 在 `glow-night-talk` 落到 `rain_glass`（原为 `dust_particles`），理由是「第一眼有画面」且比点云更省。③ **玻璃祖先链约束**：玻璃表面的祖先链上不得出现 `opacity < 1` / `filter` / `mask` / `will-change: opacity`（backdrop root 会静默关掉后代 `backdrop-filter`）；非激活态不再用 0.92 整体变暗。④ **词卡遮罩**：遮罩 α = `--card-glass-floor` + 词卡透光 × 0.16，floor 在程序化舞台为 0.38、Canvas2D 为 0.58，媒体底景按实测 95 分位亮度求解到「卡上所有文字色 ≥ 4.5:1」（纯白最坏情况 0.82；`ui.ts::requiredCardMaskAlpha()` / `applyCardGlassFloor()`）。⑤ 色散滤镜链为 `url(#id) blur(10px) saturate(1.2)`：位移只作用于 bevel，内部必须保留 blur。⑥ 上下文属性与调速器：`alpha: true` / `preserveDrawingBuffer: true`、`powerPreference: 'default'`；调速器输入改为 GPU fence 延迟且阈值按实测帧间隔归一（**真机未验证**）。
+
+顶栏可静帧或纯享，空闲 4s 后收敛，焦点或悬停恢复。右侧控制台含双列场景、三级密度、`calm / balanced / expressive` 时间倍率 0.55 / 1 / 1.35、三个独立预设槽。`[` / `]` 换场，`G` 切色散。底部 FM 支持拖动、滚轮与键盘，松开提交，音量为真滑块。严格 CSP，不用 `unsafe-inline` 或裸 `serif`。全场亮度调制 ≤ 0.7Hz、振幅 ≤ 12%，瞬态提亮 ≤ 20% 且面积 < 25%。
 
 ### 6.3　统一时间线
 
@@ -348,7 +385,9 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 
 **电台暂停呼吸（v2.4 就地修订，以实现为准）**　前台可见的 WebGL2 舞台在音频未播放时**不冻结**：`web/src/radio/engine.ts` 的 `isAmbientIdle()` 判定为暂停空闲，时间流速在 `calm / balanced / expressive` 的 0.55 / 1 / 1.35 上再乘 `AMBIENT_IDLE_TIME_SCALE = 0.45`，重绘间隔不小于 `AMBIENT_IDLE_MIN_INTERVAL_MS = 50`（约 20 fps 上限）；此状态下音频驱动与视频背景关闭，上一帧未画完不再排队。**静帧护眼（显式静帧）、减少动态、页面隐藏、停放（`SetActive(false)`）四种情形仍然完全停止**：静帧与减动时 `getTimeScale()` 返回 0，只合成一帧当前输入后不再调度 RAF；页面隐藏与停放时直接注销 RAF，不合成新帧。`breathe_478` 灯态按呼吸练习处理。改造缘由与证据见 [docs/revamp/RADIO_HEALING_REVAMP.md](docs/revamp/RADIO_HEALING_REVAMP.md)。
 
-**实现落差（如实记录）**　`web/src/radio/fallback2d.ts` 的 `isPausedIdle()` 仍把暂停当作完全静止（`getTimeScale()` 返回 0 且不再调度 RAF），因此 Canvas2D 回退与 WebGL2 舞台在暂停时表现不一致。本轮只把规格同步到实现，未改回退实现；是否统一由主会话裁决。
+**v2.5 就地修订（时间线，以实现为准）**　① **曲线令牌表**取代「一般转场 140–200ms、`cubic-bezier(0.22,1,0.36,1)`」的单一条文：`--ease-out: cubic-bezier(.22,1,.36,1)`（淡入）、`--ease-move: cubic-bezier(.2,0,.38,.9)`（位移）、`--ease-exit: cubic-bezier(.2,0,1,.9)`（退出），进入 `--dur-enter: 140ms`、退出 `--dur-exit: 100ms`（不对称）；仍只动 `transform` / `opacity` / `clip-path`，几何一次提交，减动时取消位移与缩放。② **环境光改为滚动驱动**：`web/src/reader.ts` 的 `ambientScrollDriven` 按滚动进度 scrub，不滚动时 0 帧（`html[data-ambient="scroll"|"static"]`）；本节「灯光全部静态」按此改写。③ **定位脉冲改离散台阶 + 帧时钟释放**（`PULSE_STEP_ALPHAS`）：语义不变（1.5s、末段淡出、减动时静态 2s），但不再是连续淡出；专用时钟元素方案已实测否决。④ **翻页 settle**：默认档 6% 溶解 ≤ 120ms、减动 ≤ 100ms 溶解（替代原 150ms / 0.88）。⑤ **Canvas2D 回退已与 WebGL2 对齐**：暂停同样是慢呼吸 ×0.45、间隔 ≥ 50ms，下方「实现落差」条目按本条删除；§6.3 的「唯一例外」由「WebGL2 舞台」扩为「WebGL2 与 Canvas2D 舞台」。⑥ **WCAG 2.2.2 口径**：显式静帧同时停止时钟、歌词过渡改为瞬时（歌词内容仍更新）；「冻结即停止自动更新歌词」需另开开关，**未做**。⑦ 未改动的越界项（仅记录）：`#selection-pill` 仍带 `scale(.98)`、`.hl-dot:hover::before{scale(1.16)}`。
+
+**实现落差（如实记录，已被上一条 v2.5 修订取代，保留原文备查）**　`web/src/radio/fallback2d.ts` 的 `isPausedIdle()` 仍把暂停当作完全静止（`getTimeScale()` 返回 0 且不再调度 RAF），因此 Canvas2D 回退与 WebGL2 舞台在暂停时表现不一致。本轮只把规格同步到实现，未改回退实现；是否统一由主会话裁决。
 
 验收在转场结束、无输入与可见值变化后连续观察 10 秒，`motion_frame_requests` 增量、实际应用重绘和子视图连续帧均为 0；电台舞台前台暂停时改按「帧间隔 ≥ 50ms、无音频驱动、无视频帧、无遥测重绘」验收，不计入 0 FPS 断言。另在非测试原生窗口记录子视图创建、激活、停放与帧时间线。覆盖冷启、读书、专注、锁态、收起混音与呼吸、退台继续听、遮挡和减动。不能以计数器代替实际帧，也不能把定时轮询频率当帧率。
 
@@ -387,6 +426,8 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 
 **登记：电台信封的可选变体（如实记录；主会话第三轮裁决：可选变体与可选字段同口径，留存契约 §6 已按此改写）**　本轮在**电台**信封的 `RadioUiAction` 上新增一个可选变体 `ExtendSleepTimer { minutes }`（`crates/core/src/bridge.rs:437`，线上名为 `extend_sleep_timer`），用于睡眠定时到期前的「再听 15 分钟」：在剩余时间上累加，绝不关闭定时。它按本节同款条件执行：① 旧宿主与旧正文可安全忽略——旧正文不会发送该变体，旧宿主收到无法解析的事件时直接丢弃该条（`crates/desktop/src/app/radio_view.rs:1244-1247` 的 `let Ok(..) else { continue }`），不崩溃、不误动作；正文协议 11 命令 / 15 事件、电台 `RadioBridgeCommand`、信封与 `BRIDGE_PROTOCOL_VERSION = 1` 均未变；② 已同步重新生成 `web/src/bridge.generated.ts`（`RadioUiAction` 联合类型含 `{ extend_sleep_timer: { minutes: number } }`）并须通过 `task check:contracts`；③ 在此登记变体名与用途。宿主侧处理见 `crates/desktop/src/app/radio_view.rs:1287`（`extend_radio_sleep_timer`，`radio_view.rs:130`），Web 侧发送见 `web/src/radio/ui.ts:692`（`SLEEP_EXTEND_MINUTES = 15`，按钮 `web/src/radio/index.html:415`），回归见 `web/tests/radio-fallback.spec.ts:340-357`。
 
+**登记：听书的可选字段与可选事件变体（如实记录）**　`BridgeCommand::TtsHighlight` 追加 6 个**可选**字段：`index?: number`、`total?: number`、`state?: "playing"|"paused"|"loading"`、`rate?: number`、`hint?: string`、`sleep_remaining_secs?: number`（`crates/core/src/bridge.rs:181-212`，全部 `serde default` + `skip_serializing_if` + `ts(optional)`），用于驱动正文里的「正在读」状态条；缺省不传时行为与 v1 完全一致（只做逐句高亮）。另新增一个**可选事件变体** `BridgeEvent::TtsControl { action: "play_pause"|"prev"|"next"|"rate_up"|"rate_down"|"close" }`（线上 `kind: "tts_control"`，`bridge.rs:336`），正文用它回传状态条上的操作；旧宿主 `parse_event` 对未知 `kind` 直接丢弃（`bridge.rs:735`）。二者按本节同款三条件执行：不新增必需变体 / 必需字段、不改信封、不改 `BRIDGE_PROTOCOL_VERSION = 1`，已同步重新生成 `web/src/bridge.generated.ts` 并通过 `task check:contracts` 与 `generated_typescript_bindings_are_up_to_date`。**注意**：本节「第三个字段必须走 §7.3 升版流程」的旧表述已被 2026-12-19 裁决取代（允许在既有结构上追加可选字段并如实登记）。
+
 ### 7.2　跨边界交互的落点
 
 | 问题 | 决策与验证 |
@@ -407,7 +448,7 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 - **同步流程**　Rust 是唯一定义。v2.3 不改生成物。未来若确需扩展，先另行评审版本兼容性，破坏性变更须升版并成对发布。同步修改 Rust 枚举、serde 默认与可选性、`ts_rs` 导出、解析白名单、长度和取值校验、双方分派与测试。执行 `cargo run -p glow-core --example export_bridge -- web/src/bridge.generated.ts`，禁止手写生成文件。`render_typescript_bindings()` 与签入内容统一换行后必须相等。
 - **放行**　后续执行 `cargo test -p glow-core bridge`，核对 `generated_typescript_bindings_are_up_to_date`、11 命令与 15 事件往返、六个 Zen 动作、检索取消、电台往返、非法字段及边界拒收。再做 TS 类型检查与双端端到端回放，涵盖错会话、乱序、断网与旧版本。不允许以类型通过代替运行时校验。
 
-## 8　34 项能力入口与完成条件
+## 8　34 项能力入口与完成条件（v2.5 追加第 35 项）
 
 按[留存契约](docs/UI_TRIAGE_CONTRACT.md)原编号逐项执行。「设置」均从菜单 → 偏好设置进入，「更多」随所在页面变化。自动处理验真实输入与结果，跨端能力从宿主调用。下表是验收指令，未标作已实现。
 
@@ -447,6 +488,9 @@ Tab 按阅读顺序移动，Enter / Space 激活，`2px` 焦点环不改变布�
 | 32 | `.glowbackup` 备份恢复与脱敏诊断 | 设置 → 同步与备份 → 备份恢复 → 导出完整 `.glowbackup` / 选择包恢复。健康诊断 → 导出脱敏报告 | 明示包含手账并受锁保护。有密钥时整包加密，旧包合并保留新笔记，报告无正文与凭证 |
 | 33 | 快捷命令、快捷键、更新检查 | 菜单 → 快捷指令或 `Ctrl+K`。设置 → 通用与快捷键 → 快捷键速查 / 检查更新 → 有新版时打开下载 | 验 `F1`、`Ctrl+/`、导入、搜索、翻页、筛选、跨页、焦点恢复与更新失败重试 |
 | 34 | 移动端 C-ABI 与伴侣内核 | iOS Swift / Android Kotlin-JNI / Flutter `dart:ffi` 宿主 → `include/glow_mobile.h` 的 C-ABI → `crates/mobile-ffi` → JSON 信封 | 用宿主调用验书架进度、听书分段、离线注脚、手账检索、重逢组件、E2EE 合并、错误与 panic 隔离。无虚构桌面入口 |
+| 35（v2.5 新增） | 阶段回顾 · 旅程页 | 手账 → 更多 → 阅读旅程，或 `Ctrl+K` → 「手账 · 阅读旅程」 | 五段单列（一句话开头 / 书脊墙 / 时间河流 / 句子墙 / 写给明年）；0 FPS；零绩效词与零数字；锁态不查询不渲染；`Esc` 原路返回并恢复手账滚动位置。详见 §3.6 |
+
+**v2.5 就地修订（第 17 / 18 / 19 项补充）**　第 17 项听书补：句间 350 ms 静音（可配置）、后台预取下一段、单段合成 / 播放失败跳过并给一次不打断提示、**连续 3 段**失败才停整本书、合成慢于播放时降级为「播完再合成」并在状态条提示。第 18 项补：听书时声景压低目标 −12 dB、停止后 1.2 s 恢复；**600 ms 压低斜坡未落地**（声景侧只有布尔压低接口），本轮不当作已实现。第 19 项声景补四条可验收项：事件间隔服从指数分布（Poisson，按速率而非固定帧数触发，各轨事件密度与历史一致）；衰减由频率决定（van den Doel `d = 0.043f + 0.0014f^1.5`，同轨高频事件衰减更快）；风铃 5 模态合成、敲击硬度由接触时长决定而非音量；程序化粉噪在任意设备采样率下保持 1/f 频谱与一致电平。**全部只有统计 / 数值验证，听感待人工试听。**
 
 ## 9　实现交付时的否决条件
 
