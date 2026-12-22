@@ -673,7 +673,17 @@ mod journey_ui_tests {
 
     /// 零绩效硬约束（R15 §S2 / DESIGN §2.3）：整页渲染出去的文字里不得出现这些词。
     const FORBIDDEN: [&str; 12] = [
-        "连续", "排名", "徽章", "编号", "断签", "超过", "目标", "进度", "%", "％", "第 1 本",
+        "连续",
+        "排名",
+        "徽章",
+        "编号",
+        "断签",
+        "超过",
+        "目标",
+        "进度",
+        "%",
+        "％",
+        "第 1 本",
         "streak",
     ];
 
@@ -736,7 +746,8 @@ mod journey_ui_tests {
     fn journey_store_with_data(dir: &std::path::Path) -> Store {
         let mut store = Store::open(dir.to_path_buf()).unwrap();
         store.state.privacy_seen = true;
-        let mut finished = journey_test_book("b-finished", "旧日的书", Some("2026-11-02T09:00:00Z"));
+        let mut finished =
+            journey_test_book("b-finished", "旧日的书", Some("2026-11-02T09:00:00Z"));
         finished.highlights = vec![
             journey_test_highlight("h1", "第一句真实划线", "2026-10-01T09:00:00Z"),
             journey_test_highlight("h2", "第二句真实划线", "2026-11-01T09:00:00Z"),
@@ -767,12 +778,6 @@ mod journey_ui_tests {
                 );
             }
         }
-    }
-
-
-    #[test]
-    fn journey_plain_probe_test() {
-        assert!(true);
     }
 
     #[gpui::test]
@@ -845,7 +850,10 @@ mod journey_ui_tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("journey-locked").is_some());
         for selector in ["journey-spines", "journey-river", "journey-sentences"] {
-            assert!(cx.debug_bounds(selector).is_none(), "锁态不得查询或渲染：{selector}");
+            assert!(
+                cx.debug_bounds(selector).is_none(),
+                "锁态不得查询或渲染：{selector}"
+            );
         }
     }
 
