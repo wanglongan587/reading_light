@@ -5,7 +5,10 @@
 #   rust-crates     – rustfmt, clippy, glow-core / glow-mobile-ffi tests, fixtures, bridge contract drift
 #   e2e-integration – glow-e2e loopback-stub + restart suites (real HTTP sockets + child processes)
 #   gpui-ui         – GPUI UI regression tests (glow-reading --features ui-test, Linux only)
+#   design-gates    – zero-dependency design gates: token artifacts, WCAG contrast, Rust/token drift (blocking)
 #   web-e2e         – WebView reader & radio Playwright matrix (reader, radio-webgl, radio-fallback) + web/dist sync check, 3 platforms
+#   web-a11y        – axe-core WCAG gate over the reading surface and the radio page (blocking)
+#   web-visual      – screenshot baselines (NON-BLOCKING: baselines are bound to the machine that produced them)
 #   smoke-windows   – native Windows smoke test with --features smoke-test
 #   ci-ok           – aggregate gate: the single required check for branch protection
 #
@@ -36,6 +39,7 @@ jobs:
       e2e: ${{ steps.filter.outputs.e2e }}
       ui: ${{ steps.filter.outputs.ui }}
       web: ${{ steps.filter.outputs.web }}
+      design: ${{ steps.filter.outputs.design }}
       smoke: ${{ steps.filter.outputs.smoke }}
     steps:
       - name: Detect affected blocks
@@ -65,6 +69,11 @@ jobs:
             web:
               - *shared
               - 'web/**'
+            design:
+              - 'design/**'
+              - 'scripts/tokens-build.mjs'
+              - 'scripts/check-contrast.mjs'
+              - 'scripts/check-token-drift.mjs'
             smoke:
               - *shared
               - 'scripts/smoke-windows.ps1'
@@ -172,6 +181,25 @@ jobs:
           name: gpui-ui-diagnostics
           path: target/ui-test.log
 
+  # 零依赖的设计门禁（不需要 npm ci，也不碰 web/node_modules）。三个脚本都是纯 Node，秒级完成。
+  # 令牌真源同时被 web/src/tokens.generated.css 与 crates/core 的手写常量消费，所以 web / rust 改动也要跑。
+  design-gates:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.design == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Token artifacts are up to date
+        run: node scripts/tokens-build.mjs --check
+      - name: WCAG 2.2 contrast gate
+        run: node scripts/check-contrast.mjs --quiet
+      - name: Rust color constants match the token source
+        run: node scripts/check-token-drift.mjs --quiet
+
 
   web-e2e:
     needs: changes
@@ -225,6 +253,76 @@ jobs:
           name: web-e2e-diagnostics-${{ matrix.os }}
           path: web/test-results/
 
+  web-a11y:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate EPUB fixtures
+        run: cargo run -p glow-core --example fixtures --locked -- target/fixtures
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Playwright suite (a11y)
+        working-directory: web
+        run: npx playwright test --project=a11y
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: web-a11y-diagnostics
+          path: web/test-results/
+
+  # 非阻塞：截图基线与生成它的机器绑定（OS、浏览器构建、GPU/软件 GL、字体、电源都会改变渲染），
+  # 仓库里目前只有 -win32 基线。本 job 只提供参考信号，红了不等于回归，也不进 ci-ok。
+  # 基线更新只允许在基线机由人执行 --update-snapshots，禁止在 CI 里跑。
+  web-visual:
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.web == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.100.0'
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate EPUB fixtures
+        run: cargo run -p glow-core --example fixtures --locked -- target/fixtures
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Playwright suite (visual)
+        working-directory: web
+        run: npx playwright test --project=visual
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web-visual-diagnostics
+          path: web/test-results/
+
   smoke-windows:
     needs: changes
     if: github.event_name == 'push' || needs.changes.outputs.smoke == 'true' || github.event_name == 'workflow_dispatch'
@@ -246,7 +344,7 @@ jobs:
           path: target/smoke-check/artifacts/
 
   ci-ok:
-    needs: [changes, rust-crates, e2e-integration, gpui-ui, web-e2e, smoke-windows]
+    needs: [changes, rust-crates, e2e-integration, gpui-ui, design-gates, web-e2e, web-a11y, smoke-windows]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -257,7 +355,9 @@ jobs:
             rust-crates=${{ needs.rust-crates.result }}
             e2e-integration=${{ needs.e2e-integration.result }}
             gpui-ui=${{ needs.gpui-ui.result }}
+            design-gates=${{ needs.design-gates.result }}
             web-e2e=${{ needs.web-e2e.result }}
+            web-a11y=${{ needs.web-a11y.result }}
             smoke-windows=${{ needs.smoke-windows.result }}
         run: |
           echo "$RESULTS"

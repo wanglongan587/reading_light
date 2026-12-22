@@ -103,6 +103,16 @@ tasks:
     cmds:
       - node scripts/check-token-drift.mjs
 
+  check:tokens-build:
+    desc: Fail when the generated token artifacts drift from design/tokens/glow.tokens.json
+    cmds:
+      - node scripts/tokens-build.mjs --check
+
+  check:shaders:
+    desc: Radio shader origin gate (source declaration + no third-party signatures in web/src/radio/shaders)
+    cmds:
+      - node scripts/check-shader-origin.mjs
+
   ###################################################
   ############## Tests ##############################
   ###################################################
@@ -176,15 +186,19 @@ tasks:
       - task: check:tokens
 
   ci:
-    desc: Same gate as CI on Linux (everything except the Windows-only native smoke)
+    desc: Same gate as CI on Linux (everything except the Windows-only native smoke and the machine-bound visual baselines)
     cmds:
       - task: fmt:check
       - task: lint:rust
       - task: check:web-dist
       - task: check:contracts
+      - task: check:tokens-build
+      - task: check:contrast
+      - task: check:tokens
       - task: test:core
       - task: test:e2e
       - task: test:ui
       - task: fixtures
       - task: build:desktop
       - task: test:web
+      - task: test:a11y
