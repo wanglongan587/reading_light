@@ -901,7 +901,11 @@ mod tests {
             .faces()
             .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
             .collect();
-        assert!(families.iter().any(|name| name == EMBEDDED_EDITORIAL_FAMILY));
+        assert!(
+            families
+                .iter()
+                .any(|name| name == EMBEDDED_EDITORIAL_FAMILY)
+        );
         assert!(families.iter().any(|name| name == "Newsreader 16pt"));
         assert!(embedded_font("LXGWWenKaiLite-Regular.ttf").is_some());
         assert!(embedded_font("../../etc/passwd").is_none());
