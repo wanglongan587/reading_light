@@ -58,6 +58,77 @@ fn localize_builtin_author(raw: &str, en: bool) -> String {
     .to_owned()
 }
 
+/// 「今晚想被怎样对待」的一个情绪入口：结果导向的措辞 + 固定映射到 2–3 本内置作品。
+///
+/// 纯人工策展：没有打分、没有推荐算法、没有热度，也不联网。条目只决定「列出哪几本」，
+/// 选中后由书列自己提供「收入并翻开」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TonightPick {
+    /// 写进 `shelf_mood_pick` 的键；与既有心情排序键（睡前 / 疲惫 / …）不重叠。
+    pub(super) key: &'static str,
+    pub(super) zh: &'static str,
+    pub(super) en: &'static str,
+    /// 内置公版 / 原创作品 id（`catalog::CATALOG_BOOKS`）。
+    pub(super) books: &'static [&'static str],
+}
+
+/// 四个情绪入口。每个映射 2–3 本内置作品（`catalog` 里都有），分钟数取自条目本身。
+pub(super) const TONIGHT_PICKS: &[TonightPick] = &[
+    TonightPick {
+        key: "tonight:held",
+        zh: "被接住",
+        en: "Be held",
+        books: &["forest-slow", "rainy-tea-notes", "starlight-post"],
+    },
+    TonightPick {
+        key: "tonight:elsewhere",
+        zh: "换个世界",
+        en: "Another world",
+        books: &["taohuayuan", "chibi-sushi", "walden-solitude"],
+    },
+    TonightPick {
+        key: "tonight:quiet",
+        zh: "安静待着",
+        en: "Stay quiet",
+        books: &["wangwei-autumn", "lantern-bilingual-notes", "stray-birds"],
+    },
+    TonightPick {
+        key: "tonight:courage",
+        zh: "一点点勇气",
+        en: "A little courage",
+        books: &["chibi-sushi", "quiet-harbor-letters", "stray-birds"],
+    },
+];
+
+fn tonight_pick(key: &str) -> Option<&'static TonightPick> {
+    let key = key.trim();
+    TONIGHT_PICKS.iter().find(|pick| pick.key == key)
+}
+
+/// 入口映射到的内置作品（按策展顺序；id 失效的条目直接不出现，不补位）。
+fn tonight_books(pick: &'static TonightPick) -> Vec<&'static catalog::CatalogBook> {
+    pick.books
+        .iter()
+        .filter_map(|id| catalog::find(id))
+        .collect()
+}
+
+/// 公版馆书行的第二行：作者 · 分类 · 读完大约要多久。
+fn catalog_meta_line(entry: &catalog::CatalogBook, locale: i18n::Locale) -> String {
+    let category = i18n::catalog_category(locale, entry.category);
+    if locale.is_english() {
+        format!(
+            "{} · {} · About {} min to read",
+            entry.author, category, entry.minutes
+        )
+    } else {
+        format!(
+            "{} · {} · 约 {} 分钟读完",
+            entry.author, category, entry.minutes
+        )
+    }
+}
+
 fn truncate_excerpt(raw: &str, max_chars: usize) -> String {
     let clean = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.chars().count() > max_chars {
@@ -71,6 +142,91 @@ fn truncate_excerpt(raw: &str, max_chars: usize) -> String {
 }
 
 impl ReadingApp {
+    // ───────────────────────────── 示范短篇（空库 / 首启） ─────────────────────────────
+
+    /// 首屏排印的示范短篇：中文用 `forest-slow`（与随包安装的示范同一本），英文用双语札记。
+    pub(super) fn demo_catalog_entry(&self) -> &'static catalog::CatalogBook {
+        let demo_id = if self.locale().is_english() {
+            "lantern-bilingual-notes"
+        } else {
+            "forest-slow"
+        };
+        catalog::find(demo_id).unwrap_or(&catalog::CATALOG_BOOKS[0])
+    }
+
+    /// 「读这一段」要打开的书：书房里已有同名书（首启随包安装的那本）就直接用它，不重复入库；
+    /// 空库时先装入这一本再打开。
+    pub(super) fn demo_passage_book_id(&mut self) -> anyhow::Result<String> {
+        let demo = self.demo_catalog_entry();
+        if let Some(book) = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|book| book.title == demo.title)
+        {
+            return Ok(book.id.clone());
+        }
+        self.store.install_catalog_book(demo.id)
+    }
+
+    /// 打开示范短篇（主键「读这一段」）。
+    pub(super) fn open_demo_passage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.demo_passage_book_id() {
+            Ok(book_id) => self.act(Action::Open(book_id), window, cx),
+            Err(error) => {
+                self.set_error(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    /// 「载入公版示例」：把三本内置作品收进书房，不自动翻开。
+    pub(super) fn load_sample_classics(&mut self, cx: &mut Context<Self>) {
+        const SAMPLE_IDS: [&str; 3] = ["starlight-post", "taohuayuan", "stray-birds"];
+        let mut added = 0usize;
+        let mut failure = None;
+        for id in SAMPLE_IDS {
+            let Some(entry) = catalog::find(id) else {
+                continue;
+            };
+            if self
+                .store
+                .state
+                .books
+                .iter()
+                .any(|book| book.title == entry.title)
+            {
+                continue;
+            }
+            match self.store.install_catalog_book(id) {
+                Ok(_) => added += 1,
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        self.save();
+        match failure {
+            Some(message) => self.set_error(message),
+            None => {
+                self.notice = Some(if added == 0 {
+                    self.tr(
+                        "这些示例已经在书房里了",
+                        "These samples are already on your shelf",
+                    )
+                    .to_owned()
+                } else if self.locale().is_english() {
+                    format!("Loaded {added} sample classics")
+                } else {
+                    format!("已载入 {added} 本公版示例")
+                });
+            }
+        }
+        cx.notify();
+    }
+
     // ───────────────────────────── 找书标签条（roving tabindex） ─────────────────────────────
 
     pub(super) fn study_tab_label(&self, tab: ShelfTab) -> &'static str {
@@ -451,6 +607,13 @@ impl ReadingApp {
         };
         let show_hero_area =
             self.shelf_tab == ShelfTab::Library && !is_searching && !is_discovering;
+        // 首启（隐私说明尚未确认）且没有可续读位置时，书房首屏直接排印示范短篇：
+        // 打开 5 秒内就有东西可读，不依赖先导入或先挑书。
+        let first_run = !self.store.state.privacy_seen;
+        let show_demo_card = show_hero_area
+            && resume_entry.is_none()
+            && invalid_resume_entry.is_none()
+            && (empty_library || first_run);
         let hero_book_id = if show_hero_area {
             resume_entry.map(|(_, b)| b.id.as_str())
         } else {
@@ -809,14 +972,10 @@ impl ReadingApp {
                 );
 
                 Some(paper_card.into_any_element())
-            } else if empty_library {
-                // Empty library: built-in readable short essay first paragraph + single primary Import + Browse Public Library (D40/D116)
-                let demo_id = if en {
-                    "lantern-bilingual-notes"
-                } else {
-                    "forest-slow"
-                };
-                let demo = catalog::find(demo_id).unwrap_or(&catalog::CATALOG_BOOKS[0]);
+            } else if show_demo_card {
+                // 空库 / 首启：示范短篇的真实首段 + 三条可直接执行的路径
+                // （读示范短篇 / 载入公版示例 / 导入我的书）。
+                let demo = self.demo_catalog_entry();
                 let demo_excerpt = extract_demo_first_paragraph(demo.content, en);
                 let demo_title = if en {
                     "Quiet Hours".to_owned()
@@ -828,21 +987,67 @@ impl ReadingApp {
                 } else {
                     demo.author.to_owned()
                 };
-
-                let demo_actions = h_flex()
-                    .gap_2p5()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        self.button_with_icon(
-                            self.tr("导入书籍", "Import Book"),
-                            IconName::Plus,
-                            Action::Import,
-                            cx,
-                        )
-                        .primary(),
+                // 系统状态说明：先说「现在是什么状态」，避免读者以为还在加载或出错。
+                let status_line = if empty_library {
+                    self.tr(
+                        "书房还是空的。这一段是随程序附带的示范短篇。",
+                        "Your study is empty. This passage ships with the app.",
                     )
-                    .child(
+                } else {
+                    self.tr(
+                        "还没翻开过书。这一段是随程序附带的示范短篇。",
+                        "Nothing opened yet. This passage ships with the app.",
+                    )
+                };
+
+                let mut demo_actions = h_flex().gap_2p5().items_center().flex_wrap();
+                #[cfg(all(test, feature = "ui-test"))]
+                {
+                    self.record_rendered_button_id("shelf-demo-read");
+                    self.record_rendered_button_id("shelf-demo-load-samples");
+                }
+                demo_actions = demo_actions.child(
+                    Button::new("shelf-demo-read")
+                        .label(self.tr("读这一段", "Read this passage"))
+                        .icon(IconName::BookOpen)
+                        .ghost()
+                        .font_family(self.ui_font())
+                        .text_size(px(TEXT_BODY))
+                        .disabled(self.busy)
+                        .debug_selector(|| "shelf-demo-read".into())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_demo_passage(window, cx);
+                        }))
+                        .primary(),
+                );
+                demo_actions = demo_actions.child(
+                    Button::new("shelf-demo-load-samples")
+                        .label(self.tr("载入公版示例", "Load sample classics"))
+                        .icon(IconName::LibraryBig)
+                        .ghost()
+                        .font_family(self.ui_font())
+                        .text_size(px(TEXT_BODY))
+                        .disabled(self.busy)
+                        .debug_selector(|| "shelf-demo-load-samples".into())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_sample_classics(cx);
+                        }))
+                        .outline(),
+                );
+                demo_actions = demo_actions.child(
+                    self.button_with_icon(
+                        self.tr("导入书籍", "Import Book"),
+                        IconName::Plus,
+                        Action::Import,
+                        cx,
+                    )
+                    .outline(),
+                );
+                // 首启时右上角还有一张隐私便签（1 项）：书房首屏 6 项预算
+                // = 菜单 + 示范卡 + 三条路径 + 便签，所以首启不再重复「浏览微光公版馆」；
+                // 载入示例或读完一段后，常规工具条（搜索 / 找书 / 导入）即回来。
+                if !first_run {
+                    demo_actions = demo_actions.child(
                         self.button(
                             self.tr("浏览微光公版馆", "Browse Public Library"),
                             Action::ShelfTab(ShelfTab::Catalog),
@@ -850,6 +1055,7 @@ impl ReadingApp {
                         )
                         .outline(),
                     );
+                }
 
                 let preview_card = v_flex()
                     .id("shelf-empty-state")
@@ -904,6 +1110,15 @@ impl ReadingApp {
                             .child(demo_excerpt),
                     )
                     .child(
+                        div()
+                            .w_full()
+                            .max_w(px(680.))
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(status_line),
+                    )
+                    .child(
                         h_flex()
                             .w_full()
                             .pt_2()
@@ -919,8 +1134,8 @@ impl ReadingApp {
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
-                                        "内置示范短篇 · 拖入 EPUB / PDF / MD / DOCX / TXT 即可开始阅读",
-                                        "Built-in short read · Drop EPUB, PDF, MD, DOCX, or TXT to begin",
+                                        "把 EPUB / PDF / MD / DOCX / TXT 拖进窗口就能读",
+                                        "Drop an EPUB, PDF, MD, DOCX, or TXT file here to read it",
                                     )),
                             )
                             .child(demo_actions),
@@ -973,8 +1188,8 @@ impl ReadingApp {
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
-                                        "已保留原位置记录，可重试打开或进入目录重新定位。",
-                                        "Original position preserved. Retry opening or jump via Table of Contents.",
+                                        "原位置已保留。重试打开，或从目录重新定位",
+                                        "Original position kept. Retry, or jump from the table of contents",
                                     )),
                             ),
                     )
@@ -1355,8 +1570,8 @@ impl ReadingApp {
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(
-                                "可以清空搜索关键词或切回「全部」查看书房中的所有藏书。",
-                                "Clear the search query or switch back to All to see your library.",
+                                "清空搜索关键词，或切回「全部」",
+                                "Clear the search, or switch back to All",
                             )),
                     )
                     .child(
@@ -1603,7 +1818,7 @@ impl ReadingApp {
                         ),
                     ),
             );
-        } else if !empty_library && !is_searching {
+        } else if !empty_library && !show_demo_card && !is_searching {
             root = root.child(compact_study_bar);
         }
 
@@ -2163,7 +2378,7 @@ impl ReadingApp {
                     .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
                     .text_color(rgb(hex(&t.muted)))
-                    .child(self.tr("按心绪排序：", "Sort by mood:")),
+                    .child(self.tr("按心绪排序", "Sort by mood")),
             );
         for mood in ["睡前", "疲惫", "独处", "迷茫", "希望"] {
             mood_bar = mood_bar.child(self.pill_button(
@@ -2175,16 +2390,48 @@ impl ReadingApp {
             ));
         }
 
-        let mut entries = catalog::filter_by_category(&self.catalog_category);
-        if !active_mood.is_empty() {
-            entries.sort_by_key(|entry| {
-                if entry.moods.contains(&active_mood) {
-                    0u8
-                } else {
-                    1u8
-                }
-            });
+        // 「今晚想被怎样对待」：四个结果导向的情绪入口，固定映射到 2–3 本内置作品。
+        // 选中后书列只列这几本（不重复铺书、不打分、不排序、不联网）；再点一次入口回到全馆。
+        let tonight = tonight_pick(active_mood);
+        let mut tonight_bar = h_flex()
+            .id("catalog-tonight-bar")
+            .debug_selector(|| "catalog-tonight-bar".into())
+            .gap_1p5()
+            .flex_wrap()
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(self.tr("今晚想被怎样对待", "How should tonight treat you")),
+            );
+        for pick in TONIGHT_PICKS {
+            tonight_bar = tonight_bar.child(self.pill_button(
+                if en { pick.en } else { pick.zh },
+                None,
+                tonight.map(|active| active.key) == Some(pick.key),
+                Action::ShelfMoodPick(pick.key.into()),
+                cx,
+            ));
         }
+
+        let entries = match tonight {
+            Some(pick) => tonight_books(pick),
+            None => {
+                let mut entries = catalog::filter_by_category(&self.catalog_category);
+                if !active_mood.is_empty() {
+                    entries.sort_by_key(|entry| {
+                        if entry.moods.contains(&active_mood) {
+                            0u8
+                        } else {
+                            1u8
+                        }
+                    });
+                }
+                entries
+            }
+        };
         let total_catalog = catalog::all_books().len();
 
         let mut list = v_flex()
@@ -2200,22 +2447,9 @@ impl ReadingApp {
                 .iter()
                 .find(|b| b.title == entry.title)
                 .map(|b| b.id.clone());
-            let mood_matched = !active_mood.is_empty() && entry.moods.contains(&active_mood);
-            let meta_line = if en {
-                format!(
-                    "{} · {} · ~{} min",
-                    entry.author,
-                    i18n::catalog_category(self.locale(), entry.category),
-                    entry.minutes
-                )
-            } else {
-                format!(
-                    "{} · {} · 约 {} 分钟",
-                    entry.author,
-                    i18n::catalog_category(self.locale(), entry.category),
-                    entry.minutes
-                )
-            };
+            let mood_matched =
+                tonight.is_none() && !active_mood.is_empty() && entry.moods.contains(&active_mood);
+            let meta_line = catalog_meta_line(entry, self.locale());
 
             list = list.child(
                 h_flex()
@@ -2334,40 +2568,57 @@ impl ReadingApp {
             );
         }
 
+        let mut header = v_flex().gap_2p5().child(tonight_bar);
+        header = match tonight {
+            Some(pick) => header.child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(if en {
+                        format!(
+                            "{} picks for \"{}\" · tap the entry again for the full list",
+                            entries.len(),
+                            pick.en
+                        )
+                    } else {
+                        format!(
+                            "「{}」共 {} 本 · 再点一次入口回到全馆",
+                            pick.zh,
+                            entries.len()
+                        )
+                    }),
+            ),
+            None => header
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(cat_bar)
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(if en {
+                                    format!(
+                                        "{} / {} offline classics",
+                                        entries.len(),
+                                        total_catalog
+                                    )
+                                } else {
+                                    format!("显示 {} / {} 部内置典藏", entries.len(), total_catalog)
+                                }),
+                        ),
+                )
+                .child(mood_bar),
+        };
+
         v_flex()
             .gap_3p5()
-            .child(
-                v_flex()
-                    .gap_2p5()
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(cat_bar)
-                            .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(if en {
-                                        format!(
-                                            "{} / {} offline classics",
-                                            entries.len(),
-                                            total_catalog
-                                        )
-                                    } else {
-                                        format!(
-                                            "显示 {} / {} 部内置典藏",
-                                            entries.len(),
-                                            total_catalog
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(mood_bar),
-            )
+            .child(header)
             .child(list)
             .into_any_element()
     }
@@ -4156,5 +4407,218 @@ mod shelf_cover_ui_tests {
                 "系统减少动效：封面材质全部关闭"
             );
         });
+    }
+}
+
+#[cfg(all(test, feature = "ui-test"))]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    fn test_app(store: Store, window: &mut Window, cx: &mut Context<ReadingApp>) -> ReadingApp {
+        let mut app = ReadingApp::new(store, window, cx);
+        app.custom_mood_worker_override = true;
+        app.mood_worker = |text, _| {
+            Ok(EchoResult {
+                quotes: vec![],
+                reply: format!("测试回答：{text}"),
+                demo: false,
+            })
+        };
+        app
+    }
+
+    fn empty_store(privacy_seen: bool) -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = privacy_seen;
+        (dir, store)
+    }
+
+    /// 情绪入口映射是纯数据：不打分、不排序、每条都指向真实存在的内置作品与分钟数。
+    #[test]
+    fn tonight_picks_map_to_two_or_three_builtin_books_with_minutes() {
+        assert_eq!(TONIGHT_PICKS.len(), 4);
+        for pick in TONIGHT_PICKS {
+            let books = tonight_books(pick);
+            assert!(
+                (2..=3).contains(&books.len()),
+                "{} mapped {} books",
+                pick.key,
+                books.len()
+            );
+            for book in books {
+                assert!(book.minutes > 0, "{} has no minutes", book.id);
+                assert!(!book.title.trim().is_empty());
+                let meta = catalog_meta_line(book, i18n::Locale::ZhCn);
+                assert!(
+                    meta.contains(&format!("约 {} 分钟读完", book.minutes)),
+                    "meta line must give the reading estimate: {meta}"
+                );
+                let meta_en = catalog_meta_line(book, i18n::Locale::EnUs);
+                assert!(meta_en.contains(&format!("About {} min to read", book.minutes)));
+            }
+        }
+        // 入口键不与既有心情排序键重叠，避免两排胶囊互相点亮。
+        assert!(tonight_pick("睡前").is_none());
+        assert!(tonight_pick("tonight:held").is_some());
+        assert!(tonight_pick("").is_none());
+    }
+
+    /// 空库三条硬规则：状态说明 + 就地学习线索 + 可直接执行的三条路径；示范首段真的能读。
+    #[gpui::test]
+    fn empty_library_states_the_system_offers_three_paths_and_reads_the_demo(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (_dir, store) = empty_store(true);
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("shelf-empty-state").is_some());
+        assert!(cx.debug_bounds("shelf-demo-read").is_some());
+        assert!(cx.debug_bounds("shelf-demo-load-samples").is_some());
+        assert!(cx.debug_bounds("导入书籍").is_some());
+        assert!(cx.debug_bounds("浏览微光公版馆").is_some());
+
+        // 示范首段是随包原文，不是占位文字。
+        app.update_in(cx, |app, _, _| {
+            let demo = app.demo_catalog_entry();
+            let excerpt = extract_demo_first_paragraph(demo.content, false);
+            assert!(excerpt.chars().count() >= 60, "excerpt: {excerpt}");
+        });
+
+        // 「读这一段」：空库时先装入这一本再打开，读者 5 秒内就有正文。
+        app.update_in(cx, |app, window, cx| {
+            assert!(app.store.state.books.is_empty());
+            app.open_demo_passage(window, cx);
+            assert_eq!(app.store.state.books.len(), 1);
+            assert_eq!(
+                app.store.state.books[0].title,
+                app.demo_catalog_entry().title
+            );
+            assert_eq!(
+                app.active_book.as_deref(),
+                Some(app.store.state.books[0].id.as_str()),
+                "open error: {:?}",
+                app.error
+            );
+            assert_eq!(app.page, Page::Reader, "open error: {:?}", app.error);
+        });
+    }
+
+    /// 「载入公版示例」把三本内置作品收进书房，不自动翻开，重复点击不重复入库。
+    #[gpui::test]
+    fn load_sample_classics_fills_the_shelf_without_opening_a_book(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_dir, store) = empty_store(true);
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.update_in(cx, |app, _, cx| {
+            app.load_sample_classics(cx);
+            assert_eq!(app.store.state.books.len(), 3);
+            assert_eq!(app.page, Page::Shelf);
+            app.load_sample_classics(cx);
+            assert_eq!(app.store.state.books.len(), 3);
+        });
+    }
+
+    /// 首启即书房：真实首启（随包示范已入库、隐私未读）直接看到示范首段与「读这一段」，
+    /// 没有遮罩；「读这一段」打开随包那本，不重复入库。
+    #[gpui::test]
+    fn first_run_opens_on_the_study_with_a_readable_demo_and_no_overlay(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_dir, mut store) = empty_store(false);
+        store.install_sample().unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(cx.debug_bounds("shelf-empty-state").is_some());
+        assert!(cx.debug_bounds("shelf-demo-read").is_some());
+        assert!(cx.debug_bounds("first-run-privacy-note").is_some());
+        assert!(cx.debug_bounds("welcome-onboarding-overlay").is_none());
+        // 首启把 6 项预算让给隐私便签：不再重复「浏览微光公版馆」，常规工具条也先收起。
+        assert!(cx.debug_bounds("浏览微光公版馆").is_none());
+        assert!(cx.debug_bounds("shelf-compact-bar").is_none());
+
+        app.update_in(cx, |app, window, cx| {
+            let before = app.store.state.books.len();
+            app.open_demo_passage(window, cx);
+            assert_eq!(
+                app.store.state.books.len(),
+                before,
+                "demo must not duplicate"
+            );
+            assert_eq!(app.page, Page::Reader, "open error: {:?}", app.error);
+        });
+    }
+
+    /// 首屏预算：空库 6 项（菜单 + 示范卡 + 4 个按钮），首启 6 项（菜单 + 示范卡 + 3 条路径 + 便签）。
+    #[gpui::test]
+    fn shelf_first_screen_stays_within_six_operations(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+
+        let (_dir, store) = empty_store(true);
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let steady_buttons = app.read_with(cx, |app, _| app.rendered_button_ids.borrow().clone());
+        assert_eq!(
+            steady_buttons.len(),
+            4,
+            "empty library renders exactly 4 buttons: {steady_buttons:?}"
+        );
+        assert!(cx.debug_bounds("sidebar-edge-trigger").is_some());
+        assert!(cx.debug_bounds("shelf-compact-bar").is_none());
+        assert!(cx.debug_bounds("shelf-discover-bar").is_none());
+        assert!(cx.debug_bounds("shelf-search-bar").is_none());
+        // 菜单(1) + 示范卡(1) + 4 个按钮 = 6
+        assert!(1 + 1 + steady_buttons.len() <= 6);
+
+        let (_dir, mut store) = empty_store(false);
+        store.install_sample().unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let first_run_buttons =
+            app.read_with(cx, |app, _| app.rendered_button_ids.borrow().clone());
+        assert_eq!(
+            first_run_buttons.len(),
+            4,
+            "3 paths + the privacy note's dismiss: {first_run_buttons:?}"
+        );
+        assert!(cx.debug_bounds("first-run-privacy-note").is_some());
+        // 菜单(1) + 示范卡(1) + 3 条路径 + 便签(1) = 6
+        assert!(1 + 1 + first_run_buttons.len() <= 6);
+    }
+
+    /// 情绪入口选中后书列只列映射到的那几本；再点一次回到全馆（分类 / 心情排序条同时回来）。
+    #[gpui::test]
+    fn tonight_pick_lists_only_its_mapped_books_and_toggles_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_dir, store) = empty_store(true);
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::ShelfTab(ShelfTab::Catalog), window, cx);
+            app.act(Action::ShelfMoodPick("tonight:held".into()), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("catalog-tonight-bar").is_some());
+        for pick in TONIGHT_PICKS {
+            assert!(
+                cx.debug_bounds(pick.zh).is_some(),
+                "entry {} must be rendered",
+                pick.zh
+            );
+        }
+        assert!(cx.debug_bounds("catalog-row-forest-slow").is_some());
+        assert!(cx.debug_bounds("catalog-row-rainy-tea-notes").is_some());
+        assert!(cx.debug_bounds("catalog-row-starlight-post").is_some());
+        assert!(cx.debug_bounds("catalog-row-taohuayuan").is_none());
+        assert!(cx.debug_bounds("catalog-mood-sort-bar").is_none());
+
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::ShelfMoodPick("tonight:held".into()), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("catalog-mood-sort-bar").is_some());
+        assert!(cx.debug_bounds("catalog-row-taohuayuan").is_some());
     }
 }
