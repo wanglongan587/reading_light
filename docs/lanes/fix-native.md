@@ -115,3 +115,50 @@
 - docs lane：DESIGN §3.6「河流 0 档墨色（v2.5 裁决，如实登记）」需要按本轮实现更新为「0 档不填色、只画 1px 的 12% 墨色结构线；1–3 档对纸面 ≥ 3:1（实算 3.21 / 3.99 / 10.01）」。
 - 主会话：上面「未完成 1」的方案裁决；「未完成 6」的截图复核（`target/fix-sandbox` 数据目录）。
 - 集成阶段：`web/dist` 本轮未改、未提交。
+
+---
+
+# 第二轮收尾（主会话追加任务）
+
+## A　命令面板 5 项（round4-visual-audit §7）
+
+全部在 `crates/desktop/src/app/modals.rs`（原生面板），占位符在 `crates/desktop/src/app/mod.rs`。
+
+| # | 评审问题 | 改法 |
+|---|---|---|
+| ① | 超过约 6 项时行距 79 → 49px、选中高亮（43px）盖不住自己的描述行 | 每行加 `flex_shrink_0()`：超出 `max_h(360)` 时列表纵向滚动，行高锁定为内容高度；高亮框就是整行，因此与标题 + 描述等高。新增用例 `palette_rows_keep_their_height_and_scroll_instead_of_compressing`（实测 `row_h=62.5` 逻辑 px = 78 物理 px，列表高 360） |
+| ② | 第 2 项「仪式 · 打开当前书籍的完读仪式」缺图标 | 根因：`IconName::Bookmark` **不在图标资产里**（`gpui-kit-assets` 默认 106 枚 + 本项目 `ExtraIcons` 都没有 `bookmark.svg`），渲染为空。改用资产里有的 `IconName::ScrollText`。同一条目列表里「同步 · 切换未核验来源的在线书」用的 `IconName::Database` 同样渲染为空，改成 `IconName::RefreshCw`（与偏好设置同名标签一致） |
+| ③ | 输入框占位符被截断成省略号 | 改为「输入指令，或搜索主题 / 声景 / 导出」/「Type a command, or search themes / soundscapes / export」（`mod.rs` 两处） |
+| ④ | Windows 上出现「⌘」 | 面板左上角的 `IconName::Command` 换成键帽文本：Windows 显示 `Ctrl`，macOS 保留 `⌘` |
+| ⑤ | 遮罩约 50% 偏重；关闭按钮「× 关闭」重复 | 面板专用遮罩 `Hsla { a: 0.30, ..modal_scrim() }`（其它模态不变）；关闭按钮只留 `×`，可访问名称走 `accessibility_label("关闭" / "Close")` |
+
+## B　原生视觉截图复核（`target/fix-native-shots/`）
+
+环境：`E:/reading_light/target/debug/glow-reading.exe`（本 worktree 源码构建），数据目录 `<worktree>/target/fix-sandbox`（复制自 `E:/reading_light/target/accept-r4/data`），窗口 1618×1072 物理 px（原点 471,155），`scripts/dev/capture-window.ps1`（PrintWindow + PW_RENDERFULLCONTENT）。逐张用 `read` 看过，关键处做了像素测量。
+
+| 截图 | 改前问题（评审） | 改后观察（实测） |
+|---|---|---|
+| `01-shelf.png` | 书源徽标是带边框圆角胶囊；封面占位书脊由「不等高、无圆角浅灰条 + 深棕条」两块拼成 | 徽标是普通文本（无边框 / 圆角 / 内边距）。封面占位只有**一条**书脊：x 125–130 色 `(102,75,53)`，纵向 441–505 与封面本体（441–505）**等高**，左上 / 左下角有圆角抗锯齿（`rounded_l(6)`）。封面左侧 x 120–124 的 `(138,94,59)` 是既有的「书脊色标进度条」，不属于占位书脊 |
+| `02-sidebar.png` | 选中项是整块实心强调色 + 块内 4px 白竖条；底部两项不同调；状态点语义不清 | 选中行底色 `(246,240,231)` = accent 8% 叠纸面，x=20 处 1px 强调色 `(138,94,59)` 左缘，文字强调色，无白竖条、无实心填充。底部「静默氛围」「偏好设置」同一种裸行样式；状态点是 1px 强调色空心环（关） |
+| `03-journal.png` | 左卡 y 135–426、右卡 y 135–352（差 74px）；手账页没有页眉栏 | 两张卡片纵向都是 y 148–449（**等高**），右卡内容居中。页眉栏 50px：左对齐标题 + 右上「更多」+ 发丝下边线 |
+| `04-prefs.png` | 标题衬线与手账不一致；徽标文字 4.01:1 不过 AA；「同步与备份」无图标；最浅两颗色点 1.01–1.19:1 不可见；无返回；右侧重复 6 张卡名 | 标题与手账同为无衬线 `display_font()`；徽标文字改 `--ink`；「同步与备份」有图标；页眉有「完成」；重复说明已删。色点：最浅两颗加了 1px `--muted-ink` 描边，描边像素 `(130,128,124)` / `(136,131,126)`，对卡底约 3.8:1（改前无描边时填充对卡底 1.01–1.19:1） |
+| `05-ambient.png` | 0% 轨道也画实心棕色拇指；「开」状态是全应用唯一的绿点 | 0% 拇指 `(153,147,139)`（`--muted-ink` 40%），80% 拇指 `(138,94,59)` 强调色；活跃行状态点是强调色实心点、静默行是空心环，全图无绿色 |
+| `06-palette.png` / `07-palette-with-book.png` | 9 项时行距 49px、高亮 43px 盖不住描述；第 2 项无图标；占位符截断；⌘；遮罩 50%；「× 关闭」 | 行距 79 物理 px（与 3 项时一致），选中高亮 y 186–260 完整盖住标题（200–216）与描述（229–243）；列表滚动（第 6 行在列表下缘被裁）；「仪式」项有图标；占位符完整；`Ctrl` 键帽；遮罩实测纸面 `(255,252,246)` → `(204,201,196)`（约 30%）；关闭按钮只有 `×` |
+
+**没有发现改坏的地方**（无错位 / 截断 / 对比度不足）。
+
+## C　验证
+
+| 命令 | 结果 |
+|---|---|
+| `cargo fmt --all` | 干净 |
+| `cargo clippy -p glow-reading --all-targets --features ui-test --locked -- -D warnings` | 本轮改动文件**零告警**；26 条 error 全部在未改动的 `crates/desktop/src/app/tests.rs`（既有） |
+| `cargo test -p glow-reading --features ui-test --locked -- modal palette shelf sidebar journal theme` | **81 passed / 0 failed**（含新增 `palette_rows_keep_their_height_and_scroll_instead_of_compressing`） |
+| `cargo build -p glow-reading --locked` + 6 张原生截图 | 逐张 `read` 看过，见上表 |
+
+## D　这一轮新发现（未修，需主会话裁决）
+
+1. **图标资产缺两枚**：`IconName::Bookmark`（`reader.rs` 的书签相关位置仍在用）与 `IconName::Database` 都不在 `gpui-kit-assets` 默认集和本项目 `ExtraIcons` 里，**全应用渲染为空**。本轮只在命令面板里换成有资产的图标；根治办法是在 `crates/desktop/src/platform.rs` 的 `icon_assets!(ExtraIcons, [...])` 里补上 `Bookmark` / `Database`（一行），但那会让书页书签等处新出现图标，属于新范围，未动。
+2. **书页（WebView 获得焦点时）按 `Ctrl+K` 不生效**：与评审 §7「电台页按 Ctrl+K 无反应」同类，焦点在 WebView 内时原生快捷键收不到。未修（跨 web / reader lane）。
+3. 书房书源徽标仍与同一行的 `#真机复验书源` 标签重复（评审建议顺手去掉重复，本轮任务只要求去胶囊）。
+4. 上一轮登记的「氛围浮层打开时正文变加载骨架」仍未修（根因与方案见上一轮「未完成 1」）。

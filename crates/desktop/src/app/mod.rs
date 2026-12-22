@@ -1494,8 +1494,8 @@ impl ReadingApp {
         cx.observe(&journal_search, |_, _, cx| cx.notify()).detach();
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(ph(
-                "输入指令：切主题、开声景、呼吸放松、静读、导出…",
-                "Type a command: theme, soundscape, timer, focus, export...",
+                "输入指令，或搜索主题 / 声景 / 导出",
+                "Type a command, or search themes / soundscapes / export",
             ))
         });
         cx.subscribe_in(
@@ -2559,8 +2559,8 @@ impl ReadingApp {
         self.palette_input.update(cx, |s, cx| {
             s.set_placeholder(
                 ph(
-                    "输入指令：切主题、开声景、呼吸放松、静读、导出…",
-                    "Type a command: theme, soundscape, timer, focus, export...",
+                    "输入指令，或搜索主题 / 声景 / 导出",
+                    "Type a command, or search themes / soundscapes / export",
                 ),
                 window,
                 cx,
