@@ -10,6 +10,7 @@ pub mod echo;
 pub mod exporter;
 pub mod formats;
 pub mod i18n;
+pub mod journey;
 pub mod library;
 pub mod model;
 #[cfg(feature = "network")]

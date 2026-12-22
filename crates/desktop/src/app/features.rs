@@ -3623,6 +3623,10 @@ impl ReadingApp {
                     );
                 }
             }
+            // ================= 阶段回顾「阅读旅程」（R15 §S2）=================
+            Action::OpenJourney => {
+                self.open_journey(window, cx);
+            }
             _ => {}
         }
         Ok(())

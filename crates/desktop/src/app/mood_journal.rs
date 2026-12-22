@@ -1790,7 +1790,20 @@ impl ReadingApp {
                     cx,
                 )
                 .toggled(postcard_open),
-            );
+            )
+            .child(self.journal_inline_button(
+                "journal-open-journey",
+                "journal-open-journey",
+                self.tr("阅读旅程", "Reading Journey"),
+                Some(IconName::BookOpen),
+                |this, _, window, cx| {
+                    this.spoilers.remove("__journal_more_open");
+                    this.close_journal_secondary_layers();
+                    this.journal_search_open = false;
+                    this.open_journey(window, cx);
+                },
+                cx,
+            ));
 
         let mut actions = h_flex()
             .gap_2()
