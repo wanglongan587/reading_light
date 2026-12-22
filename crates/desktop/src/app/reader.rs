@@ -154,8 +154,24 @@ impl ReadingApp {
         None
     }
 
-    pub(super) fn reader_stage_backdrop(&self) -> Div {
+    pub(super) fn reader_stage_backdrop(&self) -> AnyElement {
         let t = self.theme();
+        // 模态（氛围浮层 / 命令面板 / 确认 …）打开时，原生 EPUB WebView 必须让位给 GPUI 浮层
+        // （`mod.rs` 的 `visible` 会 `view.hide()`），底下不能露出加载骨架与「正在铺开书页…」——
+        // 那会谎称正文正在重载。模态期间只给一层素纸，不出现任何骨架 / 占位。
+        //
+        // 已知限制（未修，见 docs/review/round4-fix-report.md）：WebView2 是父窗口上的原生子窗口，
+        // GPUI 浮层画不到它上面，所以模态期间正文本身不可见；关闭模态后 WebView 直接 `show()`，
+        // DOM、滚动位置与 CFI 原样保留（不重载、不闪）。
+        if self.active_modal.is_some() {
+            return div()
+                .id("reader-stage-covered")
+                .debug_selector(|| "reader-stage-covered".into())
+                .absolute()
+                .size_full()
+                .bg(rgb(hex(&t.paper)))
+                .into_any_element();
+        }
         let is_dark = self.is_dark();
         let book = self
             .store
@@ -241,6 +257,7 @@ impl ReadingApp {
                             }),
                     ),
             )
+            .into_any_element()
     }
     pub(super) fn reader(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();

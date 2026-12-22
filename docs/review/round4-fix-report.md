@@ -123,7 +123,7 @@
 | §9 偏好设置 | 高 | 标题字体与同级页面不一致；对比度徽标自身 4.01:1 不过 AA | 留待下一轮 | 归属 native lane（theme_meta / features） |
 | §9 | 中 | 6 张空间插画是第二套视觉语言；缺图标；色点不可见；无返回 affordance | 留待下一轮 | 归属 native lane + 资产 |
 | §9 | 低 | 章节标题右侧长说明、AI 共读星芒图标 | 留待下一轮 | 归属 native lane |
-| §10 氛围浮层 | 高 | 打开浮层时正文被替换成加载骨架 | 留待下一轮 | 归属 native lane |
+| §10 氛围浮层 | 高 | 打开浮层时正文被替换成加载骨架 | **部分修复（集成阶段）+ 已知限制** | 骨架与「正在铺开书页…」占位**已消除**：`crates/desktop/src/app/reader.rs::reader_stage_backdrop()` 在 `active_modal.is_some()` 时只给一层素纸（`reader-stage-covered`），新增 ui-test `a_modal_over_the_reader_stage_shows_no_loading_skeleton`（模态期间无 `reader-loading-skeleton`，关闭后恢复）。**正文本身在模态期间仍不可见**：EPUB WebView2 是父窗口上的原生子窗口，GPUI 浮层画不到它上面，`mod.rs` 的 `visible` 因此必须 `view.hide()`；关闭模态后 WebView 直接 `show()`，DOM / 滚动位置 / CFI 原样保留（不重载、不闪，评审截图 16 已观察到）。彻底修复需要架构改动（浮层独立顶层窗口 / 分层窗口 / 打开前截屏垫底），留待下一轮 |
 | §10 | 中 | 同一「开」状态用绿 / 棕两种颜色 | 留待下一轮 | 归属 native lane |
 | §10 | 低 | 0% 滑块拇指抢眼、配方网格空格子 | 留待下一轮 | 归属 native lane |
 | §13 规格冲突 | — | `shelf.rs:1382` 注释「不做彩色胶囊」与实现相反 | 留待下一轮 | 原因：需先裁决「注释让步还是实现让步」；归属 native lane |

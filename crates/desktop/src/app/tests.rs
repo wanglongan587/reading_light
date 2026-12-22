@@ -13662,3 +13662,48 @@ fn spaces_move_notice_is_one_time_and_local_only(cx: &mut TestAppContext) {
     assert!(!state_reopened.contains("settings-spaces-move"));
     assert!(!state_reopened.contains(contact));
 }
+
+#[gpui::test]
+fn a_modal_over_the_reader_stage_shows_no_loading_skeleton(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        cx.bind_keys(bindings());
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut store = Store::open(data_dir).unwrap();
+    store.state.privacy_seen = true;
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
+    store.save().unwrap();
+
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    // 书页已打开：骨架在 EPUB WebView 底下（测试环境没有 WebView2，所以直接可见）。
+    app.update_in(cx, |app, window, cx| {
+        app.active_book = Some(book_id.clone());
+        app.opened = true;
+        app.act(Action::Page(Page::Reader), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reader-loading-skeleton").is_some());
+
+    // 氛围浮层（模态）打开：WebView 让位给 GPUI 浮层，舞台只能是一层素纸，
+    // 不得露出加载骨架或「正在铺开书页…」这类占位。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::ToggleMixer, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("reader-loading-skeleton").is_none(),
+        "模态期间不得显示加载骨架"
+    );
+    assert!(cx.debug_bounds("reader-stage-covered").is_some());
+
+    // 关闭后回到原状（WebView 直接 show，不重载、不闪）。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::CloseMixer, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("reader-loading-skeleton").is_some());
+    assert!(cx.debug_bounds("reader-stage-covered").is_none());
+}

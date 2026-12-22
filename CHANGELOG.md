@@ -32,6 +32,7 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 - **手账空态（journal）**：删除 3 条静态通用提示后，无划线时不再显示任何情绪引导；已补一句不含情绪引导的说明「还没有划线。读到想留下的一句，选中它，划线。」/「No highlights yet. When a line stays with you, select it and highlight it.」（`crates/desktop/src/app/mood_journal.rs`）。派生提示每进程会话只取一次、跨零点时「昨天」可能偏差数小时，未修。
 - **电台调速器（radio-bugs）**：**真机未验证**（只在软件 GL / Playwright 下跑过）。
 - **手账锁态通知面（journal）**：仅登记规格（锁态下通知不得显示手账正文、摘要、照片、条数或日期），本轮无通知实现。
+- **氛围浮层打开时正文不可见（评审 §10 高，集成阶段部分修复）**：模态期间 EPUB WebView 必须让位给 GPUI 浮层（WebView2 是父窗口上的原生子窗口，浮层画不到它上面），因此**正文本身在浮层打开时不可见**；本轮已消除随之露出的加载骨架与「正在铺开书页…」占位（`reader.rs::reader_stage_backdrop()` 模态期间只给一层素纸，新增 ui-test `a_modal_over_the_reader_stage_shows_no_loading_skeleton`），关闭浮层后正文原样回来（不重载、不闪）。彻底修复需要架构改动（浮层独立顶层窗口 / 分层窗口 / 打开前截屏垫底），留待下一轮。
 - **测试环境现象**：电台页在软件 GL（SwiftShader）下加载内嵌字体时主线程会卡 20–25 s（`web/tests/radio.spec.ts` 的 P1-13 `ready` 期限已放到 60s，断言未变）；真机 GPU 未验证。
 - **无原生窗口截图**：shelf-craft / journey / journal 三条 lane 均未产出截图，本轮也未补拍。
 
