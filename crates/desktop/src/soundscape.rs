@@ -10,8 +10,11 @@ use std::{
 
 const SAMPLE_RATE: u32 = 44_100;
 const CHANNELS: u16 = 2;
-const FADE_IN_FRAMES: f64 = (SAMPLE_RATE as f64) * 0.35;
-const FADE_OUT_FRAMES: u32 = (SAMPLE_RATE * 260) / 1000;
+const FADE_IN_SECONDS: f64 = 0.35;
+const FADE_OUT_SECONDS: f64 = 0.26;
+
+/// `ln(1000)` — amplitude decay of 60 dB expressed as a natural-log exponent.
+const LN_1000: f64 = 6.907_755_278_982_137;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoundscapePreset {
@@ -307,32 +310,562 @@ impl Rng {
     fn unit(&mut self) -> f32 {
         (self.next_u64() >> 40) as f32 / ((1u32 << 24) as f32)
     }
+
+    /// Uniform in `(0, 1]` — safe to take a logarithm of (never exactly zero).
+    fn unit_open(&mut self) -> f64 {
+        1.0 - self.unit() as f64
+    }
 }
 
-#[derive(Default, Clone)]
+/// Inter-event interval of a Poisson process with `rate_hz` events per second,
+/// expressed in frames: `Δ = −ln(u)/λ` with `u` uniform in `(0, 1]`.
+///
+/// A uniform `A + rng % B` gap makes every event sound like a metronome; an
+/// exponential gap has no lower edge and the same mean, so the event density is
+/// unchanged while the rhythm stops being periodic.
+fn poisson_gap_frames(u: f64, rate_hz: f64, fs: f64) -> f64 {
+    -(u.clamp(1e-12, 1.0).ln()) / rate_hz.max(1e-6) * fs
+}
+
+/// Bubble damping `d = 0.043·f + 0.0014·f^1.5` (1/s) — van den Doel, *Physically-based
+/// Models for Liquid Sounds* (ACM TAP 2(4), 2005), eq. (3) merged with Minnaert.
+/// This frequency–damping relation is one of the two cues that make a decaying
+/// sinusoid read as a liquid sound instead of an electronic beep.
+fn bubble_damping(freq_hz: f64) -> f64 {
+    0.043 * freq_hz + 0.0014 * freq_hz.powf(1.5)
+}
+
+/// T60 (seconds) for a mode damped at `damping` (1/s): `T60 = ln(1000)/d`.
+fn t60_from_damping(damping: f64) -> f64 {
+    LN_1000 / damping
+}
+
+fn bubble_t60(freq_hz: f64) -> f64 {
+    t60_from_damping(bubble_damping(freq_hz))
+}
+
+/// Per-sample amplitude multiplier that reaches −60 dB after `t60` seconds.
+fn decay_per_sample(t60: f64, fs: f64) -> f32 {
+    (-LN_1000 / (t60.max(1e-4) * fs)).exp() as f32
+}
+
+/// One-pole smoothing coefficient for a corner frequency in Hz (sampling-rate aware).
+fn one_pole_coeff(corner_hz: f64, fs: f64) -> f32 {
+    1.0 - (-std::f64::consts::TAU * corner_hz / fs).exp() as f32
+}
+
+/// Pole of a leaky integrator whose corner stays at `corner_hz` for any sampling rate.
+fn leaky_pole(corner_hz: f64, fs: f64) -> f32 {
+    (-std::f64::consts::TAU * corner_hz / fs).exp() as f32
+}
+
+/// Number of basis branches of the pink-noise filter bank: log-spaced one-pole
+/// lowpasses, alternating-sign (highpass-ish) poles that shape the top octave, and
+/// one white branch.
+const PINK_LOWPASS_BRANCHES: usize = 10;
+const PINK_ALT_BRANCHES: usize = 3;
+const PINK_BASIS: usize = PINK_LOWPASS_BRANCHES + PINK_ALT_BRANCHES + 1;
+const PINK_CORNER_MIN_HZ: f64 = 8.0;
+const PINK_CORNER_MAX_HZ: f64 = 18_000.0;
+const PINK_PROBE_MIN_HZ: f64 = 20.0;
+const PINK_PROBE_MAX_HZ: f64 = 20_000.0;
+/// RMS the filter produces for uniform white input in `[-1, 1]`; matches the level of
+/// the previous Paul Kellet 44.1 kHz filter so bed loudness is unchanged.
+const PINK_TARGET_RMS: f64 = 0.192;
+
+/// Sampling-rate independent pink noise.
+///
+/// The Paul Kellet coefficients the project used are only valid at 44.1 kHz. Instead of
+/// hard-coding a second set for 48 kHz, the filter is *designed* for the rate it runs
+/// at: a bank of one-pole sections with log-spaced corners (in Hz) is driven by
+/// independent white noise per branch — so the branch powers add — and the branch
+/// weights are fitted by non-negative least squares so that the summed power response
+/// is `1/f` over 20 Hz – 20 kHz. A branch with pole 0 is exactly white, which is how the
+/// flat top octave above the highest corner is represented.
+#[derive(Clone)]
 struct PinkFilter {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    b3: f32,
-    b4: f32,
-    b5: f32,
-    b6: f32,
+    poles: [f64; PINK_BASIS],
+    in_gains: [f64; PINK_BASIS],
+    states: [f64; PINK_BASIS],
+    active: usize,
+    norm: f64,
+    rng: Rng,
+}
+
+/// Solve `a·x = b` by Gaussian elimination with partial pivoting (test/support helper
+/// for the pink-noise design; `a` is square, `n` is its dimension).
+fn solve_linear<const N: usize>(a: &mut [[f64; N]; N], b: &mut [f64; N]) -> [f64; N] {
+    let n = b.len();
+    for col in 0..n {
+        let mut pivot = col;
+        for row in col + 1..n {
+            if a[row][col].abs() > a[pivot][col].abs() {
+                pivot = row;
+            }
+        }
+        a.swap(col, pivot);
+        b.swap(col, pivot);
+        if a[col][col].abs() < 1e-30 {
+            continue;
+        }
+        for row in col + 1..n {
+            let factor = a[row][col] / a[col][col];
+            for c in col..n {
+                a[row][c] -= factor * a[col][c];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0_f64; N];
+    for row in (0..n).rev() {
+        if a[row][row].abs() < 1e-30 {
+            continue;
+        }
+        let mut acc = b[row];
+        for c in row + 1..n {
+            acc -= a[row][c] * x[c];
+        }
+        x[row] = acc / a[row][row];
+    }
+    x
+}
+
+/// Power response `|H(e^{jω})|²` of one basis branch `y = p·y + (1−|p|)·x`.
+fn pink_basis_power(pole: f64, freq_hz: f64, fs: f64) -> f64 {
+    let w = std::f64::consts::TAU * freq_hz / fs;
+    let re = 1.0 - pole * w.cos();
+    let im = pole * w.sin();
+    let g = 1.0 - pole.abs();
+    g * g / (re * re + im * im)
 }
 
 impl PinkFilter {
-    fn process(&mut self, white: f32) -> f32 {
-        self.b0 = 0.99886 * self.b0 + white * 0.0555179;
-        self.b1 = 0.99332 * self.b1 + white * 0.0750759;
-        self.b2 = 0.96900 * self.b2 + white * 0.153_852;
-        self.b3 = 0.86650 * self.b3 + white * 0.3104856;
-        self.b4 = 0.55000 * self.b4 + white * 0.5329522;
-        self.b5 = -0.7616 * self.b5 - white * 0.0168980;
-        let out =
-            self.b0 + self.b1 + self.b2 + self.b3 + self.b4 + self.b5 + self.b6 + white * 0.5362;
-        self.b6 = white * 0.115926;
-        out * 0.11
+    fn new(fs: f64, seed: u64) -> Self {
+        let mut poles = [0.0_f64; PINK_BASIS];
+        let fmax = PINK_CORNER_MAX_HZ.min(0.45 * fs);
+        let ratio = (fmax / PINK_CORNER_MIN_HZ).powf(1.0 / (PINK_LOWPASS_BRANCHES as f64 - 1.0));
+        for (i, pole) in poles.iter_mut().enumerate().take(PINK_LOWPASS_BRANCHES) {
+            let corner = PINK_CORNER_MIN_HZ * ratio.powi(i as i32);
+            *pole = (-std::f64::consts::TAU * corner / fs).exp();
+        }
+        for (j, frac) in [0.10_f64, 0.20, 0.35].iter().enumerate() {
+            poles[PINK_LOWPASS_BRANCHES + j] = -(-std::f64::consts::TAU * frac).exp();
+        }
+        // Branch `PINK_BASIS - 1` keeps pole 0: a pure white (feed-through) branch.
+
+        // Probe frequencies: quarter-octave steps across the audible band.
+        let mut probes = [0.0_f64; 64];
+        let mut probe_count = 0usize;
+        let probe_hi = PINK_PROBE_MAX_HZ.min(0.45 * fs);
+        for k in 0..64 {
+            let f = PINK_PROBE_MIN_HZ * 2f64.powf(k as f64 / 4.0);
+            if f > probe_hi {
+                break;
+            }
+            probes[probe_count] = f;
+            probe_count += 1;
+        }
+
+        // Relative-error least squares for the branch power weights, dropping any
+        // branch the unconstrained fit wants to make negative (non-negative LS).
+        let mut active = [true; PINK_BASIS];
+        let mut weights = [0.0_f64; PINK_BASIS];
+        loop {
+            let mut ata = [[0.0_f64; PINK_BASIS]; PINK_BASIS];
+            let mut atb = [0.0_f64; PINK_BASIS];
+            for &f in probes.iter().take(probe_count) {
+                let target = 1.0 / f;
+                let weight = 1.0 / (target * target);
+                let mut row = [0.0_f64; PINK_BASIS];
+                for (i, r) in row.iter_mut().enumerate() {
+                    *r = pink_basis_power(poles[i], f, fs);
+                }
+                for i in 0..PINK_BASIS {
+                    if !active[i] {
+                        continue;
+                    }
+                    atb[i] += weight * row[i] * target;
+                    for j in 0..PINK_BASIS {
+                        if active[j] {
+                            ata[i][j] += weight * row[i] * row[j];
+                        }
+                    }
+                }
+            }
+            for (i, row) in ata.iter_mut().enumerate() {
+                row[i] *= 1.0 + 1e-12;
+            }
+            let solved = solve_linear(&mut ata, &mut atb);
+            let worst = (0..PINK_BASIS)
+                .filter(|&i| active[i])
+                .min_by(|&a, &b| solved[a].partial_cmp(&solved[b]).unwrap());
+            match worst {
+                Some(i) if solved[i] < 0.0 => active[i] = false,
+                _ => {
+                    for i in 0..PINK_BASIS {
+                        weights[i] = if active[i] { solved[i].max(0.0) } else { 0.0 };
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Compact the surviving branches so the inner loop only touches live state.
+        let mut filter = Self {
+            poles: [0.0; PINK_BASIS],
+            in_gains: [0.0; PINK_BASIS],
+            states: [0.0; PINK_BASIS],
+            active: 0,
+            norm: 1.0,
+            rng: Rng::new(seed),
+        };
+        let mut variance = 0.0_f64;
+        for i in 0..PINK_BASIS {
+            if weights[i] <= 0.0 {
+                continue;
+            }
+            let pole = poles[i];
+            let gain = weights[i].sqrt() * (1.0 - pole.abs());
+            let slot = filter.active;
+            filter.poles[slot] = pole;
+            filter.in_gains[slot] = gain;
+            // Output variance of `y = p·y + g·x` for unit-variance white input.
+            variance += gain * gain / (1.0 - pole * pole);
+            filter.active += 1;
+        }
+        // Uniform white in [-1, 1] has variance 1/3.
+        filter.norm = PINK_TARGET_RMS / (variance / 3.0).sqrt();
+        filter
     }
+
+    #[inline]
+    fn process(&mut self) -> f32 {
+        let mut out = 0.0_f64;
+        for i in 0..self.active {
+            let white = self.rng.signed() as f64;
+            let y = self.poles[i] * self.states[i] + self.in_gains[i] * white;
+            self.states[i] = y;
+            out += y;
+        }
+        (out * self.norm) as f32
+    }
+}
+
+/// Maximum modes per struck voice (5 = the measured wind-chime tube mode count).
+const MAX_MODES: usize = 5;
+/// Maximum micro-collision pulses per strike (van den Doel: re-collisions within ~15 ms).
+const MAX_TAPS: usize = 4;
+
+/// One damped mode: a two-pole resonator with zeros at DC and Nyquist.
+///
+/// `H(z) = b0·(1 − z⁻²) / (1 − a1·z⁻¹ − a2·z⁻²)` with `R = 10^(−3/(T60·fs))` and
+/// `cosθ = (2R/(1+R²))·cos ω0` (Lukkari & Välimäki, NORSIG 2004). The `(1 − z⁻²)`
+/// numerator keeps DC out of the bank, which matters because the strike excitation is a
+/// unipolar force pulse. `b0 = gain/2` makes the impulse response peak at `gain`, so a
+/// unit-area strike pulse produces a ring of amplitude ≈ `gain`.
+#[derive(Clone, Copy, Default)]
+struct Mode {
+    freq: f32,
+    t60: f32,
+    gain: f32,
+    b0: f64,
+    a1: f64,
+    a2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl Mode {
+    fn new(freq: f32, t60: f32, gain: f32, fs: f64) -> Self {
+        let w0 = std::f64::consts::TAU * (freq as f64 / fs).clamp(0.001, 0.45);
+        let radius = 10f64.powf(-3.0 / (t60.max(1e-3) as f64 * fs));
+        let cos_theta = (2.0 * radius / (1.0 + radius * radius)) * w0.cos();
+        Self {
+            freq,
+            t60,
+            gain,
+            b0: 0.5 * gain as f64,
+            a1: 2.0 * radius * cos_theta,
+            a2: -radius * radius,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f64, x2: f64) -> f64 {
+        let y = self.b0 * (x - x2) + self.a1 * self.y1 + self.a2 * self.y2;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
+}
+
+/// Parameters of one strike: the mode bank plus the contact-time excitation.
+#[derive(Clone, Copy, Default)]
+struct StrikeSpec {
+    mode_count: usize,
+    /// `(freq_hz, t60_seconds, gain)` per mode.
+    modes: [(f32, f32, f32); MAX_MODES],
+    amp: f32,
+    pan: f32,
+    /// Strike hardness as a contact time in frames: 0.2 ms (hard mallet) to 3.2 ms (soft).
+    contact_samples: u32,
+    /// Micro-collision pulse train: `(delay_frames, gain)` per pulse.
+    taps: [(u32, f32); MAX_TAPS],
+    tap_count: usize,
+}
+
+impl StrikeSpec {
+    fn single_contact(
+        modes: &[(f32, f32, f32)],
+        amp: f32,
+        pan: f32,
+        contact_seconds: f64,
+        fs: f64,
+    ) -> Self {
+        let mut spec = Self {
+            mode_count: modes.len().min(MAX_MODES),
+            amp,
+            pan,
+            contact_samples: ((contact_seconds * fs).round() as u32).max(2),
+            taps: [(0, 1.0); MAX_TAPS],
+            tap_count: 1,
+            ..Self::default()
+        };
+        for (slot, m) in spec.modes.iter_mut().zip(modes) {
+            *slot = *m;
+        }
+        spec
+    }
+}
+
+/// A struck modal voice: excitation pulse train → independent mode bank → stereo pan.
+///
+/// Each voice owns its resonator state; a new strike never reuses coefficients while
+/// sound is still inside them (the old ring is muted first), because moving the poles of
+/// a ringing resonator moves the sound that is already in it.
+struct ModalVoice {
+    fs: f64,
+    modes: [Mode; MAX_MODES],
+    mode_count: usize,
+    spec: StrikeSpec,
+    active: bool,
+    releasing: bool,
+    out_gain: f32,
+    release_step: f32,
+    excite_age: u32,
+    excite_len: u32,
+    x1: f64,
+    x2: f64,
+    pan_l: f32,
+    pan_r: f32,
+    level: f32,
+}
+
+impl ModalVoice {
+    fn new(fs: f64) -> Self {
+        Self {
+            fs,
+            modes: [Mode::default(); MAX_MODES],
+            mode_count: 0,
+            spec: StrikeSpec::default(),
+            active: false,
+            releasing: false,
+            out_gain: 1.0,
+            release_step: 1.0 / (0.005 * fs) as f32,
+            excite_age: 0,
+            excite_len: 0,
+            x1: 0.0,
+            x2: 0.0,
+            pan_l: 0.5,
+            pan_r: 0.5,
+            level: 0.0,
+        }
+    }
+
+    fn strike(&mut self, spec: StrikeSpec) {
+        self.spec = spec;
+        if self.active {
+            self.releasing = true;
+        } else {
+            self.begin();
+        }
+    }
+
+    fn begin(&mut self) {
+        for mode in &mut self.modes {
+            mode.reset();
+        }
+        self.mode_count = self.spec.mode_count;
+        for i in 0..self.mode_count {
+            let (freq, t60, gain) = self.spec.modes[i];
+            self.modes[i] = Mode::new(freq, t60, gain, self.fs);
+        }
+        self.pan_l = 1.0 - self.spec.pan;
+        self.pan_r = self.spec.pan;
+        self.excite_age = 0;
+        self.excite_len = self
+            .spec
+            .taps
+            .iter()
+            .take(self.spec.tap_count)
+            .map(|&(delay, _)| delay + self.spec.contact_samples)
+            .max()
+            .unwrap_or(self.spec.contact_samples);
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.out_gain = 1.0;
+        self.releasing = false;
+        self.active = true;
+        self.level = 1.0;
+    }
+
+    /// Raised-cosine force pulses (unit area each) at the micro-collision times.
+    /// A mode whose period is shorter than the contact time simply is not driven hard,
+    /// which is what makes strike hardness a contact time rather than a volume.
+    fn excitation(&mut self) -> f64 {
+        if self.excite_age >= self.excite_len {
+            return 0.0;
+        }
+        let k = self.excite_age;
+        self.excite_age += 1;
+        let n = self.spec.contact_samples.max(2) as f64;
+        let mut x = 0.0_f64;
+        for i in 0..self.spec.tap_count {
+            let (delay, gain) = self.spec.taps[i];
+            if k < delay {
+                continue;
+            }
+            let local = (k - delay) as f64;
+            if local >= n {
+                continue;
+            }
+            let phase = (local + 0.5) / n;
+            x += gain as f64 * (1.0 - (std::f64::consts::TAU * phase).cos()) / n;
+        }
+        x * self.spec.amp as f64
+    }
+
+    #[inline]
+    fn tick(&mut self) -> (f32, f32) {
+        if !self.active {
+            return (0.0, 0.0);
+        }
+        if self.releasing {
+            self.out_gain -= self.release_step;
+            if self.out_gain <= 0.0 {
+                self.begin();
+            }
+        }
+        let x = self.excitation();
+        let mut sum = 0.0_f64;
+        let mut peak = 0.0_f64;
+        for i in 0..self.mode_count {
+            let y = self.modes[i].tick(x, self.x2);
+            sum += y;
+            peak = peak.max(y.abs());
+        }
+        self.x2 = self.x1;
+        self.x1 = x;
+        if self.excite_age >= self.excite_len && peak < 1e-6 {
+            self.active = false;
+            self.level = 0.0;
+            return (0.0, 0.0);
+        }
+        self.level = peak as f32;
+        let s = (sum as f32) * self.out_gain;
+        (s * self.pan_l, s * self.pan_r)
+    }
+}
+
+/// Early reflections: a handful of short, differently panned taps off a mono send.
+///
+/// Every track used to be bone dry, which leaves each event glued to the listener's
+/// ears. This is deliberately not a reverb — just enough room to separate the strike
+/// from the tail — and the alternating signs keep the two channels decorrelated.
+struct EarlyReflections {
+    buf: Vec<f32>,
+    idx: usize,
+    taps: [(usize, f32, f32); 4],
+}
+
+impl EarlyReflections {
+    fn new(fs: f64) -> Self {
+        const DELAY_MS: [f64; 4] = [7.0, 13.0, 21.0, 29.0];
+        const GAINS: [(f32, f32); 4] = [(0.30, 0.12), (0.10, 0.26), (0.20, -0.14), (-0.08, 0.18)];
+        let mut taps = [(0usize, 0.0_f32, 0.0_f32); 4];
+        let mut len = 1usize;
+        for i in 0..4 {
+            let delay = ((DELAY_MS[i] / 1000.0) * fs).round().max(1.0) as usize;
+            taps[i] = (delay, GAINS[i].0, GAINS[i].1);
+            len = len.max(delay + 1);
+        }
+        Self {
+            buf: vec![0.0; len],
+            idx: 0,
+            taps,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, send: f32) -> (f32, f32) {
+        let len = self.buf.len();
+        self.buf[self.idx] = send;
+        let (mut l, mut r) = (0.0_f32, 0.0_f32);
+        for &(delay, gain_l, gain_r) in &self.taps {
+            let sample = self.buf[(self.idx + len - delay) % len];
+            l += sample * gain_l;
+            r += sample * gain_r;
+        }
+        self.idx = (self.idx + 1) % len;
+        (l, r)
+    }
+}
+
+/// Measured 5-mode wind-chime tube data (Lukkari & Välimäki 2004, table of a real
+/// five-tube chime), reused as ratios so the tubes keep their metallic inharmonic
+/// colour instead of the ideal free-bar ratios.
+const CHIME_TUBES_HZ: [f32; 5] = [523.25, 587.33, 659.25, 783.99, 880.0];
+const CHIME_MODE_RATIOS: [f32; 5] = [1.0, 2.6852, 5.0746, 8.0355, 11.4372];
+const CHIME_MODE_GAINS: [f32; 5] = [0.0787, 0.1849, 1.0000, 0.0136, 0.0275];
+/// T60 per mode, shortened from the low-pitched measured tubes because these tubes sit
+/// two octaves higher (a researcher's setting, not a measurement).
+const CHIME_MODE_T60: [f32; 5] = [18.0, 6.0, 2.0, 1.0, 0.5];
+/// Each tube keeps one fixed position; a tube that jumps around stops being an object.
+const CHIME_TUBE_PAN: [f32; 5] = [0.20, 0.35, 0.50, 0.65, 0.80];
+const CHIME_CONTACT_SECONDS: f64 = 0.000_35;
+const CHIME_STRIKE_AMP: f32 = 0.17;
+
+/// Event rates in events per second, converted from the previous uniform gaps so the
+/// event density of every track is unchanged:
+/// rain `3_200 + U[0, 9_800)` → mean 8_100 frames; fireplace `3_400 + U[0, 13_500)` →
+/// 10_150; cosmos `28_000 + U[0, 44_000)` → 50_000; piano `36_000 + U[0, 22_000)` → 47_000.
+const RAIN_DROP_RATE_HZ: f64 = 44_100.0 / 8_100.0;
+const FIREPLACE_CRACKLE_RATE_HZ: f64 = 44_100.0 / 10_150.0;
+const COSMOS_CHIME_RATE_HZ: f64 = 44_100.0 / 50_000.0;
+const PIANO_NOTE_RATE_HZ: f64 = 44_100.0 / 47_000.0;
+/// Piano notes keep a floor under the exponential gap: a 0.85–1.35 s arpeggio with
+/// gaps down to zero turns into mush. The mean is preserved by subtracting the floor
+/// from the mean interval before converting to a rate.
+const PIANO_MIN_GAP_SECONDS: f64 = 0.35;
+const PIANO_GAP_RATE_HZ: f64 = 1.0 / (1.0 / PIANO_NOTE_RATE_HZ - PIANO_MIN_GAP_SECONDS);
+
+/// Piano partial amplitudes and the felt-hammer contact time (soft end of the
+/// 0.2 ms–3.2 ms range), which is what keeps the upper partials down.
+const PIANO_PARTIAL_GAINS: [f32; 3] = [1.0, 0.24, 0.06];
+const PIANO_INHARMONICITY_B: f32 = 0.0004;
+const PIANO_CONTACT_SECONDS: f64 = 0.002_4;
+
+/// Fundamental T60 of a piano note: `2.4 s · (440/f0)^0.35` (researcher's setting).
+fn piano_t60(f0: f32) -> f32 {
+    2.4 * (440.0 / f0).powf(0.35)
 }
 
 #[derive(Default, Clone)]
@@ -344,8 +877,8 @@ struct BiquadBp {
 }
 
 impl BiquadBp {
-    fn process(&mut self, x: f32, freq: f32, q: f32) -> f32 {
-        let w0 = std::f32::consts::TAU * (freq / SAMPLE_RATE as f32).clamp(0.001, 0.45);
+    fn process(&mut self, x: f32, freq: f32, q: f32, fs: f64) -> f32 {
+        let w0 = std::f32::consts::TAU * (freq / fs as f32).clamp(0.001, 0.45);
         let alpha = w0.sin() / (2.0 * q.max(0.4));
         let cos_w0 = w0.cos();
         let a0 = 1.0 + alpha;
@@ -369,10 +902,10 @@ struct VoicePing {
     amp: f32,
     decay: f32,
     pan: f32,
-    age: u32,
 }
 
 struct TrackEngine {
+    fs: f64,
     rng: Rng,
     pink_l: PinkFilter,
     pink_r: PinkFilter,
@@ -385,19 +918,30 @@ struct TrackEngine {
     bp_hi_l: BiquadBp,
     bp_hi_r: BiquadBp,
     pings: [VoicePing; 4],
+    voices: [ModalVoice; 6],
+    reflections: EarlyReflections,
     crackle_env: f32,
     crackle_pan: f32,
     crackle_freq: f32,
     next_event_frame: u64,
     piano_step: usize,
+    /// One-pole smoothing coefficients and leaky-integrator poles, derived from corner
+    /// frequencies in Hz so they keep the same meaning at any sampling rate.
+    rain_lp_coeff: f32,
+    fire_lp_coeff: f32,
+    piano_lp_coeff: f32,
+    fire_brown_pole: f32,
+    train_brown_pole: f32,
+    crackle_decay: f32,
 }
 
 impl TrackEngine {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, fs: f64) -> Self {
         Self {
+            fs,
             rng: Rng::new(seed),
-            pink_l: PinkFilter::default(),
-            pink_r: PinkFilter::default(),
+            pink_l: PinkFilter::new(fs, seed ^ 0x9E37_79B9_7F4A_7C15),
+            pink_r: PinkFilter::new(fs, seed ^ 0xC2B2_AE3D_27D4_EB4F),
             lp_l: 0.0,
             lp_r: 0.0,
             brown_l: 0.0,
@@ -407,11 +951,22 @@ impl TrackEngine {
             bp_hi_l: BiquadBp::default(),
             bp_hi_r: BiquadBp::default(),
             pings: Default::default(),
+            voices: std::array::from_fn(|_| ModalVoice::new(fs)),
+            reflections: EarlyReflections::new(fs),
             crackle_env: 0.0,
             crackle_pan: 0.5,
             crackle_freq: 1850.0,
             next_event_frame: 3_200,
             piano_step: 0,
+            // Corners of the previous per-sample constants at 44.1 kHz: 0.30 → 2502 Hz,
+            // 0.10 → 739 Hz, 0.28 → 2305 Hz, brown 0.993 → 49.3 Hz, 0.992 → 56.3 Hz.
+            rain_lp_coeff: one_pole_coeff(2502.0, fs),
+            fire_lp_coeff: one_pole_coeff(739.0, fs),
+            piano_lp_coeff: one_pole_coeff(2305.0, fs),
+            fire_brown_pole: leaky_pole(49.3, fs),
+            train_brown_pole: leaky_pole(56.3, fs),
+            // The crackle pop kept its 15.6 ms T60.
+            crackle_decay: decay_per_sample(0.0156, fs),
         }
     }
 
@@ -431,27 +986,27 @@ impl TrackEngine {
         &mut self.pings[best]
     }
 
-    fn advance_pings(&mut self, warm_overtone: bool) -> (f32, f32) {
+    fn quietest_voice(&mut self) -> &mut ModalVoice {
+        let mut best = 0usize;
+        for i in 1..self.voices.len() {
+            if self.voices[i].level < self.voices[best].level {
+                best = i;
+            }
+        }
+        &mut self.voices[best]
+    }
+
+    /// Single decaying sinusoid per rain drop — a bubble, with the frequency-dependent
+    /// damping that makes it read as liquid.
+    fn advance_pings(&mut self) -> (f32, f32) {
+        let fs = self.fs as f32;
         let mut l = 0.0_f32;
         let mut r = 0.0_f32;
         for slot in &mut self.pings {
             if slot.amp > 0.0002 {
-                let attack = if warm_overtone {
-                    (slot.age as f32 / 900.0).min(1.0)
-                } else {
-                    1.0
-                };
-                let fund = (slot.phase * std::f32::consts::TAU).sin();
-                let s = if warm_overtone {
-                    let h2 = (slot.phase * 2.0 * std::f32::consts::TAU).sin() * 0.24;
-                    let h3 = (slot.phase * 3.0 * std::f32::consts::TAU).sin() * 0.06;
-                    (fund + h2 + h3) * slot.amp * attack
-                } else {
-                    fund * slot.amp
-                };
-                slot.phase = (slot.phase + slot.freq / SAMPLE_RATE as f32) % 1.0;
+                let s = (slot.phase * std::f32::consts::TAU).sin() * slot.amp;
+                slot.phase = (slot.phase + slot.freq / fs) % 1.0;
                 slot.amp *= slot.decay;
-                slot.age = slot.age.saturating_add(1);
                 l += s * (1.0 - slot.pan);
                 r += s * slot.pan;
             } else {
@@ -461,33 +1016,49 @@ impl TrackEngine {
         (l, r)
     }
 
+    fn advance_voices(&mut self) -> (f32, f32) {
+        let mut l = 0.0_f32;
+        let mut r = 0.0_f32;
+        for voice in &mut self.voices {
+            if voice.active {
+                let (vl, vr) = voice.tick();
+                l += vl;
+                r += vr;
+            }
+        }
+        (l, r)
+    }
+
     fn step_rain(&mut self, frame: u64, t: f64) -> (f32, f32) {
         let w_l = self.rng.signed();
         let w_r = self.rng.signed();
-        let p_l = self.pink_l.process(w_l);
-        let p_r = self.pink_r.process(w_r);
-        self.lp_l += (p_l - self.lp_l) * 0.30;
-        self.lp_r += (p_r - self.lp_r) * 0.30;
-        let air_l = self.bp_hi_l.process(w_l * 0.32, 2450.0, 0.9);
-        let air_r = self.bp_hi_r.process(w_r * 0.32, 2550.0, 0.9);
+        let p_l = self.pink_l.process();
+        let p_r = self.pink_r.process();
+        self.lp_l += (p_l - self.lp_l) * self.rain_lp_coeff;
+        self.lp_r += (p_r - self.lp_r) * self.rain_lp_coeff;
+        let air_l = self.bp_hi_l.process(w_l * 0.32, 2450.0, 0.9, self.fs);
+        let air_r = self.bp_hi_r.process(w_r * 0.32, 2550.0, 0.9, self.fs);
         let swell = 0.84 + 0.16 * (t * 0.42).sin() as f32;
         let bed_l = ((self.lp_l * 0.85 + self.lp_r * 0.15) * 1.15 + air_l * 0.28) * swell;
         let bed_r = ((self.lp_r * 0.85 + self.lp_l * 0.15) * 1.15 + air_r * 0.28) * swell;
 
         if frame >= self.next_event_frame {
-            self.next_event_frame = frame + 3_200 + (self.rng.next_u64() % 9_800);
+            let gap = poisson_gap_frames(self.rng.unit_open(), RAIN_DROP_RATE_HZ, self.fs);
+            self.next_event_frame = frame + gap.max(1.0) as u64;
             let freq = 740.0 + self.rng.unit() * 1_180.0;
             let amp = 0.14 + self.rng.unit() * 0.12;
             let pan = 0.12 + self.rng.unit() * 0.76;
+            // Damping follows the bubble frequency–damping law instead of a fixed T60,
+            // so a high drop is a short tick and a low drop rings longer.
+            let decay = decay_per_sample(bubble_t60(freq as f64), self.fs);
             let slot = self.quietest_ping();
             slot.phase = 0.0;
             slot.freq = freq;
             slot.amp = amp;
-            slot.decay = 0.9985;
+            slot.decay = decay;
             slot.pan = pan;
-            slot.age = 0;
         }
-        let (dl, dr) = self.advance_pings(false);
+        let (dl, dr) = self.advance_pings();
         (bed_l + dl, bed_r + dr)
     }
 
@@ -500,20 +1071,21 @@ impl TrackEngine {
     ) -> (f32, f32) {
         let w_l = self.rng.signed();
         let w_r = self.rng.signed();
-        let p_l = self.pink_l.process(w_l);
-        let p_r = self.pink_r.process(w_r);
-        self.brown_l = (self.brown_l + w_l * 0.036) * 0.993;
-        self.brown_r = (self.brown_r + w_r * 0.036) * 0.993;
-        self.lp_l += (self.brown_l - self.lp_l) * 0.10;
-        self.lp_r += (self.brown_r - self.lp_r) * 0.10;
-        let glow_l = self.bp_l.process(p_l, 420.0, 0.95) * 1.25;
-        let glow_r = self.bp_r.process(p_r, 450.0, 0.95) * 1.25;
+        let p_l = self.pink_l.process();
+        let p_r = self.pink_r.process();
+        self.brown_l = (self.brown_l + w_l * 0.036) * self.fire_brown_pole;
+        self.brown_r = (self.brown_r + w_r * 0.036) * self.fire_brown_pole;
+        self.lp_l += (self.brown_l - self.lp_l) * self.fire_lp_coeff;
+        self.lp_r += (self.brown_r - self.lp_r) * self.fire_lp_coeff;
+        let glow_l = self.bp_l.process(p_l, 420.0, 0.95, self.fs) * 1.25;
+        let glow_r = self.bp_r.process(p_r, 450.0, 0.95, self.fs) * 1.25;
         let flutter = 0.80 + 0.14 * (t * 2.1).sin() as f32 + 0.06 * (t * 4.7).cos() as f32;
         let hearth_l = ((self.lp_l * 0.8 + self.lp_r * 0.2) * 1.35 + glow_l) * flutter;
         let hearth_r = ((self.lp_r * 0.8 + self.lp_l * 0.2) * 1.35 + glow_r) * flutter;
 
         if frame >= self.next_event_frame {
-            self.next_event_frame = frame + 3_400 + (self.rng.next_u64() % 13_500);
+            let gap = poisson_gap_frames(self.rng.unit_open(), FIREPLACE_CRACKLE_RATE_HZ, self.fs);
+            self.next_event_frame = frame + gap.max(1.0) as u64;
             self.crackle_env = 0.42 + self.rng.unit() * 0.46;
             self.crackle_pan = 0.16 + self.rng.unit() * 0.68;
             self.crackle_freq = 1400.0 + self.rng.unit() * 1400.0;
@@ -524,9 +1096,9 @@ impl TrackEngine {
         let crackle = if self.crackle_env > 0.001 {
             let pop = self
                 .bp_hi_l
-                .process(self.rng.signed(), self.crackle_freq, 1.8)
+                .process(self.rng.signed(), self.crackle_freq, 1.8, self.fs)
                 * self.crackle_env;
-            self.crackle_env *= 0.990;
+            self.crackle_env *= self.crackle_decay;
             pop
         } else {
             self.crackle_env = 0.0;
@@ -538,19 +1110,19 @@ impl TrackEngine {
     }
 
     fn step_breeze(&mut self, t: f64) -> (f32, f32) {
-        let p_l = self.pink_l.process(self.rng.signed());
-        let p_r = self.pink_r.process(self.rng.signed());
+        let p_l = self.pink_l.process();
+        let p_r = self.pink_r.process();
         let freq_l = 360.0 + 150.0 * (t * 0.34).sin() as f32 + 55.0 * (t * 0.17 + 1.1).cos() as f32;
         let freq_r = 390.0 + 145.0 * (t * 0.29 + 0.8).sin() as f32 + 50.0 * (t * 0.21).cos() as f32;
-        let body_l = self.bp_l.process(p_l, freq_l, 1.2) * 2.55;
-        let body_r = self.bp_r.process(p_r, freq_r, 1.2) * 2.55;
+        let body_l = self.bp_l.process(p_l, freq_l, 1.2, self.fs) * 2.55;
+        let body_r = self.bp_r.process(p_r, freq_r, 1.2, self.fs) * 2.55;
 
         let leaf_freq_l = 1280.0 + 360.0 * (t * 0.23 + 0.4).sin() as f32;
         let leaf_freq_r = 1340.0 + 340.0 * (t * 0.27 + 1.9).cos() as f32;
         let leaf_swell_l = 0.65 + 0.35 * (t * 0.31).sin() as f32;
         let leaf_swell_r = 0.65 + 0.35 * (t * 0.26 + 1.2).cos() as f32;
-        let leaves_l = self.bp_hi_l.process(p_l, leaf_freq_l, 1.1) * 1.45 * leaf_swell_l;
-        let leaves_r = self.bp_hi_r.process(p_r, leaf_freq_r, 1.1) * 1.45 * leaf_swell_r;
+        let leaves_l = self.bp_hi_l.process(p_l, leaf_freq_l, 1.1, self.fs) * 1.45 * leaf_swell_l;
+        let leaves_r = self.bp_hi_r.process(p_r, leaf_freq_r, 1.1, self.fs) * 1.45 * leaf_swell_r;
 
         let cycle = (0.5 + 0.5 * (t * 0.65).sin()).powi(6) as f32;
         let pulse = (0.5 + 0.5 * Self::sine_hz(t, 28.0)) * cycle * 0.022;
@@ -576,39 +1148,46 @@ impl TrackEngine {
             + Self::sine_hz(t, 493.88) * 0.065 * breath2;
 
         if frame >= self.next_event_frame {
-            self.next_event_frame = frame + 28_000 + (self.rng.next_u64() % 44_000);
-            const PENTATONIC: &[f32] = &[523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
-            let freq = PENTATONIC[(self.rng.next_u64() as usize) % PENTATONIC.len()];
-            let pan = 0.18 + self.rng.unit() * 0.64;
-            let slot = self.quietest_ping();
-            slot.phase = 0.0;
-            slot.freq = freq;
-            slot.amp = 0.17;
-            slot.decay = 0.99991;
-            slot.pan = pan;
-            slot.age = 0;
+            let gap = poisson_gap_frames(self.rng.unit_open(), COSMOS_CHIME_RATE_HZ, self.fs);
+            self.next_event_frame = frame + gap.max(1.0) as u64;
+            let tube = (self.rng.next_u64() % CHIME_TUBES_HZ.len() as u64) as usize;
+            let spec = chime_strike(tube, self.fs, &mut self.rng);
+            self.quietest_voice().strike(spec);
         }
-        let (cl, cr) = self.advance_pings(false);
-        (pad_l + cl, pad_r + cr)
+        let (cl, cr) = self.advance_voices();
+        let (el, er) = self.reflections.process(cl + cr);
+        (pad_l + cl + el, pad_r + cr + er)
     }
 
     /// Gentle coastal rail rhythm (soft double-beat track pulse) + shallow ocean tide wash.
     fn step_train(&mut self, t: f64) -> (f32, f32) {
         let w_l = self.rng.signed();
         let w_r = self.rng.signed();
-        let p_l = self.pink_l.process(w_l);
-        let p_r = self.pink_r.process(w_r);
+        let p_l = self.pink_l.process();
+        let p_r = self.pink_r.process();
 
         // Cabin warm rolling bed
-        self.brown_l = (self.brown_l + w_l * 0.032) * 0.992;
-        self.brown_r = (self.brown_r + w_r * 0.032) * 0.992;
-        let roll_l = self.bp_l.process(self.brown_l + p_l * 0.45, 220.0, 0.85) * 1.45;
-        let roll_r = self.bp_r.process(self.brown_r + p_r * 0.45, 235.0, 0.85) * 1.45;
+        self.brown_l = (self.brown_l + w_l * 0.032) * self.train_brown_pole;
+        self.brown_r = (self.brown_r + w_r * 0.032) * self.train_brown_pole;
+        let roll_l = self
+            .bp_l
+            .process(self.brown_l + p_l * 0.45, 220.0, 0.85, self.fs)
+            * 1.45;
+        let roll_r = self
+            .bp_r
+            .process(self.brown_r + p_r * 0.45, 235.0, 0.85, self.fs)
+            * 1.45;
 
         // Shallow sea tide wash breathing every ~7 seconds
         let tide = (0.5 + 0.5 * (t * 0.90).sin()).powi(2) as f32;
-        let sea_l = self.bp_hi_l.process(p_l, 780.0 + 320.0 * tide, 0.8) * (0.65 + 0.95 * tide);
-        let sea_r = self.bp_hi_r.process(p_r, 820.0 + 300.0 * tide, 0.8) * (0.65 + 0.95 * tide);
+        let sea_l = self
+            .bp_hi_l
+            .process(p_l, 780.0 + 320.0 * tide, 0.8, self.fs)
+            * (0.65 + 0.95 * tide);
+        let sea_r = self
+            .bp_hi_r
+            .process(p_r, 820.0 + 300.0 * tide, 0.8, self.fs)
+            * (0.65 + 0.95 * tide);
 
         // Iconic soft rail joint double-pulse ("da-dum ... da-dum") every 1.45s
         let cycle = t % 1.45;
@@ -645,9 +1224,11 @@ impl TrackEngine {
         ];
 
         if frame >= self.next_event_frame {
-            // Unhurried ~0.85s - 1.35s between soft keys
-            let gap = 36_000 + (self.rng.next_u64() % 22_000);
-            self.next_event_frame = frame + gap;
+            // Shifted exponential: an exponential tail above a musical floor, with the
+            // mean interval of the old 0.85–1.35 s uniform gap preserved.
+            let gap = PIANO_MIN_GAP_SECONDS * self.fs
+                + poisson_gap_frames(self.rng.unit_open(), PIANO_GAP_RATE_HZ, self.fs);
+            self.next_event_frame = frame + gap.max(1.0) as u64;
             let chord = CHORDS[(self.piano_step / 4) % CHORDS.len()];
             let note_idx = self.piano_step % 4;
             let freq = if note_idx == 3 && self.rng.unit() > 0.35 {
@@ -658,13 +1239,8 @@ impl TrackEngine {
             self.piano_step = self.piano_step.wrapping_add(1);
             let pan = 0.24 + self.rng.unit() * 0.52;
             let amp = if freq > 450.0 { 0.14 } else { 0.20 };
-            let slot = self.quietest_ping();
-            slot.phase = 0.0;
-            slot.freq = freq;
-            slot.amp = amp;
-            slot.decay = 0.999935;
-            slot.pan = pan;
-            slot.age = 0;
+            let spec = piano_strike(freq, amp, pan, self.fs);
+            self.quietest_voice().strike(spec);
             if let Some(sig) = signals {
                 sig.trigger_piano(((amp / 0.20) * gain).clamp(0.0, 1.0));
             }
@@ -675,20 +1251,66 @@ impl TrackEngine {
         let bed_l = (Self::sine_hz(t, 174.61) * 0.12 + Self::sine_hz(t, 261.63) * 0.09) * pad_env;
         let bed_r = (Self::sine_hz(t, 220.00) * 0.11 + Self::sine_hz(t, 329.63) * 0.08) * pad_env;
 
-        let (nl, nr) = self.advance_pings(true);
-        let raw_l = bed_l + nl * 1.45;
-        let raw_r = bed_r + nr * 1.45;
+        let (nl, nr) = self.advance_voices();
+        let (el, er) = self.reflections.process(nl + nr);
+        let raw_l = bed_l + (nl + el) * 1.45;
+        let raw_r = bed_r + (nr + er) * 1.45;
         // Soft low-pass warmth so keys sound felt-damped
-        self.lp_l += (raw_l - self.lp_l) * 0.28;
-        self.lp_r += (raw_r - self.lp_r) * 0.28;
+        self.lp_l += (raw_l - self.lp_l) * self.piano_lp_coeff;
+        self.lp_r += (raw_r - self.lp_r) * self.piano_lp_coeff;
         (self.lp_l * 1.65, self.lp_r * 1.65)
     }
+}
+
+/// Strike spec for one wind-chime tube: the measured 5-mode bank, a hard contact time
+/// and a short micro-collision train (the striker bounces within ~15 ms).
+fn chime_strike(tube: usize, fs: f64, rng: &mut Rng) -> StrikeSpec {
+    let f0 = CHIME_TUBES_HZ[tube];
+    let mut modes = [(0.0_f32, 0.0_f32, 0.0_f32); MAX_MODES];
+    for (slot, i) in modes.iter_mut().zip(0..MAX_MODES) {
+        *slot = (
+            f0 * CHIME_MODE_RATIOS[i],
+            CHIME_MODE_T60[i],
+            CHIME_MODE_GAINS[i],
+        );
+    }
+    let mut spec = StrikeSpec::single_contact(
+        &modes,
+        CHIME_STRIKE_AMP,
+        CHIME_TUBE_PAN[tube],
+        CHIME_CONTACT_SECONDS,
+        fs,
+    );
+    spec.tap_count = 3;
+    let mut delay = 0u32;
+    for i in 1..3 {
+        let gap = (0.0016 + rng.unit() * 0.0042) * fs as f32;
+        delay += gap as u32;
+        spec.taps[i] = (delay, (0.55 / i as f32) * (0.75 + rng.unit() * 0.5));
+    }
+    spec
+}
+
+/// Strike spec for one piano note: 3 stretched partials, upper partials decaying
+/// faster, and a soft felt contact time that keeps the high partials quiet.
+fn piano_strike(f0: f32, amp: f32, pan: f32, fs: f64) -> StrikeSpec {
+    let t60 = piano_t60(f0);
+    let mut modes = [(0.0_f32, 0.0_f32, 0.0_f32); MAX_MODES];
+    for (k, slot) in modes.iter_mut().enumerate().take(3) {
+        let k = (k + 1) as f32;
+        let freq = k * f0 * (1.0 + PIANO_INHARMONICITY_B * k * k).sqrt();
+        *slot = (freq, t60 / k.sqrt(), PIANO_PARTIAL_GAINS[k as usize - 1]);
+    }
+    StrikeSpec::single_contact(&modes[..3], amp, pan, PIANO_CONTACT_SECONDS, fs)
 }
 
 /// Real-time 6-track stereo ambient mixer source with per-track atomic gains,
 /// click-free smoothing, and automatic TTS audio ducking.
 pub struct SoundscapeSource {
     frame: u64,
+    sample_rate: u32,
+    fade_in_frames: f64,
+    fade_out_frames: u32,
     emit_right: bool,
     pending_right: f32,
     stop_flag: Arc<AtomicBool>,
@@ -730,6 +1352,19 @@ impl SoundscapeSource {
         mix: &SoundscapeMix,
         event_signals: Option<Arc<SoundscapeEventSignals>>,
     ) -> (Self, SoundscapeHandle) {
+        Self::with_mix_handle_and_signals_at_rate(mix, event_signals, SAMPLE_RATE)
+    }
+
+    /// Same as [`Self::with_mix_handle_and_signals`], but synthesises at `sample_rate`
+    /// instead of the 44.1 kHz default. Every rate-dependent constant (pink-noise design,
+    /// one-pole corners, event gaps, fades) is derived from this value, so a caller that
+    /// knows the device rate can avoid rodio's resampling step.
+    pub fn with_mix_handle_and_signals_at_rate(
+        mix: &SoundscapeMix,
+        event_signals: Option<Arc<SoundscapeEventSignals>>,
+        sample_rate: u32,
+    ) -> (Self, SoundscapeHandle) {
+        let fs = sample_rate.max(8_000) as f64;
         let m = mix.clamped();
         let initial = [m.rain, m.fireplace, m.breeze, m.cosmos, m.train, m.piano];
         let track_gains = Arc::new([
@@ -748,15 +1383,18 @@ impl SoundscapeSource {
             duck_target: Arc::clone(&duck_target),
         };
         let engines = [
-            TrackEngine::new(0x51A7_9E23_8841_C0D1),
-            TrackEngine::new(0x7F31_4B12_1905_AA37),
-            TrackEngine::new(0x2C94_D718_553E_91B3),
-            TrackEngine::new(0x9E48_22F1_67C4_3319),
-            TrackEngine::new(0x4A11_C8E7_3109_F42D),
-            TrackEngine::new(0xB390_77A2_54C1_826F),
+            TrackEngine::new(0x51A7_9E23_8841_C0D1, fs),
+            TrackEngine::new(0x7F31_4B12_1905_AA37, fs),
+            TrackEngine::new(0x2C94_D718_553E_91B3, fs),
+            TrackEngine::new(0x9E48_22F1_67C4_3319, fs),
+            TrackEngine::new(0x4A11_C8E7_3109_F42D, fs),
+            TrackEngine::new(0xB390_77A2_54C1_826F, fs),
         ];
         let source = Self {
             frame: 0,
+            sample_rate: sample_rate.max(8_000),
+            fade_in_frames: FADE_IN_SECONDS * fs,
+            fade_out_frames: (FADE_OUT_SECONDS * fs) as u32,
             emit_right: false,
             pending_right: 0.0,
             stop_flag,
@@ -776,19 +1414,19 @@ impl SoundscapeSource {
             self.fade_out_frame = Some(0);
         }
         let fade_out = if let Some(ref mut step) = self.fade_out_frame {
-            if *step >= FADE_OUT_FRAMES {
+            if *step >= self.fade_out_frames {
                 return None;
             }
-            let p = *step as f64 / FADE_OUT_FRAMES as f64;
+            let p = *step as f64 / self.fade_out_frames as f64;
             *step += 1;
             (0.5 + 0.5 * (p * std::f64::consts::PI).cos()) as f32
         } else {
             1.0
         };
 
-        let t = self.frame as f64 / SAMPLE_RATE as f64;
-        let fade_in = if (self.frame as f64) < FADE_IN_FRAMES {
-            let p = self.frame as f64 / FADE_IN_FRAMES;
+        let t = self.frame as f64 / self.sample_rate as f64;
+        let fade_in = if (self.frame as f64) < self.fade_in_frames {
+            let p = self.frame as f64 / self.fade_in_frames;
             (0.5 - 0.5 * (p * std::f64::consts::PI).cos()) as f32
         } else {
             1.0
@@ -864,7 +1502,7 @@ impl Source for SoundscapeSource {
     }
 
     fn sample_rate(&self) -> u32 {
-        SAMPLE_RATE
+        self.sample_rate
     }
 
     fn total_duration(&self) -> Option<Duration> {
@@ -1173,15 +1811,353 @@ mod tests {
         assert!(max_step < 0.05, "max_step={max_step}");
 
         handle.trigger_fade_out();
+        let fade_out_frames = src.fade_out_frames as usize;
         let mut remaining = Vec::new();
         for s in src {
             remaining.push(s);
-            assert!(remaining.len() <= (FADE_OUT_FRAMES as usize + 4) * 2);
+            assert!(remaining.len() <= (fade_out_frames + 4) * 2);
         }
-        assert_eq!(remaining.len(), (FADE_OUT_FRAMES as usize) * 2);
+        assert_eq!(remaining.len(), fade_out_frames * 2);
         let tail_max = remaining[remaining.len() - 64..]
             .iter()
             .fold(0.0_f32, |m, &s| m.max(s.abs()));
         assert!(tail_max < 0.005, "tail_max={tail_max}");
+    }
+
+    /// Iterative radix-2 FFT (test support only).
+    fn fft(re: &mut [f64], im: &mut [f64]) {
+        let n = re.len();
+        let mut j = 0usize;
+        for i in 1..n {
+            let mut bit = n >> 1;
+            while j & bit != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j |= bit;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+        let mut len = 2;
+        while len <= n {
+            let ang = -std::f64::consts::TAU / len as f64;
+            for start in (0..n).step_by(len) {
+                for k in 0..len / 2 {
+                    let (sin, cos) = (ang * k as f64).sin_cos();
+                    let a = start + k;
+                    let b = a + len / 2;
+                    let tr = re[b] * cos - im[b] * sin;
+                    let ti = re[b] * sin + im[b] * cos;
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+            }
+            len <<= 1;
+        }
+    }
+
+    /// Octave-band power of `samples` (Hann window, non-overlapping frames).
+    fn octave_band_power(samples: &[f32], fs: f64, centers: &[f64]) -> Vec<f64> {
+        const N: usize = 16_384;
+        let mut power = vec![0.0_f64; centers.len()];
+        let mut frames = 0usize;
+        for chunk in samples.chunks_exact(N) {
+            let mut re = vec![0.0_f64; N];
+            let mut im = vec![0.0_f64; N];
+            for (i, &s) in chunk.iter().enumerate() {
+                let window = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / N as f64).cos();
+                re[i] = s as f64 * window;
+            }
+            fft(&mut re, &mut im);
+            for (band, &fc) in centers.iter().enumerate() {
+                let lo = (fc / std::f64::consts::SQRT_2 / fs * N as f64)
+                    .floor()
+                    .max(1.0) as usize;
+                let hi =
+                    ((fc * std::f64::consts::SQRT_2 / fs * N as f64).ceil() as usize).min(N / 2);
+                for bin in lo..hi {
+                    power[band] += re[bin] * re[bin] + im[bin] * im[bin];
+                }
+            }
+            frames += 1;
+        }
+        for p in &mut power {
+            *p /= frames.max(1) as f64;
+        }
+        power
+    }
+
+    #[test]
+    fn poisson_event_gaps_follow_an_exponential_distribution() {
+        let fs = 44_100.0;
+        let mut rng = Rng::new(0xC0FF_EE11_2233_4455);
+        let count = 20_000usize;
+        for (name, rate) in [
+            ("rain", RAIN_DROP_RATE_HZ),
+            ("fireplace", FIREPLACE_CRACKLE_RATE_HZ),
+            ("cosmos", COSMOS_CHIME_RATE_HZ),
+        ] {
+            let mut gaps: Vec<f64> = (0..count)
+                .map(|_| poisson_gap_frames(rng.unit_open(), rate, fs) / fs)
+                .collect();
+            let mean = gaps.iter().sum::<f64>() / count as f64;
+            let expected = 1.0 / rate;
+            // Mean of the exponential law, relative tolerance from the 1/sqrt(N) spread.
+            assert!(
+                (mean - expected).abs() < 0.03 * expected,
+                "{name}: mean gap {mean:.5}s vs expected {expected:.5}s"
+            );
+            // Kolmogorov–Smirnov against Exp(rate).
+            gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mut d = 0.0_f64;
+            for (i, &gap) in gaps.iter().enumerate() {
+                let cdf = 1.0 - (-rate * gap).exp();
+                let above = (i + 1) as f64 / count as f64 - cdf;
+                let below = cdf - i as f64 / count as f64;
+                d = d.max(above.abs().max(below.abs()));
+            }
+            let critical = 1.63 / (count as f64).sqrt(); // alpha = 0.01
+            assert!(d < critical, "{name}: KS D={d:.5} exceeds {critical:.5}");
+            // A uniform gap law has a hard lower edge; an exponential one does not.
+            assert!(
+                gaps[0] < 0.05 * expected,
+                "{name}: shortest gap {:.5}s is not near zero",
+                gaps[0]
+            );
+        }
+    }
+
+    #[test]
+    fn event_rates_preserve_the_previous_uniform_gap_means() {
+        // The old gaps were `A + rng % B` frames at 44.1 kHz, mean `A + B/2`.
+        for (name, rate, mean_frames) in [
+            ("rain", RAIN_DROP_RATE_HZ, 3_200.0 + 9_800.0 / 2.0),
+            (
+                "fireplace",
+                FIREPLACE_CRACKLE_RATE_HZ,
+                3_400.0 + 13_500.0 / 2.0,
+            ),
+            ("cosmos", COSMOS_CHIME_RATE_HZ, 28_000.0 + 44_000.0 / 2.0),
+            ("piano", PIANO_NOTE_RATE_HZ, 36_000.0 + 22_000.0 / 2.0),
+        ] {
+            let mean_seconds = mean_frames / 44_100.0;
+            assert!(
+                (1.0 / rate - mean_seconds).abs() < 1e-9,
+                "{name}: rate {rate} no longer matches mean gap {mean_seconds}s"
+            );
+        }
+        // The piano floor is taken out of the mean, so the shifted exponential still
+        // averages to the old interval.
+        let shifted_mean = PIANO_MIN_GAP_SECONDS + 1.0 / PIANO_GAP_RATE_HZ;
+        assert!((shifted_mean - 1.0 / PIANO_NOTE_RATE_HZ).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bubble_t60_falls_monotonically_with_frequency() {
+        let mut previous = f64::MAX;
+        for step in 0..200 {
+            let freq = 100.0 * 1.03_f64.powi(step);
+            let t60 = bubble_t60(freq);
+            assert!(
+                t60 < previous,
+                "T60 must fall with frequency: {freq:.1} Hz -> {t60:.5}s"
+            );
+            previous = t60;
+        }
+        // Reference points quoted from van den Doel (2005).
+        let low = bubble_t60(400.0);
+        let high = bubble_t60(1_500.0);
+        assert!((low - 0.22).abs() < 0.05, "400 Hz T60={low}");
+        assert!((high - 0.047).abs() < 0.005, "1500 Hz T60={high}");
+        // A rain drop at 1920 Hz must ring far shorter than one at 740 Hz.
+        assert!(bubble_t60(1_920.0) < 0.5 * bubble_t60(740.0));
+    }
+
+    #[test]
+    fn struck_mode_reaches_its_designed_t60() {
+        let fs = 44_100.0;
+        for (freq, t60) in [(400.0_f32, 0.22_f32), (1_500.0, 0.047), (1_000.0, 0.5)] {
+            let mut mode = Mode::new(freq, t60, 1.0, fs);
+            // Unit impulse: the ring must be 60 dB down after `t60` seconds. The tail is
+            // measured as the peak of one period so the phase of a single sample cannot
+            // fake a faster decay.
+            let frames = (t60 as f64 * fs) as usize;
+            let period = (fs / freq as f64).ceil() as usize;
+            let mut peak = 0.0_f64;
+            for k in 0..frames {
+                let y = mode.tick(if k == 0 { 1.0 } else { 0.0 }, 0.0);
+                peak = peak.max(y.abs());
+            }
+            let mut tail = 0.0_f64;
+            for _ in 0..period {
+                tail = tail.max(mode.tick(0.0, 0.0).abs());
+            }
+            let measured_db = 20.0 * (tail / peak).log10();
+            assert!(
+                (measured_db + 60.0).abs() < 1.5,
+                "{freq} Hz: {measured_db:.2} dB after {t60}s"
+            );
+        }
+    }
+
+    #[test]
+    fn chime_strike_uses_five_modes_with_the_measured_gain_ratios() {
+        let fs = 44_100.0;
+        let mut rng = Rng::new(0x1234_5678_9ABC_DEF1);
+        let spec = chime_strike(0, fs, &mut rng);
+        assert_eq!(spec.mode_count, 5);
+        assert_eq!(spec.modes.len(), MAX_MODES);
+        // Third mode carries the energy (Lukkari & Välimäki measured 1.0000 vs 0.0787).
+        let gains: Vec<f32> = spec.modes.iter().map(|m| m.2).collect();
+        assert_eq!(gains, CHIME_MODE_GAINS.to_vec());
+        assert!(gains[2] > 5.0 * gains[0]);
+        // Inharmonic: the measured tube ratios, not a harmonic series (2.6852 is not 2).
+        for k in 1..5 {
+            let ratio = spec.modes[k].0 / spec.modes[k - 1].0;
+            let expected = CHIME_MODE_RATIOS[k] / CHIME_MODE_RATIOS[k - 1];
+            assert!(
+                (ratio - expected).abs() < 1e-3,
+                "mode {k} ratio {ratio} vs measured {expected}"
+            );
+            // More stretched than a harmonic series would be (2, 1.5, 1.33, 1.25).
+            let harmonic = (k + 1) as f32 / k as f32;
+            assert!(ratio > harmonic, "mode {k} ratio {ratio} is not inharmonic");
+        }
+        // Higher modes decay faster.
+        for k in 1..5 {
+            assert!(spec.modes[k].1 < spec.modes[k - 1].1);
+        }
+        // Micro-collisions stay inside the ~15 ms window quoted by FoleyAutomatic.
+        let last = spec.taps[spec.tap_count - 1].0 as f64 / fs;
+        assert!(last < 0.015, "last re-collision at {last}s");
+    }
+
+    #[test]
+    fn strike_hardness_is_a_contact_time_not_a_volume() {
+        let fs = 44_100.0;
+        // Same mode, same amplitude, soft vs hard contact: the high mode must lose
+        // energy when the contact pulse gets longer than its period.
+        let soft = StrikeSpec::single_contact(&[(1_200.0, 1.0, 1.0)], 1.0, 0.5, 0.0032, fs);
+        let hard = StrikeSpec::single_contact(&[(1_200.0, 1.0, 1.0)], 1.0, 0.5, 0.0002, fs);
+        let peak_of = |spec: &StrikeSpec| {
+            let mut voice = ModalVoice::new(fs);
+            voice.strike(*spec);
+            let mut peak = 0.0_f32;
+            for _ in 0..4_410 {
+                let (l, _) = voice.tick();
+                peak = peak.max(l.abs());
+            }
+            peak
+        };
+        let soft_peak = peak_of(&soft);
+        let hard_peak = peak_of(&hard);
+        assert!(
+            soft_peak < 0.5 * hard_peak,
+            "soft contact should excite a 1.2 kHz mode less: soft={soft_peak}, hard={hard_peak}"
+        );
+    }
+
+    #[test]
+    fn pink_noise_has_equal_power_per_octave_at_every_sampling_rate() {
+        for fs in [22_050.0_f64, 44_100.0, 48_000.0, 96_000.0] {
+            let mut filter = PinkFilter::new(fs, 0x5EED_0001);
+            let samples: Vec<f32> = (0..(16_384 * 12)).map(|_| filter.process()).collect();
+            // Measured from 63 Hz up: below that the band is only a couple of FFT bins
+            // wide, so the estimate is noise rather than filter error (the deterministic
+            // check below covers the low end).
+            let centers: Vec<f64> = [
+                63.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0,
+            ]
+            .iter()
+            .copied()
+            .filter(|&f| f < 0.4 * fs)
+            .collect();
+            let power = octave_band_power(&samples, fs, &centers);
+            let xs: Vec<f64> = centers.iter().map(|f| f.log2()).collect();
+            let ys: Vec<f64> = power.iter().map(|p| 10.0 * p.log10()).collect();
+            let n = xs.len() as f64;
+            let mean_x = xs.iter().sum::<f64>() / n;
+            let mean_y = ys.iter().sum::<f64>() / n;
+            let slope = xs
+                .iter()
+                .zip(&ys)
+                .map(|(x, y)| (x - mean_x) * (y - mean_y))
+                .sum::<f64>()
+                / xs.iter().map(|x| (x - mean_x) * (x - mean_x)).sum::<f64>();
+            // Pink noise carries the same power in every octave: a flat octave-band
+            // spectrum, i.e. a -3 dB/octave power spectral density.
+            assert!(
+                slope.abs() < 0.4,
+                "fs={fs}: octave-band slope {slope:.3} dB/octave (0 = pink)"
+            );
+            for (band, (&x, &y)) in xs.iter().zip(&ys).enumerate() {
+                let residual = y - (mean_y + slope * (x - mean_x));
+                assert!(
+                    residual.abs() < 1.5,
+                    "fs={fs}: band {band} ({:.0} Hz) off by {residual:.2} dB",
+                    centers[band]
+                );
+            }
+            // The fitted design itself, checked without any statistical noise: the summed
+            // branch power response must stay within 0.5 dB of 1/f over the fitted band
+            // (20 Hz – 20 kHz). Above that the fit does not constrain the response.
+            for step in 0..64 {
+                let freq = 20.0 * 2f64.powf(step as f64 / 4.0);
+                if freq > PINK_PROBE_MAX_HZ.min(0.45 * fs) {
+                    break;
+                }
+                let mut total = 0.0_f64;
+                for i in 0..filter.active {
+                    let w = std::f64::consts::TAU * freq / fs;
+                    let (sin, cos) = w.sin_cos();
+                    let re = 1.0 - filter.poles[i] * cos;
+                    let im = filter.poles[i] * sin;
+                    total += filter.in_gains[i] * filter.in_gains[i] / (re * re + im * im);
+                }
+                let deviation = 10.0 * (total * freq).log10();
+                assert!(
+                    deviation.abs() < 0.5,
+                    "fs={fs}: design is {deviation:+.2} dB off 1/f at {freq:.0} Hz"
+                );
+            }
+            // Level stays put across rates (this is what keeps bed loudness stable).
+            let rms = (samples
+                .iter()
+                .map(|s| (*s as f64) * (*s as f64))
+                .sum::<f64>()
+                / samples.len() as f64)
+                .sqrt();
+            assert!(
+                (rms - PINK_TARGET_RMS).abs() < 0.02,
+                "fs={fs}: pink rms {rms:.4}"
+            );
+        }
+    }
+
+    #[test]
+    fn soundscape_source_honours_an_explicit_device_sample_rate() {
+        let mix = SoundscapeMix {
+            rain: 1.0,
+            fireplace: 0.0,
+            breeze: 0.0,
+            cosmos: 0.0,
+            train: 0.0,
+            piano: 0.0,
+            recipe: None,
+        };
+        let (mut src, _handle) =
+            SoundscapeSource::with_mix_handle_and_signals_at_rate(&mix, None, 48_000);
+        assert_eq!(src.sample_rate(), 48_000);
+        let mut max_abs = 0.0_f32;
+        for _ in 0..96_000 {
+            let s = src.next().unwrap();
+            assert!(s.is_finite());
+            max_abs = max_abs.max(s.abs());
+        }
+        assert!(max_abs <= 0.88 && max_abs > 0.05, "max_abs={max_abs}");
     }
 }
