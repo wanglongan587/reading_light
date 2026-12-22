@@ -589,6 +589,8 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     });
     await installHarness(page);
     await page.goto(`/radio.html?session=${SESSION}&renderScale=1`);
+    // Same stall as the custom-backdrop test below (the embedded CJK face still blocks the main
+    // thread under software GL even without the preload), so this deadline is unchanged.
     await expect
       .poll(
         async () => {
@@ -894,12 +896,12 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
 
     await installHarness(page);
     await page.goto(`/radio.html?session=${SESSION}&particleDensity=0.35`);
-    // Deadline only, the assertion is unchanged: once the embedded 13.8 MB CJK face actually
-    // resolves (typo lane; served by test-server.mjs /fonts/), the radio page's main thread stalls
-    // for 20-25 s under software GL while it rasterizes the console labels, so even a `page.evaluate`
-    // that only reads the event list can be blocked for that long. Measured here: `ready` lands
-    // 0.5 s after navigation on a cold browser, 20-25 s when the previous test already warmed the
-    // GPU process (docs/lanes/GATES.md).
+    // Deadline only, the assertion is unchanged. The <link rel="preload"> for the embedded 13.8 MB
+    // CJK face is gone and ui.ts warms the face up after the first painted frame, but that does NOT
+    // remove the stall: measured on this machine (2026-12-22, software GL, radio-webgl project)
+    // `ready` still needs more than 15 s here, because a `page.evaluate` that only reads the event
+    // list is blocked while the face is parsed and the lyric line is re-rasterized. A 15 s deadline
+    // failed; the 60 s one stays until the face is subsetted or the lyric line stops using it.
     await expect
       .poll(
         async () =>

@@ -328,7 +328,7 @@ async function selectFirstParagraph(page: Page): Promise<void> {
  * out of this WebView's reach; the page-margin marker layer is scanned in their place.
  */
 test('state-driven axe scan over every hidden reading-surface layer', async ({ page }) => {
-  // Ten axe runs (five states x parent + chapter iframe) on top of opening the book.
+  // Twelve axe runs (six states x parent + chapter iframe) on top of opening the book.
   test.setTimeout(240000);
   await openBook(page);
   const scanned: string[] = [];
@@ -372,13 +372,33 @@ test('state-driven axe scan over every hidden reading-surface layer', async ({ p
   await expect(page.locator('#jump-back')).toBeVisible();
   await scanState('jump-back');
 
-  // 5. Focus-mode toolbars (hidden + inert until Zen).
-  await send(4, { kind: 'configure', theme: { ...READER_THEME, focus_mode: true }, mode: 'scrolled' });
+  // 5. 「正在读」条 (hidden until the host pushes a tts_highlight). It is the largest control
+  // cluster on the reading surface and used to sit outside every axe run because axe skips
+  // hidden regions; it is now scanned in its real listening state (sleep timer + hint visible).
+  await send(5, {
+    kind: 'tts_highlight',
+    text: '今天有些疲惫。',
+    chapter: '第一章 窗边',
+    index: 1,
+    total: 111,
+    state: 'playing',
+    rate: 1.25,
+    hint: '有一句没能合成，已跳过，继续往下读。',
+    sleep_remaining_secs: 90,
+  });
+  await expect(page.locator('#tts-bar')).toBeVisible();
+  await expect(page.locator('#tts-bar-sleep')).toBeVisible();
+  await scanState('tts-bar');
+
+  // 6. Focus-mode toolbars (hidden + inert until Zen). The tts bar is display:none in Zen, so it
+  // is deliberately not part of this state.
+  await send(6, { kind: 'configure', theme: { ...READER_THEME, focus_mode: true }, mode: 'scrolled' });
   await expect(page.locator('#zen-bar')).toBeVisible();
   await expect(page.locator('#zen-bottom-bar')).toBeVisible();
+  await expect(page.locator('#tts-bar')).toBeHidden();
   await scanState('zen-bars');
 
-  expect(scanned).toEqual(['selection-pill', 'margin-markers', 'footnote-card', 'jump-back', 'zen-bars']);
+  expect(scanned).toEqual(['selection-pill', 'margin-markers', 'footnote-card', 'jump-back', 'tts-bar', 'zen-bars']);
 });
 
 test('radio page has no blocking axe violations', async ({ page, baseURL }) => {

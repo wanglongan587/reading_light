@@ -192,7 +192,6 @@ class TimeoutError extends Error {}
 
 const reader=document.querySelector<HTMLElement>('#reader')!;
 const marginMarkers=document.querySelector<HTMLElement>('#margin-markers')!;
-const readingProgress=document.querySelector<HTMLProgressElement>('#reading-progress')!;
 const status=document.querySelector<HTMLElement>('#status')!;
 const liveFeedback=document.querySelector<HTMLElement>('#live-feedback');
 const footnoteMissDesc=document.querySelector<HTMLElement>('#footnote-miss-desc');
@@ -627,18 +626,6 @@ function contrastRatio(a:[number,number,number],b:[number,number,number]){
 function mixRgb(a:[number,number,number],b:[number,number,number],weightB:number):string{
  const mix=(x:number,y:number)=>Math.round(x+(y-x)*weightB).toString(16).padStart(2,'0');
  return `#${mix(a[0],b[0])}${mix(a[1],b[1])}${mix(a[2],b[2])}`;
-}
-function scrollbarThumbColor(paperHex?:string,accentHex?:string,textHex?:string){
- const paper=hexChannels(paperHex);
- const accent=hexChannels(accentHex);
- const text=hexChannels(textHex);
- if(!paper||!accent||!text)return '#497aa8';
- for(const weight of [0,0.25,0.5,0.75,1]){
-  const candidateHex=mixRgb(accent,text,weight);
-  const candidateRgb=hexChannels(candidateHex);
-  if(candidateRgb&&contrastRatio(candidateRgb,paper)>=3.2)return candidateHex;
- }
- return textHex||'#497aa8';
 }
 // Built-in Glow Space muted tones (source: crates/core/src/model.rs `themes()`). The bridge does
 // not carry `muted`, so the reading surface mirrors the native shell's tone for known theme ids
@@ -1325,11 +1312,8 @@ function updateProgressBar(progress?:number){
  const displayPct=progress>=0.9999?100:Math.min(99,Math.round(pctNumber));
  const pct=`${displayPct}%`;
  document.documentElement.style.setProperty('--progress',`${pctNumber.toFixed(2)}%`);
- readingProgress.value=Number(pctNumber.toFixed(2));
- readingProgress.setAttribute('aria-valuemin','0');
- readingProgress.setAttribute('aria-valuemax','100');
- readingProgress.setAttribute('aria-valuenow',String(Number(pctNumber.toFixed(2))));
- readingProgress.setAttribute('aria-valuetext',pct);
+ // The whole-book percentage lives in exactly one place: the host footer. The reading surface only
+ // mirrors it into the edge-invoked focus bar (DESIGN §1.2 / §5.2: no second progress indicator).
  if(zenPct)zenPct.textContent=pct;
 }
 const CJK_CHARS_PER_MINUTE=300;
@@ -1400,13 +1384,11 @@ function sendLocation(){
 function syncIframeCssVars(doc:Document){
  if(!theme)return;
  const dark=isDarkTheme();
- const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
  const root=doc.documentElement;
  root.style.colorScheme=dark?'dark':'light';
  root.style.setProperty('--glow-paper',theme.paper);
  root.style.setProperty('--glow-ink',theme.text);
  root.style.setProperty('--glow-accent',theme.accent);
- root.style.setProperty('--glow-sb-thumb',thumb);
  root.style.setProperty('--glow-font',bodyFontStack());
  root.style.setProperty('--glow-font-size',`${theme.font_size}px`);
  root.style.setProperty('--glow-line-height',`${theme.line_height}`);
@@ -1416,7 +1398,7 @@ function syncIframeCssVars(doc:Document){
 }
 function styles(){
  const value:Record<string,Record<string,string>>={
-  'html':{'background':'var(--glow-paper) !important','scrollbar-color':'var(--glow-sb-thumb) var(--glow-paper)','scrollbar-width':'thin'},
+  'html':{'background':'var(--glow-paper) !important','scrollbar-color':'color-mix(in oklab, var(--glow-ink) 22%, transparent) var(--glow-paper)','scrollbar-width':'thin'},
   'body':{'color':'var(--glow-ink) !important','background':'var(--glow-paper) !important','font-family':'var(--glow-font) !important','font-size':'var(--glow-font-size) !important','line-height':'var(--glow-line-height) !important','padding':'28px 36px !important','max-width':'min(var(--glow-width), 44em)','margin':'0 auto !important','overflow-wrap':'break-word','text-wrap':'pretty',
    // Typographic discipline (R08): strict line-breaking rules, no punctuation squeezing, no
    // synthetic bold / italic, real kerning. "chws" is switched off explicitly because Chromium
@@ -1433,21 +1415,21 @@ function styles(){
   '::selection':{'background':'color-mix(in oklab, var(--glow-ink) 12%, transparent)'},
   'html[data-reduced-motion="yes"] *':{'animation':'none !important','transition':'none !important'},
   // Book body style (DESIGN §2.3 / clreq): 2em first-line indent, justified, zero paragraph gap.
-  // Headings, centred paragraphs, block quotes, list items and the opening paragraph stay flush.
+  // Every paragraph is indented, the opening one and the one after a heading included, so a
+  // section never mixes two indent conventions. Headings, centred paragraphs, block quotes and
+  // list items stay flush.
   'html[data-book-style="yes"] p':{'margin':'0 !important','text-indent':'2em','text-align':'justify','text-justify':'inter-character'},
   'html[data-book-style="yes"] :is(h1,h2,h3,h4,h5,h6,li,dt,dd,blockquote,figcaption,td,th,caption,pre)':{'text-indent':'0'},
   'html[data-book-style="yes"] :is(blockquote,li,dd,td,th) p':{'text-indent':'0'},
   'html[data-book-style="yes"] p[data-glow-align="center"]':{'text-indent':'0','text-align':'center'},
   'html[data-book-style="yes"] p[data-glow-align="end"]':{'text-indent':'0','text-align':'end'},
-  'html[data-book-style="yes"] :is(p:first-of-type,p:first-child)':{'text-indent':'0'},
-  'html[data-book-style="yes"] :is(h1,h2,h3,h4,h5,h6)+p':{'text-indent':'0'},
  };
  return value;
 }
 function styleText(){
  const base=Object.entries(styles()).map(([selector,declarations])=>`${selector}{${Object.entries(declarations).map(([name,value])=>`${name}:${value}`).join(';')}}`).join('\n');
  const extra=[
-  `@supports not (scrollbar-color:auto){html{scrollbar-width:auto}::-webkit-scrollbar{width:10px;height:10px;background:var(--glow-paper) !important}::-webkit-scrollbar-thumb{background:var(--glow-sb-thumb) !important;border-radius:999px;border:2px solid var(--glow-paper)}}`,
+  `@supports not (scrollbar-color:auto){html{scrollbar-width:auto}::-webkit-scrollbar{width:10px;height:10px;background:var(--glow-paper) !important}::-webkit-scrollbar-thumb{background:color-mix(in oklab, var(--glow-ink) 22%, transparent) !important;border-radius:999px;border:2px solid var(--glow-paper)}::-webkit-scrollbar-button{display:none;width:0;height:0}}`,
   `@media (prefers-contrast:more){html{scrollbar-width:auto;scrollbar-color:auto}}`,
   `@media (forced-colors:active){html,body{background:Canvas !important;color:CanvasText !important;scrollbar-width:auto;scrollbar-color:auto}body *:not(pre):not(code):not(blockquote){color:CanvasText !important;background-color:transparent !important}a{color:LinkText !important}}`,
   // Locate pulse: a one-shot ink mark painted through the CSS Custom Highlight API. The alpha is a
@@ -1598,7 +1580,6 @@ function applyLocale(){
  const en=isEnglish();
  document.documentElement.lang=en?'en-US':'zh-CN';
  document.title=en?'Glow · Reader':'微光 · 阅读';
- readingProgress.setAttribute('aria-label',en?'Reading progress':'阅读进度');
  reader.setAttribute('aria-label',en?'Book content':'电子书正文');
  marginMarkers.setAttribute('aria-label',en?'Highlight margin marks':'页边色标');
  zenBar.setAttribute('aria-label',en?'Focus mode toolbar':'专注模式工具栏');
@@ -1653,6 +1634,7 @@ function applyLocale(){
    btn.textContent=en?pair[1]:pair[0];
   }
  }
+ syncTtsBarLabels();
  if(readerFailed){
   setStatus(t('这一页暂时没有打开。请返回书架后重试。','Could not open this page right now. Return to Library and try again.'),true);
  }
@@ -1689,13 +1671,11 @@ async function applyTheme(inPlaceOnly=false){
  }
  if(zenTitle&&theme.book_title)zenTitle.textContent=theme.book_title;
  updateChapterRemaining();
- const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
  const mutedInk=mutedInkColor(theme.paper,theme.text,theme.id);
  document.documentElement.style.setProperty('--paper',theme.paper);
  document.documentElement.style.setProperty('--ink',theme.text);
  document.documentElement.style.setProperty('--muted-ink',mutedInk);
  document.documentElement.style.setProperty('--accent',theme.accent);
- document.documentElement.style.setProperty('--sb-thumb',thumb);
  document.documentElement.style.setProperty('--font',bodyFontStack());
  document.documentElement.style.setProperty('--size',`${theme.font_size}px`);
  document.documentElement.style.setProperty('--leading',`${theme.line_height}`);
@@ -2893,6 +2873,9 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  phaseLog.length=0;phaseT0=0;phase('open:start');
  readerFailed=false;pendingReflow=false;pendingModeRemount=false;pendingLocationSync=false;anchorPinActive=false;pendingResizeAfterReflow=false;queuedConfigure=null;savedHiddenAnchor=null;lastStableState=null;lastStableAnchor=null;lastProgrammaticScroll=null;userScrollSeq++;lastReadableSpineIdx=-1;activeEndSelectionCfi='';activeSelectionReversed=false;
  const own=++generation;clearOpenWatchdog();
+ // Keep the surface veiled until the CFI restore has settled, so the very first frame the reader
+ // sees is the restored position and never a half-cut chapter title (see reader.css data-boot).
+ reader.dataset.boot='yes';
  theme=cmd.theme!;mode=cmd.mode||'scrolled';
  syncModeAttribute();
  applyLocale();
@@ -2956,7 +2939,7 @@ async function open(cmd:Extract<Command,{kind:'open'}>){
  if(currentCfi){
   lastStableState={cfi:currentCfi,endCfi:currentEndCfi,href:currentHref,theme:{...theme},mode};
  }
- setStatus('');clearOpenWatchdog();phase('open:opened');send({kind:'opened'});
+ setStatus('');clearOpenWatchdog();phase('open:opened');reader.dataset.boot='no';send({kind:'opened'});
  void generateLocations(own);
 }
 async function captureLocation(preserveStableAnchor=false){
@@ -3145,6 +3128,9 @@ function takeQueuedConfigure(){
 }
 async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
  if(!rendition||!book)return;
+ // A reflow rebuilds the views, so the sentence highlight has to be re-applied on the next
+ // tts_highlight even when the host is still sending the same sentence.
+ ttsLastSentence='';
  // Merge any queued configure commands so rapid slider/mode bursts coalesce cleanly
  let effectiveTheme=('theme' in cmd&&cmd.theme)||theme;
  let effectiveMode=('mode' in cmd&&cmd.mode)||mode;
@@ -3231,14 +3217,12 @@ async function reflow(cmd:Extract<Command,{kind:'configure'|'restore'}>){
     zenBar.hidden=!focus;zenBar.inert=!focus;zenBottomBar.hidden=!focus;zenBottomBar.inert=!focus;
     if(zenTitle&&theme.book_title)zenTitle.textContent=theme.book_title;
     updateChapterRemaining();
-    const thumb=scrollbarThumbColor(theme.paper,theme.accent,theme.text);
-    const mutedInk=mutedInkColor(theme.paper,theme.text,theme.id);
+       const mutedInk=mutedInkColor(theme.paper,theme.text,theme.id);
     document.documentElement.style.setProperty('--paper',theme.paper);
     document.documentElement.style.setProperty('--ink',theme.text);
     document.documentElement.style.setProperty('--muted-ink',mutedInk);
     document.documentElement.style.setProperty('--accent',theme.accent);
-    document.documentElement.style.setProperty('--sb-thumb',thumb);
-    document.documentElement.style.setProperty('--font',bodyFontStack());
+       document.documentElement.style.setProperty('--font',bodyFontStack());
     document.documentElement.style.setProperty('--size',`${theme.font_size}px`);
     document.documentElement.style.setProperty('--leading',`${theme.line_height}`);
     document.documentElement.style.setProperty('--width',`${theme.width}px`);
@@ -3350,12 +3334,17 @@ const ttsBarPlay=document.querySelector<HTMLButtonElement>('#tts-bar-play');
 const ttsBarPrev=document.querySelector<HTMLButtonElement>('#tts-bar-prev');
 const ttsBarNext=document.querySelector<HTMLButtonElement>('#tts-bar-next');
 const ttsBarRate=document.querySelector<HTMLElement>('#tts-bar-rate');
+const ttsBarRateGroup=document.querySelector<HTMLElement>('.tts-bar-rate');
 const ttsBarRateUp=document.querySelector<HTMLButtonElement>('#tts-bar-rate-up');
 const ttsBarRateDown=document.querySelector<HTMLButtonElement>('#tts-bar-rate-down');
 const ttsBarSleep=document.querySelector<HTMLElement>('#tts-bar-sleep');
 const ttsBarHint=document.querySelector<HTMLElement>('#tts-bar-hint');
 const ttsBarClose=document.querySelector<HTMLButtonElement>('#tts-bar-close');
 let ttsBarVisible=false;
+let ttsBarPlaying=true;
+let ttsBarHideTimer:number|undefined;
+/** v2.5 exit token (--dur-exit); the bar leaves in 100ms and only then leaves the DOM. */
+const TTS_BAR_EXIT_MS=100;
 // 用户手动滚动 / 触摸之后，自动跟随暂停这么久（毫秒），期间只换高亮不滚动。
 const TTS_FOLLOW_PAUSE_MS=4000;
 let ttsFollowPausedUntil=0;
@@ -3386,17 +3375,46 @@ function ttsAutoFollowAllowed(){
  return !ttsHasLiveSelection();
 }
 function sendTtsControl(action:TtsControlAction){send({kind:'tts_control',action});}
+// Every accessible name on the bar is written from the current language only (DESIGN §2.3 / §1.4:
+// no parallel bilingual labels). applyLocale() and updateTtsBar() both go through here, so a
+// language switch can never be overwritten by a later state sync.
+function syncTtsBarLabels(){
+ if(!ttsBar)return;
+ const label=(el:Element|null|undefined,text:string)=>{
+  if(!el)return;
+  el.setAttribute('aria-label',text);
+  if(el instanceof HTMLElement)el.title=text;
+ };
+ ttsBar.setAttribute('aria-label',t('正在读','Now reading'));
+ label(ttsBarPrev,t('上一句','Previous sentence'));
+ label(ttsBarNext,t('下一句','Next sentence'));
+ label(ttsBarRateDown,t('减慢语速','Slower'));
+ label(ttsBarRateUp,t('加快语速','Faster'));
+ label(ttsBarClose,t('停止朗读','Stop reading'));
+ ttsBarRateGroup?.setAttribute('aria-label',t('语速','Reading speed'));
+ ttsBarRate?.setAttribute('aria-label',t('当前语速','Current speed'));
+ ttsBarSleep?.setAttribute('aria-label',t('睡眠定时余量','Sleep timer remaining'));
+ label(ttsBarPlay,ttsBarPlaying?t('暂停朗读','Pause reading'):t('播放朗读','Play reading'));
+}
 function showTtsBar(){
  if(!ttsBar)return;
+ if(ttsBarHideTimer!==undefined){clearTimeout(ttsBarHideTimer);ttsBarHideTimer=undefined;}
  ttsBar.hidden=false;
- ttsBar.classList.add('is-visible');
  ttsBarVisible=true;
+ // The class has to land one frame after `hidden` is lifted, otherwise display:none -> flex and
+ // the enter transition start in the same frame and the transition never runs (#jump-back does
+ // the same).
+ requestAnimationFrame(()=>{if(ttsBarVisible)ttsBar.classList.add('is-visible');});
 }
 function hideTtsBar(){
  if(!ttsBar)return;
- ttsBar.classList.remove('is-visible');
- ttsBar.hidden=true;
  ttsBarVisible=false;
+ ttsBar.classList.remove('is-visible');
+ if(ttsBarHideTimer!==undefined)clearTimeout(ttsBarHideTimer);
+ ttsBarHideTimer=window.setTimeout(()=>{
+  ttsBarHideTimer=undefined;
+  if(!ttsBarVisible&&ttsBar)ttsBar.hidden=true;
+ },TTS_BAR_EXIT_MS);
 }
 function formatSleepRemaining(secs:number){
  const m=Math.floor(secs/60),s=Math.floor(secs%60);
@@ -3406,15 +3424,19 @@ function updateTtsBar(cmd:TtsHighlightCommand){
  if(!ttsBar)return;
  const sentence=(cmd.text||'').trim();
  if(ttsBarText){
-  ttsBarText.textContent=sentence||cmd.chapter||'';
-  ttsBarText.title=cmd.chapter||'';
+  const label=sentence||cmd.chapter||'';
+  if(ttsBarText.textContent!==label)ttsBarText.textContent=label;
+  const chapter=cmd.chapter||'';
+  if(ttsBarText.title!==chapter)ttsBarText.title=chapter;
  }
- const playing=(cmd.state??'playing')==='playing';
+ ttsBarPlaying=(cmd.state??'playing')==='playing';
  if(ttsBarPlay){
-  ttsBarPlay.dataset.state=playing?'playing':'paused';
-  const label=playing?'暂停朗读 / Pause reading':'播放朗读 / Play reading';
-  ttsBarPlay.setAttribute('aria-label',label);
-  ttsBarPlay.setAttribute('title',label);
+  ttsBarPlay.dataset.state=ttsBarPlaying?'playing':'paused';
+  const label=ttsBarPlaying?t('暂停朗读','Pause reading'):t('播放朗读','Play reading');
+  if(ttsBarPlay.getAttribute('aria-label')!==label){
+   ttsBarPlay.setAttribute('aria-label',label);
+   ttsBarPlay.title=label;
+  }
  }
  if(ttsBarRate&&typeof cmd.rate==='number'){
   const label=`${cmd.rate.toFixed(2)}×`;
@@ -3779,10 +3801,12 @@ window.glowReceive=(cmd)=>{
     break;
    case 'tts_highlight':{
     const sentence=cmd.text||'';
-    // 只有句子换了才允许滚动；仅状态（暂停/语速/提示）变化时不打断阅读位置。
-    const allowScroll=sentence!==ttsLastSentence;
+    const same=sentence===ttsLastSentence;
     ttsLastSentence=sentence;
-    await highlightTtsSentence(sentence,allowScroll);
+    // 只有句子换了才允许滚动；仅状态（暂停/语速/提示）变化时不打断阅读位置。
+    // 睡眠定时开着时宿主每秒重发同一条（指纹含 sleep_remaining_secs）：句子没变且高亮还在，
+    // 就只刷新状态条，不重跑全文档搜句与高亮重建（视觉上高亮不再每秒闪一次）。
+    if(!(same&&ttsActiveCfi))await highlightTtsSentence(sentence,!same);
     updateTtsBar(cmd);
     break;
    }
@@ -3792,7 +3816,7 @@ window.glowReceive=(cmd)=>{
     hideTtsBar();
     break;
   }
- }).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
+ }).catch(reason=>{reader.dataset.boot='no';console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 };
 function collectVisibleAnchors(filterSectionIdx?:number){
  const ids:string[]=[];
