@@ -19,6 +19,10 @@
   --font-ui: "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
   --font-editorial: "LXGW WenKai", "Source Han Serif SC", "Noto Serif SC", "Songti SC", "Noto Serif CJK SC", "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
   --card-glass-alpha: 0.52;
+  /* Readability floor and slider span of the lyric card mask; ui.ts keeps the floor in sync with
+     the picture behind the glass (see requiredCardMaskAlpha() there). */
+  --card-glass-floor: 0.38;
+  --card-glass-span: 0.16;
 }
 
 html[data-lamp-color="ember"] {
@@ -102,12 +106,10 @@ body {
   padding: 16px 20px;
   gap: 12px;
   pointer-events: auto;
-  opacity: 1;
-  transition: opacity var(--dur-ui) var(--ease-out);
-}
-
-html[data-active="false"] #stage-shell {
-  opacity: 0.92;
+  /* Never give the shell (or any glass ancestor) opacity < 1, filter, mask or will-change:
+     an element with opacity < 1 becomes a backdrop root, and the stage canvas is its SIBLING, so
+     every backdrop-filter below it would only ever blur the shell's own children and the glass
+     would silently disappear. The inactive state is a parked, hidden WebView: it needs no dimming. */
 }
 
 /* Top bar */
@@ -1548,6 +1550,23 @@ html[data-reduced-motion="true"] .glass-popover {
   text-shadow: 0 1px 14px rgba(0, 0, 0, 0.55);
 }
 
+/* ==========================================================================
+   Lyric card mask: the slider owns the density, the floor owns readability.
+   `--card-glass-alpha` is the 词卡透光 slider (glass_opacity, 0..1) and is written by ui.ts.
+   `--card-glass-floor` is also written by ui.ts: the smallest alpha that keeps every text colour
+   on the card at 4.5:1 against the picture actually behind the glass (0.38 on the near-black
+   procedural stages, higher behind a bright station artwork or custom picture). Both must win
+   over the shared --glass-bg above, which is why this rule comes after it.
+   ========================================================================== */
+#lyric-card {
+  background: rgba(
+    16,
+    12,
+    10,
+    calc(var(--card-glass-floor, 0.38) + var(--card-glass-alpha, 0.52) * var(--card-glass-span, 0.16))
+  );
+}
+
 /* The FM ribbon is the one chrome slab that stays on top of the artwork for the whole
    session: a touch denser than the pills so the dial and the readout stay legible on a
    bright picture, while the shared glass recipe still does the refraction. */
@@ -1566,10 +1585,23 @@ html[data-reduced-motion="true"] .glass-popover {
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
 }
 
-/* Canvas2D fallback keeps a denser card so the lyric stays readable */
+/* Canvas2D fallback keeps a denser card so the lyric stays readable (ui.ts raises
+   --card-glass-floor to 0.58 on this renderer) */
 html[data-renderer="canvas2d"] #lyric-card {
-  background: rgba(10, 9, 9, 0.58);
+  background: rgba(
+    10,
+    9,
+    9,
+    calc(var(--card-glass-floor, 0.58) + var(--card-glass-alpha, 0.52) * var(--card-glass-span, 0.16))
+  );
   backdrop-filter: var(--glass-filter-fallback);
+}
+
+/* 静帧护眼 is a WCAG 2.2.2 pause: the lyric may still change, but it must not animate. */
+html[data-frozen="true"] #lyric-stage,
+html[data-frozen="true"] #lyric-card,
+html[data-frozen="true"] #lyric-line {
+  transition: none !important;
 }
 
 /* ==========================================================================

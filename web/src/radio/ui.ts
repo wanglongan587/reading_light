@@ -8,7 +8,12 @@ import type {
 } from '../bridge.generated';
 import { applyLocale, getCopy, normalizeLocale, type RadioLocale } from '../shared/i18n';
 import type { RadioRendererKind, RadioTextRect } from './engine';
-import { POINT_CLOUD_SCENES, resolveRadioScene } from './fallback2d';
+import {
+  POINT_CLOUD_SCENES,
+  contrastRatio,
+  relativeLuminance,
+  resolveRadioScene,
+} from './fallback2d';
 import { createGlass, type GlassController } from './glass';
 
 const BANNED_FONTS = new Set([
@@ -49,6 +54,56 @@ const SLEEP_EXTEND_MINUTES = 15;
 const LYRIC_DEBOUNCE_MS = 200;
 /** Matches the CSS fade of the dial cheat-sheet before it leaves the accessibility tree. */
 const DIAL_HINT_FADE_MS = 200;
+
+/** Lyric card mask colour; keep in sync with the rgba() in radio.css. */
+const CARD_MASK_RGB: readonly [number, number, number] = [16, 12, 10];
+/** Mask alpha the dark procedural stages have always used (and the Canvas2D fallback's denser card). */
+const CARD_MASK_FLOOR_PROCEDURAL = 0.38;
+const CARD_MASK_FLOOR_CANVAS2D = 0.58;
+const CARD_MASK_MAX = 0.94;
+/** WCAG 1.4.3 body text; the margin absorbs the neutral-grey approximation of a colour backdrop. */
+const CARD_CONTRAST_TARGET = 4.6;
+
+function parseCssColor(value: string): [number, number, number] | null {
+  const nums = value.match(/-?\d*\.?\d+/g);
+  if (!nums || nums.length < 3) return null;
+  const rgb: [number, number, number] = [Number(nums[0]), Number(nums[1]), Number(nums[2])];
+  return rgb.every((c) => Number.isFinite(c)) ? rgb : null;
+}
+
+/** sRGB channel of the neutral grey whose WCAG relative luminance is `luma`. */
+function greyChannelForLuminance(luma: number): number {
+  const c = luma <= 0.0031308 ? luma * 12.92 : 1.055 * Math.pow(luma, 1 / 2.4) - 0.055;
+  return Math.min(255, Math.max(0, c * 255));
+}
+
+/**
+ * Smallest lyric-card mask alpha that keeps every text colour on the card at or above the WCAG
+ * 1.4.3 body-text ratio, given the relative luminance of the picture behind the glass.
+ *
+ * `textColors` are the computed `color` values of the card's text (CSS colours, so the lamp accent
+ * is covered). The backdrop is modelled as a neutral grey at `backdropLuma` plus headroom: the stage
+ * tone-maps and blurs the picture, so the measured value is a lower bound. Returns `CARD_MASK_MAX`
+ * when a colour cannot be read, because an unknown text colour must never be trusted.
+ */
+export function requiredCardMaskAlpha(backdropLuma: number, textColors: readonly string[]): number {
+  const parsed = textColors.map(parseCssColor);
+  if (parsed.length === 0 || parsed.some((c) => c === null)) return CARD_MASK_MAX;
+  const textLuma = (parsed as [number, number, number][]).map(relativeLuminance);
+  const luma = Math.min(1, Math.max(0, backdropLuma) * 1.15 + 0.02);
+  const backdrop = greyChannelForLuminance(luma);
+  for (let step = 0; step <= 100; step++) {
+    const alpha = step / 100;
+    const composite: [number, number, number] = [0, 1, 2].map(
+      (i) => backdrop * (1 - alpha) + CARD_MASK_RGB[i] * alpha
+    ) as [number, number, number];
+    const bgLuma = relativeLuminance(composite);
+    if (textLuma.every((t) => contrastRatio(t, bgLuma) >= CARD_CONTRAST_TARGET)) {
+      return alpha;
+    }
+  }
+  return CARD_MASK_MAX;
+}
 
 type GlassMode = 'dispersion' | 'soft';
 type DensityMode = 'fine' | 'balanced' | 'eco';
@@ -132,6 +187,9 @@ export class RadioUiController {
   private lyricTimer: number | undefined;
   private pendingLyricText: string | null = null;
   private lastLyricText = '';
+  private rendererKind: RadioRendererKind = 'webgl2';
+  private backdropLuma: number | null = null;
+  private backdropLumaObserver: MutationObserver | null = null;
   private lastAnnounced = '';
   private dialHintDismissed = false;
   private dialHintWanted = false;
@@ -139,6 +197,7 @@ export class RadioUiController {
 
   // DOM refs
   private readonly root = document.documentElement;
+  private readonly stageCanvas = document.getElementById('radio-canvas');
   private readonly topBar = document.getElementById('top-bar')!;
   private readonly lyricCard = document.getElementById('lyric-card')!;
   private readonly stationFreq = document.getElementById('station-freq')!;
@@ -227,6 +286,7 @@ export class RadioUiController {
     this.bindGlobalShortcuts();
     this.initStaggerFallback();
     this.initGlass();
+    this.bindBackdropLuma();
     this.updateClock();
     this.syncRangeVisuals();
   }
@@ -304,26 +364,102 @@ export class RadioUiController {
   }
 
   public setRendererKind(kind: RadioRendererKind): void {
+    this.rendererKind = kind;
     this.root.dataset.renderer = kind;
+    this.applyCardGlassFloor();
   }
 
   public setActive(active: boolean): void {
     this.root.dataset.active = active ? 'true' : 'false';
     if (active && !document.hidden) {
-      this.updateClock();
-      if (this.clockTimer === undefined) {
-        this.clockTimer = window.setInterval(() => this.updateClock(), 15000);
-      }
+      this.syncClockTimer();
     } else {
-      if (this.clockTimer !== undefined) {
-        clearInterval(this.clockTimer);
-        this.clockTimer = undefined;
-      }
+      this.stopClockTimer();
       if (this.topIdleTimer !== undefined) {
         clearTimeout(this.topIdleTimer);
         this.topIdleTimer = undefined;
       }
     }
+  }
+
+  /**
+   * The top clock only ticks while the stage is live: parked, hidden or frozen (静帧护眼) it stops,
+   * so a frozen stage has no self-updating text left (WCAG 2.2.2).
+   */
+  private syncClockTimer(): void {
+    if (this.frozen || this.root.dataset.active === 'false' || document.hidden) {
+      this.stopClockTimer();
+      return;
+    }
+    this.updateClock();
+    if (this.clockTimer === undefined) {
+      this.clockTimer = window.setInterval(() => this.updateClock(), 15000);
+    }
+  }
+
+  private stopClockTimer(): void {
+    if (this.clockTimer !== undefined) {
+      clearInterval(this.clockTimer);
+      this.clockTimer = undefined;
+    }
+  }
+
+  /** 静帧护眼 freezes the stage; the chrome follows so nothing keeps moving on its own. */
+  private applyFrozenState(): void {
+    this.root.dataset.frozen = this.frozen ? 'true' : 'false';
+    this.syncClockTimer();
+  }
+
+  /**
+   * The stage publishes the measured luminance of the backdrop picture on its canvas; watch the
+   * attribute (no polling, no timer) and re-size the lyric card mask when it changes.
+   */
+  private bindBackdropLuma(): void {
+    const canvas = this.stageCanvas;
+    if (!canvas || typeof MutationObserver !== 'function') return;
+    const read = () => {
+      const raw = canvas.dataset.backdropLuma;
+      const next = raw === undefined || raw === '' ? null : Number(raw);
+      this.backdropLuma = next !== null && Number.isFinite(next) ? next : null;
+      this.applyCardGlassFloor();
+    };
+    this.backdropLumaObserver = new MutationObserver(read);
+    this.backdropLumaObserver.observe(canvas, {
+      attributes: true,
+      attributeFilter: ['data-backdrop-luma'],
+    });
+    read();
+  }
+
+  /** Computed text colours on the lyric card (the lamp accent included). */
+  private cardTextColors(): string[] {
+    const colors: string[] = [];
+    for (const id of ['lyric-line', 'station-meta', 'lyric-sub', 'station-freq', 'status-badge']) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      const color = window.getComputedStyle(el).color;
+      if (color) colors.push(color);
+    }
+    return colors;
+  }
+
+  /**
+   * The 词卡透光 slider owns the card density; this floor owns readability. On the procedural
+   * (near-black) stages it stays at the historical recipe. Behind a station artwork or a custom
+   * picture it rises to whatever keeps every text colour on the card at 4.5:1 against the measured
+   * backdrop luminance.
+   */
+  private applyCardGlassFloor(): void {
+    const mode = this.visual.backdrop_mode;
+    const mediaBackdrop = mode === 'station' || mode === 'custom';
+    const base =
+      this.rendererKind === 'canvas2d' ? CARD_MASK_FLOOR_CANVAS2D : CARD_MASK_FLOOR_PROCEDURAL;
+    const needed =
+      mediaBackdrop && this.backdropLuma !== null
+        ? requiredCardMaskAlpha(this.backdropLuma, this.cardTextColors())
+        : base;
+    const floor = Math.min(CARD_MASK_MAX, Math.max(base, needed));
+    this.root.style.setProperty('--card-glass-floor', floor.toFixed(3));
   }
 
   public syncStations(stations: RadioStationSummary[]): void {
@@ -353,6 +489,7 @@ export class RadioUiController {
     this.root.dataset.lampColor = state.lamp_color || 'amber';
     this.root.dataset.scene = state.visual.scene || 'auto';
     this.root.style.setProperty('--card-glass-alpha', String(clamp(state.visual.glass_opacity, 0, 1)));
+    this.applyCardGlassFloor();
 
     this.pureGlowPill.hidden = !state.pure_glow;
     this.btnBackReader.hidden = !state.can_back_to_reader;
@@ -451,6 +588,8 @@ export class RadioUiController {
     if (this.dialHintTimer !== undefined) clearTimeout(this.dialHintTimer);
     this.lyricTimer = undefined;
     this.dialHintTimer = undefined;
+    this.backdropLumaObserver?.disconnect();
+    this.backdropLumaObserver = null;
     for (const id of this.entryRitualTimers) clearTimeout(id);
     this.entryRitualTimers = [];
     this.glass?.destroy();
@@ -629,6 +768,17 @@ export class RadioUiController {
   private syncLyricLine(text: string): void {
     if (text === this.lastLyricText) return;
     this.lastLyricText = text;
+    if (this.frozen) {
+      // 静帧护眼 is a WCAG 2.2.2 pause: the line still changes, but instantly — no debounce window
+      // and no card transition (see html[data-frozen] in radio.css).
+      this.pendingLyricText = null;
+      if (this.lyricTimer !== undefined) {
+        clearTimeout(this.lyricTimer);
+        this.lyricTimer = undefined;
+      }
+      this.lyricLine.textContent = text;
+      return;
+    }
     this.pendingLyricText = text;
     if (this.lyricTimer !== undefined) return;
     this.lyricTimer = window.setTimeout(() => {
@@ -703,6 +853,7 @@ export class RadioUiController {
     this.btnFreeze.addEventListener('click', () => {
       this.frozen = !this.frozen;
       this.updateFreezeButtonLabel();
+      this.applyFrozenState();
       this.callbacks.onLocalFreezeChange(this.frozen);
       if (this.state) {
         const badge = this.resolveStatusBadge(this.state);
@@ -782,6 +933,7 @@ export class RadioUiController {
         if (!color) return;
         this.lampColor = color;
         this.root.dataset.lampColor = color;
+        this.applyCardGlassFloor();
         for (const other of this.lampColorButtons) {
           other.setAttribute('aria-pressed', String(other === btn));
         }
@@ -847,6 +999,7 @@ export class RadioUiController {
         this.root.dataset.lampColor = this.lampColor;
         this.root.dataset.scene = this.visual.scene || 'auto';
         this.root.style.setProperty('--card-glass-alpha', String(clamp(this.visual.glass_opacity, 0, 1)));
+        this.applyCardGlassFloor();
         this.syncVisualControls(this.visual, this.lampColor, this.lampMode, Boolean(this.state?.custom_bg_url));
         this.syncParamLabels();
         this.syncRangeVisuals();
@@ -1098,6 +1251,7 @@ export class RadioUiController {
     this.renderVisualSlots();
     this.syncRangeVisuals();
     this.root.style.setProperty('--card-glass-alpha', String(clamp(this.visual.glass_opacity, 0, 1)));
+    this.applyCardGlassFloor();
     this.callbacks.onLocalVisualChange({ ...this.visual });
 
     if (immediate) {
