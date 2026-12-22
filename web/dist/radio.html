@@ -7,6 +7,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' blob: data:; connect-src 'self' blob:; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'">
   <title>微光深夜电台</title>
   <link rel="stylesheet" href="radio.css">
+  <!-- The lyric card is set in the embedded 500-weight faces (assets/fonts); preloading them keeps
+       the first line from painting in a fallback face. Same-origin fonts still need crossorigin. -->
+  <link rel="preload" as="font" type="font/ttf" href="fonts/LXGWWenKaiLite-Medium.ttf" crossorigin>
+  <link rel="preload" as="font" type="font/ttf" href="fonts/Newsreader16pt-Medium.ttf" crossorigin>
 </head>
 <body>
   <canvas id="radio-canvas" aria-hidden="true"></canvas>
@@ -180,6 +184,18 @@
           <button type="button" class="preset-card" data-scene="jellyfish_drift" aria-pressed="false">
             <span class="pc-name" data-i18n-text="sceneJellyfishDrift">深海水母</span>
             <span class="pc-desc" data-i18n-text="sceneJellyfishDriftDesc">水母缓游 · 微光呼吸</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="leaf_shadows" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneLeafShadows">叶影窗光</span>
+            <span class="pc-desc" data-i18n-text="sceneLeafShadowsDesc">午后树影 · 纸面摇光</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="tea_steam" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneTeaSteam">茶烟</span>
+            <span class="pc-desc" data-i18n-text="sceneTeaSteamDesc">杯口三缕 · 缓慢散开</span>
+          </button>
+          <button type="button" class="preset-card" data-scene="candle_screen" aria-pressed="false">
+            <span class="pc-name" data-i18n-text="sceneCandleScreen">烛影屏风</span>
+            <span class="pc-desc" data-i18n-text="sceneCandleScreenDesc">屏后烛火 · 竖格漏光</span>
           </button>
           <span class="preset-section" data-i18n-text="sceneGroupLight">粒子与光</span>
           <button type="button" class="preset-card" data-scene="dust_particles" aria-pressed="false">
