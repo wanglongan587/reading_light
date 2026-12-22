@@ -35,6 +35,19 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 - **测试环境现象**：电台页在软件 GL（SwiftShader）下加载内嵌字体时主线程会卡 20–25 s（`web/tests/radio.spec.ts` 的 P1-13 `ready` 期限已放到 60s，断言未变）；真机 GPU 未验证。
 - **无原生窗口截图**：shelf-craft / journey / journal 三条 lane 均未产出截图，本轮也未补拍。
 
+### Fixed（2026-12-22，评审修复）
+
+三份独立评审（`docs/review/round4-code-review.md`、`round4-visual-audit.md`、`round4-spec-audit.md`）的修复。本节先记**规格裁决类**条目（fix-docs lane，只改 `DESIGN.md` / `AGENTS.md` / `docs/UI_TRIAGE_CONTRACT.md` / `CHANGELOG.md`，不改代码与测试）；native / web lane 的实现修复条目待其报告出来后补入本节。逐条状态见 [`docs/review/round4-fix-report.md`](docs/review/round4-fix-report.md)。
+
+- **听书期间书页预算与「禁止常驻播放条 / 计时胶囊」的冲突（代码评审 P0-1，按「改规格」路线裁决）**：`DESIGN.md` §1.2 就地修订——非听书态书页预算仍为 4；**听书期间书页预算为 5，其中 1 项是「正在读」条**（可关闭、停止朗读或 `Esc` 即退，不进专注工具条，专注态仍 ≤ 2）；**睡眠余量是该条的子项、不另计**，不新增第二处进度；同步改写 §1.2 氛围胶囊段末句的「禁止另挂播放条」、§1.2 的 `Esc` 栈（条在正文面内先于词签 / 墨条 / 注脚卡）与 §8 第 17 项验收指令；`AGENTS.md` §5.1 / §5.2 与契约 §1、§7 N-08 同步。已知代价（听书期间注脚卡 / 微墨条不能一次 `Esc` 关闭）与规格审计 P1-1 的相反建议已登记在 `DESIGN.md` §1.2。
+- **示范短篇入库冲突（代码评审 P1-5 / 规格审计 1.12-4）**：`DESIGN.md` §3.1 就地修订——**示范短篇是随程序附带的真实书库条目（可删除），在读者真正翻开它之前不计入阅读史、阅读旅程与任何统计**；「加载真实书时不能拿它占位」保留。契约 §7 N-11 的状态由「已落地 + 规格冲突未决」改为与裁决一致，并把按裁决改实现标为待办（native lane）。
+- **时间河流 0 档（代码评审 P1-7）**：`DESIGN.md` §3.6 就地修订——**0 档不填色，只画 1px 的 12% 墨色结构线；1–3 档对纸面 ≥ 3:1**；删掉「若评审判定为必要图形」的留空句。实现由 native lane 落地。
+- **玻璃祖先链与顶栏空闲态（规格审计 P1-4）**：`DESIGN.md` §6.2 ③ 补强——玻璃祖先链不得出现 `opacity < 1` / `filter` / `mask` / `will-change: opacity`，适用范围扩到所有玻璃表面（不只舞台壳）；**顶栏空闲态不得给 `#top-bar` 设 `opacity < 1`**，改为不产生 backdrop root 的做法。CSS 由 web lane 落地。
+- **`BridgeEvent::TtsControl` 的登记口径（代码评审 P2-8）**：`DESIGN.md` §7.1 首句改为「不新增必需变体 / 必需字段、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`；允许可选变体与可选字段 + 三条件」，`TtsControl` 明确登记为**可选事件变体 + 三条件**（11 命令 / 15 事件的冻结本体计数不变）；`AGENTS.md` §0.2 同步，不再写「不新增变体」。
+- **声景采样率措辞（代码评审 P2-4）**：`DESIGN.md` §8 第 19 项改为「**合成器支持任意采样率；当前宿主固定 44.1 kHz 并由 rodio 重采样**」，不再声称产品已按设备采样率合成。
+- **规格增量补齐（规格审计 §7）**：quotecard 6 条（新增 `DESIGN.md` §4.4：画布 / 夜色调色板 / 长图 3–8 条硬约束 / 长图页脚无标语 / 单卡 300 字仍省略号截断 / `SAFE_MARGIN_Y` 死常量）、shell 3 条（新增 §6.5 壳层窗口状态记忆 + 平台落差；§2.2 封面暖晕锚点 `0xd8a65a` 登记为 `AGENTS.md` §1.2 的唯一例外；原生侧无强制颜色通道登记为平台落差）、tooling 3 条（`AGENTS.md` §0.6 修订传播、§6 基线机机器指纹、§2.3 命中区口径裁决记录）、soundscape 1 条（§8 第 19 项：琴音间隔取带 0.35 s 下限的指数分布，不采用 R06 的对数均匀）。
+- **契约同步（规格审计 P1-2 / P1-3 / P2-18 与视觉评审 §2）**：契约 §7 N-08 写入「条上可访问名称随语言切换、只显示当前语言」「三条听书提示中英成对」「a11y 门禁新增 `tts_bar` 可见状态扫描」；契约 §1 阅读面一行写入**单处进度放行条件**（顶部第二条进度 `#reading-progress` 已删，静止态只有页脚一处）。
+
 ### Fixed & Improved (2026-12-22, 搜索命中可连续跳转)
 
 - **点击搜索命中后抽屉保持打开，可连续点下一条**：`crates/desktop/src/app/actions.rs` 的 `locate_with_pulse()` 不再无条件 `self.drawer.clear()`，改为只在「当前不是搜索抽屉」或「窄窗（抽屉会替换正文区域，见 DESIGN §2.2 容量）」时收起抽屉。宽窗下正文与抽屉并排，命中跳转后搜索抽屉保持打开，读者可以在同一批结果里连续点下一条命中——同一 1.5s 淡出窗口内的第二次带脉冲 `locate` 因此在真实窗口可达（此前被「跳转即收起抽屉」的产品契约挡死）。目录 / 划线 / 书签 / 伴读引用等其余跳转与窄窗行为一字未改；Bridge、`pulse` 字段、状态与 schema 版本零改动。`crates/desktop/src/app/tests.rs` 的 `search_results_group_by_chapter_highlight_hits_and_count` 期望同步调整：宽窗点击命中后 `app.drawer == "search"`、第二次点击仍发出带查询词脉冲的 `locate`、窄窗（1024×720）点击命中仍收起抽屉；`cargo test -p glow-reading --features ui-test --locked` 172 passed / 0 failed。

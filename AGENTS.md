@@ -7,15 +7,16 @@
 ## 0　真源与生成物
 
 1. `DESIGN.md`（v2.4）是视觉与交互的**唯一真源**。任何 skill、MCP、设计工具或"通用最佳实践"的输出都只是候选；与 `DESIGN.md` 冲突时以 `DESIGN.md` 为准，并把冲突写进你的报告「规格增量」一节，**不要私自改规格**。
-2. `crates/core/src/bridge.rs` 是冻结的 v1 契约（DESIGN §7.1）。不新增变体、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`；既有结构上追加可选字段必须按 §7.1 的三个条件执行并重新生成契约。
+2. `crates/core/src/bridge.rs` 是冻结的 v1 契约（DESIGN §7.1）。**不新增必需变体 / 必需字段、不改信封、不改 `BRIDGE_PROTOCOL_VERSION`**；**允许新增可选变体与在既有结构上追加可选字段**，但必须按 §7.1 的三个条件执行（① 缺省不传 / 不发，旧宿主与旧正文可安全忽略；② 重新生成 `web/src/bridge.generated.ts` 并通过 `task check:contracts`；③ 在 DESIGN §7.1 如实登记变体 / 字段名与用途）。
 3. 生成物不得手改：`web/src/bridge.generated.ts`、`web/src/tokens.generated.css`、`crates/core/src/tokens.generated.rs`、`web/dist`。
 4. 结论必须来自真实渲染或原生窗口。读源码推断、类型检查通过、计数器代替实际帧，都不算证据（`docs/DESIGN_REVIEW.md` §4）。
 5. **项目级技能**　`.agents/skills/glow-design/SKILL.md` 是 `DESIGN.md` 的可执行摘要（组件树、首屏预算、令牌、0 FPS、门禁），任何改动 UI / 文案 / 动效 / 排版 / 颜色 / 图标 / 布局的任务先读它。它与本文件同源、条文一致；**两者冲突时以 `DESIGN.md` 为准**（本文件与该技能都不私自改规格）。已核对：本文件 §1–§7 与该技能无相互矛盾的条文，动效曲线一条已按 DESIGN §6.3 的 v2.5 令牌表对齐（见 §2.1）。
+6. **修订传播**　修订 `DESIGN.md` 必须在同一次提交内传播到 `AGENTS.md`、`docs/UI_TRIAGE_CONTRACT.md`、`docs/DESIGN_REVIEW.md` 与相关 `scripts/check-*.mjs`；门禁清单与阻塞 / 非阻塞状态以 `docs/DESIGN_REVIEW.md` §7 为准。
 
 ## 1　不许改的品牌识别
 
 1. 纸 / 墨 / 强调色体系（DESIGN §2.1 九套空间、§2.2 双极性语义色与四色墨痕）是既定品牌识别，**不得替换、不得"现代化"、不得为新页面新增第二个品牌色**。
-2. 每套空间只有一个功能强调色，HSL 饱和度 < 80%。组件禁止硬编码单主题色；颜色一律走令牌或 `var(--…)` / `color-mix(in oklab, …)`。
+2. 每套空间只有一个功能强调色，HSL 饱和度 < 80%。组件禁止硬编码单主题色；颜色一律走令牌或 `var(--…)` / `color-mix(in oklab, …)`。**唯一例外**：书房封面暖晕的固定锚点 `0xd8a65a`（DESIGN §2.2 v2.5 封面工艺条，不随主题）；其他组件不得援引。
 3. 禁止：霓虹、发光投影、渐变堆叠、纯黑底（电台点云画布除外）、彩虹描边。
 4. 禁止：emoji 标题、宠物 / 吉祥物 / 表情 / 火花 / 拖尾、徽章 / 胶囊 / 统计条、读者排名与虚构热度、任何完读编号（`#001` / `No.0001` / `NO.0007`）、装饰双语眉题、打卡连胜、庆祝动效、成功 Toast、运营横幅与封面墙（完整清单见 `docs/DESIGN_REVIEW.md` §2）。
 5. 字体只有两套角色（DESIGN §2.3）。禁用 Inter、SimSun、Times New Roman、Georgia、Garamond、Palatino。
@@ -41,8 +42,8 @@
 
 ## 5　密度与进度
 
-1. 不新增常驻控件。首屏预算（DESIGN §1.2）：书房 ≤ 6、书页 ≤ 4、专注 ≤ 2、手账 ≤ 5、手账锁态 ≤ 3。宽屏不加项。
-2. 全书进度只有正文页脚一处。禁止第二处进度、常驻播放条、计时胶囊。
+1. 不新增常驻控件。首屏预算（DESIGN §1.2）：书房 ≤ 6、书页 ≤ 4、专注 ≤ 2、手账 ≤ 5、手账锁态 ≤ 3。宽屏不加项。**听书期间书页预算为 5**（其中 1 项是「正在读」条，可关闭 / 停止 / `Esc` 即退，不进专注工具条；睡眠余量是它的子项、不另计）；非听书态仍为 4。
+2. 全书进度只有正文页脚一处。禁止第二处进度、常驻播放条、计时胶囊。**例外**：听书期间的「正在读」条（DESIGN §1.2 v2.5 就地修订）不计为第二处进度，也不计为常驻播放条 / 计时胶囊；除此之外仍然禁止。
 
 ## 6　改 UI 必跑的门禁
 
@@ -53,7 +54,7 @@
 | `web/src/radio/shaders/**` | `node scripts/check-shader-origin.mjs` |
 | `crates/**` | `cargo fmt --all`；`cargo clippy --workspace --all-targets --locked -- -D warnings`；`cargo test -p glow-core --all-features --locked`；`cargo test -p glow-reading --features ui-test --locked` |
 | 桥接字段 | `task check:contracts`；`cargo test -p glow-core --all-features --locked bridge` |
-| 界面截图相关 | `task test:visual`（基线与机器绑定；`--update-snapshots` 只允许在基线机由人执行） |
+| 界面截图相关 | `task test:visual`（基线与机器绑定；`--update-snapshots` 只允许在基线机由人执行，CI 禁止运行）。基线机的机器指纹（OS、Chromium 构建、GPU 或软件 GL、电源模式、分辨率与缩放）必须随基线记录在案；未登记指纹的机器不得更新基线 |
 
 1. 门禁退出码非 0 一律算未通过。变绿只有两条路：修实现，或登记带删除条件的豁免。**不得**放宽阈值、缩减测试集合、把 `retry` 当放行。
 2. `web/node_modules` 是共享目录：**禁止** `npm install` / `npm ci`。需要新依赖时单独立项。
