@@ -881,6 +881,9 @@ pub fn valid_radio_scene(value: &str) -> bool {
             | "tide_lull"
             | "jellyfish_drift"
             | "sakura_drift"
+            | "leaf_shadows"
+            | "tea_steam"
+            | "candle_screen"
     )
 }
 

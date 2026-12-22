@@ -941,6 +941,12 @@ export class RadioUiController {
         return copy.sceneJellyfishDrift;
       case 'sakura_drift':
         return copy.sceneSakuraDrift;
+      case 'leaf_shadows':
+        return copy.sceneLeafShadows;
+      case 'tea_steam':
+        return copy.sceneTeaSteam;
+      case 'candle_screen':
+        return copy.sceneCandleScreen;
       default:
         return copy.sceneAuto;
     }

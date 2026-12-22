@@ -1,3 +1,4 @@
+// 来源声明：本文件的月光焦散着色器为本项目自研（written for this project），未拷贝任何第三方着色器代码。
 import {
   GLSL_COMMON_HELPERS,
   GLSL_HEADER,

@@ -1,3 +1,5 @@
+// 来源声明：本文件的余烬着色器与种子数据生成均为本项目自研（written for this project），
+// 未拷贝任何第三方着色器代码；种子用到的 R2 低差异序列与 Mulberry32 是公开算法，本文件为自行实现。
 import {
   GLSL_COMMON_HELPERS,
   GLSL_HEADER,

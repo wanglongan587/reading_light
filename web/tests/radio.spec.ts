@@ -718,7 +718,7 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     });
     await sendCommand(page, 3, { kind: 'set_active', active: true });
 
-    // The console lists auto + every built-in preset (rain, 8 healing scenes, 11 point clouds,
+    // The console lists auto + every built-in preset (rain, 11 healing scenes, 11 point clouds,
     // hearth, caustics, void)
     const scenes = await page.evaluate(() =>
       Array.from(document.querySelectorAll<HTMLElement>('#scene-group [data-scene]')).map(
@@ -736,6 +736,9 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
       'ink_wash_hills',
       'tide_lull',
       'jellyfish_drift',
+      'leaf_shadows',
+      'tea_steam',
+      'candle_screen',
       'dust_particles',
       'cover_mosaic',
       'star_river',
@@ -790,7 +793,7 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
     const autoCases: Array<[string, string]> = [
       ['local-tape-fm', 'vinyl_orbit'],
       ['deep-space-sleep', 'planet'],
-      ['glow-night-talk', 'dust_particles'],
+      ['glow-night-talk', 'rain_glass'],
       ['lofi-rain', 'rain_glass'],
     ];
     for (const [stationId, expected] of autoCases) {

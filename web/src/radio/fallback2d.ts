@@ -30,7 +30,10 @@ export type RadioSceneKind =
   | 'ink_wash_hills'
   | 'tide_lull'
   | 'jellyfish_drift'
-  | 'sakura_drift';
+  | 'sakura_drift'
+  | 'leaf_shadows'
+  | 'tea_steam'
+  | 'candle_screen';
 
 /** Scenes rendered by the shared point cloud (see shaders/pointCloud.ts). */
 export const POINT_CLOUD_SCENES: readonly RadioSceneKind[] = [
@@ -47,7 +50,7 @@ export const POINT_CLOUD_SCENES: readonly RadioSceneKind[] = [
   'planet',
 ];
 
-/** Single-pass healing scenes (see scenes.ts and shaders/healing.ts). */
+/** Single-pass healing scenes (see scenes.ts, shaders/healing.ts and shaders/indoorLight.ts). */
 export const HEALING_SCENE_KINDS: readonly RadioSceneKind[] = [
   'aurora_veil',
   'firefly_glade',
@@ -57,6 +60,9 @@ export const HEALING_SCENE_KINDS: readonly RadioSceneKind[] = [
   'tide_lull',
   'jellyfish_drift',
   'sakura_drift',
+  'leaf_shadows',
+  'tea_steam',
+  'candle_screen',
 ];
 
 interface LampPalette2D {
@@ -180,7 +186,10 @@ export function resolveRadioScene(scene: string, stationId: string): RadioSceneK
     scene === 'ink_wash_hills' ||
     scene === 'tide_lull' ||
     scene === 'jellyfish_drift' ||
-    scene === 'sakura_drift'
+    scene === 'sakura_drift' ||
+    scene === 'leaf_shadows' ||
+    scene === 'tea_steam' ||
+    scene === 'candle_screen'
   ) {
     return scene;
   }
@@ -190,7 +199,7 @@ export function resolveRadioScene(scene: string, stationId: string): RadioSceneK
     return 'rain_glass';
   }
   if (stationId === 'glow-night-talk') {
-    return 'dust_particles';
+    return 'rain_glass';
   }
   if (stationId === 'deep-space-sleep') {
     return 'planet';
@@ -1451,6 +1460,78 @@ export class RadioFallback2DRenderer implements RadioRenderer {
         ctx.fill();
         ctx.restore();
       }
+    } else if (scene === 'leaf_shadows') {
+      // A slanted patch of window light, then the leaves that block it (source-over so they can
+      // darken the patch; the WebGL2 scene carves the same patch with thresholded noise).
+      const patchGrad = ctx.createLinearGradient(w * 0.10, h * 0.06, w * 0.80, h * 0.90);
+      const pa = 0.07 + 0.08 * intensity;
+      patchGrad.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, ${pa.toFixed(3)})`);
+      patchGrad.addColorStop(0.6, `rgba(${cr}, ${cg}, ${cb}, ${(pa * 0.5).toFixed(3)})`);
+      patchGrad.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
+      ctx.fillStyle = patchGrad;
+      ctx.fillRect(0, 0, w, h);
+      ctx.globalCompositeOperation = 'source-over';
+      for (let i = 0; i < 22; i++) {
+        const u = hash(i * 1.13 + 0.1);
+        const v = hash(i * 2.71 + 1.7);
+        const r = hash(i * 3.97 + 4.1);
+        const x = w * (0.14 + 0.62 * u) + Math.sin(t * 0.05 + i) * w * 0.006;
+        const y = h * (0.10 + 0.70 * v) + Math.cos(t * 0.045 + i * 1.3) * h * 0.006;
+        const rad = minDim * (0.035 + 0.050 * r);
+        ctx.fillStyle = `rgba(8, 7, 6, ${(0.16 + 0.16 * r).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.ellipse(x, y, rad, rad * 0.55, 0.4 + r * 1.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalCompositeOperation = 'lighter';
+    } else if (scene === 'tea_steam') {
+      // Three strands of steam rising from a cup low and left of the lyric card.
+      const srcX = w * 0.5 - 0.34 * h;
+      const srcY = h * 0.76;
+      for (let s = 0; s < 3; s++) {
+        const lean = [0.10, -0.06, 0.02][s];
+        const seed = [1.3, 4.7, 8.9][s];
+        const weight = [1.0, 0.8, 0.6][s];
+        for (let k = 0; k < 20; k++) {
+          const rise = k / 19;
+          const wob = Math.sin(rise * 5.2 - t * 0.11 + seed) * (0.03 + 0.26 * rise);
+          const x = srcX + (lean * rise + wob * 0.35) * h + (s - 1) * h * 0.035;
+          const y = srcY - rise * h * 0.86;
+          const rad = (0.018 + 0.115 * rise) * h;
+          const a = weight * Math.exp(-rise * 1.7) * (0.12 + 0.14 * intensity);
+          const g = ctx.createRadialGradient(x, y, 0, x, y, rad);
+          g.addColorStop(0, `rgba(220, 230, 238, ${a.toFixed(3)})`);
+          g.addColorStop(1, 'rgba(220, 230, 238, 0)');
+          ctx.fillStyle = g;
+          ctx.fillRect(x - rad, y - rad, rad * 2, rad * 2);
+        }
+      }
+      const cup = ctx.createRadialGradient(srcX, srcY, 0, srcX, srcY, minDim * 0.07);
+      cup.addColorStop(0, `rgba(${cr}, ${cg}, ${cb}, 0.16)`);
+      cup.addColorStop(1, `rgba(${cr}, ${cg}, ${cb}, 0)`);
+      ctx.fillStyle = cup;
+      ctx.fillRect(srcX - minDim * 0.07, srcY - minDim * 0.025, minDim * 0.14, minDim * 0.05);
+    } else if (scene === 'candle_screen') {
+      // One candle behind a slatted screen: the glow is additive, the slats occlude it.
+      const cx = w * 0.5 - 0.20 * h;
+      const cy = h * 0.70;
+      const flicker = 1 + 0.07 * Math.sin(t * 4.4) + 0.04 * Math.sin(t * 1.9 + 1.3);
+      const rad = Math.max(w, h) * 0.62;
+      const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+      const a = (0.12 + 0.12 * intensity) * flicker;
+      glow.addColorStop(0, `rgba(255, 190, 110, ${a.toFixed(3)})`);
+      glow.addColorStop(0.5, `rgba(230, 140, 70, ${(a * 0.35).toFixed(3)})`);
+      glow.addColorStop(1, 'rgba(230, 140, 70, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, w, h);
+      ctx.globalCompositeOperation = 'source-over';
+      const pitch = h / 11;
+      ctx.fillStyle = 'rgba(8, 6, 5, 0.55)';
+      for (let i = -6; i <= 6; i++) {
+        ctx.fillRect(w * 0.5 + i * pitch - pitch * 0.11, 0, pitch * 0.22, h);
+      }
+      ctx.fillRect(0, h * 0.44 - h * 0.006, w, h * 0.012);
+      ctx.globalCompositeOperation = 'lighter';
     }
     ctx.restore();
   }
