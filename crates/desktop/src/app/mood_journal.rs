@@ -905,7 +905,7 @@ impl ReadingApp {
     // ── 草稿自动保存（R14 §S1）──
 
     /// 磁盘上的草稿；锁态下不读（DESIGN §5「锁先于渲染和查询」）。
-    #[cfg(test)]
+    #[cfg(all(test, feature = "ui-test"))]
     pub(super) fn journal_draft_on_disk(&self) -> Option<String> {
         if self.store.state.journal_locked {
             return None;
@@ -2221,6 +2221,13 @@ impl ReadingApp {
         // 空态提示只来自读者自己的划线；没有划线（或已关闭）时不显示任何提示。
         let derived_prompt = self.journal_prompt_line_text(en);
         let writer_prompt_hidden = self.spoilers.contains(WRITER_PROMPT_HIDDEN_FLAG);
+        // 查完本机划线、一条也没有：只说明「还没有划线」这件事本身，不做任何情绪引导、
+        // 不预写安慰（DESIGN §3.3「不伪造真诚」）。查询未完成或锁态时不显示，避免说错。
+        let no_highlight_note = !is_editing
+            && !writer_prompt_hidden
+            && derived_prompt.is_none()
+            && self.journal_bootstrap_done.get()
+            && !self.store.state.journal_locked;
         let mood_picker_open = self.spoilers.contains("__journal_mood_picker_open");
         let mood_chosen = !self.mood.trim().is_empty();
         let retry_pending = self
@@ -2290,6 +2297,18 @@ impl ReadingApp {
                             )
                         },
                     )
+                    .when(no_highlight_note, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.editorial_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(self.tr(
+                                    "还没有划线。读到想留下的一句，选中它，划线。",
+                                    "No highlights yet. When a line stays with you, select it and highlight it.",
+                                )),
+                        )
+                    })
                     .child(
                         Textarea::new(&self.mood_input)
                             .aria_label(self.tr("手账随笔", "Journal note"))

@@ -440,6 +440,13 @@ impl ReadingApp {
             .opacity(if self.is_dark() { 0.24 } else { 0.16 })
             .into()
     }
+    /// 纸面顶部的 1px 强调色高光线。
+    ///
+    /// 最后一个调用点是首启遮罩 `modals.rs::render_welcome`（基线 `4b65205` 的 `modals.rs:410`）；
+    /// shelf-craft lane 把三步遮罩改成就地隐私便签后不再需要它。更早的「关于」「确认」两个对话框
+    /// 在 `d4070de`（app.rs 拆成 app/ 子模块）时就没把调用带过来。恢复调用会改变现有对话框的渲染，
+    /// 不属于本轮门禁修复的范围，因此保留实现并显式豁免；接线时应连同对话框一起改。
+    #[allow(dead_code)]
     pub(super) fn specular_line(&self) -> Div {
         div()
             .w_full()

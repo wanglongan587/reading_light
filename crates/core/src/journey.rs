@@ -459,10 +459,11 @@ mod tests {
     }
 
     fn state_with(books: Vec<Book>, sessions: Vec<ReadingSession>) -> State {
-        let mut state = State::default();
-        state.books = books;
-        state.reading_sessions = sessions;
-        state
+        State {
+            books,
+            reading_sessions: sessions,
+            ..State::default()
+        }
     }
 
     #[test]

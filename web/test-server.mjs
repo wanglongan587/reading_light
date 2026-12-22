@@ -532,6 +532,7 @@ async function buildLateAssetLongBook() {
 const sampleLongLateBook = await buildLateAssetLongBook();
 
 const assetsDir = fileURLToPath(new URL('../assets', import.meta.url));
+const fontsDir = fileURLToPath(new URL('./dist/fonts', import.meta.url));
 
 class H264BitWriter {
   constructor() {
@@ -807,6 +808,8 @@ function mimeForExt(filePath) {
       return 'video/mp4';
     case '.json':
       return 'application/json; charset=utf-8';
+    case '.ttf':
+      return 'font/ttf';
     default:
       return 'application/octet-stream';
   }
@@ -843,6 +846,31 @@ http
       const target = path.join(assetsDir, name);
       try {
         const bytes = name === 'orientation-probe.png' ? orientationProbePng : await readFile(target);
+        res.writeHead(200, corsHeaders(req, mimeForExt(target)));
+        if (req.method === 'HEAD') {
+          res.end();
+        } else {
+          res.end(bytes);
+        }
+      } catch {
+        res.writeHead(404).end();
+      }
+      return;
+    }
+
+    if (pathname.startsWith('/fonts/')) {
+      // The reading surface asks for fonts/<file>.ttf (web/src/reader.css @font-face, and
+      // reader.ts resolves the same relative URL against the page base). The desktop shell serves
+      // the embedded fonts from its own protocol; the test server mirrors that from the built
+      // bundle so every project renders with the real fonts instead of a 404 system fallback.
+      const name = pathname.slice('/fonts/'.length);
+      if (!name || name.includes('/') || name.includes('\\') || name.includes('..')) {
+        res.writeHead(404).end();
+        return;
+      }
+      const target = path.join(fontsDir, name);
+      try {
+        const bytes = await readFile(target);
         res.writeHead(200, corsHeaders(req, mimeForExt(target)));
         if (req.method === 'HEAD') {
           res.end();

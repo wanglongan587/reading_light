@@ -125,6 +125,12 @@ tasks:
 
   test:ui:
     desc: GPUI UI regression tests (glow-reading --features ui-test)
+    # 书房 / 公版馆页的 GPUI 元素树在测试线程栈上用掉 1.75–2.0 MB（实测：RUST_MIN_STACK=1835008 溢出、
+    # 2097152 通过；基线 4b65205 与本轮合并后阈值完全相同，属既有问题而非本轮引入）。默认 2 MiB 只剩
+    # 不到 250 KB 余量，shelf-craft lane 已在自己的 worktree 里撞到过默认栈溢出；这里显式给 8 MiB，
+    # 不是为了掩盖本轮回归（已逐档对比确认无回归），只是为了不让既有的薄余量随机变红。详见 docs/lanes/GATES.md。
+    env:
+      RUST_MIN_STACK: '8388608'
     cmds:
       - task: build:web
       - cargo test -p glow-reading --features ui-test --locked

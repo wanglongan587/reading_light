@@ -4,6 +4,18 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 
 ## [Unreleased] · M2 书海
 
+### Added & Improved (2026-12-22, 第四轮：13 条 lane 落地并过全量门禁)
+
+- **阅读字体内嵌（typo）**：正文与电台内嵌霞鹜文楷 / Newsreader（均为 OFL），`web/src/reader.css` 6 条 `@font-face`；测试服务器补上 `/fonts/` 静态路由后，Playwright 全部 project 与视觉基线都用真实字体渲染（`web/tests/__screenshots__/visual/` 的 6 张 reader 基线随之更新）。
+- **首启零遮罩 + 空状态三条路径（shelf-craft）**：三步遮罩改为书房右上角可关闭的就地隐私便签；空库 / 首启排印随包示范短篇与三条可执行路径（读这一段 / 载入公版示例 / 导入书籍）；公版馆新增「今晚想被怎样对待」四个情绪入口（只过滤不重排，不占书房首屏预算）。
+- **阅读旅程（journey）**：新增阶段回顾页——一句话开头、书脊墙、时间河流、句子墙、写给明年；零绩效数字、锁态不查询不渲染、Esc 原路返回并恢复手账滚动位置。入口：手账「更多」与 `Ctrl+K`「手账 · 阅读旅程」。
+- **手账（journal）**：书写区与时间线同用正文字体角色；草稿 800ms 去抖自动保存（`<data>/journal-draft.txt`，不进 `state.json` / 同步 / 备份 / 导出，锁态不读不写）；提示语只来自本机最近的真实划线，没有划线时只显示一句「还没有划线。读到想留下的一句，选中它，划线。」
+- **听书（tts）**：逐句跟随、下一句预取、单段容错与「正在读」状态条。**已知差距：600ms 压低斜坡未落地**（声景只有布尔压低接口），本轮不当作已实现。
+- **声景（soundscape）**：Poisson 事件、频率相关衰减、模态合成、采样率感知粉噪。**全部改动只有统计 / 数值验证，听感待人工试听。**
+- **书摘卡（quotecard）**：新增纸签 / 明信片 / 夜色三套模板与长图导出 API，quotecard 单测 27 条通过（尺寸、安全区、零绩效、实拍像素对比度；另有 1 条样张导出用例默认忽略）。**界面未接线、无人工看过的样张**，本轮不作为可用能力。
+- **电台（radio-scenes / radio-bugs）**：三个新治愈场景（默认舞台改雨窗）、舞台玻璃与词卡可读性、调速器修正。
+- **阅读面可访问性与动效（reader-a11y / reader-motion）**：墨条键盘可达、键盘选文、形状反馈、警报播报；进 / 出分离曲线令牌、环境光滚动驱动、脉冲去逐帧重算。
+
 ### Fixed & Improved (2026-12-22, 搜索命中可连续跳转)
 
 - **点击搜索命中后抽屉保持打开，可连续点下一条**：`crates/desktop/src/app/actions.rs` 的 `locate_with_pulse()` 不再无条件 `self.drawer.clear()`，改为只在「当前不是搜索抽屉」或「窄窗（抽屉会替换正文区域，见 DESIGN §2.2 容量）」时收起抽屉。宽窗下正文与抽屉并排，命中跳转后搜索抽屉保持打开，读者可以在同一批结果里连续点下一条命中——同一 1.5s 淡出窗口内的第二次带脉冲 `locate` 因此在真实窗口可达（此前被「跳转即收起抽屉」的产品契约挡死）。目录 / 划线 / 书签 / 伴读引用等其余跳转与窄窗行为一字未改；Bridge、`pulse` 字段、状态与 schema 版本零改动。`crates/desktop/src/app/tests.rs` 的 `search_results_group_by_chapter_highlight_hits_and_count` 期望同步调整：宽窗点击命中后 `app.drawer == "search"`、第二次点击仍发出带查询词脉冲的 `locate`、窄窗（1024×720）点击命中仍收起抽屉；`cargo test -p glow-reading --features ui-test --locked` 172 passed / 0 failed。

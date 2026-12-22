@@ -1,3 +1,5 @@
+// 来源声明：本文件（UBO 布局与着色器公共辅助函数）为本项目自研（written for this project），
+// 未拷贝任何第三方着色器代码；全部 GLSL 字符串均由本项目自行编写。
 export const UBO_FLOAT_COUNT = 80;
 export const UBO_BYTE_LENGTH = UBO_FLOAT_COUNT * 4; // 320 bytes (20 * vec4)
 

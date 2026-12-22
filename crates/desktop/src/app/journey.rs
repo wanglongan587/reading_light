@@ -864,11 +864,34 @@ mod journey_ui_tests {
             cx.bind_keys(bindings());
         });
         let dir = tempfile::tempdir().unwrap();
-        let store = journey_store_with_data(dir.path());
+        let mut store = journey_store_with_data(dir.path());
+        // 手账时间线要有足够多的条目才会真的可滚动；条目太少时布局会把偏移钳回 0，
+        // 「恢复滚动位置」就无从测起。直接写 state（与 journey_store_with_data 一样不落盘：
+        // 这份夹具的书 id 不是 64 位十六进制，过不了 save() 的校验）。
+        for i in 0..40 {
+            store.state.journal.push(glow_core::model::JournalEntry {
+                id: format!("journey-journal-{i}"),
+                created_at: format!("2026-12-{:02}T12:00:00Z", (i % 28) + 1),
+                kind: "mood".into(),
+                mood: None,
+                input: format!("第 {i} 条手账，写长一点，让时间线超出窗口高度。"),
+                echo: glow_core::echo::respond("写长一点，让时间线超出窗口高度。", None),
+                location: None,
+                favorite: false,
+            });
+        }
         let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
         app.update_in(cx, |app, window, cx| {
             app.act(Action::Page(Page::Journal), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        app.update_in(cx, |app, window, cx| {
             app.mood_scroll.set_offset(point(px(0.), px(-42.)));
+            assert_eq!(
+                app.mood_scroll.offset(),
+                point(px(0.), px(-42.)),
+                "手账页必须真的能滚到这个位置，否则本用例测不到恢复"
+            );
             app.act(Action::OpenJourney, window, cx);
             assert_eq!(app.page, Page::Journey);
             window.focus(&app.focus, cx);

@@ -894,9 +894,17 @@ test.describe('Living Sanctuary Radio WebGL2 M1+M2', () => {
 
     await installHarness(page);
     await page.goto(`/radio.html?session=${SESSION}&particleDensity=0.35`);
+    // Deadline only, the assertion is unchanged: once the embedded 13.8 MB CJK face actually
+    // resolves (typo lane; served by test-server.mjs /fonts/), the radio page's main thread stalls
+    // for 20-25 s under software GL while it rasterizes the console labels, so even a `page.evaluate`
+    // that only reads the event list can be blocked for that long. Measured here: `ready` lands
+    // 0.5 s after navigation on a cold browser, 20-25 s when the previous test already warmed the
+    // GPU process (docs/lanes/GATES.md).
     await expect
-      .poll(async () =>
-        page.evaluate(() => window.__glowRadioEvents?.map((e) => (e.kind === 'action' ? e.action : e.kind)) ?? []),
+      .poll(
+        async () =>
+          page.evaluate(() => window.__glowRadioEvents?.map((e) => (e.kind === 'action' ? e.action : e.kind)) ?? []),
+        { timeout: 60000 },
       )
       .toContain('ready');
 

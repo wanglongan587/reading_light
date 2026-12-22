@@ -2582,6 +2582,9 @@ function stabilizeAfterLateAsset(content:any){
   if(hadOpenPill){
    const selAfter=captureLiveSelection();
    if(selAfter)restoreLiveSelection(selAfter,true);
+   // 字体 / 图片晚到之后选区行会移位：药丸已重新定位，注释卡也要跟着重新避让，
+   // 否则开着的卡片会压住已经移动过的选区行。
+   if(isManualPopoverOpen(footnoteCard))positionFootnoteCard(false);
   }
  }finally{
   activePinnedAnchor=null;

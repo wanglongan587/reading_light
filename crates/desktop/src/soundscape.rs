@@ -410,8 +410,11 @@ fn solve_linear<const N: usize>(a: &mut [[f64; N]; N], b: &mut [f64; N]) -> [f64
         }
         for row in col + 1..n {
             let factor = a[row][col] / a[col][col];
-            for c in col..n {
-                a[row][c] -= factor * a[col][c];
+            // The pivot row is copied out first: the update below borrows `a[row]` mutably,
+            // so it cannot keep reading `a[col]` at the same time.
+            let pivot_row = a[col];
+            for (cell, pivot) in a[row][col..n].iter_mut().zip(&pivot_row[col..n]) {
+                *cell -= factor * pivot;
             }
             b[row] -= factor * b[col];
         }
@@ -565,9 +568,6 @@ const MAX_TAPS: usize = 4;
 /// unit-area strike pulse produces a ring of amplitude ≈ `gain`.
 #[derive(Clone, Copy, Default)]
 struct Mode {
-    freq: f32,
-    t60: f32,
-    gain: f32,
     b0: f64,
     a1: f64,
     a2: f64,
@@ -581,9 +581,6 @@ impl Mode {
         let radius = 10f64.powf(-3.0 / (t60.max(1e-3) as f64 * fs));
         let cos_theta = (2.0 * radius / (1.0 + radius * radius)) * w0.cos();
         Self {
-            freq,
-            t60,
-            gain,
             b0: 0.5 * gain as f64,
             a1: 2.0 * radius * cos_theta,
             a2: -radius * radius,

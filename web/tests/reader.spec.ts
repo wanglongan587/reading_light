@@ -1487,6 +1487,10 @@ test('stage04 P0-14/P1-03: non-last long-chapter end (章末) stays anchored acr
   },id);
   const extractParagraphId=(cfi:string)=>[...cfi.matchAll(/\[([^\]]+)\]/g)].map(m=>m[1]).find(id=>/^p\d+$/.test(id))||'';
 
+  // 内嵌字体（Newsreader / 霞鹜文楷）就绪后会再触发一次重排与重新锚定，章末锚点要等它落定
+  // 才是 p21；「事件数 +1」只证明有一次 relocation 落地，不证明已经是最后一次。
+  await expect.poll(async()=>((await latestLocation(page)).cfi??''),{timeout:8000}).toContain('[p21]');
+
   const atEnd=await latestLocation(page);
   expect(atEnd.cfi).toMatch(/^epubcfi\(\/6\/4!/);
   expect(atEnd.cfi).toContain('[p21]');
@@ -2133,14 +2137,35 @@ test('a locate pulse under reduced motion stays static and is removed after two 
   return null;
  };
  await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:entries.at(-1)!.href,pulse:'希望像一粒种子'});
- await expect.poll(async()=>Boolean(await findPulse())).toBe(true);
- const detectedAt=Date.now();
+ // 寿命按页面里「注册 → 移除」的真实时刻算：宿主侧一次 findPulse 要逐个 iframe evaluate，
+ // 内嵌字体（Newsreader / 霞鹜文楷）就绪期间单次轮询可以耗时数百毫秒，用宿主时钟会把
+ // 注册时刻算晚，2s 的脉冲就会被量成 1.5s。页面内 5ms 轮询不受这个延迟影响。
+ await page.evaluate(()=>{
+  const w=window as any;
+  w.__pulseClock={};
+  const timer=setInterval(()=>{
+   let any=false;
+   for(const f of document.querySelectorAll('iframe')){
+    const doc=f.contentDocument as any;
+    if(!doc?.defaultView)continue;
+    if(doc.defaultView.CSS?.highlights?.get?.('glow-locate-pulse'))any=true;
+   }
+   const clock=w.__pulseClock;
+   if(any&&!clock.registeredAt)clock.registeredAt=Date.now();
+   if(!any&&clock.registeredAt&&!clock.removedAt)clock.removedAt=Date.now();
+   if(clock.removedAt)clearInterval(timer);
+  },5);
+ });
+ await expect.poll(async()=>Boolean(await findPulse()),{timeout:8000,intervals:[20]}).toBe(true);
  const live=(await findPulse())!;
  expect(live.attr).toBe('static');
  expect(live.alpha).toBe(1);
  expect(live.animation).toBe('none');
  await expect.poll(async()=>Boolean(await findPulse()),{timeout:3000,intervals:[40]}).toBe(false);
- const elapsed=Date.now()-detectedAt;
+ const clock=await page.evaluate(()=>(window as any).__pulseClock);
+ expect(clock.registeredAt).toBeGreaterThan(0);
+ expect(clock.removedAt).toBeGreaterThan(0);
+ const elapsed=clock.removedAt-clock.registeredAt;
  expect(elapsed).toBeGreaterThan(1600);
  expect(elapsed).toBeLessThanOrEqual(2300);
 });

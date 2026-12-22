@@ -984,6 +984,15 @@ impl ReadingApp {
                 action: Action::OpenBreathingRoom,
             },
             PaletteItem {
+                zh_title: "手账 · 阅读旅程",
+                en_title: "Journal · Reading Journey",
+                zh_desc: "回望读过的时间、读完的书与停下的句子",
+                en_desc: "Look back at time read, finished books, and lines you stopped at",
+                keywords: "journey look back review recap 回望 旅程",
+                icon: IconName::BookOpen,
+                action: Action::OpenJourney,
+            },
+            PaletteItem {
                 zh_title: "导航 · 前往深夜电台（Glow FM）",
                 en_title: "Navigate · Late-Night Radio",
                 zh_desc: "暖光呼吸灯 · 复古刻度尺 · 温柔夜话与治愈电台",

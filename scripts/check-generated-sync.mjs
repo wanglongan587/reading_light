@@ -76,6 +76,18 @@ const statusRes = runGit(['status', '--porcelain=v1', '--untracked-files=all', '
 const errors = [];
 const notes = [];
 
+// Files git does not treat as text (`attr/-text`: the embedded TTF fonts marked `binary` in
+// .gitattributes) have no EOL policy — a font legitimately contains 0x0D bytes, and LF-normalizing
+// it would corrupt the face. They are still compared byte-for-byte against index and HEAD.
+const binaryFiles = new Set();
+for (const line of eolRes.stdout.split(/\r?\n/)) {
+  const tab = line.indexOf('\t');
+  if (tab < 0) continue;
+  if (line.slice(0, tab).includes('attr/-text')) {
+    binaryFiles.add(line.slice(tab + 1));
+  }
+}
+
 // 3. Parse porcelain status (staged, unstaged, deleted, untracked)
 const statusLines = statusRes.stdout
   .split(/\r?\n/)
@@ -149,8 +161,10 @@ for (const file of trackedFiles) {
   const idxNorm = sha256(normalizeLf(indexBuf));
   const headNorm = sha256(normalizeLf(headBuf));
 
+  const isBinary = binaryFiles.has(file);
+
   if (idxRaw !== headRaw) {
-    if (idxNorm === headNorm) {
+    if (!isBinary && idxNorm === headNorm) {
       errors.push(
         `STAGED EOL drift in ${file}: index raw sha=${idxRaw.slice(0, 12)} != HEAD raw sha=${headRaw.slice(0, 12)} (normalized LF matches)`
       );
@@ -162,7 +176,7 @@ for (const file of trackedFiles) {
   }
 
   if (wtRaw !== idxRaw) {
-    if (wtNorm === idxNorm) {
+    if (!isBinary && wtNorm === idxNorm) {
       errors.push(
         `EOL-ONLY drift in ${file}: working tree raw bytes differ (${hasCr(worktreeBuf) ? 'contains CR/CRLF' : 'LF'}) from index (${hasCr(indexBuf) ? 'contains CR/CRLF' : 'LF'}), normalized LF content matches (${wtNorm.slice(0, 12)})`
       );
@@ -171,7 +185,7 @@ for (const file of trackedFiles) {
         `CONTENT drift in ${file}: working tree sha=${wtRaw.slice(0, 12)} != index sha=${idxRaw.slice(0, 12)} (normalized wt=${wtNorm.slice(0, 12)} != idx=${idxNorm.slice(0, 12)})`
       );
     }
-  } else if (hasCr(worktreeBuf)) {
+  } else if (hasCr(worktreeBuf) && !isBinary) {
     errors.push(
       `EOL policy violation in ${file}: generated artifact contains CR/CRLF bytes (expected LF)`
     );
@@ -195,6 +209,12 @@ console.log(
 
 for (const note of notes) {
   console.log(`[check-generated-sync] NOTE: ${note}`);
+}
+
+if (binaryFiles.size > 0) {
+  console.log(
+    `[check-generated-sync] binary artifacts (${binaryFiles.size}, byte-for-byte only, no EOL policy): ${[...binaryFiles].join(', ')}`
+  );
 }
 
 if (errors.length > 0) {

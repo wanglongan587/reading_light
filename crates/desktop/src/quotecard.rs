@@ -563,7 +563,7 @@ impl Canvas {
     }
 
     /// 正弦波纹线（邮戳的销票波浪线）：逐列按波高取覆盖，不写任何文字。
-    #[allow(dead_code)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn stroke_wave(
         &mut self,
         x0: f32,
@@ -2244,7 +2244,7 @@ const BODY_FONT_ROLE: &str = "GlowBody";
 const UI_FONT_ROLE: &str = "Microsoft YaHei UI";
 
 /// 字族候选链：按顺序取第一个在字体库里真实存在的字族。
-fn font_candidates<'a>(requested: &'a str) -> Vec<&'a str> {
+fn font_candidates(requested: &str) -> Vec<&str> {
     match requested {
         "KaiTi" => vec![
             "KaiTi",
@@ -2929,7 +2929,7 @@ fn draw_quote_group(
 }
 
 /// 出处：短横 + 单行省略（长书名不与分隔线相撞）。
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn draw_attribution(
     canvas: &mut Canvas,
     ctx: &mut TextCtx<'_>,
@@ -2960,7 +2960,7 @@ fn draw_attribution(
 }
 
 /// 页脚：印章 + 「微光阅读」+ 一句说明（不含任何编号、统计或排名）。
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn draw_brand(
     canvas: &mut Canvas,
     ctx: &mut TextCtx<'_>,
@@ -5123,15 +5123,18 @@ mod tests {
 
     #[test]
     fn long_image_rejects_out_of_range_counts_and_renders_boundaries() {
-        let mut fs = font_system();
-        for count in [0usize, 2, 9] {
-            let err = render_long_traced(&long_draft(count), &mut fs)
-                .err()
-                .unwrap_or_else(|| panic!("{count} 条划线必须被拒"));
-            assert!(
-                err.to_string().contains("条划线"),
-                "{count} 条的报错要说明条数约束：{err}"
-            );
+        // 锁不可重入：这段自己持锁，下面的 long_render 也要加锁，所以先把它收进作用域。
+        {
+            let mut fs = font_system();
+            for count in [0usize, 2, 9] {
+                let err = render_long_traced(&long_draft(count), &mut fs)
+                    .err()
+                    .unwrap_or_else(|| panic!("{count} 条划线必须被拒"));
+                assert!(
+                    err.to_string().contains("条划线"),
+                    "{count} 条的报错要说明条数约束：{err}"
+                );
+            }
         }
 
         let mut heights = Vec::new();

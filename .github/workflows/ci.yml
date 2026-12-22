@@ -142,6 +142,10 @@ jobs:
     if: github.event_name == 'push' || needs.changes.outputs.ui == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    # 书房 / 公版馆页的 GPUI 元素树在测试线程栈上用掉 1.75–2.0 MB（实测 1835008 溢出、2097152 通过，
+    # 基线 4b65205 与本轮合并后阈值相同）。默认 2 MiB 余量不足 250 KB，显式给 8 MiB；理由见 docs/lanes/GATES.md。
+    env:
+      RUST_MIN_STACK: 8388608
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
