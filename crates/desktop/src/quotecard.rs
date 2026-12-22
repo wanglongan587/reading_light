@@ -20,6 +20,9 @@ const SHORT_EXCERPT_MAX_LINES: usize = 3;
 
 /// 光学安全边距：任何文字墨迹都不得越过这条线（@960 宽）。
 const SAFE_MARGIN_X: i32 = 72;
+/// 垂直方向的光学安全边距：与 `SAFE_MARGIN_X` 同为 72px，参数化的版式闸门
+/// `ensure_safe_area_in` 只收一个边距参数，故此常量暂时只作文档用途。
+#[allow(dead_code)]
 const SAFE_MARGIN_Y: i32 = 72;
 
 /// 中文正文与标题的最大行长（clreq 横排上限 48 字；书摘卡取更克制的 26 字）。
@@ -514,6 +517,7 @@ impl Canvas {
     }
 
     /// 实心圆（纸签打孔、印章圆点），按距离场抗锯齿。
+    #[allow(dead_code)]
     fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: [u8; 3], alpha: f32) {
         let x0 = ((cx - r - 1.0).floor() as i32).max(0);
         let x1 = ((cx + r + 1.0).ceil() as i32).min(self.w as i32 - 1);
@@ -531,6 +535,7 @@ impl Canvas {
     }
 
     /// 圆环描边（邮戳的双圈）。
+    #[allow(dead_code)]
     fn stroke_circle(
         &mut self,
         cx: f32,
@@ -558,6 +563,7 @@ impl Canvas {
     }
 
     /// 正弦波纹线（邮戳的销票波浪线）：逐列按波高取覆盖，不写任何文字。
+    #[allow(dead_code)]
     fn stroke_wave(
         &mut self,
         x0: f32,
@@ -2549,41 +2555,64 @@ fn zlib_compress_fixed_rle(data: &[u8]) -> Vec<u8> {
 }
 
 // ── 书摘卡模板（纸签 / 明信片 / 夜色）与长图（R13 S3：一手验证的分享与付费点）──
+//
+// 本节是导出 API：UI 入口（模板选择、长图导出）属于别的 lane 的文件，接线前在 bin 目标里
+// 全部是 dead_code，因此逐项标 `#[allow(dead_code)]`；接线完成后可整体移除。
 
 /// 新模板共用的光学安全边距（与既有 960 宽卡片的 72px 同值）。
+#[allow(dead_code)]
 const TEMPLATE_SAFE_MARGIN: i32 = 72;
 /// 单卡摘录字数上限（R13 S3：单卡默认 ≤ 300 字，超出改走长图）。
+#[allow(dead_code)]
 const TEMPLATE_EXCERPT_MAX_CHARS: usize = 300;
 /// 批注字数上限（与既有信笺版式一致）。
+#[allow(dead_code)]
 const TEMPLATE_NOTE_MAX_CHARS: usize = 180;
 
 /// 纸签画布：竖长书签比例 9:16。
+#[allow(dead_code)]
 const SLIP_WIDTH: usize = 1080;
+#[allow(dead_code)]
 const SLIP_HEIGHT: usize = 1920;
 /// 明信片画布：横版 5:4（把 R13 S3 的 4:5 竖版尺寸转 90°）。
+#[allow(dead_code)]
 const POSTCARD_WIDTH: usize = 1350;
+#[allow(dead_code)]
 const POSTCARD_HEIGHT: usize = 1080;
 /// 夜色画布：4:5。
+#[allow(dead_code)]
 const NIGHT_WIDTH: usize = 1080;
+#[allow(dead_code)]
 const NIGHT_HEIGHT: usize = 1350;
 
 /// 长图固定宽度（R13 S3：宽度固定 1080，按段落数纵向拼接）。
+#[allow(dead_code)]
 pub const LONG_IMAGE_WIDTH: usize = 1080;
 /// 长图允许的划线条数下限 / 上限。
+#[allow(dead_code)]
 pub const LONG_IMAGE_MIN_HIGHLIGHTS: usize = 3;
+#[allow(dead_code)]
 pub const LONG_IMAGE_MAX_HIGHLIGHTS: usize = 8;
+#[allow(dead_code)]
 const LONG_CARD_X: i32 = 90;
+#[allow(dead_code)]
 const LONG_CARD_W: i32 = 900;
+#[allow(dead_code)]
 const LONG_CARD_PAD: i32 = 56;
 /// 卡片之间的呼吸留白。
+#[allow(dead_code)]
 const LONG_CARD_GAP: i32 = 48;
 /// 单条划线在长图卡片里的最大正文高度（超出则缩字号、再截断为 `……`）。
+#[allow(dead_code)]
 const LONG_BODY_MAX_H: i32 = 520;
+#[allow(dead_code)]
 const LONG_OUTER_PAD: i32 = 96;
+#[allow(dead_code)]
 const LONG_BLOCK_GAP: i32 = 56;
 
 /// 书摘卡模板：`Classic` 是既有 960 宽信笺版式（行为不变），其余三套是新增版式。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum QuoteCardTemplate {
     /// 既有版式：960×(960|1240) 竖版信笺。
     Classic,
@@ -2595,6 +2624,7 @@ pub enum QuoteCardTemplate {
     Nightfall,
 }
 
+#[allow(dead_code)]
 impl QuoteCardTemplate {
     pub const ALL: [Self; 4] = [
         Self::Classic,
@@ -2619,6 +2649,7 @@ impl QuoteCardTemplate {
 
 /// 模板导出结果的画布尺寸（供调用方与回归测试核对，不写死像素）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct TemplateLayout {
     pub width: usize,
     pub height: usize,
@@ -2626,6 +2657,7 @@ pub struct TemplateLayout {
 
 /// 长图草稿：同一本书的 3–8 条划线 + 书名与作者页眉。
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct QuoteLongImageDraft {
     pub book_title: String,
     pub author: String,
@@ -2635,6 +2667,7 @@ pub struct QuoteLongImageDraft {
     pub english: bool,
 }
 
+#[allow(dead_code)]
 impl QuoteLongImageDraft {
     pub fn resolved_palette(&self) -> QuoteCardPalette {
         if self.style == QuoteCardStyle::Active
@@ -2648,6 +2681,7 @@ impl QuoteLongImageDraft {
 
 /// 夜色模板的调色板：草稿空间本身是暗色时沿用其令牌；亮色空间改用「雨夜灯笼巷」
 /// （现有九套空间之一，暗色纸 + 暖琥珀强调色）。不新造颜色、不写死单主题色（DESIGN §2.2）。
+#[allow(dead_code)]
 fn nightfall_palette(card: &QuoteCardDraft) -> QuoteCardPalette {
     let palette = card.resolved_palette();
     if palette.is_dark {
@@ -2658,6 +2692,7 @@ fn nightfall_palette(card: &QuoteCardDraft) -> QuoteCardPalette {
 }
 
 /// 按模板渲染书摘卡 PNG。
+#[allow(dead_code)]
 pub fn render_template_png(card: &QuoteCardDraft, template: QuoteCardTemplate) -> Result<Vec<u8>> {
     let mut font_system = shared_font_system()
         .lock()
@@ -2666,6 +2701,7 @@ pub fn render_template_png(card: &QuoteCardDraft, template: QuoteCardTemplate) -
     Ok(png)
 }
 
+#[allow(dead_code)]
 pub fn save_template_png(
     card: &QuoteCardDraft,
     template: QuoteCardTemplate,
@@ -2676,6 +2712,7 @@ pub fn save_template_png(
 }
 
 /// 渲染长图 PNG（同一本书的 3–8 条划线，页眉书名与作者，页脚「微光阅读」）。
+#[allow(dead_code)]
 pub fn render_long_png(draft: &QuoteLongImageDraft) -> Result<Vec<u8>> {
     let mut font_system = shared_font_system()
         .lock()
@@ -2684,11 +2721,13 @@ pub fn render_long_png(draft: &QuoteLongImageDraft) -> Result<Vec<u8>> {
     Ok(png)
 }
 
+#[allow(dead_code)]
 pub fn save_long_png(draft: &QuoteLongImageDraft, path: &Path) -> Result<()> {
     let bytes = render_long_png(draft)?;
     glow_core::store::atomic_write(path, &bytes).context("无法保存微光书摘长图 PNG")
 }
 
+#[allow(dead_code)]
 fn render_template_traced(
     card: &QuoteCardDraft,
     template: QuoteCardTemplate,
@@ -2713,6 +2752,7 @@ fn render_template_traced(
 }
 
 /// 纸面卡片：外侧软阴影 + 纸面 + 结构边线。颜色全部来自 palette，不写死单主题色。
+#[allow(dead_code)]
 fn paint_paper_card(
     canvas: &mut Canvas,
     rect: BoxRect,
@@ -2751,6 +2791,7 @@ fn paint_paper_card(
 }
 
 /// 页眉胶囊：装饰圆点 + 实测文字宽度（与既有信笺版式同一套几何）。
+#[allow(dead_code)]
 fn draw_header_pill(
     canvas: &mut Canvas,
     ctx: &mut TextCtx<'_>,
@@ -2786,6 +2827,7 @@ fn draw_header_pill(
 
 /// 引号装饰 + 正文 + 可选批注：整组在给定区域内垂直居中（与既有信笺版式同一套节奏）。
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 fn draw_quote_group(
     canvas: &mut Canvas,
     ctx: &mut TextCtx<'_>,
@@ -2858,7 +2900,11 @@ fn draw_quote_group(
         draw_text_block(
             canvas,
             ctx,
-            if english { "Reader Note" } else { "读时批注" },
+            if english {
+                "Reader Note"
+            } else {
+                "读时批注"
+            },
             BoxRect::new(region.x + 24, box_y + 16, region.w - 48, 26),
             TextStyle {
                 font_family: UI_FONT_ROLE,
@@ -2883,6 +2929,7 @@ fn draw_quote_group(
 }
 
 /// 出处：短横 + 单行省略（长书名不与分隔线相撞）。
+#[allow(dead_code)]
 fn draw_attribution(
     canvas: &mut Canvas,
     ctx: &mut TextCtx<'_>,
@@ -2913,6 +2960,7 @@ fn draw_attribution(
 }
 
 /// 页脚：印章 + 「微光阅读」+ 一句说明（不含任何编号、统计或排名）。
+#[allow(dead_code)]
 fn draw_brand(
     canvas: &mut Canvas,
     ctx: &mut TextCtx<'_>,
@@ -2944,7 +2992,11 @@ fn draw_brand(
     draw_text_block(
         canvas,
         ctx,
-        if english { "Glow Reading" } else { "微光阅读" },
+        if english {
+            "Glow Reading"
+        } else {
+            "微光阅读"
+        },
         BoxRect::new(x + 60, y + 2, w - 60, 28),
         TextStyle {
             font_family: UI_FONT_ROLE,
@@ -2977,6 +3029,7 @@ fn draw_brand(
     );
 }
 
+#[allow(dead_code)]
 fn template_body_style(ink: [u8; 3]) -> TextStyle<'static> {
     TextStyle {
         font_family: BODY_FONT_ROLE,
@@ -2988,6 +3041,7 @@ fn template_body_style(ink: [u8; 3]) -> TextStyle<'static> {
     }
 }
 
+#[allow(dead_code)]
 fn template_note_style(ink: [u8; 3]) -> TextStyle<'static> {
     TextStyle {
         font_family: UI_FONT_ROLE,
@@ -3000,6 +3054,7 @@ fn template_note_style(ink: [u8; 3]) -> TextStyle<'static> {
 }
 
 /// 纸签：竖长书签式，顶部打孔 + 书签带（带子从画布上缘穿过纸签，从打孔处透出）。
+#[allow(dead_code)]
 fn render_slip_traced(
     card: &QuoteCardDraft,
     font_system: &mut FontSystem,
@@ -3151,6 +3206,7 @@ fn render_slip_traced(
 
 /// 明信片：横版；左半是留言区（摘录），右半是邮票位 + 邮戳 + 地址线隐喻。
 /// 邮戳与邮票位只画几何，**不写日期、编号、面值等任何数据**（零绩效）。
+#[allow(dead_code)]
 fn render_postcard_traced(
     card: &QuoteCardDraft,
     font_system: &mut FontSystem,
@@ -3205,7 +3261,12 @@ fn render_postcard_traced(
     let card_rect = BoxRect::new(70, 70, 1210, 940);
     paint_paper_card(&mut canvas, card_rect, 18.0, &palette, card_alpha);
     canvas.stroke_rounded_rect(
-        BoxRect::new(card_rect.x + 16, card_rect.y + 16, card_rect.w - 32, card_rect.h - 32),
+        BoxRect::new(
+            card_rect.x + 16,
+            card_rect.y + 16,
+            card_rect.w - 32,
+            card_rect.h - 32,
+        ),
         12.0,
         1.2,
         accent,
@@ -3280,11 +3341,25 @@ fn render_postcard_traced(
     canvas.stroke_circle(pm_cx, pm_cy, 42.0, 1.5, decor, 0.65);
     for k in 0..4 {
         let wave_y = pm_cy - 30.0 + k as f32 * 20.0;
-        canvas.stroke_wave(pm_cx - 190.0, pm_cx - 66.0, wave_y, 4.0, 44.0, 2.0, decor, 0.7);
+        canvas.stroke_wave(
+            pm_cx - 190.0,
+            pm_cx - 66.0,
+            wave_y,
+            4.0,
+            44.0,
+            2.0,
+            decor,
+            0.7,
+        );
     }
     for k in 0..4 {
         let line_y = card_rect.y + 400 + k * 78;
-        canvas.fill_rounded_rect(BoxRect::new(right_x, line_y, right_w, 2), 1.0, card_border, 0.5);
+        canvas.fill_rounded_rect(
+            BoxRect::new(right_x, line_y, right_w, 2),
+            1.0,
+            card_border,
+            0.5,
+        );
     }
 
     draw_brand(
@@ -3322,6 +3397,7 @@ fn render_postcard_traced(
 }
 
 /// 夜色：深色纸 + 暖光边（描边与上下光带都由该空间的 accent 推导，不写死颜色）。
+#[allow(dead_code)]
 fn render_nightfall_traced(
     card: &QuoteCardDraft,
     font_system: &mut FontSystem,
@@ -3356,21 +3432,37 @@ fn render_nightfall_traced(
     canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_mid), (1.0, bg_bot)]);
     // 背景上的光晕强度 ≤ 4%（DESIGN §2.2：外侧页角静态暖晕，强度 ≤ 4%）。
     canvas.fill_radial_glow(210.0, 190.0, 320.0, edge, 0.04);
-    canvas.fill_radial_glow(NIGHT_WIDTH as f32 - 210.0, NIGHT_HEIGHT as f32 - 200.0, 340.0, edge, 0.04);
+    canvas.fill_radial_glow(
+        NIGHT_WIDTH as f32 - 210.0,
+        NIGHT_HEIGHT as f32 - 200.0,
+        340.0,
+        edge,
+        0.04,
+    );
 
     let card_rect = BoxRect::new(70, 70, 940, 1210);
     paint_paper_card(&mut canvas, card_rect, 26.0, &palette, card_alpha);
     // 暖光边：三层由实到虚的描边（外两层落在背景上，形成光晕）+ 上下两道光带。
     canvas.stroke_rounded_rect(card_rect, 26.0, 2.5, edge, 0.92);
     canvas.stroke_rounded_rect(
-        BoxRect::new(card_rect.x - 7, card_rect.y - 7, card_rect.w + 14, card_rect.h + 14),
+        BoxRect::new(
+            card_rect.x - 7,
+            card_rect.y - 7,
+            card_rect.w + 14,
+            card_rect.h + 14,
+        ),
         32.0,
         2.0,
         edge,
         0.42,
     );
     canvas.stroke_rounded_rect(
-        BoxRect::new(card_rect.x - 14, card_rect.y - 14, card_rect.w + 28, card_rect.h + 28),
+        BoxRect::new(
+            card_rect.x - 14,
+            card_rect.y - 14,
+            card_rect.w + 28,
+            card_rect.h + 28,
+        ),
         38.0,
         1.5,
         edge,
@@ -3481,6 +3573,7 @@ fn render_nightfall_traced(
 
 /// 长图：页眉（书名 + 作者）→ 3–8 张划线卡（卡间呼吸留白）→ 页脚「微光阅读」。
 /// 全文不出现编号、条数、时长、排名或任何统计（零绩效）。
+#[allow(dead_code)]
 fn render_long_traced(
     draft: &QuoteLongImageDraft,
     font_system: &mut FontSystem,
@@ -3589,8 +3682,8 @@ fn render_long_traced(
     let header_top = LONG_OUTER_PAD;
     let header_h = title_fitted.height + 16 + author_fitted.height;
     let cards_top = header_top + header_h + LONG_BLOCK_GAP;
-    let cards_h: i32 = card_heights.iter().sum::<i32>()
-        + LONG_CARD_GAP * (card_heights.len() as i32 - 1).max(0);
+    let cards_h: i32 =
+        card_heights.iter().sum::<i32>() + LONG_CARD_GAP * (card_heights.len() as i32 - 1).max(0);
     let footer_top = cards_top + cards_h + LONG_BLOCK_GAP;
     let footer_h = 46;
     let height = (footer_top + footer_h + LONG_OUTER_PAD) as usize;
