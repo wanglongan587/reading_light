@@ -218,6 +218,7 @@ const zenBtns=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-zen
 const jumpBackBar=document.querySelector<HTMLElement>('#jump-back')!;
 const jumpBackGo=document.querySelector<HTMLButtonElement>('#jump-back-go')!;
 const jumpBackClose=document.querySelector<HTMLButtonElement>('#jump-back-close')!;
+const jumpBackPin=document.querySelector<HTMLButtonElement>('#jump-back-pin');
 const JUMP_BACK_MS=15000;
 let jumpBackOrigin:{cfi:string;chapter:string}|null=null;
 let jumpBackTimer:ReturnType<typeof setTimeout>|undefined;
@@ -237,8 +238,14 @@ function isEnglish(){
 function t(zh:string,enText:string){
  return isEnglish()?enText:zh;
 }
+// Failures must interrupt (WCAG 2.2 SC 4.1.3 / DESIGN §3.2 "读屏警报"); informational status stays
+// polite. `#status` carries an explicit aria-live in index.html, so switching the role alone would
+// not switch the politeness — both attributes move together and the region stays atomic so a long
+// sentence is announced in one piece.
 function setStatus(message:string,isAlert=false){
  status.setAttribute('role',isAlert?'alert':'status');
+ status.setAttribute('aria-live',isAlert?'assertive':'polite');
+ status.setAttribute('aria-atomic','true');
  status.textContent=message;
 }
 function announceLive(message:string){
@@ -306,6 +313,174 @@ function closeFootnoteCard(){
  delete footnoteCard.dataset.state;
  footnoteBtn.setAttribute('aria-expanded','false');
 }
+// --- Keyboard reachability of the micro-ink bar and of the text selection itself -------------
+// The selection lives inside a chapter iframe while the bar lives in this document, so a keyboard
+// user cannot Tab to it without walking the whole chapter. Alt+M / Shift+F10 hand focus over, and
+// every keyboard close hands focus back to the start of the selection (WCAG 2.2 SC 2.1.1 / 2.1.2,
+// DESIGN §4.1). The returned-to element gets a temporary tabindex="-1" anchor and drops it again
+// on blur, so the reading surface gains no permanent tab stop.
+let dismissedSelection:{doc:Document;anchorNode:Node;anchorOffset:number;focusNode:Node;focusOffset:number}|null=null;
+let selectionReturnEl:HTMLElement|null=null;
+// Remember the exact selection a keyboard close dismissed, so the selectionchange that returning
+// focus produces cannot re-open the bar, while any genuinely new selection still opens it.
+function dismissSelectionForKeyboard(){
+ const live=findLiveSelection();
+ const sel=live?.doc.getSelection?.();
+ if(!live||!sel||!sel.rangeCount)return;
+ dismissedSelection={doc:live.doc,anchorNode:sel.anchorNode!,anchorOffset:sel.anchorOffset,focusNode:sel.focusNode!,focusOffset:sel.focusOffset};
+}
+function isDismissedSelection(doc:Document,selection:Selection|null){
+ const d=dismissedSelection;
+ return Boolean(d&&selection&&d.doc===doc&&d.anchorNode===selection.anchorNode&&d.anchorOffset===selection.anchorOffset&&d.focusNode===selection.focusNode&&d.focusOffset===selection.focusOffset);
+}
+function rememberSelectionAnchor(){
+ const sel=activeSelectionDoc?.getSelection?.();
+ const node=sel&&sel.rangeCount?sel.anchorNode:null;
+ const el=node?(node.nodeType===Node.ELEMENT_NODE?node as HTMLElement:node.parentElement):null;
+ selectionReturnEl=el&&el.isConnected?el:null;
+}
+function returnFocusToSelection(){
+ const el=selectionReturnEl;
+ if(!el||!el.isConnected)return false;
+ const temporary=!el.hasAttribute('tabindex');
+ if(temporary){
+  el.setAttribute('tabindex','-1');
+  el.dataset.glowTempTab='1';
+ }
+ try{el.focus({preventScroll:true});}catch{return false;}
+ if(temporary){
+  el.addEventListener('blur',()=>{
+   el.removeAttribute('tabindex');
+   delete el.dataset.glowTempTab;
+  },{once:true});
+ }
+ return true;
+}
+function contentForDoc(doc:Document):any|null{
+ if(!rendition)return null;
+ return (rendition.getContents?.()||[]).find((item:any)=>item?.document===doc)||null;
+}
+function findLiveSelection():{doc:Document;content:any}|null{
+ if(!rendition)return null;
+ for(const content of rendition.getContents?.()||[]){
+  const doc:Document|undefined=content?.document;
+  const sel=doc?.getSelection?.();
+  if(doc&&sel&&!sel.isCollapsed&&sel.toString().trim())return {doc,content};
+ }
+ return null;
+}
+function activeContentDoc():{doc:Document;content:any}|null{
+ if(activeSelectionDoc&&activeSelectionContent)return {doc:activeSelectionDoc,content:activeSelectionContent};
+ if(!rendition)return null;
+ const contents:any[]=rendition.getContents?.()||[];
+ const idx=currentCfi?book?.spine?.get?.(currentCfi)?.index:undefined;
+ const match=typeof idx==='number'?contents.find((item:any)=>item?.sectionIndex===idx):undefined;
+ const content=match||contents[0];
+ return content?.document?{doc:content.document,content}:null;
+}
+function focusSelectionPill(){
+ let doc=activeSelectionDoc;
+ let content=activeSelectionContent;
+ if(!doc||!content||doc.getSelection()?.isCollapsed){
+  const live=findLiveSelection();
+  if(!live)return false;
+  doc=live.doc;
+  content=live.content;
+ }
+ syncSelectionFromDoc(doc,content,true);
+ if(!isManualPopoverOpen(pill))return false;
+ const first=pill.querySelector<HTMLElement>('.hl-dot');
+ if(!first)return false;
+ first.focus();
+ return true;
+}
+// First rendered text point inside the visible part of the reading surface. epub.js renders the
+// whole chapter into the iframe and scrolls the outer container, so visibility has to be judged
+// against the frame's own position, not against the iframe viewport.
+function firstVisibleTextPoint(doc:Document):{node:Text;offset:number}|null{
+ if(!doc?.body)return null;
+ const frameEl=doc.defaultView?.frameElement as HTMLElement|null;
+ const frameRect=frameEl?.getBoundingClientRect();
+ const containerRect=reader.getBoundingClientRect();
+ const walker=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT);
+ let node:Node|null;
+ while((node=walker.nextNode())){
+  const text=node.nodeValue||'';
+  if(!/\S/.test(text))continue;
+  let rects:DOMRect[]=[];
+  try{
+   const range=doc.createRange();
+   range.selectNodeContents(node);
+   rects=Array.from(range.getClientRects()).filter(r=>r.width>0||r.height>0);
+  }catch{continue;}
+  if(!rects.length)continue;
+  if(frameRect){
+   const visible=rects.some(r=>{
+    const top=frameRect.top+r.top,bottom=frameRect.top+r.bottom;
+    const left=frameRect.left+r.left,right=frameRect.left+r.right;
+    const vertical=bottom>containerRect.top+1&&top<containerRect.bottom-1;
+    const horizontal=mode!=='paginated'||(right>containerRect.left+1&&left<containerRect.right-1);
+    return vertical&&horizontal;
+   });
+   if(!visible)continue;
+  }
+  const idx=text.search(/\S/);
+  return {node:node as Text,offset:idx<0?0:idx};
+ }
+ return null;
+}
+// Alt+Shift+arrows grow or shrink the selection word by word / line by line through
+// Selection.setBaseAndExtent() plus the engine's own caret movement. Bare arrows are never
+// intercepted here, so paginated paging and screen-reader browse mode keep their meaning.
+function extendSelectionByUnit(doc:Document,direction:1|-1,unit:'word'|'line'){
+ const sel=doc?.getSelection?.();
+ if(!sel)return false;
+ // Only a document without any range gets a fresh caret; an existing caret (a click, an earlier
+ // keyboard step) is the reader's own starting point and must not be thrown away.
+ if(!sel.rangeCount){
+  const start=firstVisibleTextPoint(doc);
+  if(!start)return false;
+  try{sel.setBaseAndExtent(start.node,start.offset,start.node,start.offset);}catch{return false;}
+ }
+ const modify=(sel as unknown as {modify?:(alter:string,direction:string,granularity:string)=>void}).modify;
+ if(typeof modify!=='function')return false;
+ try{modify.call(sel,'extend',direction>0?'forward':'backward',unit);}catch{return false;}
+ return !sel.isCollapsed;
+}
+// Nearest heading above the reading line, Thorium's "H1 … / H2 …" style. Read-only: it never
+// touches the DOM, so it cannot become a resident item.
+function currentSectionHeading(){
+ const target=activeContentDoc();
+ const doc=target?.doc;
+ const frameEl=target?.content?.window?.frameElement as HTMLElement|null;
+ if(!doc?.body||!frameEl)return '';
+ const frameRect=frameEl.getBoundingClientRect();
+ const containerRect=reader.getBoundingClientRect();
+ const readingLine=containerRect.top+containerRect.height*0.6;
+ let best:{text:string;top:number}|null=null;
+ for(const heading of Array.from(doc.body.querySelectorAll('h1,h2,h3,h4,h5,h6'))){
+  const text=(heading.textContent||'').replace(/\s+/g,' ').trim().slice(0,60);
+  if(!text)continue;
+  const rect=heading.getBoundingClientRect();
+  const top=frameRect.top+rect.top;
+  if(top>readingLine)continue;
+  if(mode==='paginated'&&(frameRect.left+rect.left>containerRect.right||frameRect.left+rect.right<containerRect.left))continue;
+  if(!best||top>best.top)best={text:`${heading.tagName} ${text}`,top};
+ }
+ return best?.text||'';
+}
+// Shift+Ctrl+K: one polite line in the screen-reader region, no visible control (Thorium format).
+function announceWhereAmI(){
+ const chapter=chapterForHref(currentHref)||t('当前章节','Current chapter');
+ const section=currentSectionHeading();
+ const progress=progressFor(currentCfi);
+ const parts=[t(`章节：${chapter}`,`Chapter: ${chapter}`)];
+ if(section)parts.push(t(`小节：${section}`,`Section: ${section}`));
+ parts.push(progress===undefined
+  ?t('进度：正在计算','Progress: calculating')
+  :t(`进度：约 ${Math.round(Math.max(0,Math.min(1,progress))*100)}%`,`Progress: about ${Math.round(Math.max(0,Math.min(1,progress))*100)}%`));
+ announceLive(parts.join(' · '));
+}
 // epub.js reports `relocated` on its own throttle, and a jump from the very end back to the top
 // can land inside that window and never produce a location. After a user scroll settles we
 // re-read the viewport ourselves so progress always matches what the reader sees.
@@ -331,9 +506,54 @@ function hideEcho(){
 // After a TOC / search / bookmark / postcard jump the reader may want to return to the exact
 // line they were on. A temporary bar offers that for 15 seconds and then leaves, so the
 // reading surface never gains a permanent control (Readest's pattern, kept deliberately quiet).
+// A time limit must stay adjustable (WCAG 2.2 SC 2.2.1): the countdown pauses while the pointer
+// or keyboard focus is on the bar, and the reader can pin it open. A reduced-motion preference
+// starts pinned, because that reader asked for less that moves on its own.
+let jumpBackRemaining=JUMP_BACK_MS;
+let jumpBackStartedAt=0;
+let jumpBackPaused=false;
+let jumpBackHover=false;
+let jumpBackFocus=false;
+let jumpBackPinned=false;
+let jumpBackPinChoice:boolean|null=null;
+function jumpBackDefaultPinned(){
+ return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches||theme?.reduced_motion);
+}
+function syncJumpBackPin(){
+ jumpBackPinned=jumpBackPinChoice??jumpBackDefaultPinned();
+ if(jumpBackPin){
+  jumpBackPin.setAttribute('aria-pressed',jumpBackPinned?'true':'false');
+  jumpBackPin.textContent=t('不再自动消失','Keep open');
+ }
+}
+function scheduleJumpBackTimer(){
+ if(jumpBackTimer!==undefined){clearTimeout(jumpBackTimer);jumpBackTimer=undefined;}
+ if(jumpBackPinned||jumpBackPaused)return;
+ jumpBackStartedAt=performance.now();
+ jumpBackTimer=setTimeout(hideJumpBack,Math.max(1000,jumpBackRemaining));
+}
+function syncJumpBackTimer(){
+ const shouldPause=jumpBackHover||jumpBackFocus;
+ if(shouldPause===jumpBackPaused)return;
+ if(shouldPause){
+  if(jumpBackTimer!==undefined){
+   clearTimeout(jumpBackTimer);
+   jumpBackTimer=undefined;
+   jumpBackRemaining=Math.max(1000,jumpBackRemaining-(performance.now()-jumpBackStartedAt));
+  }
+  jumpBackPaused=true;
+  return;
+ }
+ jumpBackPaused=false;
+ scheduleJumpBackTimer();
+}
 function hideJumpBack(){
  if(jumpBackTimer!==undefined){clearTimeout(jumpBackTimer);jumpBackTimer=undefined;}
  jumpBackOrigin=null;
+ jumpBackRemaining=JUMP_BACK_MS;
+ jumpBackPaused=false;
+ jumpBackHover=false;
+ jumpBackFocus=false;
  jumpBackBar.classList.remove('is-visible');
  jumpBackBar.hidden=true;
 }
@@ -346,9 +566,13 @@ function showJumpBack(origin:{cfi:string;chapter:string}){
  jumpBackGo.setAttribute('aria-label',label);
  jumpBackBar.hidden=false;
  requestAnimationFrame(()=>jumpBackBar.classList.add('is-visible'));
- if(jumpBackTimer!==undefined)clearTimeout(jumpBackTimer);
- jumpBackTimer=setTimeout(hideJumpBack,JUMP_BACK_MS);
- announceLive(t('已跳转，15 秒内可回到原处','Jumped. You can return to where you were for 15 seconds.'));
+ jumpBackRemaining=JUMP_BACK_MS;
+ jumpBackPaused=false;
+ syncJumpBackPin();
+ scheduleJumpBackTimer();
+ announceLive(jumpBackPinned
+  ?t('已跳转，回退条保持显示，可回到原处','Jumped. The jump back bar stays open so you can return to where you were.')
+  :t('已跳转，15 秒内可回到原处','Jumped. You can return to where you were for 15 seconds.'));
 }
 async function returnToJumpOrigin(){
  const origin=jumpBackOrigin;
@@ -368,6 +592,21 @@ async function returnToJumpOrigin(){
 }
 jumpBackGo.addEventListener('click',()=>{void returnToJumpOrigin().catch(failure);});
 jumpBackClose.addEventListener('click',hideJumpBack);
+jumpBackBar.addEventListener('mouseenter',()=>{jumpBackHover=true;syncJumpBackTimer();});
+jumpBackBar.addEventListener('mouseleave',()=>{jumpBackHover=false;syncJumpBackTimer();});
+jumpBackBar.addEventListener('focusin',()=>{jumpBackFocus=true;syncJumpBackTimer();});
+jumpBackBar.addEventListener('focusout',(event)=>{
+ jumpBackFocus=Boolean((event as FocusEvent).relatedTarget&&jumpBackBar.contains((event as FocusEvent).relatedTarget as Node));
+ syncJumpBackTimer();
+});
+jumpBackPin?.addEventListener('click',()=>{
+ jumpBackPinChoice=!jumpBackPinned;
+ syncJumpBackPin();
+ scheduleJumpBackTimer();
+ announceLive(jumpBackPinned
+  ?t('回退条不再自动消失','The jump back bar will stay until you close it.')
+  :t('回退条将在 15 秒后自动消失','The jump back bar will leave after 15 seconds.'));
+});
 function isToolbarFocused(target:EventTarget|null){
  const node=target instanceof Node?target:null;
  return Boolean(node&&(zenBar.contains(node)||zenBottomBar.contains(node)||pill.contains(node)||footnoteCard.contains(node)||marginMarkers.contains(node)));
@@ -1294,9 +1533,11 @@ function updateFootnoteButtonState(){
   }
  }
 }
-function syncSelectionFromDoc(doc:Document,content:any){
+function syncSelectionFromDoc(doc:Document,content:any,explicit=false){
  if(draggingSelection)return;
  const selection=doc.getSelection();
+ if(explicit||!isDismissedSelection(doc,selection))dismissedSelection=null;
+ else return;
  if(!selection?.rangeCount||selection.isCollapsed){activeEndSelectionCfi='';activeSelectionReversed=false;hideEcho();return;}
  const range=selection.getRangeAt(0);
  const text=selection.toString().trim();
@@ -1311,6 +1552,7 @@ function syncSelectionFromDoc(doc:Document,content:any){
  if(!activeEndSelectionCfi)activeEndSelectionCfi=selectedCfi;
  activeSelectionDoc=doc;
  activeSelectionContent=content;
+ rememberSelectionAnchor();
  activeDictEntry=lookupOfflineFootnote(selectedText);
  updateFootnoteButtonState();
  closeFootnoteCard();
@@ -1363,12 +1605,15 @@ function applyLocale(){
  zenBottomBar.setAttribute('aria-label',en?'Focus navigation bar':'专注翻页栏');
  pill.setAttribute('aria-label',en?'Selection ink toolbar':'选区微墨条');
  jumpBackBar.setAttribute('aria-label',en?'Jump back':'跳转回退');
- jumpBackClose.setAttribute('aria-label',en?'Close jump back bar':'关闭回退条');
+ // The visible glyph is "×", so the accessible name has to contain it (WCAG 2.5.3 / axe
+ // label-content-name-mismatch, which axe-core 4.14 runs by default with CJK segmentation).
+ jumpBackClose.setAttribute('aria-label',en?'× Close jump back bar':'× 关闭回退条');
  jumpBackClose.title=en?'Close jump back bar':'关闭回退条';
+ syncJumpBackPin();
  syncReaderContainerA11y();
  hlPalette?.setAttribute('aria-label',en?'Highlight ink colors':'选择划线墨色');
  footnoteCard.setAttribute('aria-label',en?'Offline paper-margin footnote':'离线纸边注脚');
- fnClose.setAttribute('aria-label',en?'Close footnote':'收起注脚');
+ fnClose.setAttribute('aria-label',en?'× Close footnote':'× 收起注脚');
  fnClose.title=en?'Close footnote':'收起注脚';
  const dotLabels:Record<string,[string,string]>={
   amber:['琥珀暖黄划线','Amber highlight'],
@@ -1642,6 +1887,8 @@ async function prepareContent(content:any){
  });
 }
 function onKey(e:KeyboardEvent){
+ // "Where am I" must win over the plain Ctrl+K palette shortcut (Thorium's Shift+Ctrl+K).
+ if((e.ctrlKey||e.metaKey)&&e.shiftKey&&e.key.toLowerCase()==='k'){e.preventDefault();announceWhereAmI();return;}
  if(e.key==='Escape'){
   if(isManualPopoverOpen(footnoteCard)){
    e.preventDefault();
@@ -1649,9 +1896,32 @@ function onKey(e:KeyboardEvent){
    footnoteBtn.focus();
    return;
   }
+  const pillWasOpen=isManualPopoverOpen(pill);
+  dismissSelectionForKeyboard();
   hideEcho();
   hideJumpBack();
   send({kind:'escape'});
+  if(pillWasOpen)returnFocusToSelection();
+  return;
+ }
+ // Keyboard entry into the micro-ink bar (APG: a documented shortcut from the context).
+ if(!e.ctrlKey&&!e.metaKey&&((e.altKey&&!e.shiftKey&&e.key.toLowerCase()==='m')||(e.shiftKey&&!e.altKey&&e.key==='F10'))){
+  if(focusSelectionPill()){
+   e.preventDefault();
+  }
+  return;
+ }
+ // Explicit selection keys: Alt+Shift+arrows, word by word or line by line. Bare arrows are left
+ // alone so paginated paging and screen-reader browse mode keep working.
+ if(e.altKey&&e.shiftKey&&!e.ctrlKey&&!e.metaKey&&['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){
+  const direction=(e.key==='ArrowRight'||e.key==='ArrowDown')?1:-1;
+  const unit=(e.key==='ArrowLeft'||e.key==='ArrowRight')?'word':'line';
+  const eventDoc=(e.target as Node|null)?.ownerDocument||document;
+  const target=eventDoc===document?activeContentDoc():{doc:eventDoc,content:contentForDoc(eventDoc)};
+  if(target?.doc&&extendSelectionByUnit(target.doc,direction as 1|-1,unit)){
+   e.preventDefault();
+   dismissedSelection=null;
+  }
   return;
  }
  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();hideEcho();send({kind:'palette'});return;}
@@ -1679,7 +1949,14 @@ function clearIframeSelections(){
   try{content.document?.getSelection()?.removeAllRanges();}catch{}
  }
 }
-function requestEcho(){if(selectedText&&selectedCfi){send({kind:'echo',text:selectedText,cfi:selectedCfi});hideEcho();}}
+function requestEcho(){
+ if(selectedText&&selectedCfi){
+  send({kind:'echo',text:selectedText,cfi:selectedCfi});
+  dismissSelectionForKeyboard();
+  hideEcho();
+  returnFocusToSelection();
+ }
+}
 // Formatted quotation for the host's existing `copy` event. Chinese uses 「」 plus 《书名》,
 // English uses curly quotes plus a bare title; an unknown book title simply drops the source.
 function formatExcerpt(text:string){
@@ -1696,6 +1973,7 @@ function requestExcerpt(){
  announceLive(t('已摘录这句','Excerpt copied'));
  clearIframeSelections();
  hideEcho();
+ returnFocusToSelection();
 }
 function requestHighlight(color:string|null,openNote:boolean){
  if(!selectedText||!selectedCfi)return;
@@ -1709,6 +1987,7 @@ function requestHighlight(color:string|null,openNote:boolean){
  if(!openNote)announceLive(t('已留下划线','Highlight saved'));
  clearIframeSelections();
  hideEcho();
+ returnFocusToSelection();
 }
 
 function initToolbarRoving(toolbar:HTMLElement){
@@ -1721,6 +2000,8 @@ function initToolbarRoving(toolbar:HTMLElement){
   for(const item of items)item.tabIndex=item===btn?0:-1;
  });
  toolbar.addEventListener('keydown',(event)=>{
+  // Only bare arrows / Home / End rove; Alt+Shift+arrows belong to text selection.
+  if(event.altKey||event.ctrlKey||event.metaKey||event.shiftKey)return;
   const items=toolbarItems(toolbar);
   if(!items.length)return;
   const active=document.activeElement instanceof HTMLButtonElement?items.indexOf(document.activeElement):-1;

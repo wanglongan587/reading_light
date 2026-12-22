@@ -28,10 +28,11 @@
 </footer>
 <div id="jump-back" role="group" aria-label="跳转回退" hidden>
  <button id="jump-back-go" type="button">回到原处</button>
- <button id="jump-back-close" type="button" aria-label="关闭回退条" title="关闭">×</button>
+ <button id="jump-back-pin" type="button" aria-pressed="false">不再自动消失</button>
+ <button id="jump-back-close" type="button" aria-label="× 关闭回退条" title="关闭">×</button>
 </div>
 <div id="warm-filter" aria-hidden="true"></div>
-<div id="status" role="status" aria-live="polite">正在铺开这一页…</div>
+<div id="status" role="status" aria-live="polite" aria-atomic="true">正在铺开这一页…</div>
 <div id="live-feedback" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 <span id="footnote-miss-desc" class="sr-only"></span>
 <div id="selection-pill" popover="manual" focusgroup="toolbar wrap" role="toolbar" aria-label="选区微墨条">
@@ -61,7 +62,7 @@
    <strong id="fn-headword"></strong>
    <span id="fn-reading"></span>
   </div>
-  <button id="fn-close" type="button" aria-label="收起注脚" title="收起注脚">×</button>
+  <button id="fn-close" type="button" aria-label="× 收起注脚" title="收起注脚">×</button>
  </div>
  <p id="fn-brief"></p>
  <p id="fn-note"></p>

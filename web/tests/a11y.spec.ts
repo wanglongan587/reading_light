@@ -7,18 +7,24 @@ import type { BridgeTheme, RadioBridgeState, RadioStationSummary } from '../src/
  *
  * Scope: the reading surface after a real EPUB is open (the state a reader actually sits in) and
  * the radio page after the host pushed stations, state and activation. Rules are limited to the
- * WCAG 2.0/2.1 A+AA tags that Playwright's own accessibility guide uses; WCAG 2.2 rules are not
- * part of this gate (axe-core ships `wcag22aa` only, and the 2.2 rules are off by default).
+ * WCAG 2.0/2.1 A+AA tags that Playwright's own accessibility guide uses, plus the `wcag22aa` tag:
+ * in axe-core 4.14 the only WCAG 2.2 A&AA rule is `target-size`, and it ships disabled by default,
+ * so it is switched on explicitly here instead of being silently skipped.
+ *
+ * axe never looks at hidden regions, and this surface keeps its densest controls in popovers and
+ * hidden bars. The reading-surface gate therefore walks real states (micro-ink bar, footnote card,
+ * jump-back bar, focus toolbars, margin marks) and scans each one after it is activated.
  *
  * Blocking policy: every `critical` / `serious` violation must be zero. Remaining violations
  * (`moderate` / `minor`) must each be listed in ACCEPTED_NON_BLOCKING with a written reason,
- * otherwise the suite fails — an undocumented violation is treated as a new defect.
+ * otherwise the suite fails — an undocumented violation is treated as a new defect. `incomplete`
+ * items are printed as their own table for human review; they are never counted as a pass.
  *
  * Automated scanning cannot prove conformance; see docs/lanes/web-quality.md for what this gate
  * does and does not cover.
  */
 
-const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'];
+const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 const BLOCKING_IMPACTS = ['critical', 'serious'];
 
 type Violation = { rule: string; impact: string; help: string; targets: string[]; nodes: string[] };
@@ -169,19 +175,82 @@ async function openRadio(page: Page, baseURL: string): Promise<void> {
 }
 
 async function scan(page: Page, name: string) {
-  const builder = new AxeBuilder({ page }).withTags(WCAG_TAGS);
-  if (DISABLED_RULES.length > 0) {
-    builder.disableRules(DISABLED_RULES.map((rule) => rule.id));
-    for (const rule of DISABLED_RULES) {
-      console.log(`[a11y] ${name}: rule disabled — ${rule.id}: ${rule.reason}`);
-    }
+  // `options()` overrides `withTags()` wholesale, so the tag list has to live inside runOnly.
+  const rules: Record<string, { enabled: boolean }> = { 'target-size': { enabled: true } };
+  for (const rule of DISABLED_RULES) {
+    rules[rule.id] = { enabled: false };
+    console.log(`[a11y] ${name}: rule disabled — ${rule.id}: ${rule.reason}`);
   }
+  const builder = new AxeBuilder({ page }).options({
+    runOnly: { type: 'tag', values: WCAG_TAGS },
+    rules,
+  });
   const results = await builder.analyze();
   await test.info().attach(`axe-${name}`, {
     body: JSON.stringify(results, null, 2),
     contentType: 'application/json',
   });
   return results;
+}
+
+/**
+ * epub.js renders each chapter into an iframe created with `sandbox="allow-same-origin"`, so no
+ * script can run inside it and axe never reaches the book text on its own. The parent document can
+ * still read that document, so the chapter body is scanned from here with the axe instance the
+ * previous `scan()` injected. Call it after `scan()`.
+ */
+async function scanChapterFrame(page: Page, name: string) {
+  const rules: Record<string, { enabled: boolean }> = { 'target-size': { enabled: true } };
+  for (const rule of DISABLED_RULES) rules[rule.id] = { enabled: false };
+  const results = await page.evaluate(
+    async ({ tags, rules }) => {
+      const frame = document.querySelector('#reader iframe') as HTMLIFrameElement | null;
+      const doc = frame?.contentDocument;
+      const axe = (window as any).axe;
+      if (!doc?.body || !axe) return null;
+      return await axe.run({ include: [doc.body] }, { runOnly: { type: 'tag', values: tags }, rules });
+    },
+    { tags: WCAG_TAGS, rules },
+  );
+  if (!results) return null;
+  await test.info().attach(`axe-frame-${name}`, {
+    body: JSON.stringify(results, null, 2),
+    contentType: 'application/json',
+  });
+  return results as Awaited<ReturnType<typeof scan>>;
+}
+
+/** Number of nodes axe actually evaluated, so an empty scan can never pass silently. */
+function evaluatedNodeCount(results: Awaited<ReturnType<typeof scan>>): number {
+  return [...results.violations, ...results.passes, ...results.incomplete].reduce((sum, rule) => sum + rule.nodes.length, 0);
+}
+
+/** Every rule id axe actually evaluated, so a gate can prove that a rule was not skipped. */
+function evaluatedRuleIds(results: Awaited<ReturnType<typeof scan>>): Set<string> {
+  return new Set(
+    [...results.violations, ...results.passes, ...results.incomplete, ...results.inapplicable].map((rule) => rule.id),
+  );
+}
+
+/** `incomplete` needs a human decision, so it gets its own table and never counts as a pass. */
+function printIncompleteTable(results: Awaited<ReturnType<typeof scan>>, surface: string): void {
+  const rows = results.incomplete.flatMap((rule) =>
+    rule.nodes.map((node) => ({
+      rule: rule.id,
+      impact: rule.impact ?? 'unknown',
+      target: node.target.map((part) => (Array.isArray(part) ? part.join(' ') : part)).join(' '),
+      why: (node.any[0]?.message ?? rule.help).replace(/\s+/g, ' ').trim(),
+    })),
+  );
+  console.log(`[a11y] ${surface}: INCOMPLETE table — ${rows.length} item(s) need human review and are NOT a pass`);
+  console.log(`[a11y] ${surface}: | rule | impact | target | why |`);
+  if (!rows.length) {
+    console.log(`[a11y] ${surface}: | (none) | | | |`);
+    return;
+  }
+  for (const row of rows) {
+    console.log(`[a11y] ${surface}: | ${row.rule} | ${row.impact} | ${row.target} | ${row.why} |`);
+  }
 }
 
 function describeViolations(results: Awaited<ReturnType<typeof scan>>): Violation[] {
@@ -203,15 +272,8 @@ function assertGate(results: Awaited<ReturnType<typeof scan>>, surface: string):
       console.log(`[a11y] ${surface}: ${violation.impact} ${violation.rule} — ${node}`);
     }
   }
-  console.log(
-    `[a11y] ${surface}: ${violations.length} violation(s), ${results.incomplete.length} incomplete item(s) need human review, ${results.passes.length} passing rule checks`,
-  );
-  for (const incomplete of results.incomplete) {
-    for (const node of incomplete.nodes) {
-      console.log(`[a11y] ${surface}: incomplete ${incomplete.id} — ${node.target.join(' ')}`);
-    }
-  }
-
+  console.log(`[a11y] ${surface}: ${violations.length} violation(s), ${results.passes.length} passing rule checks`);
+  printIncompleteTable(results, surface);
   const blocking = violations.filter((violation) => BLOCKING_IMPACTS.includes(violation.impact));
   expect(blocking, `${surface}: critical/serious axe violations must be zero`).toEqual([]);
 
@@ -233,7 +295,90 @@ function assertGate(results: Awaited<ReturnType<typeof scan>>, surface: string):
 
 test('reading surface with an open book has no blocking axe violations', async ({ page }) => {
   await openBook(page);
-  assertGate(await scan(page, 'reader'), 'reading surface');
+  const results = await scan(page, 'reader');
+  assertGate(results, 'reading surface');
+  expect(evaluatedRuleIds(results), 'the WCAG 2.2 target-size rule must actually run').toContain('target-size');
+
+  // The chapter iframe is sandboxed, so it gets its own scan driven from the parent document.
+  const frameResults = await scanChapterFrame(page, 'reader');
+  expect(frameResults, 'the chapter iframe must be readable from the parent document').toBeTruthy();
+  assertGate(frameResults!, 'chapter iframe');
+  expect(evaluatedNodeCount(frameResults!), 'axe must have evaluated the book text inside the iframe').toBeGreaterThan(0);
+});
+
+/** Select the first paragraph the way a pointer does, so the micro-ink bar opens. */
+async function selectFirstParagraph(page: Page): Promise<void> {
+  const frame = page.frames().find((candidate) => candidate.parentFrame() !== null)!;
+  await frame.evaluate(() => {
+    const p = document.querySelector('p')!;
+    const range = document.createRange();
+    range.selectNodeContents(p);
+    const sel = getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    p.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+  });
+  await expect(page.locator('#selection-pill')).toBeVisible();
+}
+
+/**
+ * axe never tests hidden regions, and this surface keeps its densest controls in a popover, a
+ * popover card and hidden bars. Every state is activated first and scanned afterwards, so the
+ * hidden layers can no longer hide a violation. The native drawers live in the Rust shell and are
+ * out of this WebView's reach; the page-margin marker layer is scanned in their place.
+ */
+test('state-driven axe scan over every hidden reading-surface layer', async ({ page }) => {
+  // Ten axe runs (five states x parent + chapter iframe) on top of opening the book.
+  test.setTimeout(240000);
+  await openBook(page);
+  const scanned: string[] = [];
+  const scanState = async (name: string) => {
+    const results = await scan(page, name);
+    assertGate(results, `state ${name}`);
+    const frameResults = await scanChapterFrame(page, name);
+    expect(frameResults, `state ${name}: the chapter iframe must be readable from the parent document`).toBeTruthy();
+    assertGate(frameResults!, `state ${name} chapter iframe`);
+    expect(evaluatedNodeCount(frameResults!), `state ${name}: the book text must be scanned`).toBeGreaterThan(0);
+    scanned.push(name);
+  };
+  const send = (requestId: number, command: object) =>
+    page.evaluate(({ requestId, command }) => (window as any).glowReceive({ version: 1, session: 'a11y', request_id: requestId, ...command }), {
+      requestId,
+      command,
+    });
+
+  // 1. Micro-ink bar (popover="manual").
+  await selectFirstParagraph(page);
+  await scanState('selection-pill');
+
+  // 2. Page-margin markers for a persisted highlight.
+  const selection = await page.evaluate(() => ((window as any).__events ?? []).filter((e: any) => e.kind === 'selection').at(-1));
+  expect(selection?.cfi, 'a selection must have been reported to the host').toBeTruthy();
+  await send(2, { kind: 'highlight', highlight: { id: 'a11y-state', cfi: selection.cfi, text: selection.text, color: 'amber' } });
+  await expect(page.locator('#margin-markers .margin-mark')).toHaveCount(1);
+  await scanState('margin-markers');
+
+  // 3. Offline footnote card (popover="manual"). The button is aria-disabled for a word the
+  // offline glossary does not know, but it still opens the "not in the glossary" card.
+  await page.locator('#footnote-btn').click({ force: true });
+  await expect(page.locator('#footnote-card')).toBeVisible();
+  await scanState('footnote-card');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#footnote-card')).toBeHidden();
+
+  // 4. Jump-back bar (hidden until a jump).
+  const entries = await page.evaluate(() => (window as any).__events.find((e: any) => e.kind === 'toc').entries);
+  await send(3, { kind: 'locate', href: entries.at(-1).href });
+  await expect(page.locator('#jump-back')).toBeVisible();
+  await scanState('jump-back');
+
+  // 5. Focus-mode toolbars (hidden + inert until Zen).
+  await send(4, { kind: 'configure', theme: { ...READER_THEME, focus_mode: true }, mode: 'scrolled' });
+  await expect(page.locator('#zen-bar')).toBeVisible();
+  await expect(page.locator('#zen-bottom-bar')).toBeVisible();
+  await scanState('zen-bars');
+
+  expect(scanned).toEqual(['selection-pill', 'margin-markers', 'footnote-card', 'jump-back', 'zen-bars']);
 });
 
 test('radio page has no blocking axe violations', async ({ page, baseURL }) => {
