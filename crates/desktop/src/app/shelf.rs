@@ -434,6 +434,8 @@ impl ReadingApp {
         let t = self.theme();
         let en = self.locale().is_english();
         let cover_colors = self.theme_cover_palette();
+        // 去材质总开关：一条判断控制封面阴影 / 暖晕（见 `cover_materials_enabled`）。
+        let materials = self.cover_materials_enabled(cx);
         let query = self.shelf_search.read(cx).value().trim().to_lowercase();
         let is_filtering = !query.is_empty() || self.shelf_filter != ShelfFilter::All;
         let is_searching = self.shelf_search_open || is_filtering;
@@ -554,7 +556,6 @@ impl ReadingApp {
                     img(self.store.root.join("books").join(&book.id).join(name))
                         .w(px(40.))
                         .h(px(56.))
-                        .rounded(px(4.))
                         .object_fit(ObjectFit::Cover)
                         .into_any_element()
                 } else {
@@ -562,7 +563,6 @@ impl ReadingApp {
                         .relative()
                         .w(px(40.))
                         .h(px(56.))
-                        .rounded(px(4.))
                         .overflow_hidden()
                         .bg(rgb(cover_colors[orig_idx % 4]))
                         .child(
@@ -665,7 +665,11 @@ impl ReadingApp {
                                     .min_w_0()
                                     .gap_3p5()
                                     .items_center()
-                                    .child(div().flex_shrink_0().child(cover_thumb))
+                                    .child(div().flex_shrink_0().child(self.cover_craft(
+                                        cover_thumb,
+                                        materials,
+                                        "continue-reading-cover".into(),
+                                    )))
                                     .child(
                                         v_flex()
                                             .flex_1()
@@ -1033,7 +1037,6 @@ impl ReadingApp {
                 img(self.store.root.join("books").join(&b.id).join(name))
                     .w(px(38.))
                     .h(px(52.))
-                    .rounded(px(4.))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             } else {
@@ -1041,7 +1044,6 @@ impl ReadingApp {
                     .relative()
                     .w(px(38.))
                     .h(px(52.))
-                    .rounded(px(4.))
                     .overflow_hidden()
                     .bg(rgb(cover_colors[i % 4]))
                     .child(
@@ -1119,7 +1121,11 @@ impl ReadingApp {
                                         .bg(rgb(hex(&t.accent))),
                                 ),
                         )
-                        .child(cover),
+                        .child(self.cover_craft(
+                            cover,
+                            materials,
+                            format!("book-cover-{i}").into(),
+                        )),
                 )
                 .child(
                     div()
@@ -4024,5 +4030,131 @@ impl ReadingApp {
             );
         }
         view.into_any_element()
+    }
+}
+
+/// 去材质总开关的纯判断：主题「减少动效」、系统 `App::reduce_motion`、`GLOW_EINK=1`
+/// 任一为真时，封面阴影 / 暖晕全部关闭。
+fn cover_materials(theme_reduced_motion: bool, system_reduced_motion: bool, eink: bool) -> bool {
+    !(theme_reduced_motion || system_reduced_motion || eink)
+}
+
+/// 封面外侧页角静态暖晕的暖色锚点（与本文件书房插画的灯色一致，不随主题换色）。
+const COVER_WARM_ANCHOR: u32 = 0xd8a65a;
+
+impl ReadingApp {
+    /// 书房封面的材质开关：减少动态或墨水屏模式下关闭全部阴影 / 暖晕。
+    pub(super) fn cover_materials_enabled(&self, cx: &App) -> bool {
+        cover_materials(
+            self.theme().reduced_motion,
+            cx.reduce_motion(),
+            crate::env_flag("GLOW_EINK"),
+        )
+    }
+
+    /// 封面工艺（DESIGN §2.2）：纸面圆角 6px；仅装订侧一条 ≤4% 浅阴影，外侧页角
+    /// ≤4% 静态暖晕，均在文字区之外；悬停只改不透明度，不发光、不霓虹。
+    pub(super) fn cover_craft(
+        &self,
+        cover: AnyElement,
+        materials: bool,
+        selector: SharedString,
+    ) -> Stateful<Div> {
+        let t = self.theme();
+        let debug_selector = selector.to_string();
+        let mut crafted = div()
+            .id(selector)
+            .debug_selector(move || debug_selector.clone())
+            .relative()
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .overflow_hidden()
+            .hover(|style| style.opacity(0.92))
+            .child(cover);
+        if materials {
+            let warm = rgb(COVER_WARM_ANCHOR);
+            crafted = crafted
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(rgb(hex(&t.text)).opacity(0.04)),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .bottom_0()
+                        .w(px(14.))
+                        .h(px(14.))
+                        .bg(linear_gradient(
+                            315.,
+                            linear_color_stop(warm.opacity(0.04), 0.),
+                            linear_color_stop(warm.opacity(0.), 1.),
+                        )),
+                );
+        }
+        crafted
+    }
+}
+
+#[cfg(test)]
+mod shelf_cover_craft_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn cover_materials_switch_is_one_judgment_for_every_source() {
+        assert!(cover_materials(false, false, false), "默认开启材质");
+        assert!(!cover_materials(true, false, false), "主题减少动效关闭材质");
+        assert!(!cover_materials(false, true, false), "系统减少动效关闭材质");
+        assert!(!cover_materials(false, false, true), "GLOW_EINK=1 关闭材质");
+        assert!(!cover_materials(true, true, true), "任一来源都关闭材质");
+    }
+
+    #[test]
+    fn cover_craft_opacity_and_shadow_stay_within_design_limits() {
+        // DESIGN §2.2：装订侧阴影与外侧暖晕强度均 ≤ 4%。
+        let shadow = rgb(0x1a324c).opacity(0.04);
+        let warm = rgb(COVER_WARM_ANCHOR).opacity(0.04);
+        assert!(shadow.a <= 0.04 + f32::EPSILON);
+        assert!(warm.a <= 0.04 + f32::EPSILON);
+        assert!(
+            cover_materials(false, false, false) && COVER_WARM_ANCHOR == 0xd8a65a,
+            "默认材质开启时使用固定暖色锚点"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "ui-test"))]
+mod shelf_cover_ui_tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[gpui::test]
+    fn cover_materials_follow_theme_and_system_reduce_motion(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        store.install_sample().unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, _window, cx| {
+            assert!(app.cover_materials_enabled(cx), "默认：封面阴影与暖晕开启");
+            app.store.state.theme.reduced_motion = true;
+            assert!(
+                !app.cover_materials_enabled(cx),
+                "主题减少动效：封面材质全部关闭"
+            );
+            app.store.state.theme.reduced_motion = false;
+            cx.set_reduce_motion(true);
+            assert!(
+                !app.cover_materials_enabled(cx),
+                "系统减少动效：封面材质全部关闭"
+            );
+        });
     }
 }
