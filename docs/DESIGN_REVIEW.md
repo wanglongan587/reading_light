@@ -155,3 +155,26 @@ cd web && GLOW_E2E_PORT=<任务指定端口> npx playwright test --project=reade
 - 运行时派生色不属于令牌槽位，因此不校验、也不需要登记：输入边界的兜底（`derive_functional_border` 在 `preferred` 不足 3:1 时向 ink 混合）、主题封面调色板、书脊阴影等。门禁只保证喂给派生函数的**输入常量**与令牌一致，派生结果的对比度由 `check-contrast` 的 `input-border-on-*` 等组合兜底。
 - 门禁校验的是 `input_border_hex()` 里的 `preferred` 常量与 `com.glow.borderVariant` 的**分配关系**：某套空间落到哪个分支（极性分支 / id 集合分支 / else 兜底）也必须与令牌声明一致，不只是颜色相等。
 
+
+## 7　门禁接线现状
+
+本节只记录「每个门禁什么时候跑、失败意味着什么、哪些不阻塞」。阈值与判定口径仍以 §1 的 R-01…R-08 与 DESIGN.md 为准。
+
+| 门禁 | 命令 | 本地入口 | CI job | 阻塞 | 失败意味着什么 |
+|---|---|---|---|---|---|
+| 令牌生成物同步 | `node scripts/tokens-build.mjs --check` | `task check:tokens-build`（已进 `task ci`） | `design-gates` | 是 | `web/src/tokens.generated.css` 或 `crates/core/src/tokens.generated.rs` 与 `design/tokens/glow.tokens.json` 不一致。修法：跑一次 `node scripts/tokens-build.mjs` 并提交生成物，**禁止手改生成物** |
+| 对比度 | `node scripts/check-contrast.mjs` | `task check:contrast`（已进 `task ci`） | `design-gates` | 是 | 有前景/背景组合低于 DESIGN §2.2 阈值，或某个颜色令牌从未被任何组合覆盖。修法：改令牌（不是改门禁） |
+| Rust 颜色常量漂移 | `node scripts/check-token-drift.mjs` | `task check:tokens`（已进 `task ci`） | `design-gates` | 是 | 退出码 `1` = 数值漂移 / 未覆盖 / 豁免失效（以哪边为准由主会话裁决）；`2` = Rust 结构与门禁登记不符（同步更新脚本顶部登记处，不许放宽解析）。详见 §6 |
+| Web 无障碍 | `npx playwright test --project=a11y` | `task test:a11y`（已进 `task ci`） | `web-a11y` | 是 | 阅读面或电台页出现 `critical` / `serious` 违规，或有未登记的 `moderate` / `minor`。`incomplete` 只上报 |
+| Web 视觉基线 | `npx playwright test --project=visual` | `task test:visual`（**不在** `task ci`） | `web-visual` | **否**（`continue-on-error: true`） | 截图与基线不一致。基线与生成它的机器绑定（OS、浏览器构建、GPU/软件 GL、字体、电源），仓库目前只有 `-win32` 基线；红了先人工看 diff PNG，确认是回归就修代码，是预期变化就走「基线更新」流程 |
+| 着色器来源 | `node scripts/check-shader-origin.mjs` | `task check:shaders` | **未接** | — | 有着色器文件缺来源声明，或命中第三方特征标识 / 版权行。**当前仓库有 4 个文件缺声明**，所以先不进 CI；补齐后由主会话决定是否并入 `design-gates` |
+| 本机技能完整性 | `node scripts/verify-skills.mjs` | 手动 | 不进 CI | — | 本机 `~/.agents/skills` / `~/.pi/agent/skills` 里的技能被改写、被替换、新增或缺失。基线与机器绑定（`docs/review/skills-baseline.json`），确认是本人升级后跑 `--update-baseline` |
+
+**接线范围（如实记录）**　本轮只新增 `design-gates`、`web-a11y`、`web-visual` 三个 job 与 `changes` 的 `design` 过滤器，并把 `design-gates` / `web-a11y` 加进 `ci-ok` 的聚合；`rust-crates`、`e2e-integration`、`gpui-ui`、`web-e2e`、`smoke-windows` 的行为未改。`web-visual` 有意不进 `ci-ok`。
+
+**治理规则**
+
+1. `npx playwright test --update-snapshots` **禁止在 CI 运行**；基线变更必须走独立 PR，并附「旧基线 / 新基线 / diff」三张图与变更理由。
+2. 门禁变绿只有两条路：修实现，或登记带删除条件的豁免。**不得**放宽阈值、缩减测试集合、把 `retry` 当放行。
+3. 每次门禁失败必须在 PR 里留下「失败截图 / axe JSON / 脚本输出」三件套之一，否则视为未验。
+4. 门禁脚本的退出码语义写在各脚本头注释里（`0` 通过 / `1` 违规或漂移 / `2` 读取或解析失败）。
