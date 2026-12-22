@@ -145,7 +145,10 @@ body {
   block-size: 100dvh;
   display: grid;
   grid-template-rows: auto 1fr auto;
-  grid-template-columns: 1fr auto;
+  /* The toolbar column keeps its width even when the rail is not painted, so the lyric card is
+     always centred on the same basis and never jumps sideways between states (the round-4 audit
+     measured a 42px shift, i.e. half of this column). */
+  grid-template-columns: minmax(0, 1fr) minmax(var(--toolbar-col, 84px), auto);
   grid-template-areas:
     "top top"
     "stage toolbar"
@@ -167,17 +170,25 @@ body {
   justify-content: space-between;
   gap: 12px;
   pointer-events: auto;
-  opacity: 1;
+}
+
+/* Idle fade (DESIGN §6.2 ③): #top-bar is the parent of the glass pills, so giving it opacity < 1
+   would turn it into a backdrop root and silently kill every backdrop-filter below it. The bar
+   itself stays at opacity 1; only the pill contents (icon + label, which own no backdrop-filter)
+   dim to 0.80, which keeps the labels legible over a bright artwork. */
+#top-bar .top-btn > * {
   transition: opacity 200ms var(--ease-out);
 }
 
-html[data-top-idle="true"] #top-bar {
-  /* Idle fade must never make the controls illegible over a bright artwork */
+html[data-top-idle="true"] #top-bar .top-btn > *,
+html[data-top-idle="true"] #top-bar .top-clock {
   opacity: 0.80;
 }
 
-#top-bar:hover,
-#top-bar:focus-within {
+#top-bar:hover .top-btn > *,
+#top-bar:focus-within .top-btn > *,
+#top-bar:hover .top-clock,
+#top-bar:focus-within .top-clock {
   opacity: 1;
 }
 
