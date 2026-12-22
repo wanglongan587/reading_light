@@ -4981,4 +4981,340 @@ mod tests {
             "排版宽度必须被行长上限截断"
         );
     }
+
+    // ── lane/quotecard：三模板 + 长图的尺寸、安全区、零绩效、实拍对比度与样张 ──
+
+    fn template_render(
+        card: &QuoteCardDraft,
+        template: QuoteCardTemplate,
+    ) -> (Vec<u8>, Vec<TracedText>, TemplateLayout) {
+        let mut fs = font_system();
+        render_template_traced(card, template, &mut fs).expect("render template png")
+    }
+
+    fn long_render(draft: &QuoteLongImageDraft) -> (Vec<u8>, Vec<TracedText>, TemplateLayout) {
+        let mut fs = font_system();
+        render_long_traced(draft, &mut fs).expect("render long image png")
+    }
+
+    /// 样张与回归共用的草稿：摘录与批注都不含数字或绩效符号，便于断言模板自身不添加任何标记。
+    fn template_card(style: QuoteCardStyle) -> QuoteCardDraft {
+        QuoteCardDraft {
+            text: "傍晚的风从树梢滑下来，把白天的喧嚣留在林子外面；\
+                那些被轻轻划下来的句子，会在往后许多个平常的午后重新与你相逢。"
+                .into(),
+            attribution: "《在林间，慢慢来》 · 微光阅读".into(),
+            note: Some("这一句读着很安静，值得留在书摘里。".into()),
+            style,
+            inherited_palette: None,
+            english: false,
+        }
+    }
+
+    fn long_draft(count: usize) -> QuoteLongImageDraft {
+        let pool = [
+            "傍晚的风从树梢滑下来，把白天的喧嚣留在林子外面。",
+            "只可自怡悦，不堪持赠君。",
+            "窗外的树影摇曳，手边的书页翻过一章又一章。",
+            "Even in a busy world, a quiet page with soft light makes room for breath.",
+            "合上书页，让余温慢下来。",
+            "云层在蓝天之上缓慢堆叠，像一座安静漂浮的岛屿。",
+            "慢慢来，比较快。",
+            "把触动留给时间。",
+        ];
+        QuoteLongImageDraft {
+            book_title: "在林间，慢慢来".into(),
+            author: "微光空间".into(),
+            // 池子只有 8 条，循环取用以便构造 9 条（>8 必须被拒）的边界用例。
+            highlights: pool
+                .iter()
+                .cycle()
+                .take(count)
+                .map(|s| (*s).to_owned())
+                .collect(),
+            style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
+        }
+    }
+
+    fn color_dist(a: u32, b: u32) -> i32 {
+        let (ar, ag, ab) = ((a >> 16) & 255, (a >> 8) & 255, a & 255);
+        let (br, bg, bb) = ((b >> 16) & 255, (b >> 8) & 255, b & 255);
+        (ar as i32 - br as i32).abs()
+            + (ag as i32 - bg as i32).abs()
+            + (ab as i32 - bb as i32).abs()
+    }
+
+    /// 在矩形内取与参考底色差异最大的像素（字形核心 / 装饰线芯），用于实拍对比度。
+    fn most_different_px(w: u32, h: u32, rgb: &[u8], rect: BoxRect, reference: u32) -> u32 {
+        let mut best = reference;
+        let mut best_d = -1;
+        for y in rect.y.max(0)..(rect.y + rect.h).min(h as i32) {
+            for x in rect.x.max(0)..(rect.x + rect.w).min(w as i32) {
+                let px = px_at(w, rgb, x, y);
+                let d = color_dist(px, reference);
+                if d > best_d {
+                    best_d = d;
+                    best = px;
+                }
+            }
+        }
+        best
+    }
+
+    fn ink_rect(t: &TracedText) -> BoxRect {
+        let (x0, y0, x1, y1) = t.ink.expect("文字必须真实落墨");
+        BoxRect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1)
+    }
+
+    #[test]
+    fn new_templates_match_declared_layout_and_stay_inside_safe_area() {
+        for (template, expect) in [
+            (QuoteCardTemplate::PaperSlip, (SLIP_WIDTH, SLIP_HEIGHT)),
+            (
+                QuoteCardTemplate::Postcard,
+                (POSTCARD_WIDTH, POSTCARD_HEIGHT),
+            ),
+            (QuoteCardTemplate::Nightfall, (NIGHT_WIDTH, NIGHT_HEIGHT)),
+        ] {
+            let card = template_card(QuoteCardStyle::Sky);
+            let (bytes, trace, layout) = template_render(&card, template);
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{template:?}");
+            let (w, h, _) = decode_rgb(&bytes);
+            assert_eq!(
+                (w as usize, h as usize),
+                (layout.width, layout.height),
+                "{template:?}: 真实画布尺寸必须等于 TemplateLayout"
+            );
+            assert_eq!(
+                (layout.width, layout.height),
+                expect,
+                "{template:?}: 画布尺寸"
+            );
+            ensure_safe_area_in(
+                &trace,
+                "模板",
+                layout.width,
+                layout.height,
+                TEMPLATE_SAFE_MARGIN,
+            )
+            .expect("模板文字必须落在光学安全区内");
+            assert_kinsoku_and_line_length(&trace, &["quote_body", "note_body"], "模板");
+            for name in ["header_tag", "quote_body", "attribution", "brand"] {
+                assert!(
+                    role(&trace, name).ink.is_some(),
+                    "{template:?}/{name} 必须落墨"
+                );
+            }
+        }
+
+        // Classic 仍走既有 960 宽路径，行为不变。
+        let (bytes, trace, layout) = template_render(
+            &template_card(QuoteCardStyle::Sky),
+            QuoteCardTemplate::Classic,
+        );
+        let (w, h, _) = decode_rgb(&bytes);
+        assert_eq!((w as usize, h as usize), (layout.width, layout.height));
+        assert_eq!(layout.width, WIDTH);
+        assert!(h as usize == HEIGHT || h as usize == SHORT_HEIGHT);
+        ensure_safe_area(&trace, "信笺", layout.height).expect("既有信笺安全区不变");
+    }
+
+    #[test]
+    fn long_image_rejects_out_of_range_counts_and_renders_boundaries() {
+        let mut fs = font_system();
+        for count in [0usize, 2, 9] {
+            let err = render_long_traced(&long_draft(count), &mut fs)
+                .err()
+                .unwrap_or_else(|| panic!("{count} 条划线必须被拒"));
+            assert!(
+                err.to_string().contains("条划线"),
+                "{count} 条的报错要说明条数约束：{err}"
+            );
+        }
+
+        let mut heights = Vec::new();
+        for count in [LONG_IMAGE_MIN_HIGHLIGHTS, LONG_IMAGE_MAX_HIGHLIGHTS] {
+            let (bytes, trace, layout) = long_render(&long_draft(count));
+            assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let (w, h, _) = decode_rgb(&bytes);
+            assert_eq!(w as usize, LONG_IMAGE_WIDTH, "长图宽度固定 1080");
+            assert_eq!(h as usize, layout.height);
+            ensure_safe_area_in(
+                &trace,
+                "长图",
+                layout.width,
+                layout.height,
+                TEMPLATE_SAFE_MARGIN,
+            )
+            .expect("长图文字必须落在光学安全区内");
+            let bodies = trace.iter().filter(|t| t.role == "long_body").count();
+            assert_eq!(bodies, count, "一张卡对应一条划线");
+            assert!(role(&trace, "long_header_title").ink.is_some());
+            assert!(role(&trace, "long_header_author").ink.is_some());
+            assert!(role(&trace, "long_footer_brand").ink.is_some());
+            heights.push(layout.height);
+        }
+        assert!(
+            heights[1] > heights[0],
+            "8 条的长图必须比 3 条更高：{heights:?}"
+        );
+    }
+
+    #[test]
+    fn rendered_text_carries_no_performance_markers() {
+        const FORBIDDEN: &[&str] = &[
+            "#", "No.", "NO.", "连续", "打卡", "排名", "分钟", "%", "第", "共",
+        ];
+        let mut lines: Vec<String> = Vec::new();
+        for style in [QuoteCardStyle::Sky, QuoteCardStyle::Night] {
+            for template in QuoteCardTemplate::ALL {
+                let (_, trace, _) = template_render(&template_card(style), template);
+                lines.extend(trace.iter().flat_map(|t| t.lines.iter().cloned()));
+            }
+        }
+        let (_, trace, _) = long_render(&long_draft(4));
+        lines.extend(trace.iter().flat_map(|t| t.lines.iter().cloned()));
+        assert!(lines.len() > 20, "回归必须覆盖真实渲染文本");
+        for line in &lines {
+            for marker in FORBIDDEN {
+                assert!(
+                    !line.contains(marker),
+                    "渲染文本出现绩效符号 {marker:?}：{line:?}"
+                );
+            }
+            assert!(
+                !line.chars().any(|c| c.is_ascii_digit()),
+                "渲染文本出现数字（疑似编号 / 统计）：{line:?}"
+            );
+        }
+    }
+
+    /// 正文 / 辅助 / 装饰的对比度按**解码后 PNG 的真实合成像素**计算（不是只比变量名）。
+    #[test]
+    fn template_text_and_decoration_meet_contrast_on_real_pixels() {
+        for style in [
+            QuoteCardStyle::Sky,
+            QuoteCardStyle::Paper,
+            QuoteCardStyle::Night,
+        ] {
+            for template in QuoteCardTemplate::ALL {
+                let (bytes, trace, _) = template_render(&template_card(style), template);
+                let (w, h, rgb) = decode_rgb(&bytes);
+                let body = role(&trace, "quote_body");
+                let paper = px_at(w, &rgb, body.box_x - 8, body.box_y + body.box_h / 2);
+                let body_px = most_different_px(w, h, &rgb, ink_rect(body), paper);
+                let body_c = glow_core::theme::contrast_u32(body_px, paper);
+                assert!(
+                    body_c >= BODY_CONTRAST_MIN,
+                    "{style:?}/{template:?}: 正文实拍 {body_c:.2}:1 < {BODY_CONTRAST_MIN}:1"
+                );
+
+                let attr = role(&trace, "attribution");
+                let attr_paper = px_at(w, &rgb, attr.box_x - 8, attr.box_y + attr.box_h / 2);
+                let attr_px = most_different_px(w, h, &rgb, ink_rect(attr), attr_paper);
+                let attr_c = glow_core::theme::contrast_u32(attr_px, attr_paper);
+                assert!(
+                    attr_c >= AUX_CONTRAST_MIN,
+                    "{style:?}/{template:?}: 出处实拍 {attr_c:.2}:1 < {AUX_CONTRAST_MIN}:1"
+                );
+
+                // 装饰图形：按模板取一处真实装饰像素与其相邻纸面比较。
+                let (decor_rect, decor_paper) = match template {
+                    QuoteCardTemplate::Classic => {
+                        let group_y = body.box_y - QUOTE_ACCENT_H - QUOTE_ACCENT_GAP;
+                        (
+                            BoxRect::new(body.box_x + 10, group_y + 10, 16, 16),
+                            px_at(w, &rgb, body.box_x - 8, group_y + 18),
+                        )
+                    }
+                    // 纸签：打孔里透出的书签带 vs 孔上方的纸面。
+                    QuoteCardTemplate::PaperSlip => {
+                        (BoxRect::new(530, 258, 20, 20), px_at(w, &rgb, 540, 215))
+                    }
+                    // 明信片：邮戳外圈左缘 vs 其下方的纸面。
+                    QuoteCardTemplate::Postcard => {
+                        (BoxRect::new(968, 220, 12, 12), px_at(w, &rgb, 974, 300))
+                    }
+                    // 夜色：卡片左缘的暖光描边 vs 卡内纸面。
+                    QuoteCardTemplate::Nightfall => {
+                        (BoxRect::new(66, 670, 8, 10), px_at(w, &rgb, 110, 675))
+                    }
+                };
+                let decor_px = most_different_px(w, h, &rgb, decor_rect, decor_paper);
+                let decor_c = glow_core::theme::contrast_u32(decor_px, decor_paper);
+                assert!(
+                    decor_c >= GRAPHIC_CONTRAST_MIN,
+                    "{style:?}/{template:?}: 装饰实拍 {decor_c:.2}:1 < {GRAPHIC_CONTRAST_MIN}:1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_image_header_body_and_decoration_meet_contrast_on_real_pixels() {
+        let (bytes, trace, _) = long_render(&long_draft(4));
+        let (w, h, rgb) = decode_rgb(&bytes);
+
+        let title = role(&trace, "long_header_title");
+        let title_bg = px_at(w, &rgb, title.box_x - 8, title.box_y + title.box_h / 2);
+        let title_px = most_different_px(w, h, &rgb, ink_rect(title), title_bg);
+        let title_c = glow_core::theme::contrast_u32(title_px, title_bg);
+        assert!(
+            title_c >= BODY_CONTRAST_MIN,
+            "长图页眉书名实拍 {title_c:.2}:1 < {BODY_CONTRAST_MIN}:1"
+        );
+
+        let author = role(&trace, "long_header_author");
+        let author_bg = px_at(w, &rgb, author.box_x - 8, author.box_y + author.box_h / 2);
+        let author_px = most_different_px(w, h, &rgb, ink_rect(author), author_bg);
+        let author_c = glow_core::theme::contrast_u32(author_px, author_bg);
+        assert!(
+            author_c >= AUX_CONTRAST_MIN,
+            "长图页眉作者实拍 {author_c:.2}:1 < {AUX_CONTRAST_MIN}:1"
+        );
+
+        let body = trace
+            .iter()
+            .find(|t| t.role == "long_body")
+            .expect("长图必须有划线卡正文");
+        let paper = px_at(w, &rgb, body.box_x - 8, body.box_y + body.box_h / 2);
+        let body_px = most_different_px(w, h, &rgb, ink_rect(body), paper);
+        let body_c = glow_core::theme::contrast_u32(body_px, paper);
+        assert!(
+            body_c >= BODY_CONTRAST_MIN,
+            "长图卡片正文实拍 {body_c:.2}:1 < {BODY_CONTRAST_MIN}:1"
+        );
+
+        // 卡片左侧的 accent 竖线 vs 卡内纸面。
+        let bar_rect = BoxRect::new(116, body.box_y - 24, 8, 8);
+        let bar_px = most_different_px(w, h, &rgb, bar_rect, paper);
+        let bar_c = glow_core::theme::contrast_u32(bar_px, paper);
+        assert!(
+            bar_c >= GRAPHIC_CONTRAST_MIN,
+            "长图卡片装饰线实拍 {bar_c:.2}:1 < {GRAPHIC_CONTRAST_MIN}:1"
+        );
+    }
+
+    /// 样张导出：`cargo test -p glow-reading --features ui-test --locked quotecard -- --ignored dump_quotecard_shots`
+    #[test]
+    #[ignore = "需要时手动导出样张到 <worktree>/target/quotecard-shots/"]
+    fn dump_quotecard_shots() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/quotecard-shots");
+        std::fs::create_dir_all(&dir).expect("创建样张目录");
+        for (template, name) in [
+            (QuoteCardTemplate::Classic, "classic"),
+            (QuoteCardTemplate::PaperSlip, "paper-slip"),
+            (QuoteCardTemplate::Postcard, "postcard"),
+            (QuoteCardTemplate::Nightfall, "nightfall"),
+        ] {
+            let (bytes, _, _) = template_render(&template_card(QuoteCardStyle::Sky), template);
+            std::fs::write(dir.join(format!("{name}.png")), &bytes).expect("写样张");
+        }
+        let (bytes, _, _) = long_render(&long_draft(4));
+        std::fs::write(dir.join("long-4.png"), &bytes).expect("写长图样张");
+        println!("shots written to {}", dir.display());
+    }
 }
