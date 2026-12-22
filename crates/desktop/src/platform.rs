@@ -80,6 +80,38 @@ pub fn radio_origin() -> &'static str {
     }
 }
 
+/// Font files embedded once in the binary and shared by both WebViews (`/fonts/<file>` on the
+/// reader and radio protocols) and the native text system (`cx.text_system().add_fonts`).
+/// Sources, versions, checksums and licences: `assets/SOURCES.md` + `THIRD_PARTY_NOTICES.md`.
+pub const EMBEDDED_FONTS: &[(&str, &[u8])] = &[
+    (
+        "LXGWWenKaiLite-Regular.ttf",
+        include_bytes!("../../../assets/fonts/LXGWWenKaiLite-Regular.ttf"),
+    ),
+    (
+        "LXGWWenKaiLite-Medium.ttf",
+        include_bytes!("../../../assets/fonts/LXGWWenKaiLite-Medium.ttf"),
+    ),
+    (
+        "Newsreader16pt-Regular.ttf",
+        include_bytes!("../../../assets/fonts/Newsreader16pt-Regular.ttf"),
+    ),
+    (
+        "Newsreader16pt-Medium.ttf",
+        include_bytes!("../../../assets/fonts/Newsreader16pt-Medium.ttf"),
+    ),
+];
+
+/// Family name the embedded 霞鹜文楷 faces report to the native text system (nameID 16 / 1).
+pub const EMBEDDED_EDITORIAL_FAMILY: &str = "LXGW WenKai Lite";
+
+fn embedded_font(name: &str) -> Option<&'static [u8]> {
+    EMBEDDED_FONTS
+        .iter()
+        .find(|(file, _)| *file == name)
+        .map(|(_, bytes)| *bytes)
+}
+
 const RADIO_ALLOWED_ORIGINS: &[&str] = &[
     "http://glowradio.localhost",
     "https://glowradio.localhost",
@@ -167,6 +199,21 @@ fn build_radio_response(
         builder = builder.header(k, v);
     }
     builder.body(body).unwrap_or_else(|_| empty_500())
+}
+
+fn build_radio_font_response(
+    body: Cow<'static, [u8]>,
+    req_origin: Option<&str>,
+) -> wry::http::Response<Cow<'static, [u8]>> {
+    apply_cors_headers(
+        wry::http::Response::builder()
+            .status(200)
+            .header("Content-Type", "font/ttf")
+            .header("Cache-Control", "public, max-age=3600"),
+        req_origin,
+    )
+    .body(body)
+    .unwrap_or_else(|_| empty_500())
 }
 
 fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
@@ -422,6 +469,27 @@ fn radio_stage_builder(
                 return;
             }
 
+            // Embedded stage fonts (assets/fonts): same bytes the reader serves, cached for an hour
+            // so the lyric card does not re-read 14 MB on every reload.
+            if let Some(file_name) = path.strip_prefix("fonts/") {
+                let body = match embedded_font(file_name) {
+                    Some(bytes) if method != "HEAD" => Cow::Borrowed(bytes),
+                    Some(_) => Cow::Borrowed(&[][..]),
+                    None => {
+                        responder.respond(build_radio_response(
+                            404,
+                            "text/plain",
+                            Cow::Borrowed(&[][..]),
+                            req_origin.as_deref(),
+                            &[],
+                        ));
+                        return;
+                    }
+                };
+                responder.respond(build_radio_font_response(body, req_origin.as_deref()));
+                return;
+            }
+
             let (mime, data): (&str, Option<Cow<'static, [u8]>>) = match path.as_str() {
                 "radio.html" => (
                     "text/html; charset=utf-8",
@@ -598,7 +666,7 @@ fn reader_builder(
         .with_background_color(bg_rgba)
         .with_custom_protocol("glow".into(), move |_, request| {
             let path = request.uri().path().trim_start_matches('/');
-            let (mime, data): (&str, Option<Vec<u8>>) = match path {
+            let (mime, data): (&str, Option<Cow<'static, [u8]>>) = match path {
                 "index.html" => {
                     let raw = include_str!("../../../web/dist/index.html");
                     let dark_attr = if initial_dark { " data-dark=\"yes\"" } else { "" };
@@ -609,17 +677,35 @@ fn reader_builder(
                     let patched = raw
                         .replacen("<html ", &format!("<html{dark_attr} "), 1)
                         .replacen("</head>", &boot_style, 1);
-                    ("text/html; charset=utf-8", Some(patched.into_bytes()))
+                    (
+                        "text/html; charset=utf-8",
+                        Some(Cow::Owned(patched.into_bytes())),
+                    )
                 }
                 "reader.js" => (
                     "text/javascript; charset=utf-8",
-                    Some(include_bytes!("../../../web/dist/reader.js").to_vec()),
+                    Some(Cow::Borrowed(include_bytes!(
+                        "../../../web/dist/reader.js"
+                    ))),
                 ),
                 "reader.css" => (
                     "text/css; charset=utf-8",
-                    Some(include_bytes!("../../../web/dist/reader.css").to_vec()),
+                    Some(Cow::Borrowed(include_bytes!(
+                        "../../../web/dist/reader.css"
+                    ))),
                 ),
-                "book.epub" => ("application/epub+zip", book.get().cloned()),
+                "book.epub" => (
+                    "application/epub+zip",
+                    book.get().map(|bytes| Cow::Owned(bytes.clone())),
+                ),
+                // Embedded reading fonts (assets/fonts). Every chapter is its own iframe document,
+                // so they are cached for an hour instead of being re-read on each page turn.
+                _ if path.starts_with("fonts/") => {
+                    match embedded_font(&path["fonts/".len()..]) {
+                        Some(bytes) => ("font/ttf", Some(Cow::Borrowed(bytes))),
+                        None => ("text/plain", None),
+                    }
+                }
                 _ if path.starts_with("theme/") && glow_core::library::safe_path(path) => {
                     let local = root.join("themes").join(&path[6..]);
                     let allowed = local
@@ -636,7 +722,7 @@ fn reader_builder(
                     (
                         mime,
                         if allowed && ["ttf", "otf"].contains(&ext) {
-                            std::fs::read(local).ok()
+                            std::fs::read(local).ok().map(Cow::Owned)
                         } else {
                             None
                         },
@@ -644,13 +730,18 @@ fn reader_builder(
                 }
                 _ => ("text/plain", None),
             };
+            let cache_control = if path.starts_with("fonts/") {
+                "public, max-age=3600"
+            } else {
+                "no-store"
+            };
             wry::http::Response::builder()
                 .status(if data.is_some() { 200 } else { 404 })
                 .header("Content-Type", mime)
                 .header("Access-Control-Allow-Origin", origin())
-                .header("Cache-Control", "no-store")
+                .header("Cache-Control", cache_control)
                 .header("X-Content-Type-Options", "nosniff")
-                .body(Cow::Owned(data.unwrap_or_default()))
+                .body(data.unwrap_or(Cow::Borrowed(&[])))
                 .expect("constant headers")
         })
         .with_ipc_handler(move |request| {
@@ -789,5 +880,30 @@ impl AssetSource for Assets {
         paths.sort();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Explicit imports: a glob import here pulls in the `icon_assets!` expansion and makes the
+    // `#[test]` attribute blow the crate's macro recursion limit.
+    use super::{EMBEDDED_EDITORIAL_FAMILY, EMBEDDED_FONTS, embedded_font};
+
+    /// The bytes the WebViews fetch from `/fonts/<file>` must load into the native text system
+    /// and report the family names the shell asks for by name.
+    #[test]
+    fn embedded_fonts_load_into_cosmic_text() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        for entry in EMBEDDED_FONTS {
+            db.load_font_data(entry.1.to_vec());
+        }
+        let families: Vec<String> = db
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .collect();
+        assert!(families.iter().any(|name| name == EMBEDDED_EDITORIAL_FAMILY));
+        assert!(families.iter().any(|name| name == "Newsreader 16pt"));
+        assert!(embedded_font("LXGWWenKaiLite-Regular.ttf").is_some());
+        assert!(embedded_font("../../etc/passwd").is_none());
     }
 }

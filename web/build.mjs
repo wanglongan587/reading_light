@@ -1,5 +1,6 @@
 import { build } from 'esbuild';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 
 async function copyNormalizedLf(src, dst) {
   const raw = await readFile(src, 'utf8');
@@ -40,6 +41,13 @@ const epubDoctypeSubsetFix = {
 };
 
 await mkdir('dist', { recursive: true });
+// Embedded reading fonts. The desktop shell serves the same files from assets/fonts through its
+// custom protocol; dist/fonts keeps the static test server and any plain hosting path identical.
+const fontDir = path.join('..', 'assets', 'fonts');
+await mkdir(path.join('dist', 'fonts'), { recursive: true });
+for (const file of (await readdir(fontDir)).filter((name) => name.endsWith('.ttf')).sort()) {
+  await writeFile(path.join('dist', 'fonts', file), await readFile(path.join(fontDir, file)));
+}
 await build({ entryPoints: ['src/reader.ts'], bundle: true, outfile: 'dist/reader.js', format: 'iife', target: 'es2020', minify: true, legalComments: 'linked', plugins: [epubDoctypeSubsetFix] });
 await copyNormalizedLf('src/index.html', 'dist/index.html');
 await copyNormalizedLf('src/reader.css', 'dist/reader.css');

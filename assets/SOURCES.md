@@ -31,3 +31,20 @@
 | q44 | 春晓 / 孟浩然 | https://zh.wikisource.org/wiki/春曉 |
 
 《在林间，慢慢来》为本项目原创短篇，不冒充任何作家作品。回响中的古典原文与“微光回复”分别展示，回复不作为作者引文。
+
+# 内嵌字体来源
+
+核验日期：2026-12-22。文件原样取自上游发布包，未做子集化、未改字形、未改家族名；许可全文随字体存放于 `assets/fonts/OFL-*.txt`。
+
+| 文件 | 字体 / 版本 | 来源 | sha256 | 许可 |
+|---|---|---|---|---|
+| `fonts/LXGWWenKaiLite-Regular.ttf` | 霞鹜文楷 Lite Regular（v1.530，2026-10-17） | https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Regular.ttf | `f799a538a3355877e597a0ae04050e897932c9ae7689eb9227c2953c5dd549ea` | SIL OFL 1.1（`OFL-LXGWWenKai.txt`） |
+| `fonts/LXGWWenKaiLite-Medium.ttf` | 霞鹜文楷 Lite Medium（v1.530，2026-10-17） | https://github.com/lxgw/LxgwWenKai-Lite/releases/download/v1.530/LXGWWenKaiLite-Medium.ttf | `9282063131640c9558a102560cf6d6f8ecc4bb441e74f2bcff032ce4786238d0` | SIL OFL 1.1（`OFL-LXGWWenKai.txt`） |
+| `fonts/Newsreader16pt-Regular.ttf` | Newsreader 16pt Regular（`fonts/static/ttf`，仓库 master） | https://raw.githubusercontent.com/productiontype/Newsreader/master/fonts/static/ttf/Newsreader16pt-Regular.ttf | `0636887c9f72f77ce188f0b31029be58e65adae5a47e6d2887ad5020c2c75036` | SIL OFL 1.1（`OFL-Newsreader.txt`） |
+| `fonts/Newsreader16pt-Medium.ttf` | Newsreader 16pt Medium（`fonts/static/ttf`，仓库 master） | https://raw.githubusercontent.com/productiontype/Newsreader/master/fonts/static/ttf/Newsreader16pt-Medium.ttf | `ee2f66ee4c6c313acf211c952211f8c6c0c0d9fa6a17cd0ec0ceba13418b1aed` | SIL OFL 1.1（`OFL-Newsreader.txt`） |
+
+说明：
+
+- 选 Lite 版而非完整版：完整版 Regular + Medium 合计 51.7 MB，超出 50 MB 预算；Lite 是上游为「嵌入软件」准备的官方版本（剔除谚文与较不常用汉字），两个字重合计 27.7 MB。
+- 全部为 `glyf` 轮廓的静态 TTF，不含 CFF2 表；未使用可变字体。
+- 保留名称：霞鹜文楷的 OFL 保留「霞鹜 / 落霞孤鹜 / LXGW」。本项目分发的是未修改的原始文件，因此沿用原家族名；一旦改为子集或换格式，必须按 OFL 改用其他家族名。

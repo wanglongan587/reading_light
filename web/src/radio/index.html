@@ -7,6 +7,10 @@
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' blob: data:; connect-src 'self' blob:; worker-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'">
   <title>微光深夜电台</title>
   <link rel="stylesheet" href="radio.css">
+  <!-- The lyric card is set in the embedded 500-weight faces (assets/fonts); preloading them keeps
+       the first line from painting in a fallback face. Same-origin fonts still need crossorigin. -->
+  <link rel="preload" as="font" type="font/ttf" href="fonts/LXGWWenKaiLite-Medium.ttf" crossorigin>
+  <link rel="preload" as="font" type="font/ttf" href="fonts/Newsreader16pt-Medium.ttf" crossorigin>
 </head>
 <body>
   <canvas id="radio-canvas" aria-hidden="true"></canvas>
