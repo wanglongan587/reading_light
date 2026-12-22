@@ -1834,7 +1834,7 @@ impl ReadingApp {
                     self.notice = Some(self.tr("已移除这条书签。", "Bookmark removed.").into());
                 }
             }
-            Action::Locate(target) => self.locate_with_pulse(target, None, cx),
+            Action::Locate(target) => self.locate_with_pulse(target, None, window, cx),
             Action::CloseEcho => {
                 self.highlight_note_target = None;
                 self.echo_ai_preview = None;
@@ -3462,10 +3462,15 @@ impl ReadingApp {
 
 impl ReadingApp {
     /// 跳转到 `target`（CFI 或 href），并让书页在到达处把 `pulse` 文本脉冲一次。
+    ///
+    /// 抽屉默认照旧收起；唯一例外是**宽窗下的搜索抽屉**：正文仍在抽屉旁边，命中跳转后抽屉保持
+    /// 打开，读者可以连续点下一条命中（同一 1.5s 淡出窗口内的第二次带脉冲跳转因此可达）。窄窗
+    /// 抽屉会替换正文区域（DESIGN §2.2「容量」），仍收起抽屉让跳转结果可见。
     pub(super) fn locate_with_pulse(
         &mut self,
         target: String,
         pulse: Option<String>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let pulse = pulse
@@ -3487,7 +3492,14 @@ impl ReadingApp {
             },
             cx,
         );
-        self.drawer.clear();
+        if !self.keeps_drawer_open_on_locate(window) {
+            self.drawer.clear();
+        }
+    }
+
+    /// 跳转后是否保留当前抽屉：只有宽窗（正文与抽屉并排）下的搜索抽屉保持打开。
+    fn keeps_drawer_open_on_locate(&self, window: &Window) -> bool {
+        self.drawer == "search" && !self.is_narrow_reader(window)
     }
 
     /// 与 `act(Action::Locate(..))` 同构的跳转，但可以带上脉冲文本（搜索命中 / 书签）。
@@ -3505,7 +3517,7 @@ impl ReadingApp {
         self.modal_error = None;
         self.notice = None;
         self.notice_set_at = None;
-        self.locate_with_pulse(target, pulse, cx);
+        self.locate_with_pulse(target, pulse, window, cx);
         self.schedule_next_deadline_wakeup(window, cx);
         cx.notify();
     }

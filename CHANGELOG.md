@@ -4,6 +4,10 @@ All notable changes to **微光阅读 · Glow Reading** are documented in this f
 
 ## [Unreleased] · M2 书海
 
+### Fixed & Improved (2026-12-22, 搜索命中可连续跳转)
+
+- **点击搜索命中后抽屉保持打开，可连续点下一条**：`crates/desktop/src/app/actions.rs` 的 `locate_with_pulse()` 不再无条件 `self.drawer.clear()`，改为只在「当前不是搜索抽屉」或「窄窗（抽屉会替换正文区域，见 DESIGN §2.2 容量）」时收起抽屉。宽窗下正文与抽屉并排，命中跳转后搜索抽屉保持打开，读者可以在同一批结果里连续点下一条命中——同一 1.5s 淡出窗口内的第二次带脉冲 `locate` 因此在真实窗口可达（此前被「跳转即收起抽屉」的产品契约挡死）。目录 / 划线 / 书签 / 伴读引用等其余跳转与窄窗行为一字未改；Bridge、`pulse` 字段、状态与 schema 版本零改动。`crates/desktop/src/app/tests.rs` 的 `search_results_group_by_chapter_highlight_hits_and_count` 期望同步调整：宽窗点击命中后 `app.drawer == "search"`、第二次点击仍发出带查询词脉冲的 `locate`、窄窗（1024×720）点击命中仍收起抽屉；`cargo test -p glow-reading --features ui-test --locked` 172 passed / 0 failed。
+
 ### Added & Improved (2026-12-21, 书海「只看典籍（维基文库）」筛选)
 
 - **书海结果区新增默认关、可逆、仅会话的「只看典籍（维基文库）」筛选**：`crates/core/src/online.rs` 的 `BookSummary` 新增可选字段 `book_like: Option<bool>`（`#[serde(default, skip_serializing_if = "Option::is_none")]`），只有中文维基文库检索命中按既有 `WikisourceHitTier` 写入（`BookLike` → `Some(true)`，`Neutral` / `NonBookDocument` → `Some(false)`）；其它来源、详情与旧缓存 JSON 缺省为 `None`（配套反序列化兼容单测）。`crates/desktop/src/app/shelf.rs` 结果头新增开关：默认关时全部条目与既有行为完全一致；打开后只隐藏 `provider == wikisource && book_like == Some(false)` 的行，其它来源永不隐藏，并显示「已隐藏 N 条非典籍条目 · 显示全部」/「Hidden N non-classic entries · Show all」（N 为当前来源范围实际隐藏条数），点击提示即一键恢复全部；界面不解析摘要里的「（可能非书籍条目）」标记字符串；保留原始行索引与焦点句柄。筛选状态只保存在 `ReadingApp.online_classics_only` 内存会话中（`crates/desktop/src/app/mod.rs` 仅新增该字段与 `false` 初始化），不写入 `state.json`、不升 `CURRENT_STATE_VERSION` / `SCHEMA_VERSION`、不改 Bridge。

@@ -2,6 +2,12 @@
 
 日期：2026-11-14。环境：Windows x64、Rust 1.96.1 MSVC、GPUI Kit 0.9.0、WebView2、Microsoft Edge Playwright 通道。测试数据均位于 `target/` 隔离目录。书籍兼容验证使用隔离副本，真实 AI 验证只发送专门编写的测试文字，不发送个人书库或历史心情。
 
+## 2026-12-22 搜索命中连续跳转（抽屉保持打开）
+
+- 点击搜索命中后，**宽窗**下搜索抽屉保持打开（正文仍在抽屉旁边），可连续点下一条命中；**窄窗**（抽屉替换正文区域）仍收起抽屉露出跳转结果；目录 / 划线 / 书签 / 伴读引用等其余跳转照旧收起。
+- 桌面 ui-test `search_results_group_by_chapter_highlight_hits_and_count` 覆盖「宽窗点击命中后 `drawer == "search"` + 第二次点击仍发出带查询词脉冲的 `locate` + 窄窗 1024×720 仍收起」；`cargo test -p glow-reading --features ui-test --locked` 172 passed / 0 failed。
+- 上文 0.1.5 记录里的「点击命中项直接回书页」在宽窗下现在是「跳到对应段落并保留搜索抽屉」，不再隐含收起抽屉。
+
 ## 2026-12-01 勘误与测试基建修复（issues #10–#14）
 
 - 0.1.4 中“已配置实际《百年孤独》及损坏 spine 样本，无跳过”仅为本机手工设置 `GLOW_TEST_BOOK` / `GLOW_TEST_BROKEN_SPINE` 的结果，CI 从未运行这两条回归（#11）。现已由 `crates/core/examples/fixtures.rs` 确定性合成 `legacy-spine.epub`（全屏封面 spine + 5 个原创公版风格章节）与 `broken-spine.epub`（首 spine 项缺失文件、nav 完整）替代：默认零环境变量 `npx playwright test` 为 **22 passed, 0 skipped**，CI 三平台同样运行；环境变量仍可覆盖为自备真实书。

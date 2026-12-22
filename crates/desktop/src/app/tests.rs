@@ -12163,7 +12163,7 @@ fn search_results_group_by_chapter_highlight_hits_and_count(cx: &mut TestAppCont
         .expect("first search hit laid out");
     assert!(f32::from(first_hit.size.height) >= 32.0);
 
-    // 点击条目 → locate(cfi) 并收起抽屉。
+    // 点击条目 → locate(cfi)；宽窗下正文仍在抽屉旁边，搜索抽屉保持打开，读者可以接着点下一条命中。
     app.update_in(cx, |app, _, _| app.sent_commands.clear());
     cx.simulate_click(first_hit.center(), Modifiers::default());
     app.read_with(cx, |app, _| {
@@ -12172,7 +12172,53 @@ fn search_results_group_by_chapter_highlight_hits_and_count(cx: &mut TestAppCont
             _ => None,
         });
         assert_eq!(located.as_deref(), Some("epubcfi(/6/2!/4/2)"));
-        assert!(app.drawer.is_empty());
+        assert_eq!(
+            app.drawer, "search",
+            "宽窗点击命中后搜索抽屉必须保持打开，才能连续点下一条"
+        );
+    });
+
+    // 连续点下一条：同一批结果里的第二次点击仍发出带查询词脉冲的 locate，抽屉依旧不收起。
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let second_hit = cx
+        .debug_bounds("search-hit-1")
+        .expect("second search hit laid out");
+    app.update_in(cx, |app, _, _| app.sent_commands.clear());
+    cx.simulate_click(second_hit.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        let located = app.sent_commands.iter().rev().find_map(|cmd| match cmd {
+            BridgeCommand::Locate { cfi, pulse, .. } => Some((cfi.clone(), pulse.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            located,
+            Some((
+                Some("epubcfi(/6/4!/4/2)".to_owned()),
+                Some("微光".to_owned())
+            )),
+            "第二次点击必须再次发出带查询词脉冲的 locate"
+        );
+        assert_eq!(app.drawer, "search");
+    });
+
+    // 窄窗下抽屉会替换正文区域：点击命中仍收起抽屉，让跳转结果可见。
+    cx.simulate_window_resize(cx.window_handle(), size(px(1024.), px(720.)));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let narrow_hit = cx
+        .debug_bounds("search-hit-0")
+        .expect("narrow search hit laid out");
+    app.update_in(cx, |app, _, _| app.sent_commands.clear());
+    cx.simulate_click(narrow_hit.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        let located = app.sent_commands.iter().rev().find_map(|cmd| match cmd {
+            BridgeCommand::Locate { cfi, .. } => cfi.clone(),
+            _ => None,
+        });
+        assert_eq!(located.as_deref(), Some("epubcfi(/6/2!/4/2)"));
+        assert!(
+            app.drawer.is_empty(),
+            "窄窗点击命中后必须收起抽屉，否则正文被抽屉盖住"
+        );
     });
 }
 
