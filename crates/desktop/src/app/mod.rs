@@ -1,5 +1,6 @@
 mod actions;
 mod features;
+mod journey;
 mod modals;
 mod mood_journal;
 mod prewarm;
@@ -209,6 +210,7 @@ pub(super) enum Page {
     Radio,
     Journal,
     Themes,
+    Journey,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +296,8 @@ enum Action {
     SubmitMood,
     CancelMood,
     OpenBreathingRoom,
+    /// 进入「阅读旅程」阶段回顾页（R15 §S2；入口：手账更多 / Ctrl+K）。
+    OpenJourney,
     ToggleBreathing,
     ToggleTimerPicker,
     CloseTimerPicker,
@@ -1140,6 +1144,7 @@ pub struct ReadingApp {
     quote_card_companion_bound: Option<ReadPositionKey>,
     last_discarded_ai_reason: Option<String>,
     mood_scroll: ScrollHandle,
+    journey: journey::JourneyState,
     journal_breathing_open: bool,
     mood: String,
     mood_input: Entity<TextareaState>,
@@ -1962,6 +1967,7 @@ impl ReadingApp {
             quote_card_companion_bound: None,
             last_discarded_ai_reason: None,
             mood_scroll: ScrollHandle::new(),
+            journey: journey::JourneyState::new(),
             journal_breathing_open: false,
             mood: String::new(),
             mood_input,
@@ -4086,6 +4092,9 @@ impl ReadingApp {
             Page::Radio => {
                 self.page = Page::Shelf;
             }
+            Page::Journey => {
+                self.page = Page::Shelf;
+            }
         }
         self.page_transition_at = Instant::now();
         self.install_native_theme(cx);
@@ -4110,6 +4119,11 @@ impl ReadingApp {
         false
     }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 旅程页没有子层，Esc 直接原路返回并恢复手账滚动位置。
+        if self.page == Page::Journey {
+            self.return_from_journey(window, cx);
+            return;
+        }
         // 书海层（最顶层优先）：来源笺 → 信笺（还焦原行）→ 清搜索 → 才轮到收找书。
         if self.page == Page::Shelf && self.shelf_tab == ShelfTab::Online {
             if self.online_source_sheet_open {
@@ -4615,6 +4629,7 @@ impl Render for ReadingApp {
             Page::Radio => self.radio_page(window, cx),
             Page::Journal => self.journal(cx),
             Page::Themes => self.theme_page(cx),
+            Page::Journey => self.journey(cx),
         };
         if self.pending_page_report.is_some() {
             let target = self.pending_page_report.take();

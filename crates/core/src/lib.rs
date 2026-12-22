@@ -11,6 +11,7 @@ pub mod exporter;
 pub mod formats;
 pub mod i18n;
 pub mod journal_prompts;
+pub mod journey;
 pub mod library;
 pub mod model;
 #[cfg(feature = "network")]
