@@ -183,8 +183,53 @@ pub enum BridgeCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         chapter: Option<String>,
+        // Optional "正在读" bar payload. Absent fields keep the pre-v1.1 behaviour: highlight only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        index: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        total: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        state: Option<TtsPlayState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        rate: Option<f32>,
+        /// Gentle, non-blocking hint (skipped sentence, synthesis slower than playback, …).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        hint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        sleep_remaining_secs: Option<u32>,
     },
     TtsClear {},
+}
+
+/// Playback state carried by `TtsHighlight.state`; drives the "正在读" bar icon only.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsPlayState {
+    Playing,
+    Paused,
+    Loading,
+}
+
+/// Control actions sent by the in-page "正在读" bar. Optional event variant: a host that does not
+/// know `tts_control` rejects it in `parse_event` and drops it without side effects.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TtsControlAction {
+    PlayPause,
+    Prev,
+    Next,
+    RateUp,
+    RateDown,
+    Close,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -288,6 +333,9 @@ pub enum BridgeEvent {
         action: ZenAction,
     },
     Escape {},
+    TtsControl {
+        action: TtsControlAction,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -504,6 +552,8 @@ pub fn render_typescript_bindings() -> String {
         ReaderMode::decl(&cfg),
         EdgePosition::decl(&cfg),
         ZenAction::decl(&cfg),
+        TtsPlayState::decl(&cfg),
+        TtsControlAction::decl(&cfg),
         BridgeTheme::decl(&cfg),
         BridgeHighlight::decl(&cfg),
         TocEntry::decl(&cfg),
@@ -597,6 +647,7 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
         "location" => &["kind", "cfi", "chapter", "progress"],
         "toc" => &["kind", "entries"],
         "search" => &["kind", "text", "results", "search_id", "cancelled"],
+        "tts_control" => &["kind", "action"],
         _ => anyhow::bail!("未知消息类型"),
     };
     for key in map.keys() {
@@ -681,6 +732,7 @@ pub fn parse_event(input: &str, session: &str) -> Result<BridgeEventEnvelope> {
             ensure!(text.len() <= 16_384, "内容过长");
         }
         BridgeEvent::ZenAction { .. } => {}
+        BridgeEvent::TtsControl { .. } => {}
     }
 
     Ok(BridgeEventEnvelope {
@@ -1077,6 +1129,12 @@ mod tests {
             BridgeCommand::TtsHighlight {
                 text: "今天有些疲惫。".into(),
                 chapter: Some("第一章".into()),
+                index: None,
+                total: None,
+                state: None,
+                rate: None,
+                hint: None,
+                sleep_remaining_secs: None,
             },
             BridgeCommand::TtsClear {},
         ];
@@ -1161,8 +1219,11 @@ mod tests {
                 action: ZenAction::ExitFocus,
             },
             BridgeEvent::Escape {},
+            BridgeEvent::TtsControl {
+                action: TtsControlAction::PlayPause,
+            },
         ];
-        assert_eq!(events.len(), 15);
+        assert_eq!(events.len(), 16);
 
         for (idx, event) in events.into_iter().enumerate() {
             let envelope = BridgeEventEnvelope {
@@ -1418,5 +1479,103 @@ mod tests {
         let ts = render_typescript_bindings();
         assert!(ts.contains("export const RADIO_TELEMETRY_LEN = 35 as const;"));
         assert!(ts.contains("export const RADIO_TELEMETRY_INDEX ="));
+    }
+    /// 新增的「正在读」条字段全部可选：旧宿主只发 `text`（+`chapter`）时，序列化结果里不出现
+    /// 任何新字段，旧形状的 JSON 仍能解析，行为与 v1 完全一致。
+    #[test]
+    fn tts_highlight_optional_fields_default_and_tts_control_event_parses() {
+        let envelope = BridgeCommandEnvelope {
+            version: BRIDGE_PROTOCOL_VERSION,
+            session: "s".into(),
+            request_id: 1,
+            command: BridgeCommand::TtsHighlight {
+                text: "晚安。".into(),
+                chapter: None,
+                index: None,
+                total: None,
+                state: None,
+                rate: None,
+                hint: None,
+                sleep_remaining_secs: None,
+            },
+        };
+        let json = serde_json::to_string(&envelope).unwrap();
+        for absent in [
+            "index",
+            "total",
+            "state",
+            "rate",
+            "hint",
+            "sleep_remaining_secs",
+        ] {
+            assert!(
+                !json.contains(absent),
+                "unexpected field {absent} in {json}"
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<BridgeCommandEnvelope>(&json).unwrap(),
+            envelope
+        );
+
+        let legacy = r#"{"version":1,"session":"s","request_id":2,"kind":"tts_highlight","text":"晚安。","chapter":"第一章"}"#;
+        let parsed: BridgeCommandEnvelope = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed.command,
+            BridgeCommand::TtsHighlight {
+                text: "晚安。".into(),
+                chapter: Some("第一章".into()),
+                index: None,
+                total: None,
+                state: None,
+                rate: None,
+                hint: None,
+                sleep_remaining_secs: None,
+            }
+        );
+
+        let full = BridgeCommand::TtsHighlight {
+            text: "晚安。".into(),
+            chapter: Some("第一章".into()),
+            index: Some(3),
+            total: Some(120),
+            state: Some(TtsPlayState::Paused),
+            rate: Some(1.25),
+            hint: Some("跳过一句".into()),
+            sleep_remaining_secs: Some(90),
+        };
+        let full_json = serde_json::to_string(&full).unwrap();
+        assert!(full_json.contains(r#""state":"paused""#));
+        assert_eq!(
+            serde_json::from_str::<BridgeCommand>(&full_json).unwrap(),
+            full
+        );
+
+        assert_eq!(
+            parse_event(
+                r#"{"version":1,"session":"s","request_id":3,"kind":"tts_control","action":"play_pause"}"#,
+                "s"
+            )
+            .unwrap()
+            .event,
+            BridgeEvent::TtsControl {
+                action: TtsControlAction::PlayPause
+            }
+        );
+        // 未知动作与多余字段一律拒绝（等同旧宿主丢弃无法解析的事件）。
+        assert!(
+            parse_event(
+                r#"{"version":1,"session":"s","request_id":4,"kind":"tts_control","action":"explode"}"#,
+                "s"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_event(
+                r#"{"version":1,"session":"s","request_id":5,"kind":"tts_control","action":"close","extra":1}"#,
+                "s"
+            )
+            .is_err()
+        );
     }
 }

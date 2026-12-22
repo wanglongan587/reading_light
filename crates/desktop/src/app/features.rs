@@ -2,6 +2,9 @@ use super::*;
 use crate::soundscape::MIXER_RECIPES;
 use glow_core::{book_context, model::CompanionCitationIssue};
 
+/// 「正在读」条的倍速步长（R05 §1：0.5–2.0，步长 0.05）。
+const TTS_RATE_STEP: f32 = 0.05;
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct CompletionUiState {
     pub book_id: String,
@@ -550,10 +553,53 @@ impl ReadingApp {
             .get_or_insert_with(move || tts::TtsPlayer::new_with_notifier(Some(notifier)))
     }
 
+    /// 睡眠定时余量（秒）；未开定时或未开「随静读计时停播」时为 `None`（状态条不显示余量）。
+    pub(super) fn tts_sleep_remaining_secs(&self) -> Option<u32> {
+        if !self.store.state.tts.sleep_with_timer {
+            return None;
+        }
+        let started = self.focus_timer_started?;
+        let total = self.focus_timer_total_secs as u64;
+        Some(total.saturating_sub(started.elapsed().as_secs()) as u32)
+    }
+
+    /// 「正在读」状态条控件的上行动作（`BridgeEvent::TtsControl`）。
+    /// 只做分发：行为全部复用既有的 Tts* 动作。
+    pub(super) fn handle_tts_control(
+        &mut self,
+        action: TtsControlAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let result = match action {
+            TtsControlAction::PlayPause => self.perform_feature(Action::TtsPauseResume, window, cx),
+            TtsControlAction::Prev => self.perform_feature(Action::TtsPrev, window, cx),
+            TtsControlAction::Next => self.perform_feature(Action::TtsNext, window, cx),
+            TtsControlAction::RateUp => {
+                let next = self.store.state.tts.rate + TTS_RATE_STEP;
+                self.perform_feature(Action::TtsRate(next), window, cx)
+            }
+            TtsControlAction::RateDown => {
+                let next = self.store.state.tts.rate - TTS_RATE_STEP;
+                self.perform_feature(Action::TtsRate(next), window, cx)
+            }
+            TtsControlAction::Close => self.perform_feature(Action::TtsStop, window, cx),
+        };
+        if let Err(err) = result {
+            self.error = Some(err.to_string());
+            cx.notify();
+        }
+    }
+
     pub(super) fn tick_features(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 0. Commit any expired 5-second Journal deferred-delete deadlines cleanly
         if self.commit_due_journal_deletes() {
             cx.notify();
+        }
+
+        // 0b. 「正在读」条控件（BridgeEvent::TtsControl）在这里分发。
+        if let Some(action) = self.tts_pending_control.take() {
+            self.handle_tts_control(action, window, cx);
         }
 
         // 1. Poll Spoiler-Free AI Companion generation
@@ -772,44 +818,72 @@ impl ReadingApp {
         // 5. Poll audiobook TTS status, WebView synced sentence highlight, & soundscape ducking
         if let Some(player) = &self.tts_player {
             let next_status = player.status();
+            let next_extra = player.extra();
             let changed = next_status.active != self.tts_status.active
                 || next_status.paused != self.tts_status.paused
                 || next_status.loading != self.tts_status.loading
                 || next_status.segment_index != self.tts_status.segment_index
                 || next_status.error != self.tts_status.error
-                || next_status.engine_label != self.tts_status.engine_label;
+                || next_status.engine_label != self.tts_status.engine_label
+                || next_extra != self.tts_extra;
+            // 单段失败只是跳过（提示走状态条）；只有整本书停下来才升到宿主错误条。
             if let Some(err) = next_status.error.clone()
+                && !next_status.active
                 && self.tts_status.error.as_deref() != Some(err.as_str())
             {
                 self.error = Some(err);
             }
             self.tts_status = next_status;
+            self.tts_extra = next_extra;
             let should_duck = self.tts_status.active
                 && !self.tts_status.paused
                 && self.store.state.tts.duck_soundscape;
-            if should_duck != self.tts_ducking_applied {
-                self.tts_ducking_applied = should_duck;
+            let duck_now = self.tts_duck_envelope.update(should_duck, Instant::now());
+            if duck_now != self.tts_ducking_applied {
+                self.tts_ducking_applied = duck_now;
                 if let Some((_, _, Some(handle))) = &self.audio {
-                    handle.set_ducking(should_duck);
+                    handle.set_ducking(duck_now);
                 }
             }
-            if self.tts_status.active && !self.tts_status.paused {
-                let seg_idx = self.tts_status.segment_index;
-                if self.tts_last_synced_segment != Some(seg_idx)
+            // 「正在读」状态条：只有状态指纹变了才重发（同一句不重复推，避免无谓滚动）。
+            if self.tts_status.active {
+                let state = if self.tts_status.paused {
+                    Some(TtsPlayState::Paused)
+                } else if self.tts_status.loading {
+                    Some(TtsPlayState::Loading)
+                } else {
+                    Some(TtsPlayState::Playing)
+                };
+                let rate = self.store.state.tts.rate.clamp(0.5, 2.0);
+                let sleep_remaining_secs = self.tts_sleep_remaining_secs();
+                let sync = tts::TtsBarSync {
+                    index: self.tts_status.segment_index,
+                    state,
+                    rate_bits: rate.to_bits(),
+                    hint: self.tts_extra.hint.clone(),
+                    sleep_remaining_secs,
+                };
+                if self.tts_last_synced_segment.as_ref() != Some(&sync)
                     && !self.tts_status.current_text.trim().is_empty()
                 {
                     let sentence = self.tts_status.current_text.clone();
                     let chapter = self.tts_status.chapter_title.clone();
-                    self.tts_last_synced_segment = Some(seg_idx);
+                    self.tts_last_synced_segment = Some(sync);
                     self.send(
                         BridgeCommand::TtsHighlight {
                             text: sentence,
                             chapter: Some(chapter),
+                            index: Some(self.tts_status.segment_index as u32),
+                            total: Some(self.tts_status.total_segments as u32),
+                            state,
+                            rate: Some(rate),
+                            hint: self.tts_extra.hint.clone(),
+                            sleep_remaining_secs,
                         },
                         cx,
                     );
                 }
-            } else if !self.tts_status.active && self.tts_last_synced_segment.is_some() {
+            } else if self.tts_last_synced_segment.is_some() {
                 self.tts_last_synced_segment = None;
                 self.send(BridgeCommand::TtsClear {}, cx);
             }
@@ -1728,10 +1802,7 @@ impl ReadingApp {
                 self.tts_status.active = false;
                 self.tts_status.paused = false;
                 self.tts_status.loading = false;
-                if let Some((_, _, Some(handle))) = &self.audio {
-                    handle.set_ducking(false);
-                }
-                self.tts_ducking_applied = false;
+                // 声景压低的恢复交给 tts_duck_envelope（停止后延迟恢复，避免句间抽走又弹回）。
                 self.notice = Some("已停止听书。".into());
             }
             Action::TtsPrev => {
@@ -1798,12 +1869,23 @@ impl ReadingApp {
                 self.notice = Some(format!("听书音色已切换为「{label}」。"));
             }
             Action::TtsRate(rate) => {
-                self.store.state.tts.rate = rate.clamp(0.5, 2.0);
+                self.store.state.tts.rate = (rate.clamp(0.5, 2.0) * 100.0).round() / 100.0;
                 self.save();
-                self.notice = Some(format!(
-                    "朗读语速已设为 {:.2}x（下一段生效或重新点击开始）。",
-                    self.store.state.tts.rate
-                ));
+                if self.tts_status.active
+                    && let Some(p) = &self.tts_player
+                {
+                    // 正在朗读时立即按新语速重新合成当前句（音高不变）。
+                    p.set_rate(self.store.state.tts.rate);
+                    self.notice = Some(format!(
+                        "朗读语速已设为 {:.2}x，当前句已按新语速重新合成。",
+                        self.store.state.tts.rate
+                    ));
+                } else {
+                    self.notice = Some(format!(
+                        "朗读语速已设为 {:.2}x（开始朗读后生效）。",
+                        self.store.state.tts.rate
+                    ));
+                }
             }
             Action::TtsToggleDuck => {
                 self.store.state.tts.duck_soundscape = !self.store.state.tts.duck_soundscape;

@@ -34,7 +34,7 @@ use glow_core::{
         BRIDGE_PROTOCOL_VERSION, BridgeCommand, BridgeCommandEnvelope, BridgeEvent,
         BridgeHighlight, BridgeTheme, EdgePosition, RADIO_TELEMETRY_LEN, RadioBridgeCommand,
         RadioBridgeCommandEnvelope, RadioBridgeEvent, RadioBridgeState, RadioStationSummary,
-        RadioUiAction, ReaderMode, SearchHit, TocEntry, ZenAction,
+        RadioUiAction, ReaderMode, SearchHit, TocEntry, TtsControlAction, TtsPlayState, ZenAction,
     },
     catalog, clipper, diagnostics, dictionary, e2ee, echo, exporter, i18n,
     model::themes,
@@ -1334,7 +1334,13 @@ pub struct ReadingApp {
     /// 最近一次交给播放器的片段表（带章节内字符偏移），换音色重新分句时用它生成 CFI 锚点。
     tts_segments: Vec<glow_core::book_context::TtsSegment>,
     tts_ducking_applied: bool,
-    tts_last_synced_segment: Option<usize>,
+    tts_last_synced_segment: Option<tts::TtsBarSync>,
+    /// 状态条/容错附加信息（跳过计数、降级提示）。
+    tts_extra: tts::TtsExtra,
+    /// 声景压低的时间策略：朗读时立刻压低，停止后延迟恢复。
+    tts_duck_envelope: tts::DuckEnvelope,
+    /// 正文「正在读」条发来的控件动作（事件泵在 actions.rs 里只入队，分发在 tick_features）。
+    tts_pending_control: Option<TtsControlAction>,
     tts_api_base_input: Entity<InputState>,
     tts_model_input: Entity<InputState>,
     ai_base_url_input: Entity<InputState>,
@@ -2115,6 +2121,9 @@ impl ReadingApp {
             tts_segments: Vec::new(),
             tts_ducking_applied: false,
             tts_last_synced_segment: None,
+            tts_extra: tts::TtsExtra::default(),
+            tts_duck_envelope: tts::DuckEnvelope::default(),
+            tts_pending_control: None,
             tts_api_base_input,
             tts_model_input,
             ai_base_url_input,

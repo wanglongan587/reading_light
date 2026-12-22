@@ -1,5 +1,5 @@
 import ePub, { EpubCFI } from 'epubjs';
-import type { BridgeCommand, BridgeCommandEnvelope, BridgeEvent, BridgeEventEnvelope, BridgeHighlight, BridgeTheme, ReaderMode, ZenAction } from './bridge.generated';
+import type { BridgeCommand, BridgeCommandEnvelope, BridgeEvent, BridgeEventEnvelope, BridgeHighlight, BridgeTheme, ReaderMode, TtsControlAction, ZenAction } from './bridge.generated';
 
 /** Host → WebView payload; the discriminated union is generated from the Rust contract. */
 type Command = BridgeCommandEnvelope;
@@ -1585,6 +1585,13 @@ async function prepareContent(content:any){
 }
 function onKey(e:KeyboardEvent){
  if(e.key==='Escape'){
+  // 「正在读」条可见时 Esc 关闭它（停止朗读），不叠加宿主 escape。
+  if(ttsBarVisible){
+   e.preventDefault();
+   sendTtsControl('close');
+   hideTtsBar();
+   return;
+  }
   if(isManualPopoverOpen(footnoteCard)){
    e.preventDefault();
    closeFootnoteCard();
@@ -2993,7 +3000,106 @@ function findSentenceInDocument(doc:Document, needleRaw:string){
  }
  return null;
 }
-function applyTtsAnnotation(cfi:string, scrollRange?:Range){
+// ── 「正在读」条与逐句跟随 ────────────────────────────────────────────────
+type TtsHighlightCommand=Extract<BridgeCommand,{kind:'tts_highlight'}>;
+const ttsBar=document.querySelector<HTMLElement>('#tts-bar');
+const ttsBarText=document.querySelector<HTMLElement>('#tts-bar-text');
+const ttsBarPlay=document.querySelector<HTMLButtonElement>('#tts-bar-play');
+const ttsBarPrev=document.querySelector<HTMLButtonElement>('#tts-bar-prev');
+const ttsBarNext=document.querySelector<HTMLButtonElement>('#tts-bar-next');
+const ttsBarRate=document.querySelector<HTMLElement>('#tts-bar-rate');
+const ttsBarRateUp=document.querySelector<HTMLButtonElement>('#tts-bar-rate-up');
+const ttsBarRateDown=document.querySelector<HTMLButtonElement>('#tts-bar-rate-down');
+const ttsBarSleep=document.querySelector<HTMLElement>('#tts-bar-sleep');
+const ttsBarHint=document.querySelector<HTMLElement>('#tts-bar-hint');
+const ttsBarClose=document.querySelector<HTMLButtonElement>('#tts-bar-close');
+let ttsBarVisible=false;
+// 用户手动滚动 / 触摸之后，自动跟随暂停这么久（毫秒），期间只换高亮不滚动。
+const TTS_FOLLOW_PAUSE_MS=4000;
+let ttsFollowPausedUntil=0;
+let ttsLastSentence='';
+const ttsFollowDocs=new WeakSet<Document>();
+function pauseTtsFollow(){ttsFollowPausedUntil=performance.now()+TTS_FOLLOW_PAUSE_MS;}
+function bindTtsFollowDoc(doc:Document){
+ if(!doc||ttsFollowDocs.has(doc))return;
+ ttsFollowDocs.add(doc);
+ doc.addEventListener('wheel',pauseTtsFollow,{passive:true});
+ doc.addEventListener('touchstart',pauseTtsFollow,{passive:true});
+}
+// 正在选区时不滚动、不换页：朗读跟随不能打断用户正在做的选区操作。
+// 正文在 iframe 里，所以要逐个内容文档看，不能只看宿主文档。
+function ttsHasLiveSelection(){
+ if(draggingSelection)return true;
+ try{
+  for(const content of rendition?.getContents?.()??[]){
+   const sel=content?.document?.getSelection?.();
+   if(sel&&!sel.isCollapsed)return true;
+  }
+  const sel=window.getSelection();
+  return Boolean(sel&&!sel.isCollapsed);
+ }catch{return false;}
+}
+function ttsAutoFollowAllowed(){
+ if(performance.now()<ttsFollowPausedUntil)return false;
+ return !ttsHasLiveSelection();
+}
+function sendTtsControl(action:TtsControlAction){send({kind:'tts_control',action});}
+function showTtsBar(){
+ if(!ttsBar)return;
+ ttsBar.hidden=false;
+ ttsBar.classList.add('is-visible');
+ ttsBarVisible=true;
+}
+function hideTtsBar(){
+ if(!ttsBar)return;
+ ttsBar.classList.remove('is-visible');
+ ttsBar.hidden=true;
+ ttsBarVisible=false;
+}
+function formatSleepRemaining(secs:number){
+ const m=Math.floor(secs/60),s=Math.floor(secs%60);
+ return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+}
+function updateTtsBar(cmd:TtsHighlightCommand){
+ if(!ttsBar)return;
+ const sentence=(cmd.text||'').trim();
+ if(ttsBarText){
+  ttsBarText.textContent=sentence||cmd.chapter||'';
+  ttsBarText.title=cmd.chapter||'';
+ }
+ const playing=(cmd.state??'playing')==='playing';
+ if(ttsBarPlay){
+  ttsBarPlay.dataset.state=playing?'playing':'paused';
+  const label=playing?'暂停朗读 / Pause reading':'播放朗读 / Play reading';
+  ttsBarPlay.setAttribute('aria-label',label);
+  ttsBarPlay.setAttribute('title',label);
+ }
+ if(ttsBarRate&&typeof cmd.rate==='number'){
+  const label=`${cmd.rate.toFixed(2)}×`;
+  if(ttsBarRate.textContent!==label)ttsBarRate.textContent=label;
+ }
+ if(ttsBarSleep){
+  if(typeof cmd.sleep_remaining_secs==='number'){
+   const label=formatSleepRemaining(cmd.sleep_remaining_secs);
+   if(ttsBarSleep.textContent!==label)ttsBarSleep.textContent=label;
+   ttsBarSleep.hidden=false;
+  }else{
+   ttsBarSleep.hidden=true;
+  }
+ }
+ if(ttsBarHint){
+  const hint=cmd.hint??'';
+  if(ttsBarHint.textContent!==hint)ttsBarHint.textContent=hint;
+ }
+ showTtsBar();
+}
+ttsBarPlay?.addEventListener('click',()=>sendTtsControl('play_pause'));
+ttsBarPrev?.addEventListener('click',()=>sendTtsControl('prev'));
+ttsBarNext?.addEventListener('click',()=>sendTtsControl('next'));
+ttsBarRateUp?.addEventListener('click',()=>sendTtsControl('rate_up'));
+ttsBarRateDown?.addEventListener('click',()=>sendTtsControl('rate_down'));
+ttsBarClose?.addEventListener('click',()=>{sendTtsControl('close');hideTtsBar();});
+function applyTtsAnnotation(cfi:string, scrollRange?:Range, allowScroll=true){
  clearTtsHighlight();
  if(!rendition||!cfi)return;
  const dark=isDarkTheme();
@@ -3008,33 +3114,47 @@ function applyTtsAnnotation(cfi:string, scrollRange?:Range){
   );
   ttsActiveCfi=cfi;
  }catch{}
- if(scrollRange){
+ if(!scrollRange||!allowScroll||!ttsAutoFollowAllowed())return;
+ try{
+  // 正文在 iframe 里，可见区域是宿主的阅读容器：先把句子坐标折回宿主文档再判断。
+  const doc=scrollRange.startContainer.ownerDocument;
+  const frame=doc?.defaultView?.frameElement as HTMLElement|null|undefined;
+  const rect=scrollRange.getBoundingClientRect();
+  const frameRect=frame?.getBoundingClientRect();
+  const top=(frameRect?.top??0)+rect.top;
+  const bottom=(frameRect?.top??0)+rect.bottom;
+  const containerRect=reader.getBoundingClientRect();
+  const containerH=containerRect.height||reader.clientHeight||0;
+  // 当前句中心距可见区域中心超过 40% 可见高度才滚动，避免每句都跳。
+  if(containerH&&Math.abs((top+bottom)/2-(containerRect.top+containerRect.bottom)/2)<=containerH*0.4)return;
   const el=scrollRange.startContainer.nodeType===Node.ELEMENT_NODE
    ?(scrollRange.startContainer as Element)
    :scrollRange.startContainer.parentElement;
-  try{
-   el?.scrollIntoView({behavior:theme?.reduced_motion?'auto':'smooth',block:'center'});
-  }catch{}
- }
+  el?.scrollIntoView({behavior:theme?.reduced_motion?'auto':'smooth',block:'center'});
+ }catch{}
 }
-async function highlightTtsSentence(sentence:string){
+async function highlightTtsSentence(sentence:string, allowScroll=true){
  if(!rendition||!book||!sentence.trim()){clearTtsHighlight();return;}
+ const follow=allowScroll&&ttsAutoFollowAllowed();
  for(const content of rendition.getContents()){
   try{
+   bindTtsFollowDoc(content.document);
    const range=findSentenceInDocument(content.document,sentence);
    if(range){
     const cfi=content.cfiFromRange(range);
     if(cfi){
-     if(mode==='paginated'){
+     if(mode==='paginated'&&follow){
       await displayChapter(cfi);
       await captureLocation();
      }
-     applyTtsAnnotation(cfi,range);
+     applyTtsAnnotation(cfi,range,follow);
      return;
     }
    }
   }catch{}
  }
+ // 用户正在选区 / 刚手动滚动过：不去别的章节翻页，只在当前内容里换高亮。
+ if(!follow)return;
  const currentIndex=currentCfi?book.spine.get(currentCfi)?.index??0:0;
  const items=book.spine?.spineItems||[];
  for(let i=Math.max(0,currentIndex);i<Math.min(items.length,currentIndex+3);i++){
@@ -3236,7 +3356,7 @@ window.glowReceive=(cmd)=>{
   if(disposed)return;
   failureContext=`cmd=${cmd.kind}#`+cmd.request_id;
   switch(cmd.kind){
-   case 'open':clearTtsHighlight();clearLocatePulse();hideJumpBack();await open(cmd);break;
+   case 'open':clearTtsHighlight();ttsLastSentence='';clearLocatePulse();hideJumpBack();await open(cmd);break;
    case 'configure':await reflow(cmd);break;
    case 'locate':{
     const originCfi=currentCfi;
@@ -3309,11 +3429,19 @@ window.glowReceive=(cmd)=>{
     bookHighlights=bookHighlights.filter(item=>item.cfi!==cmd.cfi);
     removeHighlight(cmd.cfi||'');
     break;
-   case 'tts_highlight':
-    await highlightTtsSentence(cmd.text||'');
+   case 'tts_highlight':{
+    const sentence=cmd.text||'';
+    // 只有句子换了才允许滚动；仅状态（暂停/语速/提示）变化时不打断阅读位置。
+    const allowScroll=sentence!==ttsLastSentence;
+    ttsLastSentence=sentence;
+    await highlightTtsSentence(sentence,allowScroll);
+    updateTtsBar(cmd);
     break;
+   }
    case 'tts_clear':
     clearTtsHighlight();
+    ttsLastSentence='';
+    hideTtsBar();
     break;
   }
  }).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});

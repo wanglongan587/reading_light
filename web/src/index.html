@@ -31,6 +31,28 @@
  <button id="jump-back-close" type="button" aria-label="关闭回退条" title="关闭">×</button>
 </div>
 <div id="warm-filter" aria-hidden="true"></div>
+<!-- 「正在读」条：仅听书时出现（宿主 tts_highlight / tts_clear 驱动），不进入专注模式工具条。 -->
+<div id="tts-bar" role="toolbar" aria-label="正在读 / Now reading" hidden>
+ <span id="tts-bar-text" class="tts-bar-text"></span>
+ <button id="tts-bar-prev" class="tts-bar-btn" type="button" aria-label="上一句 / Previous sentence" title="上一句 / Previous sentence">
+  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg>
+ </button>
+ <button id="tts-bar-play" class="tts-bar-btn" type="button" data-state="playing" aria-label="暂停朗读 / Pause reading" title="播放或暂停 / Play or pause">
+  <svg class="tts-ico tts-ico-play" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+  <svg class="tts-ico tts-ico-pause" aria-hidden="true" viewBox="0 0 24 24" fill="currentColor"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
+ </button>
+ <button id="tts-bar-next" class="tts-bar-btn" type="button" aria-label="下一句 / Next sentence" title="下一句 / Next sentence">
+  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5l7 7-7 7"/></svg>
+ </button>
+ <span class="tts-bar-rate" role="group" aria-label="语速 / Reading speed">
+  <button id="tts-bar-rate-down" class="tts-bar-btn" type="button" aria-label="减慢语速 / Slower" title="减慢语速 / Slower">−</button>
+  <output id="tts-bar-rate" aria-label="当前语速 / Current speed">1.00×</output>
+  <button id="tts-bar-rate-up" class="tts-bar-btn" type="button" aria-label="加快语速 / Faster" title="加快语速 / Faster">+</button>
+ </span>
+ <span id="tts-bar-sleep" aria-label="睡眠定时余量 / Sleep timer remaining" hidden></span>
+ <span id="tts-bar-hint" role="status" aria-live="polite"></span>
+ <button id="tts-bar-close" class="tts-bar-btn" type="button" aria-label="停止朗读 / Stop reading" title="停止朗读 / Stop reading">×</button>
+</div>
 <div id="status" role="status" aria-live="polite">正在铺开这一页…</div>
 <div id="live-feedback" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 <span id="footnote-miss-desc" class="sr-only"></span>
