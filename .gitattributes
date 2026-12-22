@@ -4,3 +4,6 @@
 # git status remains clean after repeated generation.
 web/src/bridge.generated.ts text eol=lf
 web/dist/** text eol=lf
+# Font binaries that web/build.mjs copies verbatim out of assets/fonts: the `text eol=lf` rule
+# above would rewrite the CRLF byte pairs inside the TTF tables and corrupt the faces.
+web/dist/**/*.ttf binary
