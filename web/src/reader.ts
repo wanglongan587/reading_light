@@ -121,10 +121,17 @@ let markerSyncRaf=0;
 // registry (no DOM node is created) and is always removed again.
 const PULSE_HIGHLIGHT='glow-locate-pulse';
 const PULSE_FADE_MS=1500;
-const PULSE_REMOVE_MS=1560;
 const PULSE_STATIC_MS=2000;
+// The wall clock is only a watchdog for a dead frame clock: it may release a fading pulse once no
+// frame callback has run for PULSE_STALL_MS, and it looks every PULSE_BACKSTOP_POLL_MS. Frames
+// arrive every ~16ms while anything is on screen, so a live frame clock never reaches the stall
+// threshold and the fade animation itself always decides when the mark is released. A timer that
+// merely fires late therefore cannot race the animation and win.
+const PULSE_STALL_MS=400;
+const PULSE_BACKSTOP_POLL_MS=100;
 let pulseTimer:ReturnType<typeof setTimeout>|undefined;
 let pulseRaf=0;
+let pulseLastTickAt=0;
 let pulseDoc:Document|null=null;
 // Product-side timeline of the last locate pulse, surfaced through __glowDebug. The visual fade is
 // PULSE_FADE_MS; the "gone within 1.6s" contract is a property of this clock, so it has to be
@@ -137,9 +144,11 @@ const pulseTimeline={
  removedAt:null as number|null,
  removedAtWall:null as number|null,
  reason:'',
- // Frame callbacks that watched this pulse. A release with no frame callback at all means the
- // wall-clock backstop did the work, which is the path this pulse must not depend on.
+ // Frame callbacks that watched this pulse and watchdog looks that were deferred because frames
+ // were still arriving. 'timeout' is only recorded when the frame clock stayed silent for
+ // PULSE_STALL_MS, so ticks > 0 with no timeout means the animation clock released the mark.
  ticks:0,
+ checks:0,
 };
 
 type AnchorSnapshot={
@@ -3069,6 +3078,22 @@ function clearLocatePulse(reason='sync'){
  }catch{}
  try{doc.documentElement?.removeAttribute('data-glow-pulse');}catch{}
 }
+// Last resort for a fade whose frame callbacks stopped arriving. It never releases a pulse while
+// the frame clock is alive: each look either defers to the animation again or, after
+// PULSE_STALL_MS of silence, clears with reason 'timeout' so the mark can not outlive the 1.6s
+// contract on a hidden or frozen page.
+function armPulseWatchdog(doc:Document,startedAt:number){
+ pulseTimer=setTimeout(()=>{
+  pulseTimer=undefined;
+  if(pulseDoc!==doc)return;
+  pulseTimeline.checks+=1;
+  if(performance.now()-pulseLastTickAt>=PULSE_STALL_MS){
+   clearLocatePulse('timeout');
+   return;
+  }
+  armPulseWatchdog(doc,startedAt);
+ },PULSE_BACKSTOP_POLL_MS);
+}
 function findPulseRange(doc:Document,needleRaw:string,root:Node=doc.body):Range|null{
  const clean=needleRaw.replace(/\s+/g,' ').trim();
  if(!clean)return null;
@@ -3157,26 +3182,30 @@ function applyLocatePulse(text:string,cfi?:string){
   pulseTimeline.removedAtWall=null;
   pulseTimeline.reason='';
   pulseTimeline.ticks=0;
+  pulseTimeline.checks=0;
   doc.documentElement.setAttribute('data-glow-pulse',reduced?'static':'fade');
-  // The fade is a 1500ms time-driven animation, so the cleanup follows the same clock instead of a
+  // The fade is a 1500ms time-driven animation, so the release follows the same clock instead of a
   // wall-clock timer that can be delayed by whatever the main thread is doing. The CSS animation
   // starts on the first frame after the attribute lands, so the frame callback below releases the
   // highlight on the first frame at or after 1500ms - that can be a frame early relative to the
-  // paint, never late. A wall-clock timer stays behind it as the last resort (hidden tab, animation
-  // disabled, suspended frame callbacks) so the pulse can never outlive the contract.
+  // paint, never late. The wall clock only gets a say when the frame clock goes silent (hidden
+  // tab, suspended frame callbacks, no animation frames at all), which is what armPulseWatchdog
+  // below detects; while frames flow it can only defer to the animation and re-check.
   if(reduced){
    pulseTimer=setTimeout(()=>clearLocatePulse('static-timeout'),PULSE_STATIC_MS);
   }else{
    const startedAt=pulseTimeline.appliedAt;
+   pulseLastTickAt=startedAt;
    const tick=()=>{
     pulseRaf=0;
     if(pulseDoc!==doc)return;
     pulseTimeline.ticks+=1;
-    if(performance.now()-startedAt>=PULSE_FADE_MS){clearLocatePulse('animation-end');return;}
+    pulseLastTickAt=performance.now();
+    if(pulseLastTickAt-startedAt>=PULSE_FADE_MS){clearLocatePulse('animation-end');return;}
     pulseRaf=requestAnimationFrame(tick);
    };
    pulseRaf=requestAnimationFrame(tick);
-   pulseTimer=setTimeout(()=>clearLocatePulse('timeout'),PULSE_REMOVE_MS);
+   armPulseWatchdog(doc,startedAt);
   }
   announceLive(t('已定位到这一句','Located this line'));
   return;
