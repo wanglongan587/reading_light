@@ -69,6 +69,23 @@ export default defineConfig({
       },
     },
     {
+      // Per-lane specs written as web/tests/<lane>.lane.spec.ts. Software GL is enabled so a lane
+      // spec can exercise either the reading surface or the radio stage.
+      name: 'lane',
+      testMatch: /\.lane\.spec\.ts$/,
+      timeout: 180000,
+      use: {
+        viewport: { width: 1280, height: 800 },
+        launchOptions: launchWithArgs([
+          '--use-gl=angle',
+          '--use-angle=swiftshader',
+          '--enable-webgl',
+          '--enable-unsafe-swiftshader',
+          '--ignore-gpu-blocklist',
+        ]),
+      },
+    },
+    {
       // axe-core WCAG gate over the reading surface and the radio page (see tests/a11y.spec.ts).
       name: 'a11y',
       testMatch: /a11y\.spec\.ts/,
