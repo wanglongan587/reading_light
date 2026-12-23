@@ -1075,6 +1075,30 @@ impl Cricket {
     }
 }
 
+/// Event amplitudes are heavy-tailed (`A = a_max · u^k`) instead of uniform: a uniform
+/// amplitude makes every event equally loud, which is the "too perfect" giveaway in
+/// listening tests. Many quiet events plus a few loud ones is what a real source does.
+/// The floor keeps an event from vanishing into the bed (−40 dB relative to `a_max`).
+const EVENT_AMP_FLOOR_DB: f32 = -40.0;
+/// Rain drop amplitude: was `0.14 + u·0.12` (uniform 0.14–0.26).
+const RAIN_DROP_AMP_MAX: f32 = 0.26;
+const RAIN_DROP_AMP_EXPONENT: i32 = 4;
+/// Fireplace crackle amplitude: was `0.42 + u·0.46` (uniform 0.42–0.88).
+const FIRE_CRACKLE_AMP_MAX: f32 = 0.88;
+const FIRE_CRACKLE_AMP_EXPONENT: i32 = 4;
+/// The fireplace bed (lapping) follows the crackle energy: Kersten & Purwins (DAFx-12,
+/// 2012) report that noise bursts *not* synchronised with the foreground events make a
+/// re-synthesis sound noisier than the original. Coupling 0.3–0.5, τ = 120 ms.
+const FIRE_BACKGROUND_COUPLING: f32 = 0.4;
+const FIRE_BACKGROUND_TAU_SECONDS: f64 = 0.120;
+/// Cap of the accumulated crackle energy, so two pops in a row cannot double the bed.
+const FIRE_BACKGROUND_ENERGY_MAX: f32 = 1.5;
+
+fn heavy_tail_amp(u: f32, a_max: f32, exponent: i32) -> f32 {
+    let floor = a_max * 10f32.powf(EVENT_AMP_FLOOR_DB / 20.0);
+    (a_max * u.clamp(0.0, 1.0).powi(exponent)).max(floor)
+}
+
 struct TrackEngine {
     fs: f64,
     rng: Rng,
@@ -1095,6 +1119,9 @@ struct TrackEngine {
     crackle_env: f32,
     crackle_pan: f32,
     crackle_freq: f32,
+    /// Smoothed energy of the crackle events; the fireplace bed gain follows it.
+    crackle_energy: f32,
+    crackle_energy_decay: f32,
     next_event_frame: u64,
     piano_step: usize,
     /// One-pole smoothing coefficients and leaky-integrator poles, derived from corner
@@ -1129,6 +1156,8 @@ impl TrackEngine {
             crackle_env: 0.0,
             crackle_pan: 0.5,
             crackle_freq: 1850.0,
+            crackle_energy: 0.0,
+            crackle_energy_decay: (-1.0 / (FIRE_BACKGROUND_TAU_SECONDS * fs)).exp() as f32,
             next_event_frame: 3_200,
             piano_step: 0,
             // Corners of the previous per-sample constants at 44.1 kHz: 0.30 → 2502 Hz,
@@ -1202,6 +1231,11 @@ impl TrackEngine {
         (l, r)
     }
 
+    /// Gain the fireplace bed gets from the current crackle energy.
+    fn background_coupling_gain(&self) -> f32 {
+        1.0 + FIRE_BACKGROUND_COUPLING * self.crackle_energy
+    }
+
     fn step_rain(&mut self, frame: u64, t: f64) -> (f32, f32) {
         let w_l = self.rng.signed();
         let w_r = self.rng.signed();
@@ -1219,7 +1253,7 @@ impl TrackEngine {
             let gap = poisson_gap_frames(self.rng.unit_open(), RAIN_DROP_RATE_HZ, self.fs);
             self.next_event_frame = frame + gap.max(1.0) as u64;
             let freq = 740.0 + self.rng.unit() * 1_180.0;
-            let amp = 0.14 + self.rng.unit() * 0.12;
+            let amp = heavy_tail_amp(self.rng.unit(), RAIN_DROP_AMP_MAX, RAIN_DROP_AMP_EXPONENT);
             let pan = 0.12 + self.rng.unit() * 0.76;
             // Damping follows the bubble frequency–damping law instead of a fixed T60,
             // so a high drop is a short tick and a low drop rings longer.
@@ -1253,17 +1287,28 @@ impl TrackEngine {
         let glow_l = self.bp_l.process(p_l, 420.0, 0.95, self.fs) * 1.25;
         let glow_r = self.bp_r.process(p_r, 450.0, 0.95, self.fs) * 1.25;
         let flutter = 0.80 + 0.14 * (t * 2.1).sin() as f32 + 0.06 * (t * 4.7).cos() as f32;
-        let hearth_l = ((self.lp_l * 0.8 + self.lp_r * 0.2) * 1.35 + glow_l) * flutter;
-        let hearth_r = ((self.lp_r * 0.8 + self.lp_l * 0.2) * 1.35 + glow_r) * flutter;
+        // 背景层增益跟随爆裂能量（Kersten & Purwins 2012）：一次大爆裂会把炉膛底噪顶起来。
+        self.crackle_energy *= self.crackle_energy_decay;
+        let coupling = self.background_coupling_gain();
+        let hearth_l = ((self.lp_l * 0.8 + self.lp_r * 0.2) * 1.35 + glow_l) * flutter * coupling;
+        let hearth_r = ((self.lp_r * 0.8 + self.lp_l * 0.2) * 1.35 + glow_r) * flutter * coupling;
 
         if frame >= self.next_event_frame {
             let gap = poisson_gap_frames(self.rng.unit_open(), FIREPLACE_CRACKLE_RATE_HZ, self.fs);
             self.next_event_frame = frame + gap.max(1.0) as u64;
-            self.crackle_env = 0.42 + self.rng.unit() * 0.46;
+            self.crackle_env = heavy_tail_amp(
+                self.rng.unit(),
+                FIRE_CRACKLE_AMP_MAX,
+                FIRE_CRACKLE_AMP_EXPONENT,
+            );
             self.crackle_pan = 0.16 + self.rng.unit() * 0.68;
             self.crackle_freq = 1400.0 + self.rng.unit() * 1400.0;
+            self.crackle_energy =
+                (self.crackle_energy + self.crackle_env).min(FIRE_BACKGROUND_ENERGY_MAX);
             if let Some(sig) = signals {
-                sig.trigger_crackle(((self.crackle_env / 0.88) * gain).clamp(0.0, 1.0));
+                sig.trigger_crackle(
+                    ((self.crackle_env / FIRE_CRACKLE_AMP_MAX) * gain).clamp(0.0, 1.0),
+                );
             }
         }
         let crackle = if self.crackle_env > 0.001 {
@@ -1864,6 +1909,101 @@ mod tests {
                 "{preset:?} loudness outside comfortable audible target: rms={rms}"
             );
         }
+    }
+
+    #[test]
+    fn event_amplitudes_are_heavy_tailed_instead_of_uniform() {
+        let mut rng = Rng::new(0xA3B1_C2D3_E4F5_0617);
+        let n = 20_000usize;
+        for (name, a_max, exponent, old_min) in [
+            ("rain", RAIN_DROP_AMP_MAX, RAIN_DROP_AMP_EXPONENT, 0.14_f32),
+            (
+                "fireplace",
+                FIRE_CRACKLE_AMP_MAX,
+                FIRE_CRACKLE_AMP_EXPONENT,
+                0.42_f32,
+            ),
+        ] {
+            let mut amps: Vec<f32> = (0..n)
+                .map(|_| heavy_tail_amp(rng.unit(), a_max, exponent))
+                .collect();
+            let floor = a_max * 10f32.powf(EVENT_AMP_FLOOR_DB / 20.0);
+            let mean = amps.iter().map(|a| *a as f64).sum::<f64>() / n as f64;
+            amps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = amps[n / 2] as f64;
+            // 重尾：中位数远低于均值（均匀分布下两者只差一个常数）。
+            assert!(
+                median < 0.5 * mean,
+                "{name}: median {median:.4} vs mean {mean:.4} — not heavy-tailed"
+            );
+            // 绝大多数事件比旧均匀分布的下限还轻。
+            let below = amps.iter().filter(|a| **a < old_min).count() as f64 / n as f64;
+            assert!(below > 0.5, "{name}: only {below:.2} below the old floor");
+            assert!(amps[0] >= floor - 1e-6, "{name}: below the -40 dB floor");
+            assert!(amps[n - 1] <= a_max + 1e-6, "{name}: above a_max");
+            // 形状：对 u^k 的理论 CDF 做 KS（-40 dB 截断会把约 32 % 的样本并成一个值，
+            // 所以按并列值的最后一名的经验 CDF 来比）。
+            let mut d = 0.0_f64;
+            let mut prev_cdf = 0.0_f64;
+            let mut i = 0usize;
+            while i < n {
+                let a = amps[i];
+                let mut j = i;
+                while j + 1 < n && amps[j + 1] == a {
+                    j += 1;
+                }
+                let cdf = if a < floor {
+                    0.0
+                } else {
+                    ((a / a_max) as f64).powf(1.0 / exponent as f64)
+                };
+                d = d
+                    .max(((j + 1) as f64 / n as f64 - cdf).abs())
+                    .max((prev_cdf - i as f64 / n as f64).abs());
+                prev_cdf = cdf;
+                i = j + 1;
+            }
+            let critical = 1.63 / (n as f64).sqrt();
+            assert!(d < critical, "{name}: KS D={d:.5} exceeds {critical:.5}");
+        }
+    }
+
+    #[test]
+    fn fireplace_bed_follows_the_crackle_energy_with_a_120ms_tau() {
+        let fs = 44_100.0;
+        let mut engine = TrackEngine::new(0xF12E_0001, fs);
+        assert_eq!(engine.background_coupling_gain(), 1.0);
+
+        // 跑到第一声爆裂。
+        let mut fired = None;
+        for frame in 0..(2.0 * fs) as u64 {
+            engine.step_fireplace(frame, frame as f64 / fs, 1.0, None);
+            if engine.crackle_energy > 0.0 {
+                fired = Some(frame);
+                break;
+            }
+        }
+        let fired = fired.expect("a crackle should fire within 2 s");
+        let peak = engine.crackle_energy;
+        assert!(
+            (engine.background_coupling_gain() - (1.0 + FIRE_BACKGROUND_COUPLING * peak)).abs()
+                < 1e-6,
+            "bed gain must follow the crackle energy"
+        );
+        assert!(engine.background_coupling_gain() > 1.0);
+
+        // 抑制后续事件，量一个纯粹的衰减。
+        engine.next_event_frame = u64::MAX;
+        let tau_frames = (FIRE_BACKGROUND_TAU_SECONDS * fs) as u64;
+        for frame in fired + 1..=fired + tau_frames {
+            engine.step_fireplace(frame, frame as f64 / fs, 1.0, None);
+        }
+        let expected = peak as f64 * (-1.0_f64).exp();
+        assert!(
+            (engine.crackle_energy as f64 - expected).abs() < 0.01 * expected,
+            "energy {} after one tau, want {expected}",
+            engine.crackle_energy
+        );
     }
 
     #[test]
