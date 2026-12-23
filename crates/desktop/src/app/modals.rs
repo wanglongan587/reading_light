@@ -171,6 +171,41 @@ impl ReadingApp {
         handle.set_offset(offset);
     }
 
+    /// 书摘卡模态的单选组键盘操作：←/→（与 ↑/↓）切换版式，导出仍是唯一主操作。
+    /// 走应用级拦截器：模态里没有可聚焦控件，元素级 `capture_key_down` 拿不到键，
+    /// 而根绑定把 ←/→ 当翻页。
+    pub(super) fn intercept_quote_card_keys(
+        &mut self,
+        keystroke: &Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.active_modal, Some(ActiveModal::QuoteCard(_))) {
+            return;
+        }
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
+            return;
+        }
+        if keystroke.is_ime_in_progress() {
+            return;
+        }
+        let forward = match keystroke.key.as_str() {
+            "right" | "down" => true,
+            "left" | "up" => false,
+            _ => return,
+        };
+        let long_available = self.quote_card_long_draft.is_some();
+        let mut next = self.quote_card_export.step(forward);
+        for _ in 0..QuoteCardExport::ALL.len() {
+            if !matches!(next, QuoteCardExport::LongImage) || long_available {
+                break;
+            }
+            next = next.step(forward);
+        }
+        self.select_quote_card_export(next, cx);
+        cx.stop_propagation();
+    }
+
     /// 命令面板打开期间的 Home / End / PageUp / PageDown（R27 #4）。
     ///
     /// 必须走应用级拦截器：keymap 派发先于元素级 `capture_key_down`，而搜索框的 `Input` 上下文
@@ -621,13 +656,7 @@ impl ReadingApp {
     ) -> AnyElement {
         let t = self.theme();
         let en = self.locale().is_english();
-        let palette = draft.resolved_palette();
-        let bg_hex = palette.bg_hex;
-        let card_hex = palette.paper_hex;
-        let text_hex = palette.text_hex;
-        let muted_hex = palette.muted_hex;
-        let accent_hex = palette.accent_hex;
-        let tag_text = palette.header_tag(en);
+        let accent_hex = hex(&t.accent);
         let mut style_row = h_flex().gap_2().flex_wrap();
         style_row = style_row.child(self.pill_button(
             QuoteCardStyle::Active.label_for(en),
@@ -645,102 +674,83 @@ impl ReadingApp {
                 cx,
             ));
         }
-        let preview_card = v_flex()
-            .w(px(360.))
-            .p_5()
-            .rounded_2xl()
-            .bg(rgb(bg_hex))
-            .border_1()
-            .border_color(rgb(accent_hex).opacity(0.35))
-            .shadow_md()
-            .child(
-                v_flex()
-                    .w_full()
-                    .p_5()
-                    .gap_3()
-                    .rounded_xl()
-                    .bg(rgb(card_hex))
-                    .border_1()
-                    .border_color(rgb(accent_hex).opacity(0.28))
-                    .child(
-                        div()
-                            .px_2p5()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(rgb(accent_hex).opacity(0.14))
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(accent_hex))
-                            .child(tag_text),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_DISPLAY))
-                            .line_height(relative(0.75))
-                            .font_family(self.display_font())
-                            .text_color(rgb(accent_hex))
-                            .child("“"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_HEADING))
-                            .font_family(self.display_font())
-                            .line_height(relative(1.65))
-                            .text_color(rgb(text_hex))
-                            .child(draft.text.chars().take(220).collect::<String>()),
-                    )
-                    .when_some(
-                        draft
-                            .note
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|n| !n.is_empty())
-                            .map(str::to_owned),
-                        |this, note| {
-                            this.child(
-                                v_flex()
-                                    .p_2p5()
-                                    .gap_1()
-                                    .rounded_lg()
-                                    .bg(rgb(accent_hex).opacity(0.09))
-                                    .border_l_2()
-                                    .border_color(rgb(accent_hex))
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .text_color(rgb(accent_hex))
-                                            .child(self.tr("读时批注", "Reader Note")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(TEXT_SM))
-                                            .font_family(self.ui_font())
-                                            .line_height(relative(1.55))
-                                            .text_color(rgb(text_hex))
-                                            .child(note.chars().take(120).collect::<String>()),
-                                    ),
-                            )
-                        },
-                    )
-                    .child(
-                        div()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(rgb(accent_hex).opacity(0.22))
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(muted_hex))
-                            .child(format!("· {}", draft.attribution)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(muted_hex).opacity(0.78))
-                            .child(self.tr("微光阅读", "Glow Reading")),
-                    ),
-            );
+        // 预览：与导出走同一条渲染路径的真实 PNG（选中变化时重渲一次，不逐帧重渲）。
+        let preview = match self.quote_card_preview.clone() {
+            Some(image) => img(image)
+                .max_w(px(360.))
+                .max_h(px(440.))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            None => div()
+                .w(px(360.))
+                .p_5()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(self.border_subtle())
+                .text_size(px(TEXT_SM))
+                .font_family(self.ui_font())
+                .text_color(rgb(hex(&t.muted)))
+                .child(
+                    self.quote_card_preview_error
+                        .clone()
+                        .unwrap_or_else(|| self.tr("预览生成中…", "Rendering preview…").to_owned()),
+                )
+                .into_any_element(),
+        };
+        // 版式单选组：逐键 chip 之外的第二个键盘可操作控件（←/→ 切换、点击选择、导出是唯一主操作）。
+        let long_available = self.quote_card_long_draft.is_some();
+        let mut export_group = v_flex().gap_1p5();
+        for (idx, option) in QuoteCardExport::ALL.into_iter().enumerate() {
+            let selected = option == self.quote_card_export;
+            let disabled = matches!(option, QuoteCardExport::LongImage) && !long_available;
+            let dot = div()
+                .size(px(14.))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(accent_hex).opacity(if disabled { 0.35 } else { 0.9 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |this| {
+                    this.child(div().size(px(7.)).rounded_full().bg(rgb(accent_hex)))
+                });
+            let mut row = div()
+                .id(SharedString::from(format!("quote-card-export-{idx}")))
+                .debug_selector(move || format!("quote-card-export-{idx}"))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2p5()
+                .py_1p5()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if selected {
+                    rgb(accent_hex).opacity(0.55)
+                } else {
+                    self.border_subtle().into()
+                })
+                .bg(if selected {
+                    rgb(accent_hex).opacity(0.10)
+                } else {
+                    rgb(0x000000).opacity(0.0)
+                })
+                .child(dot)
+                .child(
+                    div()
+                        .text_size(px(TEXT_BODY))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.text)).opacity(if disabled { 0.45 } else { 1.0 }))
+                        .child(option.label_for(en)),
+                );
+            if !disabled {
+                row = row
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_quote_card_export(option, cx);
+                    }));
+            }
+            export_group = export_group.child(row);
+        }
         div()
             .id("quote-card-overlay")
             .occlude()
@@ -814,7 +824,26 @@ impl ReadingApp {
                             .gap_6()
                             .items_start()
                             .flex_wrap()
-                            .child(preview_card)
+                            .child(
+                                v_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(preview)
+                                    .when_some(
+                                        self.quote_card_preview_note.clone(),
+                                        |this, note| {
+                                            this.child(
+                                                div()
+                                                    .max_w(px(360.))
+                                                    .text_size(px(TEXT_SM))
+                                                    .font_family(self.ui_font())
+                                                    .line_height(relative(1.5))
+                                                    .text_color(rgb(hex(&t.muted)))
+                                                    .child(note),
+                                            )
+                                        },
+                                    ),
+                            )
                             .child(
                                 v_flex()
                                     .flex_1()
@@ -828,7 +857,32 @@ impl ReadingApp {
                                                     .text_size(px(TEXT_SM))
                                                     .font_family(self.ui_font())
                                                     .text_color(rgb(hex(&t.muted)))
-                                                    .child(self.tr("选择卡片版式", "Card Style")),
+                                                    .child(self.tr("选择版式", "Choose a layout")),
+                                            )
+                                            .child(export_group)
+                                            .when(!long_available, |this| {
+                                                this.child(
+                                                    div()
+                                                        .text_size(px(TEXT_SM))
+                                                        .font_family(self.ui_font())
+                                                        .line_height(relative(1.5))
+                                                        .text_color(rgb(hex(&t.muted)))
+                                                        .child(self.tr(
+                                                            "长图需要同一本书的 3–8 条划线。",
+                                                            "A long image needs 3–8 highlights from one book.",
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(TEXT_SM))
+                                                    .font_family(self.ui_font())
+                                                    .text_color(rgb(hex(&t.muted)))
+                                                    .child(self.tr("配色空间", "Color space")),
                                             )
                                             .child(style_row),
                                     )
@@ -839,8 +893,8 @@ impl ReadingApp {
                                             .line_height(relative(1.65))
                                             .text_color(rgb(hex(&t.muted)))
                                             .child(self.tr(
-                                                "导出为高清 PNG 图片（短摘录 960×960，长摘录 960×1240），100% 本地绘制、不上传任何内容。",
-                                                "Exported locally as a high-resolution PNG (960×960 for short excerpts, 960×1240 for long ones). Zero network uploads.",
+                                                "导出为高清 PNG 图片，100% 本地绘制、不上传任何内容。",
+                                                "Exported locally as a high-resolution PNG. Zero network uploads.",
                                             )),
                                     )
                                     .child(
@@ -848,7 +902,7 @@ impl ReadingApp {
                                             .gap_2()
                                             .child(
                                                 self.button_with_icon(
-                                                    self.tr("保存高清 PNG", "Save HD PNG"),
+                                                    self.tr("导出 PNG", "Export PNG"),
                                                     IconName::ImageDown,
                                                     Action::SaveQuoteCardPng,
                                                     cx,

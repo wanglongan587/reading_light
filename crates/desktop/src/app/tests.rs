@@ -904,7 +904,7 @@ fn breathing_focus_timer_zen_warm_filter_palette_and_quote_card_render_cleanly(
         assert!(app.active_quote_card().is_some());
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(cx.debug_bounds("保存高清 PNG").is_some());
+    assert!(cx.debug_bounds("导出 PNG").is_some());
 
     // Ctrl+K Command Palette: Escape MUST close even while palette_input holds focus!
     app.update_in(cx, |app, window, cx| {

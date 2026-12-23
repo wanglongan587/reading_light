@@ -2185,11 +2185,23 @@ impl ReadingApp {
                 draft.english = self.locale().is_english();
                 self.open_modal(ActiveModal::QuoteCard(*draft), window, cx);
                 self.quote_card_from_journal = from_journal;
+                self.quote_card_export = QuoteCardExport::Template(QuoteCardTemplate::Classic);
+                // 锁态下不读草稿：手账来源不碰任何划线；长图草稿只从当前书的划线取。
+                self.quote_card_long_draft = if from_journal {
+                    None
+                } else {
+                    self.long_image_draft_for_active_book()
+                };
+                self.refresh_quote_card_preview(cx);
             }
             Action::QuoteCardStyle(style) => {
                 if let Some(card) = self.active_quote_card_mut() {
                     card.style = style;
                 }
+                self.refresh_quote_card_preview(cx);
+            }
+            Action::QuoteCardExport(export) => {
+                self.select_quote_card_export(export, cx);
             }
             Action::SaveQuoteCardPng => {
                 let from_journal = self.quote_card_from_journal;
@@ -2203,10 +2215,21 @@ impl ReadingApp {
                         )
                     );
                 }
+                let export = self.quote_card_export;
                 let draft = self
                     .active_quote_card()
                     .cloned()
                     .context(self.tr("请先选择要生成的书摘", "Select a quote to export first"))?;
+                let long_draft = self.quote_card_long_draft.clone();
+                if matches!(export, QuoteCardExport::LongImage) && long_draft.is_none() {
+                    anyhow::bail!(
+                        "{}",
+                        self.tr(
+                            "长图需要同一本书的 3–8 条划线。",
+                            "A long image needs 3–8 highlights from one book."
+                        )
+                    );
+                }
                 let lock_epoch = self.journal_lock_epoch;
                 self.hide(cx);
                 let dialog = rfd::AsyncFileDialog::new()
@@ -2218,8 +2241,10 @@ impl ReadingApp {
                     if let Some(handle) = dialog.save_file().await {
                         let path = handle.path().to_owned();
                         let _ = this.update(cx, |this, cx| {
-                            match this.commit_save_quote_card_png(
+                            match this.commit_save_quote_card_export(
+                                export,
                                 &draft,
+                                long_draft.as_ref(),
                                 from_journal,
                                 &path,
                                 lock_epoch,
@@ -3087,6 +3112,149 @@ impl ReadingApp {
             );
         }
         quotecard::save_png(draft, path)?;
+        Ok(())
+    }
+
+    /// 长图草稿：当前书的划线（3–8 条硬约束，不静默截断；不足或超出时不可用）。
+    pub(super) fn long_image_draft_for_active_book(&self) -> Option<QuoteLongImageDraft> {
+        let book = self
+            .store
+            .state
+            .books
+            .iter()
+            .find(|book| Some(&book.id) == self.active_book.as_ref())?;
+        let highlights: Vec<String> = book
+            .highlights
+            .iter()
+            .map(|highlight| highlight.text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .collect();
+        if !(quotecard::LONG_IMAGE_MIN_HIGHLIGHTS..=quotecard::LONG_IMAGE_MAX_HIGHLIGHTS)
+            .contains(&highlights.len())
+        {
+            return None;
+        }
+        Some(QuoteLongImageDraft {
+            book_title: book.title.clone(),
+            author: book.author.clone(),
+            highlights,
+            style: QuoteCardStyle::Active,
+            inherited_palette: Some(QuoteCardPalette::from_theme(self.theme())),
+            english: self.locale().is_english(),
+        })
+    }
+
+    /// 选中导出形态（单选组）；长图在当前来源不可用时不改选中。
+    pub(super) fn select_quote_card_export(
+        &mut self,
+        export: QuoteCardExport,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(export, QuoteCardExport::LongImage) && self.quote_card_long_draft.is_none() {
+            return;
+        }
+        self.quote_card_export = export;
+        self.refresh_quote_card_preview(cx);
+    }
+
+    /// 按当前选中形态重渲真实预览（与导出同一条渲染路径；只在选中变化时跑一次）。
+    pub(super) fn refresh_quote_card_preview(&mut self, cx: &mut Context<Self>) {
+        self.quote_card_preview = None;
+        self.quote_card_preview_error = None;
+        self.quote_card_preview_note = None;
+        let Some(draft) = self.active_quote_card().cloned() else {
+            cx.notify();
+            return;
+        };
+        let export = self.quote_card_export;
+        let rendered = match export {
+            QuoteCardExport::Template(template) => {
+                match quotecard::render_template_pages(
+                    &draft,
+                    template,
+                    quotecard::CardRenderOptions {
+                        ink: None,
+                        paged: true,
+                    },
+                ) {
+                    Ok(pages) => {
+                        if pages.len() > 1 {
+                            self.quote_card_preview_note = Some(
+                                self.tr(
+                                    "摘录较长：导出时自动续页，不截断。",
+                                    "Long excerpt: export continues onto extra pages instead of truncating.",
+                                )
+                                .to_owned(),
+                            );
+                        }
+                        pages.into_iter().next()
+                    }
+                    Err(err) => {
+                        self.quote_card_preview_error = Some(err.to_string());
+                        None
+                    }
+                }
+            }
+            QuoteCardExport::LongImage => match self.quote_card_long_draft.as_ref() {
+                Some(long) => match quotecard::render_long_png(long) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        self.quote_card_preview_error = Some(err.to_string());
+                        None
+                    }
+                },
+                None => None,
+            },
+        };
+        if let Some(bytes) = rendered {
+            match decode_png_to_render_image(&bytes) {
+                Ok(image) => self.quote_card_preview = Some(image),
+                Err(err) => self.quote_card_preview_error = Some(err.to_string()),
+            }
+        }
+        cx.notify();
+    }
+
+    /// 导出当前选中的形态；手账来源在写出前复查锁与 `journal_lock_epoch`（DESIGN §5）。
+    pub(super) fn commit_save_quote_card_export(
+        &self,
+        export: QuoteCardExport,
+        draft: &QuoteCardDraft,
+        long_draft: Option<&QuoteLongImageDraft>,
+        from_journal: bool,
+        path: &std::path::Path,
+        expected_lock_epoch: u64,
+    ) -> anyhow::Result<()> {
+        if from_journal {
+            anyhow::ensure!(
+                !self.store.state.journal_locked && self.journal_lock_epoch == expected_lock_epoch,
+                "{}",
+                self.tr(
+                    "手账私密锁状态已变更，本次手账书摘卡导出已取消。",
+                    "Journal privacy lock state changed; journal quote card export canceled."
+                )
+            );
+        }
+        match export {
+            QuoteCardExport::Template(template) => {
+                quotecard::save_template_pages(
+                    draft,
+                    template,
+                    quotecard::CardRenderOptions {
+                        ink: None,
+                        paged: true,
+                    },
+                    path,
+                )?;
+            }
+            QuoteCardExport::LongImage => {
+                let long = long_draft.context(self.tr(
+                    "长图需要同一本书的 3–8 条划线。",
+                    "A long image needs 3–8 highlights from one book.",
+                ))?;
+                quotecard::save_long_png(long, path)?;
+            }
+        }
         Ok(())
     }
 
