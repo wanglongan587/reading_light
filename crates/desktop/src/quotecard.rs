@@ -227,6 +227,15 @@ impl QuoteCardPalette {
         }
     }
 
+    /// 页眉胶囊文案；带墨色时追加墨色文字标签（颜色与文字同时保留）。
+    pub fn header_tag_with_ink(&self, english: bool, ink: Option<&CardInk>) -> String {
+        let base = self.header_tag(english);
+        match ink.and_then(|ink| ink.label(english)) {
+            Some(label) => format!("{base} · {label}"),
+            None => base,
+        }
+    }
+
     #[inline]
     pub fn rgb_bytes(hex_color: u32) -> [u8; 3] {
         [
@@ -294,6 +303,41 @@ impl QuoteCardStyle {
             _ => Self::Active,
         }
     }
+}
+
+/// 划线墨色：颜色与文字标签成对出现（R07 §E-5：导出与分享普遍丢颜色，标签让语义存活）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardInk {
+    /// 墨色 id（`amber` / `sage` / `rose` / `prism`）。
+    pub color_id: String,
+    /// 墨色 RGB：由宿主按当前明暗从令牌推导，本模块不写死颜色。
+    pub hex: u32,
+}
+
+impl CardInk {
+    /// 四色墨痕的文字标签；未知 id 不写标签。
+    pub fn label(&self, en: bool) -> Option<&'static str> {
+        match (self.color_id.as_str(), en) {
+            ("amber", false) => Some("琥珀"),
+            ("sage", false) => Some("苔藓"),
+            ("rose", false) => Some("干玫"),
+            ("prism", false) => Some("暮蓝"),
+            ("amber", true) => Some("Amber"),
+            ("sage", true) => Some("Sage"),
+            ("rose", true) => Some("Rose"),
+            ("prism", true) => Some("Dusk"),
+            _ => None,
+        }
+    }
+}
+
+/// 渲染选项：墨色标签与续页模式。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CardRenderOptions<'a> {
+    /// 划线墨色：页眉胶囊里同时画墨点与文字标签。
+    pub ink: Option<&'a CardInk>,
+    /// 续页模式：正文装不下时不截断成省略号，余下文字交给下一页。
+    pub paged: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -695,6 +739,10 @@ struct TextCtx<'a> {
     requested_chars: usize,
     drawn_pixels: usize,
     trace: Vec<TracedText>,
+    /// 续页模式：正文装不下时不截断成省略号，余下文字记进 `overflow` 交给下一页。
+    paged: bool,
+    /// 续页模式下正文装不下的余下文字（已去掉前导空白）。
+    overflow: Option<String>,
 }
 
 impl<'a> TextCtx<'a> {
@@ -705,6 +753,8 @@ impl<'a> TextCtx<'a> {
             requested_chars: 0,
             drawn_pixels: 0,
             trace: Vec::new(),
+            paged: false,
+            overflow: None,
         }
     }
 }
@@ -1222,6 +1272,135 @@ fn fit_text(ctx: &mut TextCtx<'_>, text: &str, rect: BoxRect, style: &TextStyle<
     fit_block(&mut *ctx.font_system, text, rect.w, rect.h, style)
 }
 
+/// 续页断点：优先落在句读 / 空白之后，并把行首禁则标点留在上一页。
+fn snap_page_break(chars: &[char], take: usize) -> usize {
+    const BOUNDARY: &[char] = &[
+        '。', '！', '？', '；', '，', '、', '：', '\n', ' ', '.', '!', '?', ';', ',',
+    ];
+    let mut at = take.min(chars.len());
+    // 最多回退 24 字找句读，避免把词或句子劈成两页。
+    let floor = at.saturating_sub(24).max(1);
+    while at > floor && !BOUNDARY.contains(&chars[at - 1]) {
+        at -= 1;
+    }
+    while at < chars.len() && LINE_START_FORBIDDEN.contains(&chars[at]) {
+        at += 1;
+    }
+    at
+}
+
+/// 续页版排版：缩字号步骤与 `fit_block` 相同；仍然装不下时**不**截断成省略号，
+/// 而是返回「装得下的最大前缀」与余下文字（交给下一页）。
+fn fit_block_paged(
+    font_system: &mut FontSystem,
+    text: &str,
+    box_w: i32,
+    box_h: i32,
+    style: &TextStyle<'_>,
+) -> (Fitted, Option<String>) {
+    let attrs = attrs_for(font_system, style);
+    let min_px = style.min_font_px.min(style.max_font_px).max(12);
+    let max_px = style.max_font_px.max(min_px);
+    let mut px = max_px;
+    for _ in 0..FIT_SHRINK_STEPS {
+        let lh = line_height_for(px, false);
+        let lines = wrap_text(
+            font_system,
+            text,
+            line_measure_px(box_w, px),
+            px,
+            &attrs,
+            lh,
+        );
+        if fitted_height(&lines) <= box_h || px <= min_px {
+            break;
+        }
+        px = (px - 2).max(min_px);
+    }
+    let lh = line_height_for(px, false);
+    let wrap_w = line_measure_px(box_w, px);
+    let lines = wrap_text(font_system, text, wrap_w, px, &attrs, lh);
+    let height = fitted_height(&lines);
+    if height <= box_h {
+        return (Fitted { px, lines, height }, None);
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (1usize, chars.len());
+    let mut best_take = 0usize;
+    for _ in 0..BREAK_SEARCH_STEPS {
+        if lo > hi {
+            break;
+        }
+        let mid = (lo + hi) / 2;
+        let cand: String = chars[..mid].iter().collect();
+        let cl = wrap_text(font_system, &cand, wrap_w, px, &attrs, lh);
+        if fitted_height(&cl) <= box_h {
+            best_take = mid;
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+    // 至少前进一个字，保证续页循环一定会结束；页数上限由调用方把关。
+    let snapped = snap_page_break(&chars, best_take).max(1);
+    let mut take = snapped;
+    let mut page_lines = wrap_text(
+        font_system,
+        &chars[..take].iter().collect::<String>(),
+        wrap_w,
+        px,
+        &attrs,
+        lh,
+    );
+    let mut page_height = fitted_height(&page_lines);
+    if page_height > box_h && best_take >= 1 {
+        // 禁则前移后装不下：退回纯二分断点。
+        take = best_take;
+        page_lines = wrap_text(
+            font_system,
+            &chars[..take].iter().collect::<String>(),
+            wrap_w,
+            px,
+            &attrs,
+            lh,
+        );
+        page_height = fitted_height(&page_lines);
+    }
+    let rest: String = chars[take..].iter().collect();
+    let rest = rest.trim_start().to_owned();
+    let overflow = (!rest.is_empty()).then_some(rest);
+    (
+        Fitted {
+            px,
+            lines: page_lines,
+            height: page_height,
+        },
+        overflow,
+    )
+}
+
+/// 正文专用排版：续页模式下把装不下的余下文字记进 `ctx.overflow`（不追加省略号）。
+fn fit_body_text(
+    ctx: &mut TextCtx<'_>,
+    text: &str,
+    rect: BoxRect,
+    style: &TextStyle<'_>,
+) -> Fitted {
+    ctx.requested_chars += text.chars().filter(|c| !c.is_whitespace()).count();
+    if !ctx.paged {
+        return fit_block(&mut *ctx.font_system, text, rect.w, rect.h, style);
+    }
+    let (fitted, rest) = fit_block_paged(&mut *ctx.font_system, text, rect.w, rect.h, style);
+    if rest.is_some() {
+        ctx.overflow = rest;
+    }
+    fitted
+}
+
 /// 逐行逐段绘制，段间补 1/4 字宽间隙，并记录真实墨迹包围盒。
 #[allow(clippy::too_many_arguments)]
 fn paint_line(
@@ -1453,19 +1632,21 @@ fn render_png_with_font_system(
     draft: &QuoteCardDraft,
     font_system: &mut FontSystem,
 ) -> Result<Vec<u8>> {
-    let (png, _, _) = render_quote_traced(draft, font_system)?;
+    let (png, _, _, _) = render_quote_traced(draft, CardRenderOptions::default(), font_system)?;
     Ok(png)
 }
 
 fn render_quote_traced(
     draft: &QuoteCardDraft,
+    opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, CardLayout)> {
+) -> Result<(Vec<u8>, Vec<TracedText>, CardLayout, Option<String>)> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染书摘卡文字，已中止导出以免生成空白图片。"
     );
     let mut text_ctx = TextCtx::new(font_system);
+    text_ctx.paged = opts.paged;
     let palette = draft.resolved_palette();
     let card_bg = QuoteCardPalette::rgb_bytes(palette.paper_hex);
     let bg_rgb = QuoteCardPalette::rgb_bytes(palette.bg_hex);
@@ -1490,7 +1671,7 @@ fn render_quote_traced(
     let pad_x = long_geo.pad_x;
     let content_w = long_geo.content_w;
 
-    let quote_clean = normalize_card_text(&draft.text, 360);
+    let quote_clean = normalize_card_text(&draft.text, if opts.paged { usize::MAX } else { 360 });
     let note_text = draft
         .note
         .as_deref()
@@ -1620,7 +1801,7 @@ fn render_quote_traced(
     canvas.fill_horizontal_gradient_bar(cx + 42, cy + ch - 7, cw - 84, 4, beam_stops, 0.68);
 
     // 页眉胶囊：宽度取实测文字宽度 + 左缩进 + 右留白，不再是固定 300px 的空胶囊
-    let header_tag = palette.header_tag(draft.english);
+    let header_tag = palette.header_tag_with_ink(draft.english, opts.ink);
     let header_style = TextStyle {
         font_family: "Microsoft YaHei UI",
         max_font_px: 19,
@@ -1639,7 +1820,16 @@ fn render_quote_traced(
         accent,
         0.14,
     );
-    canvas.fill_rounded_rect(BoxRect::new(pad_x + 16, cy + 70, 8, 8), 4.0, accent, 0.92);
+    canvas.fill_rounded_rect(
+        BoxRect::new(pad_x + 16, cy + 70, 8, 8),
+        4.0,
+        header_dot_color(
+            &card_surfaces(&palette, card_alpha, bg_top_hex, bg_bot_hex),
+            accent,
+            opts.ink,
+        ),
+        0.92,
+    );
     draw_text_block(
         &mut canvas,
         &mut text_ctx,
@@ -1650,7 +1840,7 @@ fn render_quote_traced(
     );
 
     // 垂直节奏：正文组在页眉与出处之间居中，短摘录不顶部堆叠
-    let body_fitted = fit_text(
+    let body_fitted = fit_body_text(
         &mut text_ctx,
         &quote_clean,
         BoxRect::new(pad_x, 0, content_w, max_body_h),
@@ -1822,6 +2012,7 @@ fn render_quote_traced(
         encode_png_rgb(WIDTH as u32, geo.height as u32, &canvas.rgb),
         text_ctx.trace,
         layout,
+        text_ctx.overflow,
     ))
 }
 
@@ -2697,8 +2888,127 @@ pub fn render_template_png(card: &QuoteCardDraft, template: QuoteCardTemplate) -
     let mut font_system = shared_font_system()
         .lock()
         .map_err(|_| anyhow::anyhow!("字体渲染系统锁已损坏"))?;
-    let (png, _, _) = render_template_traced(card, template, &mut font_system)?;
+    let (png, _, _, _) = render_template_traced(
+        card,
+        template,
+        CardRenderOptions::default(),
+        &mut font_system,
+    )?;
     Ok(png)
+}
+
+/// 书摘卡导出选择：四套版式 + 长图（同一本书的 3–8 条划线）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuoteCardExport {
+    Template(QuoteCardTemplate),
+    LongImage,
+}
+
+impl QuoteCardExport {
+    pub const ALL: [Self; 5] = [
+        Self::Template(QuoteCardTemplate::Classic),
+        Self::Template(QuoteCardTemplate::PaperSlip),
+        Self::Template(QuoteCardTemplate::Postcard),
+        Self::Template(QuoteCardTemplate::Nightfall),
+        Self::LongImage,
+    ];
+
+    pub fn label_for(self, en: bool) -> &'static str {
+        match self {
+            Self::Template(template) => template.label_for(en),
+            Self::LongImage => {
+                if en {
+                    "Long Image"
+                } else {
+                    "长图"
+                }
+            }
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|o| *o == self).unwrap_or(0)
+    }
+
+    /// 单选组里的前 / 后一项（循环）。
+    pub fn step(self, forward: bool) -> Self {
+        let len = Self::ALL.len();
+        let next = if forward {
+            (self.index() + 1) % len
+        } else {
+            (self.index() + len - 1) % len
+        };
+        Self::ALL[next]
+    }
+}
+
+/// 续页上限：超出直接报错，不静默丢字。
+pub const TEMPLATE_MAX_PAGES: usize = 24;
+
+/// 续页渲染：正文装不下时把余下文字交给下一页，**不截断成省略号**。
+/// 批注只属于第一页；超过 `TEMPLATE_MAX_PAGES` 页直接报错。
+pub fn render_template_pages(
+    card: &QuoteCardDraft,
+    template: QuoteCardTemplate,
+    opts: CardRenderOptions<'_>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut font_system = shared_font_system()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("字体渲染系统锁已损坏"))?;
+    let paged = CardRenderOptions {
+        paged: true,
+        ..opts
+    };
+    let mut pages = Vec::new();
+    let mut current = card.clone();
+    for page in 0..TEMPLATE_MAX_PAGES {
+        let (png, _, _, overflow) =
+            render_template_traced(&current, template, paged, &mut font_system)?;
+        pages.push(png);
+        match overflow {
+            Some(rest) if !rest.trim().is_empty() => {
+                ensure!(
+                    page + 1 < TEMPLATE_MAX_PAGES,
+                    "摘录过长：续页超过 {TEMPLATE_MAX_PAGES} 页上限，已中止导出以免丢字。"
+                );
+                current.text = rest;
+                current.note = None;
+            }
+            _ => return Ok(pages),
+        }
+    }
+    Ok(pages)
+}
+
+/// 续页导出：第一页写 `path`，后续页写同目录的 `<stem>-<页码>.<ext>`；返回实际写出的路径。
+pub fn save_template_pages(
+    card: &QuoteCardDraft,
+    template: QuoteCardTemplate,
+    opts: CardRenderOptions<'_>,
+    path: &Path,
+) -> Result<Vec<std::path::PathBuf>> {
+    let pages = render_template_pages(card, template, opts)?;
+    let mut written = Vec::with_capacity(pages.len());
+    for (idx, bytes) in pages.iter().enumerate() {
+        let target = if idx == 0 {
+            path.to_path_buf()
+        } else {
+            page_path(path, idx + 1)
+        };
+        glow_core::store::atomic_write(&target, bytes).context("无法保存微光书摘卡模板 PNG")?;
+        written.push(target);
+    }
+    Ok(written)
+}
+
+/// 续页文件名：`<stem>-<页码>.<ext>`（页码从 2 起）。
+fn page_path(base: &Path, page: usize) -> std::path::PathBuf {
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("glow-quote-card");
+    let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    base.with_file_name(format!("{stem}-{page}.{ext}"))
 }
 
 #[allow(dead_code)]
@@ -2731,11 +3041,12 @@ pub fn save_long_png(draft: &QuoteLongImageDraft, path: &Path) -> Result<()> {
 fn render_template_traced(
     card: &QuoteCardDraft,
     template: QuoteCardTemplate,
+    opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>)> {
     match template {
         QuoteCardTemplate::Classic => {
-            let (png, trace, layout) = render_quote_traced(card, font_system)?;
+            let (png, trace, layout, overflow) = render_quote_traced(card, opts, font_system)?;
             Ok((
                 png,
                 trace,
@@ -2743,11 +3054,12 @@ fn render_template_traced(
                     width: WIDTH,
                     height: layout.height,
                 },
+                overflow,
             ))
         }
-        QuoteCardTemplate::PaperSlip => render_slip_traced(card, font_system),
-        QuoteCardTemplate::Postcard => render_postcard_traced(card, font_system),
-        QuoteCardTemplate::Nightfall => render_nightfall_traced(card, font_system),
+        QuoteCardTemplate::PaperSlip => render_slip_traced(card, opts, font_system),
+        QuoteCardTemplate::Postcard => render_postcard_traced(card, opts, font_system),
+        QuoteCardTemplate::Nightfall => render_nightfall_traced(card, opts, font_system),
     }
 }
 
@@ -2790,6 +3102,16 @@ fn paint_paper_card(
     canvas.stroke_rounded_rect(rect, radius, 2.0, border, 0.55);
 }
 
+/// 页眉胶囊的装饰圆点颜色：有墨色时用墨色（对当前纸面 ≥ 3:1），否则用 accent。
+fn header_dot_color(surfaces: &[u32], accent: [u8; 3], ink: Option<&CardInk>) -> [u8; 3] {
+    match ink {
+        Some(ink) => {
+            QuoteCardPalette::rgb_bytes(contrast_safe(ink.hex, surfaces, GRAPHIC_CONTRAST_MIN))
+        }
+        None => accent,
+    }
+}
+
 /// 页眉胶囊：装饰圆点 + 实测文字宽度（与既有信笺版式同一套几何）。
 #[allow(dead_code)]
 fn draw_header_pill(
@@ -2800,6 +3122,7 @@ fn draw_header_pill(
     y: i32,
     accent: [u8; 3],
     accent_text: [u8; 3],
+    dot: [u8; 3],
 ) -> i32 {
     let style = TextStyle {
         font_family: UI_FONT_ROLE,
@@ -2813,7 +3136,7 @@ fn draw_header_pill(
     let text_w = measure_text_width(&mut *ctx.font_system, text, 19, &attrs).ceil() as i32;
     let pill_w = text_w + PILL_TEXT_INSET + PILL_TRAILING_PAD;
     canvas.fill_rounded_rect(BoxRect::new(x, y, pill_w, PILL_HEIGHT), 18.0, accent, 0.14);
-    canvas.fill_rounded_rect(BoxRect::new(x + 16, y + 14, 8, 8), 4.0, accent, 0.92);
+    canvas.fill_rounded_rect(BoxRect::new(x + 16, y + 14, 8, 8), 4.0, dot, 0.92);
     draw_text_block(
         canvas,
         ctx,
@@ -2863,7 +3186,7 @@ fn draw_quote_group(
         0
     };
     let body_box_h = (region.h - QUOTE_ACCENT_H - QUOTE_ACCENT_GAP - note_block_h).max(120);
-    let body_fitted = fit_text(
+    let body_fitted = fit_body_text(
         ctx,
         quote,
         BoxRect::new(region.x, 0, region.w, body_box_h),
@@ -3057,13 +3380,15 @@ fn template_note_style(ink: [u8; 3]) -> TextStyle<'static> {
 #[allow(dead_code)]
 fn render_slip_traced(
     card: &QuoteCardDraft,
+    opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>)> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染纸签文字，已中止导出以免生成空白图片。"
     );
     let mut ctx = TextCtx::new(font_system);
+    ctx.paged = opts.paged;
     let palette = card.resolved_palette();
     let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
     let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
@@ -3135,17 +3460,25 @@ fn render_slip_traced(
     draw_header_pill(
         &mut canvas,
         &mut ctx,
-        &palette.header_tag(card.english),
+        &palette.header_tag_with_ink(card.english, opts.ink),
         pad_x,
         pill_y,
         accent,
         accent_text,
+        header_dot_color(&surfaces, accent, opts.ink),
     );
 
     let attr_y = slip.y + slip.h - 196;
     let region_top = pill_y + PILL_HEIGHT + 56;
     let region = BoxRect::new(pad_x, region_top, content_w, attr_y - 40 - region_top);
-    let quote = normalize_card_text(&card.text, TEMPLATE_EXCERPT_MAX_CHARS);
+    let quote = normalize_card_text(
+        &card.text,
+        if opts.paged {
+            usize::MAX
+        } else {
+            TEMPLATE_EXCERPT_MAX_CHARS
+        },
+    );
     draw_quote_group(
         &mut canvas,
         &mut ctx,
@@ -3201,6 +3534,7 @@ fn render_slip_traced(
             width: SLIP_WIDTH,
             height: SLIP_HEIGHT,
         },
+        ctx.overflow,
     ))
 }
 
@@ -3209,13 +3543,15 @@ fn render_slip_traced(
 #[allow(dead_code)]
 fn render_postcard_traced(
     card: &QuoteCardDraft,
+    opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>)> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染明信片文字，已中止导出以免生成空白图片。"
     );
     let mut ctx = TextCtx::new(font_system);
+    ctx.paged = opts.paged;
     let palette = card.resolved_palette();
     let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
     let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
@@ -3289,16 +3625,24 @@ fn render_postcard_traced(
     draw_header_pill(
         &mut canvas,
         &mut ctx,
-        &palette.header_tag(card.english),
+        &palette.header_tag_with_ink(card.english, opts.ink),
         pad_x,
         pill_y,
         accent,
         accent_text,
+        header_dot_color(&surfaces, accent, opts.ink),
     );
     let attr_y = card_rect.y + card_rect.h - 130;
     let region_top = pill_y + PILL_HEIGHT + 48;
     let region = BoxRect::new(pad_x, region_top, content_w, attr_y - 40 - region_top);
-    let quote = normalize_card_text(&card.text, TEMPLATE_EXCERPT_MAX_CHARS);
+    let quote = normalize_card_text(
+        &card.text,
+        if opts.paged {
+            usize::MAX
+        } else {
+            TEMPLATE_EXCERPT_MAX_CHARS
+        },
+    );
     draw_quote_group(
         &mut canvas,
         &mut ctx,
@@ -3393,6 +3737,7 @@ fn render_postcard_traced(
             width: POSTCARD_WIDTH,
             height: POSTCARD_HEIGHT,
         },
+        ctx.overflow,
     ))
 }
 
@@ -3400,13 +3745,15 @@ fn render_postcard_traced(
 #[allow(dead_code)]
 fn render_nightfall_traced(
     card: &QuoteCardDraft,
+    opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout)> {
+) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>)> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染夜色卡文字，已中止导出以免生成空白图片。"
     );
     let mut ctx = TextCtx::new(font_system);
+    ctx.paged = opts.paged;
     let palette = nightfall_palette(card);
     let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
     let card_alpha = 0.96;
@@ -3497,17 +3844,25 @@ fn render_nightfall_traced(
     draw_header_pill(
         &mut canvas,
         &mut ctx,
-        &palette.header_tag(card.english),
+        &palette.header_tag_with_ink(card.english, opts.ink),
         pad_x,
         pill_y,
         accent,
         accent_text,
+        header_dot_color(&surfaces, accent, opts.ink),
     );
     let footer_div_y = card_rect.y + card_rect.h - 138;
     let attr_y = footer_div_y - 46;
     let region_top = card_rect.y + 150;
     let region = BoxRect::new(pad_x, region_top, content_w, attr_y - 40 - region_top);
-    let quote = normalize_card_text(&card.text, TEMPLATE_EXCERPT_MAX_CHARS);
+    let quote = normalize_card_text(
+        &card.text,
+        if opts.paged {
+            usize::MAX
+        } else {
+            TEMPLATE_EXCERPT_MAX_CHARS
+        },
+    );
     draw_quote_group(
         &mut canvas,
         &mut ctx,
@@ -3568,6 +3923,7 @@ fn render_nightfall_traced(
             width: NIGHT_WIDTH,
             height: NIGHT_HEIGHT,
         },
+        ctx.overflow,
     ))
 }
 
@@ -3810,7 +4166,10 @@ mod tests {
 
     fn quote_render(draft: &QuoteCardDraft) -> (Vec<u8>, Vec<TracedText>, CardLayout) {
         let mut fs = font_system();
-        render_quote_traced(draft, &mut fs).expect("render quote card png")
+        let (png, trace, layout, _) =
+            render_quote_traced(draft, CardRenderOptions::default(), &mut fs)
+                .expect("render quote card png");
+        (png, trace, layout)
     }
 
     fn ticket_render(draft: &CompletionTicketDraft) -> (Vec<u8>, Vec<TracedText>, CardLayout) {
@@ -4989,7 +5348,10 @@ mod tests {
         template: QuoteCardTemplate,
     ) -> (Vec<u8>, Vec<TracedText>, TemplateLayout) {
         let mut fs = font_system();
-        render_template_traced(card, template, &mut fs).expect("render template png")
+        let (png, trace, layout, _) =
+            render_template_traced(card, template, CardRenderOptions::default(), &mut fs)
+                .expect("render template png");
+        (png, trace, layout)
     }
 
     fn long_render(draft: &QuoteLongImageDraft) -> (Vec<u8>, Vec<TracedText>, TemplateLayout) {
@@ -5298,6 +5660,116 @@ mod tests {
             bar_c >= GRAPHIC_CONTRAST_MIN,
             "长图卡片装饰线实拍 {bar_c:.2}:1 < {GRAPHIC_CONTRAST_MIN}:1"
         );
+    }
+
+    /// ③：墨色写成文字标签（颜色与文字同时保留）。
+    #[test]
+    fn ink_label_is_written_as_text_next_to_the_ink_dot() {
+        let ink = CardInk {
+            color_id: "sage".into(),
+            hex: 0x2c7352,
+        };
+        assert_eq!(ink.label(false), Some("苔藓"));
+        assert_eq!(ink.label(true), Some("Sage"));
+        assert_eq!(
+            CardInk {
+                color_id: "unknown".into(),
+                hex: 0
+            }
+            .label(false),
+            None
+        );
+
+        let card = template_card(QuoteCardStyle::Sky);
+        let palette = card.resolved_palette();
+        assert_eq!(
+            palette.header_tag_with_ink(false, Some(&ink)),
+            format!("{} · 书摘 · 苔藓", palette.space_name_zh)
+        );
+        assert_eq!(
+            palette.header_tag_with_ink(false, None),
+            palette.header_tag(false)
+        );
+
+        // 真实渲染：四套版式的页眉胶囊里都能读到墨色文字。
+        for template in QuoteCardTemplate::ALL {
+            let mut fs = font_system();
+            let opts = CardRenderOptions {
+                ink: Some(&ink),
+                paged: false,
+            };
+            let (_, trace, _, _) =
+                render_template_traced(&card, template, opts, &mut fs).expect("render template");
+            let header = role(&trace, "header_tag");
+            assert!(
+                header.lines.iter().any(|l| l.contains("苔藓")),
+                "{template:?}: 页眉必须写出墨色文字标签，实际 {:?}",
+                header.lines
+            );
+        }
+    }
+
+    /// ④：单卡装不下时改走续页，**不**静默截断成省略号，也不丢字。
+    #[test]
+    fn long_excerpt_becomes_continuation_pages_without_ellipsis() {
+        let long_text = "傍晚的风从树梢滑下来，把白天的喧嚣留在林子外面。".repeat(60);
+        let card = QuoteCardDraft {
+            text: long_text.clone(),
+            attribution: "《在林间，慢慢来》 · 微光阅读".into(),
+            note: Some("这一句读着很安静。".into()),
+            style: QuoteCardStyle::Sky,
+            inherited_palette: None,
+            english: false,
+        };
+        let expected: String = normalize_card_text(&long_text, usize::MAX)
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+
+        for template in QuoteCardTemplate::ALL {
+            let mut fs = font_system();
+            let paged = CardRenderOptions {
+                ink: None,
+                paged: true,
+            };
+            let mut current = card.clone();
+            let mut seen = String::new();
+            let mut pages = 0usize;
+            loop {
+                let (_, trace, _, overflow) =
+                    render_template_traced(&current, template, paged, &mut fs)
+                        .expect("render paged template");
+                pages += 1;
+                let body = role(&trace, "quote_body");
+                for line in &body.lines {
+                    assert!(
+                        !line.ends_with(ELLIPSIS),
+                        "{template:?} 第 {pages} 页仍以省略号截断：{line}"
+                    );
+                }
+                seen.push_str(&body.lines.concat());
+                match overflow {
+                    Some(rest) if !rest.trim().is_empty() => {
+                        assert!(pages < TEMPLATE_MAX_PAGES, "{template:?}: 续页超过上限");
+                        current.text = rest;
+                        current.note = None;
+                    }
+                    _ => break,
+                }
+            }
+            assert!(pages >= 2, "{template:?}: 长摘录必须分页");
+            let got: String = seen.chars().filter(|c| !c.is_whitespace()).collect();
+            assert_eq!(got, expected, "{template:?}: 续页必须完整保留原文");
+        }
+
+        // 短摘录仍然只有一页（行为不变）。
+        let pages = render_template_pages(
+            &template_card(QuoteCardStyle::Sky),
+            QuoteCardTemplate::Classic,
+            CardRenderOptions::default(),
+        )
+        .expect("render short pages");
+        assert_eq!(pages.len(), 1);
     }
 
     /// 样张导出：`cargo test -p glow-reading --features ui-test --locked quotecard -- --ignored dump_quotecard_shots`
