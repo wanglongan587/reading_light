@@ -25,6 +25,15 @@
   - `step_breeze` 签名加 `frame`（需要帧计数做调度），调用点同步改。
 - 新增单测 `crickets_chirp_in_four_23ms_pulses_on_a_measured_carrier`：逐只验证固定声像（左右比全程不变）、FFT 峰值落在载波（±1 %）、每组恰好 4 个脉冲、脉冲长 23 ms ±1.5 ms、脉冲间隔 16 ms ±1.5 ms、组间隔落在 400–600 ms ±8 % 且均值等于设定值。
 
+### ③ 事件幅度重尾 + 背景耦合（已提交 `6659e9f`）
+
+- `crates/desktop/src/soundscape.rs`：
+  - 新增 `heavy_tail_amp(u, a_max, exponent)`：`A = a_max · u^4`，下限为相对 `a_max` 的 −40 dB（避免事件沉进底噪）。
+  - 雨滴幅度：`0.14 + u·0.12`（均匀 0.14–0.26）→ `0.26 · u^4`；柴火爆裂：`0.42 + u·0.46`（均匀 0.42–0.88）→ `0.88 · u^4`。
+  - 柴火背景层（lapping）增益**跟随爆裂能量**：每次爆裂把 `crackle_energy` 加上本次幅度（上限 1.5），逐帧按 τ = 120 ms 衰减，底噪乘 `1 + 0.4 · energy`（`background_coupling_gain()`）。依据：Kersten & Purwins（DAFx-12, 2012）——与前景事件不同步的噪声爆发会让重合成比原声更吵。
+  - `trigger_crackle` 的归一化分母改为 `FIRE_CRACKLE_AMP_MAX`（旧硬编码 0.88）。
+- 新增单测：`event_amplitudes_are_heavy_tailed_instead_of_uniform`（2 万样本：中位数 < 均值的一半、多数事件低于旧均匀下限、对 `u^4` 的 KS < 1.63/√N）、`fireplace_bed_follows_the_crackle_energy_with_a_120ms_tau`（首次爆裂后底噪增益 > 1，抑制后续事件后一个 τ 能量回落到峰值的 1/e）。
+
 ## 验证证据
 
 命令（worktree 内 `target` 已联接到 `E:\reading_light\target`）：
@@ -54,6 +63,19 @@ soundscape Cosmos: rms=0.1975 (-14.1 dBFS), peak=0.5124
 soundscape Train: rms=0.1633 (-15.7 dBFS), peak=0.6510
 soundscape Piano: rms=0.1888 (-14.5 dBFS), peak=0.5486
 ```
+
+③ 的真实输出（同上命令）：**23 passed / 0 failed**；电平变化只有柴火（背景层被爆裂顶起来）：
+
+```
+soundscape Rain: rms=0.1751 (-15.1 dBFS), peak=0.6015      # 改前 0.1753
+soundscape Fireplace: rms=0.2007 (-13.9 dBFS), peak=0.7362  # 改前 0.1885 / 0.6876
+soundscape Breeze: rms=0.2180 (-13.2 dBFS), peak=0.7400
+soundscape Cosmos: rms=0.1975 (-14.1 dBFS), peak=0.5124
+soundscape Train: rms=0.1633 (-15.7 dBFS), peak=0.6510
+soundscape Piano: rms=0.1888 (-14.5 dBFS), peak=0.5486
+```
+
+`rms ∈ [0.14, 0.38]` 与 `peak ≤ 0.88` 断言**未改**。
 
 ## 需要修订 DESIGN.md 的条目
 
