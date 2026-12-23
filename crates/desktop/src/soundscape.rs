@@ -1959,8 +1959,14 @@ mod tests {
                 "cricket {index}: only {} complete chirps",
                 complete.len()
             );
+            // 末尾那一声可能被 6 s 缓冲截断（截断的脉冲不会闭合），只对完整的组断言。
+            let safe_end = total as f64 - 0.2 * fs;
+            let interior: Vec<&Vec<(usize, usize)>> = chirps
+                .iter()
+                .filter(|c| (c[0].0 as f64) < safe_end)
+                .collect();
             assert!(
-                chirps.iter().all(|c| c.len() == CRICKET_PULSES),
+                interior.iter().all(|c| c.len() == CRICKET_PULSES),
                 "cricket {index}: a chirp did not have exactly 4 pulses"
             );
             for chirp in &complete {
