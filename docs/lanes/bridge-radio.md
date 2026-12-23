@@ -40,7 +40,7 @@
 | `node scripts/check-shader-origin.mjs` | **OK**：7 个着色器来源声明齐全、0 违规（本 lane 未动 shaders） |
 | `cd web && npx tsc --noEmit` | exit 0（①② 两次提交前各跑一次） |
 | `cd web && npm run build` | exit 0（`web/dist/**` 不提交，验证后 `git checkout -- web/dist` 还原） |
-| `npx playwright test --project=radio-fallback --project=a11y`（`GLOW_E2E_PORT=4199`，跑在重建后的 `web/dist` 上） | **见文末「未完成与风险」第 1 条**（提交本报告时仍在跑 / 结果以集成阶段为准） |
+| `npx playwright test --project=radio-fallback --project=a11y`（`GLOW_E2E_PORT=4199`，跑在重建后的 `web/dist` 上） | **6 passed / 0 failed（1.7 m）**：`radio-fallback` 3 条全绿；`a11y` 3 条全绿，其中电台页 axe **0 violation / 24 passing rule checks**（`aria-prohibited-attr` 已重新启用且未命中；仅剩 2 条既有 incomplete：`#fm-readout` / `#volume-readout` 背景渐变无法判色，与本 lane 无关） |
 | `--project=radio-webgl`、`--project=lane`、`node scripts/check-css-audit.mjs` | **未跑** |
 
 **重要方法学警告（必须读）**：共享 `target` 目录（`E:\reading_light\target` 的 junction）在本轮**会返回别的 worktree 的构建产物**——`target/debug/deps/glow_core-6457043bb68dc1ea.exe` 的 dep-info 指向 `pi-worktree-449fd9f2-…`，`--list` 里没有本 lane 新增的用例，用它跑出来的「9 passed」**不是本 lane 的证据**。本 lane 改用私有 `CARGO_TARGET_DIR=target-local`（已写进 `.git/info/exclude`，不进仓库）重跑，上面第一行是私有目录的真实输出。**其他 lane 若也在共享 target 上验证 Rust，请同样复核。**
@@ -61,7 +61,7 @@
 
 ## 未完成与风险
 
-1. **本 lane 未跑完所有门禁**（时间预算耗尽，如实登记）：`--project=radio-webgl`、`--project=lane`、`node scripts/check-css-audit.mjs` **未执行**；`--project=radio-fallback --project=a11y` 在提交本报告时仍在跑（跑在重建后的 `web/dist` 上），结果以集成阶段为准。本 lane 新增的 CSS 只用既有变量、无手写颜色 / 时长 / 圆角 / `!important`，理论上零新增违规，但**未跑** `check-css-audit` 复核。
+1. **本 lane 未跑完所有门禁**（时间预算耗尽，如实登记）：`--project=radio-webgl`、`--project=lane`、`node scripts/check-css-audit.mjs` **未执行**。已跑的是上表全部条目（含 `radio-fallback` + `a11y` 6 条全绿）。本 lane 新增的 CSS 只用既有变量、无手写颜色 / 时长 / 圆角 / `!important`，理论上零新增违规，但**未跑** `check-css-audit` 复核。`--project=lane` 里 `radio-round5.lane.spec.ts` 第 3 条**预期红**（见「需要别人配合」第 1 条）。
 2. **③ 玻璃成本封顶的实测数据未产出**（R22 #4）。原因：需要真实渲染对比「7 组表面全开 SVG 色散」与「仅词卡 + 调频带 2 组」，而本轮剩余时间不足，且 `glass.ts` 的色散是按表面逐个写内联 `--glass-filter`，做对比需要一次可重复的测量脚本（`web/tests/**` 不归本 lane）。**给出裁决建议**：不要凭 R22 的「读码 + 推断」修订 §6.2；先在集成阶段用 `?glass=dispersion`（`ui.ts::initGlass()` 的验证专用开关）跑一次「全部表面」对「只留 `#lyric-card` + `#fm-ribbon`」的帧间隔对比（同一台机器、同一场景、≥300 帧、`RadioDebugSnapshot.gpuQueryMs` 与 rAF 间隔各取中位数），拿到数字再决定是否把「同时启用 SVG 色散的表面 ≤ 2」写进 §6.2。**本 lane 不给结论。**
 3. **静音时语音遥测已停，但语音 sink 的 `VoiceMeterSource` 仍在音频线程里跑**（`radio.rs` 不归本 lane 的部分未改）；静音是「sink 音量 0」，不是停止合成，因此静音期间仍会合成并丢弃夜话语音（CPU 开销与未静音相同）。
 4. **旧宿主的自愈行为**：新正文对旧宿主发 `set_muted` 会被丢弃，下一次状态同步把 `muted` 拉回 `false`，按钮自动弹起——不会留下「UI 说静音、实际有声」的假态，但用户会看到按钮闪一下。
