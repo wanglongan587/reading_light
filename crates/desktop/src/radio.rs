@@ -1578,11 +1578,7 @@ enum RadioCommand {
 /// creation site and both setters go through this one rule, so a station change can never undo a
 /// mute that was applied while the previous station was playing.
 fn effective_radio_volume(volume: f32, muted: bool) -> f32 {
-    if muted {
-        0.0
-    } else {
-        volume
-    }
+    if muted { 0.0 } else { volume }
 }
 
 /// Voice sink level: unchanged (`(vol * 1.12).clamp(0.08, 1.0)`) for every audible volume, and a

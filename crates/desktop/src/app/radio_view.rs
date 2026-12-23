@@ -1266,7 +1266,11 @@ impl ReadingApp {
             } else {
                 let (_, dim) = self.radio_sleep_remaining_and_dim();
                 if let Some(player) = &self.radio_player {
-                    player.set_fade_multiplier(if self.store.state.radio.muted { 0.0 } else { dim });
+                    player.set_fade_multiplier(if self.store.state.radio.muted {
+                        0.0
+                    } else {
+                        dim
+                    });
                 }
                 let rem_secs = (total - elapsed).max(0.0).ceil() as u32;
                 let rem_mins = rem_secs.div_ceil(60).max(1);
