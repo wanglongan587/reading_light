@@ -989,8 +989,9 @@ const RAIN_LAMBDA_SMOOTH_HZ: f64 = 0.33;
 const RAIN_RESONATORS: usize = 64;
 /// Bubble amplitude `a = D·r^1.5` with the depth factor `D = u^10` (van den Doel 2005,
 /// eq. (4) and (5): β = 10 "works best in most situations with an audible effect").
-/// The scale is calibrated against the rain bed so the drizzle layer adds a few dB of
-/// texture instead of swamping it (measured levels in `docs/lanes/soundscape-rain.md`).
+/// The scale keeps the drizzle layer under the bed: measured −34.9 dBFS against the
+/// bed's −16.7 dBFS (`docs/lanes/soundscape-rain.md`); it is the one knob to turn if
+/// the listening pass finds the layer too faint or too sharp.
 const RAIN_BUBBLE_AMP_SCALE: f32 = 0.6;
 const RAIN_DEPTH_EXPONENT: i32 = 10;
 /// Ceiling of a single bubble. Very large bubbles are rare at γ = 5 and van den Doel
@@ -2969,6 +2970,33 @@ mod tests {
                 );
             }
         }
+
+        // The two rain layers on their own, so the cost of the bubble population can be
+        // read off directly (engine level, no mixer, no ducking envelope).
+        let frames = 44_100 * 20;
+        let mut bubbles = TrackEngine::new(0x5EED_0A11, 44_100.0);
+        let mut bed = TrackEngine::new(0x5EED_0A12, 44_100.0);
+        for frame in 0..44_100 {
+            let _ = bubbles.rain_bubbles(frame as u64);
+            let _ = bed.rain_bed(frame as f64 / 44_100.0);
+        }
+        let start = Instant::now();
+        for frame in 0..frames {
+            let _ = bubbles.rain_bubbles(frame as u64);
+        }
+        let bubble_seconds = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        for frame in 0..frames {
+            let _ = bed.rain_bed(frame as f64 / 44_100.0);
+        }
+        let bed_seconds = start.elapsed().as_secs_f64();
+        eprintln!(
+            "soundscape CPU: rain bubble population alone = {:.2}% of one core ({:.1}x realtime), rain bed alone = {:.2}% ({:.1}x realtime)",
+            100.0 * bubble_seconds / 20.0,
+            20.0 / bubble_seconds,
+            100.0 * bed_seconds / 20.0,
+            20.0 / bed_seconds
+        );
     }
 
     #[test]
