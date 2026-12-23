@@ -745,8 +745,8 @@ impl ReadingApp {
             if !disabled {
                 row = row
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_quote_card_export(option, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.act(Action::QuoteCardExport(option), window, cx);
                     }));
             }
             export_group = export_group.child(row);

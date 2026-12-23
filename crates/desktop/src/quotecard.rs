@@ -1564,6 +1564,8 @@ fn ensure_safe_area(trace: &[TracedText], label: &str, height: usize) -> Result<
     ensure_safe_area_in(trace, label, WIDTH, height, SAFE_MARGIN_X)
 }
 
+/// 旧入口：UI 导出已改走 `save_template_pages`（续页不截断），本函数只剩测试与既有回归在用。
+#[allow(dead_code)]
 pub fn render_png(draft: &QuoteCardDraft) -> Result<Vec<u8>> {
     let mut font_system = shared_font_system()
         .lock()
@@ -1628,6 +1630,7 @@ fn quote_body_box_h(geo: &QuoteGeometry, note_block_h: i32) -> i32 {
     (geo.region_bottom - geo.region_top - QUOTE_ACCENT_H - QUOTE_ACCENT_GAP - note_block_h).max(120)
 }
 
+#[allow(dead_code)]
 fn render_png_with_font_system(
     draft: &QuoteCardDraft,
     font_system: &mut FontSystem,
@@ -2067,6 +2070,8 @@ fn normalize_card_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
+/// 旧入口：UI 导出已改走 `save_template_pages`（续页不截断），本函数只剩测试在用。
+#[allow(dead_code)]
 pub fn save_png(draft: &QuoteCardDraft, path: &Path) -> Result<()> {
     let bytes = render_png(draft)?;
     glow_core::store::atomic_write(path, &bytes).context("无法保存微光书摘卡 PNG")

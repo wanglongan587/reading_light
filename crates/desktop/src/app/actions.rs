@@ -3094,27 +3094,6 @@ impl ReadingApp {
         Ok(())
     }
 
-    pub(super) fn commit_save_quote_card_png(
-        &self,
-        draft: &QuoteCardDraft,
-        from_journal: bool,
-        path: &std::path::Path,
-        expected_lock_epoch: u64,
-    ) -> anyhow::Result<()> {
-        if from_journal {
-            anyhow::ensure!(
-                !self.store.state.journal_locked && self.journal_lock_epoch == expected_lock_epoch,
-                "{}",
-                self.tr(
-                    "手账私密锁状态已变更，本次手账书摘卡导出已取消。",
-                    "Journal privacy lock state changed; journal quote card export canceled."
-                )
-            );
-        }
-        quotecard::save_png(draft, path)?;
-        Ok(())
-    }
-
     /// 长图草稿：当前书的划线（3–8 条硬约束，不静默截断；不足或超出时不可用）。
     pub(super) fn long_image_draft_for_active_book(&self) -> Option<QuoteLongImageDraft> {
         let book = self
