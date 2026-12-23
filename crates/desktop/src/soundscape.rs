@@ -13,6 +13,74 @@ const CHANNELS: u16 = 2;
 const FADE_IN_SECONDS: f64 = 0.35;
 const FADE_OUT_SECONDS: f64 = 0.26;
 
+/// TTS ducking target in dB (DESIGN §8 第 18 项).
+pub const DUCK_GAIN_DB: f32 = -12.0;
+/// Linear ducking floor: the soundscape sits at [`DUCK_GAIN_DB`] while a book is read.
+pub fn duck_gain() -> f32 {
+    10f32.powf(DUCK_GAIN_DB / 20.0)
+}
+/// Attack ramp: the soundscape takes this long to fall from unity to [`duck_gain`].
+pub const DUCK_ATTACK_MS: u64 = 600;
+/// Hold: after the duck request is withdrawn the soundscape stays down this long, so a
+/// pause between two sentences does not pull the bed away and bounce it back.
+pub const DUCK_HOLD_MS: u64 = 1_200;
+/// Release ramp back to unity. DESIGN §8 第 18 项 does not name a release length; the
+/// attack length is reused so the bed comes back as gently as it left (researcher's
+/// setting, flagged in `docs/lanes/audio.md`).
+pub const DUCK_RELEASE_MS: u64 = 600;
+
+/// Attack / hold / release envelope for TTS ducking (DESIGN §8 第 18 项).
+///
+/// The host used to hand over a boolean that was smoothed with a one-pole filter
+/// (τ ≈ 19 ms), which made the bed jump out from under the voice. The ramp is linear in
+/// amplitude and derived from the sampling rate, so its duration is the specified one at
+/// any rate; the state is `f64` so a 600 ms ramp does not accumulate rounding drift.
+struct DuckRamp {
+    gain: f64,
+    hold_frames: u64,
+    hold_frames_max: u64,
+    attack_step: f64,
+    release_step: f64,
+}
+
+impl DuckRamp {
+    fn new(fs: f64) -> Self {
+        let floor = duck_gain() as f64;
+        let attack_frames = (DUCK_ATTACK_MS as f64 / 1000.0 * fs).max(1.0);
+        let release_frames = (DUCK_RELEASE_MS as f64 / 1000.0 * fs).max(1.0);
+        Self {
+            gain: 1.0,
+            hold_frames: 0,
+            hold_frames_max: (DUCK_HOLD_MS as f64 / 1000.0 * fs).round() as u64,
+            attack_step: (1.0 - floor) / attack_frames,
+            release_step: (1.0 - floor) / release_frames,
+        }
+    }
+
+    /// Advance one frame and return the gain to apply. `want_duck` is the host's duck
+    /// request for this frame; re-requesting during a release resumes the attack from
+    /// the current level instead of jumping.
+    fn advance(&mut self, want_duck: bool) -> f32 {
+        let floor = duck_gain() as f64;
+        if want_duck {
+            self.hold_frames = self.hold_frames_max;
+            self.gain = (self.gain - self.attack_step).max(floor);
+        } else if self.gain < 1.0 {
+            if self.hold_frames > 0 {
+                self.hold_frames -= 1;
+            } else {
+                self.gain = (self.gain + self.release_step).min(1.0);
+            }
+        }
+        self.gain as f32
+    }
+
+    #[cfg(test)]
+    fn gain(&self) -> f32 {
+        self.gain as f32
+    }
+}
+
 /// `ln(1000)` — amplitude decay of 60 dB expressed as a natural-log exponent.
 const LN_1000: f64 = 6.907_755_278_982_137;
 
@@ -257,7 +325,7 @@ impl SoundscapeEventSignals {
 pub struct SoundscapeHandle {
     stop_flag: Arc<AtomicBool>,
     track_gains: Arc<[AtomicU32; 6]>,
-    duck_target: Arc<AtomicU32>,
+    duck_requested: Arc<AtomicBool>,
 }
 
 impl SoundscapeHandle {
@@ -278,10 +346,14 @@ impl SoundscapeHandle {
         self.track_gains[track.index()].store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// Smoothly duck background soundscape volume while TTS audiobook playback is active.
+    /// Duck background soundscape volume while TTS audiobook playback is active.
+    ///
+    /// The timing (600 ms attack, 1.2 s hold, 600 ms release, −12 dB) lives in the audio
+    /// thread's [`DuckRamp`], so every caller only has to say *whether* a book is being
+    /// read. All six call sites (`app/features.rs` ×2, `app/mod.rs` ×2, `radio.rs` ×2)
+    /// already pass a bool, so the signature is unchanged.
     pub fn set_ducking(&self, active: bool) {
-        let target: f32 = if active { 0.24 } else { 1.0 };
-        self.duck_target.store(target.to_bits(), Ordering::Relaxed);
+        self.duck_requested.store(active, Ordering::Relaxed);
     }
 }
 
@@ -903,6 +975,130 @@ struct VoicePing {
     pan: f32,
 }
 
+/// Measured field-cricket calling song (Hirtenlehner & Römer 2014, *Gryllus
+/// bimaculatus*, 48 kHz synthesis): **4 pulses of 23 ms** separated by **16 ms** gaps
+/// (39 ms pulse period, 140 ms per chirp), chirp period **400–600 ms**, carrier
+/// **4.0–5.3 kHz** with 4.9 kHz as the female's best frequency, 2 ms pulse rise/fall.
+///
+/// The previous "distant night insects" layer was a 28 Hz tremolo on a 2.68/3.12 kHz
+/// carrier swelling every 9.7 s — about 20× off in time scale and 1.8 kHz off in pitch.
+const CRICKET_COUNT: usize = 4;
+const CRICKET_PULSES: usize = 4;
+const CRICKET_PULSE_SECONDS: f64 = 0.023;
+const CRICKET_PULSE_GAP_SECONDS: f64 = 0.016;
+const CRICKET_RISE_SECONDS: f64 = 0.002;
+/// Per-chirp jitter of the chirp period (±8 %).
+const CRICKET_PERIOD_JITTER: f64 = 0.08;
+/// Peak amplitude of the nearest cricket before its distance attenuation.
+const CRICKET_AMP: f32 = 0.045;
+/// A far cricket loses its top end: one-pole low-pass at 8 kHz.
+const CRICKET_DISTANCE_LP_HZ: f64 = 8_000.0;
+/// Per cricket: carrier (Hz), chirp period (s), fixed pan, distance (dB).
+/// The nearest one sits on the 4.9 kHz best frequency; pans are fixed because a cricket
+/// that jumps around stops being an animal.
+const CRICKETS: [(f64, f64, f32, f32); CRICKET_COUNT] = [
+    (4_900.0, 0.600, 0.38, -6.0),
+    (4_700.0, 0.462, 0.15, -10.0),
+    (5_300.0, 0.400, 0.85, -14.0),
+    (4_400.0, 0.520, 0.62, -18.0),
+];
+
+struct Cricket {
+    carrier_hz: f64,
+    chirp_period_s: f64,
+    pan_l: f32,
+    pan_r: f32,
+    gain: f32,
+    lp_coeff: f32,
+    lp: f32,
+    next_chirp_frame: u64,
+    chirp_start_frame: Option<u64>,
+}
+
+impl Cricket {
+    fn new(index: usize, fs: f64) -> Self {
+        let (carrier_hz, chirp_period_s, pan, distance_db) = CRICKETS[index];
+        Self {
+            carrier_hz,
+            chirp_period_s,
+            pan_l: 1.0 - pan,
+            pan_r: pan,
+            gain: CRICKET_AMP * 10f32.powf(distance_db / 20.0),
+            lp_coeff: one_pole_coeff(CRICKET_DISTANCE_LP_HZ, fs),
+            lp: 0.0,
+            // Staggered starts so the four animals do not chirp in unison.
+            next_chirp_frame: ((0.11 + 0.27 * index as f64) * fs) as u64,
+            chirp_start_frame: None,
+        }
+    }
+
+    /// Envelope of one pulse: 2 ms raised-cosine rise and fall, flat in between.
+    fn pulse_envelope(tp: f64) -> f64 {
+        if tp < 0.0 || tp >= CRICKET_PULSE_SECONDS {
+            return 0.0;
+        }
+        if tp < CRICKET_RISE_SECONDS {
+            return 0.5 - 0.5 * (std::f64::consts::PI * tp / CRICKET_RISE_SECONDS).cos();
+        }
+        let fall_start = CRICKET_PULSE_SECONDS - CRICKET_RISE_SECONDS;
+        if tp > fall_start {
+            return 0.5
+                - 0.5
+                    * (std::f64::consts::PI * (CRICKET_PULSE_SECONDS - tp) / CRICKET_RISE_SECONDS)
+                        .cos();
+        }
+        1.0
+    }
+
+    /// One frame of this cricket. `rng` only feeds the ±8 % chirp-period jitter.
+    fn tick(&mut self, frame: u64, t: f64, fs: f64, rng: &mut Rng) -> (f32, f32) {
+        if frame >= self.next_chirp_frame {
+            let jitter = 1.0 + CRICKET_PERIOD_JITTER * (2.0 * rng.unit() as f64 - 1.0);
+            self.chirp_start_frame = Some(frame);
+            self.next_chirp_frame = frame + (self.chirp_period_s * jitter * fs).max(1.0) as u64;
+        }
+        let mut s = 0.0_f32;
+        if let Some(start) = self.chirp_start_frame {
+            let local = frame.saturating_sub(start) as f64 / fs;
+            let period = CRICKET_PULSE_SECONDS + CRICKET_PULSE_GAP_SECONDS;
+            let pulse = (local / period).floor() as usize;
+            if pulse < CRICKET_PULSES {
+                let tp = local - pulse as f64 * period;
+                let env = Self::pulse_envelope(tp);
+                if env > 0.0 {
+                    s = TrackEngine::sine_hz(t, self.carrier_hz) * env as f32 * self.gain;
+                }
+            }
+        }
+        self.lp += (s - self.lp) * self.lp_coeff;
+        (self.lp * self.pan_l, self.lp * self.pan_r)
+    }
+}
+
+/// Event amplitudes are heavy-tailed (`A = a_max · u^k`) instead of uniform: a uniform
+/// amplitude makes every event equally loud, which is the "too perfect" giveaway in
+/// listening tests. Many quiet events plus a few loud ones is what a real source does.
+/// The floor keeps an event from vanishing into the bed (−40 dB relative to `a_max`).
+const EVENT_AMP_FLOOR_DB: f32 = -40.0;
+/// Rain drop amplitude: was `0.14 + u·0.12` (uniform 0.14–0.26).
+const RAIN_DROP_AMP_MAX: f32 = 0.26;
+const RAIN_DROP_AMP_EXPONENT: i32 = 4;
+/// Fireplace crackle amplitude: was `0.42 + u·0.46` (uniform 0.42–0.88).
+const FIRE_CRACKLE_AMP_MAX: f32 = 0.88;
+const FIRE_CRACKLE_AMP_EXPONENT: i32 = 4;
+/// The fireplace bed (lapping) follows the crackle energy: Kersten & Purwins (DAFx-12,
+/// 2012) report that noise bursts *not* synchronised with the foreground events make a
+/// re-synthesis sound noisier than the original. Coupling 0.3–0.5, τ = 120 ms.
+const FIRE_BACKGROUND_COUPLING: f32 = 0.4;
+const FIRE_BACKGROUND_TAU_SECONDS: f64 = 0.120;
+/// Cap of the accumulated crackle energy, so two pops in a row cannot double the bed.
+const FIRE_BACKGROUND_ENERGY_MAX: f32 = 1.5;
+
+fn heavy_tail_amp(u: f32, a_max: f32, exponent: i32) -> f32 {
+    let floor = a_max * 10f32.powf(EVENT_AMP_FLOOR_DB / 20.0);
+    (a_max * u.clamp(0.0, 1.0).powi(exponent)).max(floor)
+}
+
 struct TrackEngine {
     fs: f64,
     rng: Rng,
@@ -918,10 +1114,14 @@ struct TrackEngine {
     bp_hi_r: BiquadBp,
     pings: [VoicePing; 4],
     voices: [ModalVoice; 6],
+    crickets: [Cricket; CRICKET_COUNT],
     reflections: EarlyReflections,
     crackle_env: f32,
     crackle_pan: f32,
     crackle_freq: f32,
+    /// Smoothed energy of the crackle events; the fireplace bed gain follows it.
+    crackle_energy: f32,
+    crackle_energy_decay: f32,
     next_event_frame: u64,
     piano_step: usize,
     /// One-pole smoothing coefficients and leaky-integrator poles, derived from corner
@@ -951,10 +1151,13 @@ impl TrackEngine {
             bp_hi_r: BiquadBp::default(),
             pings: Default::default(),
             voices: std::array::from_fn(|_| ModalVoice::new(fs)),
+            crickets: std::array::from_fn(|i| Cricket::new(i, fs)),
             reflections: EarlyReflections::new(fs),
             crackle_env: 0.0,
             crackle_pan: 0.5,
             crackle_freq: 1850.0,
+            crackle_energy: 0.0,
+            crackle_energy_decay: (-1.0 / (FIRE_BACKGROUND_TAU_SECONDS * fs)).exp() as f32,
             next_event_frame: 3_200,
             piano_step: 0,
             // Corners of the previous per-sample constants at 44.1 kHz: 0.30 → 2502 Hz,
@@ -1028,6 +1231,11 @@ impl TrackEngine {
         (l, r)
     }
 
+    /// Gain the fireplace bed gets from the current crackle energy.
+    fn background_coupling_gain(&self) -> f32 {
+        1.0 + FIRE_BACKGROUND_COUPLING * self.crackle_energy
+    }
+
     fn step_rain(&mut self, frame: u64, t: f64) -> (f32, f32) {
         let w_l = self.rng.signed();
         let w_r = self.rng.signed();
@@ -1045,7 +1253,7 @@ impl TrackEngine {
             let gap = poisson_gap_frames(self.rng.unit_open(), RAIN_DROP_RATE_HZ, self.fs);
             self.next_event_frame = frame + gap.max(1.0) as u64;
             let freq = 740.0 + self.rng.unit() * 1_180.0;
-            let amp = 0.14 + self.rng.unit() * 0.12;
+            let amp = heavy_tail_amp(self.rng.unit(), RAIN_DROP_AMP_MAX, RAIN_DROP_AMP_EXPONENT);
             let pan = 0.12 + self.rng.unit() * 0.76;
             // Damping follows the bubble frequency–damping law instead of a fixed T60,
             // so a high drop is a short tick and a low drop rings longer.
@@ -1079,17 +1287,28 @@ impl TrackEngine {
         let glow_l = self.bp_l.process(p_l, 420.0, 0.95, self.fs) * 1.25;
         let glow_r = self.bp_r.process(p_r, 450.0, 0.95, self.fs) * 1.25;
         let flutter = 0.80 + 0.14 * (t * 2.1).sin() as f32 + 0.06 * (t * 4.7).cos() as f32;
-        let hearth_l = ((self.lp_l * 0.8 + self.lp_r * 0.2) * 1.35 + glow_l) * flutter;
-        let hearth_r = ((self.lp_r * 0.8 + self.lp_l * 0.2) * 1.35 + glow_r) * flutter;
+        // 背景层增益跟随爆裂能量（Kersten & Purwins 2012）：一次大爆裂会把炉膛底噪顶起来。
+        self.crackle_energy *= self.crackle_energy_decay;
+        let coupling = self.background_coupling_gain();
+        let hearth_l = ((self.lp_l * 0.8 + self.lp_r * 0.2) * 1.35 + glow_l) * flutter * coupling;
+        let hearth_r = ((self.lp_r * 0.8 + self.lp_l * 0.2) * 1.35 + glow_r) * flutter * coupling;
 
         if frame >= self.next_event_frame {
             let gap = poisson_gap_frames(self.rng.unit_open(), FIREPLACE_CRACKLE_RATE_HZ, self.fs);
             self.next_event_frame = frame + gap.max(1.0) as u64;
-            self.crackle_env = 0.42 + self.rng.unit() * 0.46;
+            self.crackle_env = heavy_tail_amp(
+                self.rng.unit(),
+                FIRE_CRACKLE_AMP_MAX,
+                FIRE_CRACKLE_AMP_EXPONENT,
+            );
             self.crackle_pan = 0.16 + self.rng.unit() * 0.68;
             self.crackle_freq = 1400.0 + self.rng.unit() * 1400.0;
+            self.crackle_energy =
+                (self.crackle_energy + self.crackle_env).min(FIRE_BACKGROUND_ENERGY_MAX);
             if let Some(sig) = signals {
-                sig.trigger_crackle(((self.crackle_env / 0.88) * gain).clamp(0.0, 1.0));
+                sig.trigger_crackle(
+                    ((self.crackle_env / FIRE_CRACKLE_AMP_MAX) * gain).clamp(0.0, 1.0),
+                );
             }
         }
         let crackle = if self.crackle_env > 0.001 {
@@ -1108,7 +1327,7 @@ impl TrackEngine {
         (hearth_l + cl, hearth_r + cr)
     }
 
-    fn step_breeze(&mut self, t: f64) -> (f32, f32) {
+    fn step_breeze(&mut self, frame: u64, t: f64) -> (f32, f32) {
         let p_l = self.pink_l.process();
         let p_r = self.pink_r.process();
         let freq_l = 360.0 + 150.0 * (t * 0.34).sin() as f32 + 55.0 * (t * 0.17 + 1.1).cos() as f32;
@@ -1123,13 +1342,21 @@ impl TrackEngine {
         let leaves_l = self.bp_hi_l.process(p_l, leaf_freq_l, 1.1, self.fs) * 1.45 * leaf_swell_l;
         let leaves_r = self.bp_hi_r.process(p_r, leaf_freq_r, 1.1, self.fs) * 1.45 * leaf_swell_r;
 
-        let cycle = (0.5 + 0.5 * (t * 0.65).sin()).powi(6) as f32;
-        let pulse = (0.5 + 0.5 * Self::sine_hz(t, 28.0)) * cycle * 0.022;
-        let chirp = (Self::sine_hz(t, 2680.0) * 0.7 + Self::sine_hz(t, 3120.0) * 0.3) * pulse;
-        (
-            body_l + leaves_l + chirp * 0.38,
-            body_r + leaves_r + chirp * 0.62,
-        )
+        // 远景夜虫：3–5 只实测蟋蟀（各自固定声像、载波、组周期）。
+        let (insects_l, insects_r) = self.advance_crickets(frame, t);
+        (body_l + leaves_l + insects_l, body_r + leaves_r + insects_r)
+    }
+
+    fn advance_crickets(&mut self, frame: u64, t: f64) -> (f32, f32) {
+        let fs = self.fs;
+        let mut l = 0.0_f32;
+        let mut r = 0.0_f32;
+        for cricket in &mut self.crickets {
+            let (cl, cr) = cricket.tick(frame, t, fs, &mut self.rng);
+            l += cl;
+            r += cr;
+        }
+        (l, r)
     }
 
     fn step_cosmos(&mut self, frame: u64, t: f64) -> (f32, f32) {
@@ -1316,8 +1543,8 @@ pub struct SoundscapeSource {
     fade_out_frame: Option<u32>,
     track_gains: Arc<[AtomicU32; 6]>,
     smoothed_gains: [f32; 6],
-    duck_target: Arc<AtomicU32>,
-    smoothed_duck: f32,
+    duck_requested: Arc<AtomicBool>,
+    duck: DuckRamp,
     engines: [TrackEngine; 6],
     event_signals: Option<Arc<SoundscapeEventSignals>>,
 }
@@ -1326,6 +1553,12 @@ impl SoundscapeSource {
     #[cfg(test)]
     pub fn new(preset: SoundscapePreset) -> Self {
         Self::with_handle(preset).0
+    }
+
+    /// Gain the ducking envelope is applying right now (test support).
+    #[cfg(test)]
+    pub fn duck_gain(&self) -> f32 {
+        self.duck.gain()
     }
 
     #[allow(dead_code)]
@@ -1374,12 +1607,12 @@ impl SoundscapeSource {
             AtomicU32::new(initial[4].to_bits()),
             AtomicU32::new(initial[5].to_bits()),
         ]);
-        let duck_target = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let duck_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let handle = SoundscapeHandle {
             stop_flag: Arc::clone(&stop_flag),
             track_gains: Arc::clone(&track_gains),
-            duck_target: Arc::clone(&duck_target),
+            duck_requested: Arc::clone(&duck_requested),
         };
         let engines = [
             TrackEngine::new(0x51A7_9E23_8841_C0D1, fs),
@@ -1400,8 +1633,8 @@ impl SoundscapeSource {
             fade_out_frame: None,
             track_gains,
             smoothed_gains: initial,
-            duck_target,
-            smoothed_duck: 1.0,
+            duck_requested,
+            duck: DuckRamp::new(fs),
             engines,
             event_signals,
         };
@@ -1431,9 +1664,8 @@ impl SoundscapeSource {
             1.0
         };
 
-        let target_duck = f32::from_bits(self.duck_target.load(Ordering::Relaxed)).clamp(0.1, 1.0);
-        self.smoothed_duck += (target_duck - self.smoothed_duck) * 0.0012;
-        let fade = fade_in * fade_out * self.smoothed_duck;
+        let want_duck = self.duck_requested.load(Ordering::Relaxed);
+        let fade = fade_in * fade_out * self.duck.advance(want_duck);
 
         let mut mix_l = 0.0_f32;
         let mut mix_r = 0.0_f32;
@@ -1452,7 +1684,7 @@ impl SoundscapeSource {
                 1 => {
                     self.engines[1].step_fireplace(self.frame, t, g, self.event_signals.as_deref())
                 }
-                2 => self.engines[2].step_breeze(t),
+                2 => self.engines[2].step_breeze(self.frame, t),
                 3 => self.engines[3].step_cosmos(self.frame, t),
                 4 => self.engines[4].step_train(t),
                 _ => self.engines[5].step_piano(self.frame, t, g, self.event_signals.as_deref()),
@@ -1680,6 +1912,370 @@ mod tests {
     }
 
     #[test]
+    fn event_amplitudes_are_heavy_tailed_instead_of_uniform() {
+        let mut rng = Rng::new(0xA3B1_C2D3_E4F5_0617);
+        let n = 20_000usize;
+        for (name, a_max, exponent, old_min) in [
+            ("rain", RAIN_DROP_AMP_MAX, RAIN_DROP_AMP_EXPONENT, 0.14_f32),
+            (
+                "fireplace",
+                FIRE_CRACKLE_AMP_MAX,
+                FIRE_CRACKLE_AMP_EXPONENT,
+                0.42_f32,
+            ),
+        ] {
+            let mut amps: Vec<f32> = (0..n)
+                .map(|_| heavy_tail_amp(rng.unit(), a_max, exponent))
+                .collect();
+            let floor = a_max * 10f32.powf(EVENT_AMP_FLOOR_DB / 20.0);
+            let mean = amps.iter().map(|a| *a as f64).sum::<f64>() / n as f64;
+            amps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = amps[n / 2] as f64;
+            // 重尾：中位数远低于均值（均匀分布下两者只差一个常数）。
+            assert!(
+                median < 0.5 * mean,
+                "{name}: median {median:.4} vs mean {mean:.4} — not heavy-tailed"
+            );
+            // 绝大多数事件比旧均匀分布的下限还轻。
+            let below = amps.iter().filter(|a| **a < old_min).count() as f64 / n as f64;
+            assert!(below > 0.5, "{name}: only {below:.2} below the old floor");
+            assert!(amps[0] >= floor - 1e-6, "{name}: below the -40 dB floor");
+            assert!(amps[n - 1] <= a_max + 1e-6, "{name}: above a_max");
+            // 形状：对 u^k 的理论 CDF 做 KS（-40 dB 截断会把约 32 % 的样本并成一个值，
+            // 所以按并列值的最后一名的经验 CDF 来比）。
+            let mut d = 0.0_f64;
+            let mut prev_cdf = 0.0_f64;
+            let mut i = 0usize;
+            while i < n {
+                let a = amps[i];
+                let mut j = i;
+                while j + 1 < n && amps[j + 1] == a {
+                    j += 1;
+                }
+                let cdf = if a < floor {
+                    0.0
+                } else {
+                    ((a / a_max) as f64).powf(1.0 / exponent as f64)
+                };
+                d = d
+                    .max(((j + 1) as f64 / n as f64 - cdf).abs())
+                    .max((prev_cdf - i as f64 / n as f64).abs());
+                prev_cdf = cdf;
+                i = j + 1;
+            }
+            let critical = 1.63 / (n as f64).sqrt();
+            assert!(d < critical, "{name}: KS D={d:.5} exceeds {critical:.5}");
+        }
+    }
+
+    #[test]
+    fn fireplace_bed_follows_the_crackle_energy_with_a_120ms_tau() {
+        let fs = 44_100.0;
+        let mut engine = TrackEngine::new(0xF12E_0001, fs);
+        assert_eq!(engine.background_coupling_gain(), 1.0);
+
+        // 跑到第一声爆裂。
+        let mut fired = None;
+        for frame in 0..(2.0 * fs) as u64 {
+            engine.step_fireplace(frame, frame as f64 / fs, 1.0, None);
+            if engine.crackle_energy > 0.0 {
+                fired = Some(frame);
+                break;
+            }
+        }
+        let fired = fired.expect("a crackle should fire within 2 s");
+        let peak = engine.crackle_energy;
+        assert!(
+            (engine.background_coupling_gain() - (1.0 + FIRE_BACKGROUND_COUPLING * peak)).abs()
+                < 1e-6,
+            "bed gain must follow the crackle energy"
+        );
+        assert!(engine.background_coupling_gain() > 1.0);
+
+        // 抑制后续事件，量一个纯粹的衰减。
+        engine.next_event_frame = u64::MAX;
+        let tau_frames = (FIRE_BACKGROUND_TAU_SECONDS * fs) as u64;
+        for frame in fired + 1..=fired + tau_frames {
+            engine.step_fireplace(frame, frame as f64 / fs, 1.0, None);
+        }
+        let expected = peak as f64 * (-1.0_f64).exp();
+        assert!(
+            (engine.crackle_energy as f64 - expected).abs() < 0.01 * expected,
+            "energy {} after one tau, want {expected}",
+            engine.crackle_energy
+        );
+    }
+
+    #[test]
+    fn crickets_chirp_in_four_23ms_pulses_on_a_measured_carrier() {
+        let fs = 44_100.0;
+        for index in 0..CRICKET_COUNT {
+            let mut cricket = Cricket::new(index, fs);
+            let mut rng = Rng::new(0xC41C_7E57 + index as u64);
+            let total = (6.0 * fs) as usize;
+            let mut mono = Vec::with_capacity(total);
+            let mut pan_error = 0.0_f32;
+            for frame in 0..total as u64 {
+                let (l, r) = cricket.tick(frame, frame as f64 / fs, fs, &mut rng);
+                if l.abs() + r.abs() > 1e-5 {
+                    // 固定声像：全程左右比例不变。
+                    pan_error = pan_error.max((r / (l + r) - CRICKETS[index].2).abs());
+                }
+                mono.push(l + r);
+            }
+            assert!(
+                pan_error < 1e-4,
+                "cricket {index} moved: pan error {pan_error}"
+            );
+
+            // 脉冲结构：先取 ±0.25 ms 的滑动峰值当包络（载波每 4.5 个样本过零一次，直接对
+            // |s| 阈值会把一声脉冲切成上百段），再阈值切出每一声脉冲。
+            let peak = mono.iter().fold(0.0_f32, |m, s| m.max(s.abs()));
+            let half = (0.00025 * fs) as usize;
+            let rect: Vec<f32> = mono.iter().map(|s| s.abs()).collect();
+            let envelope: Vec<f32> = (0..rect.len())
+                .map(|i| {
+                    let lo = i.saturating_sub(half);
+                    let hi = (i + half).min(rect.len() - 1);
+                    rect[lo..=hi].iter().fold(0.0_f32, |m, &s| m.max(s))
+                })
+                .collect();
+            let threshold = 0.05 * peak;
+            let mut pulses: Vec<(usize, usize)> = Vec::new();
+            let mut start = None;
+            for (i, s) in envelope.iter().enumerate() {
+                if *s > threshold {
+                    start.get_or_insert(i);
+                } else if let Some(st) = start.take() {
+                    pulses.push((st, i));
+                }
+            }
+            // 载波：首个脉冲起的 16384 点 FFT 的峰值落在实测载波上。
+            let n = 16_384;
+            let offset = pulses.first().map(|p| p.0).unwrap_or(0);
+            let mut re = vec![0.0_f64; n];
+            let mut im = vec![0.0_f64; n];
+            for (i, s) in mono[offset..offset + n].iter().enumerate() {
+                re[i] = *s as f64;
+            }
+            fft(&mut re, &mut im);
+            let mut best = (0.0_f64, 0usize);
+            for bin in (3_000.0 / fs * n as f64) as usize..(7_000.0 / fs * n as f64) as usize {
+                let mag = re[bin] * re[bin] + im[bin] * im[bin];
+                if mag > best.0 {
+                    best = (mag, bin);
+                }
+            }
+            let peak_hz = best.1 as f64 * fs / n as f64;
+            assert!(
+                (peak_hz - cricket.carrier_hz).abs() < 0.01 * cricket.carrier_hz,
+                "cricket {index}: carrier {peak_hz:.0} Hz vs {}",
+                cricket.carrier_hz
+            );
+            assert!(
+                (4_000.0..=5_300.0).contains(&cricket.carrier_hz),
+                "cricket {index}: carrier {} outside the measured 4.0–5.3 kHz",
+                cricket.carrier_hz
+            );
+
+            let mut chirps: Vec<Vec<(usize, usize)>> = Vec::new();
+            for pulse in pulses {
+                let joins = chirps
+                    .last()
+                    .and_then(|c| c.last())
+                    .is_some_and(|&(_, end)| (pulse.0 - end) as f64 / fs < 0.030);
+                if joins {
+                    chirps.last_mut().unwrap().push(pulse);
+                } else {
+                    chirps.push(vec![pulse]);
+                }
+            }
+            let complete: Vec<&Vec<(usize, usize)>> = chirps
+                .iter()
+                .filter(|c| c.len() == CRICKET_PULSES)
+                .collect();
+            assert!(
+                complete.len() >= 6,
+                "cricket {index}: only {} complete chirps",
+                complete.len()
+            );
+            // 末尾那一声可能被 6 s 缓冲截断（截断的脉冲不会闭合），只对完整的组断言。
+            let safe_end = total as f64 - 0.2 * fs;
+            let interior: Vec<&Vec<(usize, usize)>> = chirps
+                .iter()
+                .filter(|c| (c[0].0 as f64) < safe_end)
+                .collect();
+            assert!(
+                interior.iter().all(|c| c.len() == CRICKET_PULSES),
+                "cricket {index}: a chirp did not have exactly 4 pulses"
+            );
+            for chirp in &complete {
+                for (k, &(st, en)) in chirp.iter().enumerate() {
+                    let len_ms = (en - st) as f64 / fs * 1000.0;
+                    assert!(
+                        (len_ms - 23.0).abs() < 1.5,
+                        "cricket {index}: pulse {k} is {len_ms:.2} ms, want 23 ms"
+                    );
+                    if k > 0 {
+                        let gap_ms = (st - chirp[k - 1].1) as f64 / fs * 1000.0;
+                        assert!(
+                            (gap_ms - 16.0).abs() < 1.5,
+                            "cricket {index}: gap {k} is {gap_ms:.2} ms, want 16 ms"
+                        );
+                    }
+                }
+            }
+            // 组周期：实测 400–600 ms（±8 % 抖动）。
+            let onsets: Vec<f64> = complete.iter().map(|c| c[0].0 as f64 / fs).collect();
+            for pair in onsets.windows(2) {
+                let interval = pair[1] - pair[0];
+                assert!(
+                    (0.400 * 0.92..=0.600 * 1.08).contains(&interval),
+                    "cricket {index}: chirp interval {interval:.3}s outside 400–600 ms ±8%"
+                );
+            }
+            let mean = (onsets[onsets.len() - 1] - onsets[0]) / (onsets.len() - 1) as f64;
+            assert!(
+                (mean - cricket.chirp_period_s).abs() < 0.03 * cricket.chirp_period_s,
+                "cricket {index}: mean chirp period {mean:.3}s vs {}",
+                cricket.chirp_period_s
+            );
+        }
+        // 4.9 kHz 是雌虫听觉最佳频率，必须有一只落在上面。
+        assert!(CRICKETS.iter().any(|c| (c.0 - 4_900.0).abs() < 1e-6));
+        // 声像各自固定且互不相同。
+        for (i, a) in CRICKETS.iter().enumerate() {
+            assert!((0.15..=0.85).contains(&a.2));
+            for b in &CRICKETS[i + 1..] {
+                assert!((a.2 - b.2).abs() > 0.05);
+            }
+        }
+    }
+
+    #[test]
+    fn ducking_ramps_over_600ms_holds_1200ms_and_releases_over_600ms() {
+        let floor = duck_gain();
+        // −12 dB is the DESIGN §8 第 18 项 target; the old code landed on 0.24 (−12.4 dB).
+        assert!((20.0 * floor.log10() + 12.0).abs() < 1e-3, "floor={floor}");
+        for fs in [44_100.0_f64, 48_000.0] {
+            let attack = (DUCK_ATTACK_MS as f64 / 1000.0 * fs) as usize;
+            let hold = (DUCK_HOLD_MS as f64 / 1000.0 * fs) as usize;
+            let release = (DUCK_RELEASE_MS as f64 / 1000.0 * fs) as usize;
+            let mut ramp = DuckRamp::new(fs);
+
+            // Attack: monotone, linear, and it takes the whole 600 ms.
+            let mut previous = ramp.advance(true);
+            for frame in 1..attack {
+                let gain = ramp.advance(true);
+                assert!(gain <= previous, "fs={fs}: attack not monotone at {frame}");
+                previous = gain;
+                if frame == attack / 2 {
+                    let mid = (1.0 + floor) / 2.0;
+                    assert!(
+                        (gain - mid).abs() < 1e-3,
+                        "fs={fs}: halfway gain {gain} vs {mid}"
+                    );
+                }
+            }
+            let landed = ramp.advance(true);
+            assert!(
+                (landed - floor).abs() < 1e-6,
+                "fs={fs}: gain {landed} after {attack} frames, want {floor}"
+            );
+            // Two frames short of the ramp it is still above the floor.
+            let mut early = DuckRamp::new(fs);
+            for _ in 0..(attack - 2) {
+                early.advance(true);
+            }
+            let two_steps = 2.0 * (1.0 - floor as f64) / attack as f64;
+            assert!(
+                (early.gain() as f64 - floor as f64 - two_steps).abs() < 1e-6,
+                "fs={fs}: ramp finished early at {}",
+                early.gain()
+            );
+
+            // Hold: withdrawing the request leaves the bed down for the full 1.2 s.
+            for _ in 0..hold {
+                let gain = ramp.advance(false);
+                assert!(
+                    (gain - floor).abs() < 1e-6,
+                    "fs={fs}: bed moved during hold"
+                );
+            }
+            // Release: back to unity 600 ms after the hold ends.
+            let mut released = ramp.advance(false);
+            for _ in 1..release {
+                released = ramp.advance(false);
+            }
+            assert!(
+                (released - 1.0).abs() < 1e-6,
+                "fs={fs}: gain {released} after hold + release"
+            );
+            assert!((ramp.advance(false) - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn ducking_re_requested_during_a_release_resumes_from_the_current_level() {
+        let fs = 44_100.0;
+        let mut ramp = DuckRamp::new(fs);
+        for _ in 0..((DUCK_ATTACK_MS as f64 / 1000.0 * fs) as usize + 10) {
+            ramp.advance(true);
+        }
+        for _ in 0..((DUCK_HOLD_MS as f64 / 1000.0 * fs) as usize + 1_000) {
+            ramp.advance(false);
+        }
+        let mid_release = ramp.gain();
+        assert!(
+            mid_release > duck_gain() && mid_release < 1.0,
+            "{mid_release}"
+        );
+        // A new request must not jump: the next frame moves by at most one ramp step.
+        let after = ramp.advance(true);
+        let step = (1.0 - duck_gain() as f64) / (DUCK_ATTACK_MS as f64 / 1000.0 * fs);
+        assert!(
+            (mid_release - after).abs() < (step as f32) * 1.5,
+            "jump of {} vs step {step}",
+            mid_release - after
+        );
+    }
+
+    #[test]
+    fn soundscape_source_drives_its_duck_gain_from_the_handle() {
+        let (mut src, handle) = SoundscapeSource::with_handle(SoundscapePreset::Breeze);
+        let fs = SAMPLE_RATE as f64;
+        let attack = (DUCK_ATTACK_MS as f64 / 1000.0 * fs) as usize;
+        let hold = (DUCK_HOLD_MS as f64 / 1000.0 * fs) as usize;
+        let pull = |src: &mut SoundscapeSource, frames: usize| {
+            for _ in 0..frames {
+                src.next().unwrap();
+                src.next().unwrap();
+            }
+        };
+        assert_eq!(src.duck_gain(), 1.0);
+        handle.set_ducking(true);
+        pull(&mut src, attack);
+        assert!(
+            (src.duck_gain() - duck_gain()).abs() < 1e-6,
+            "source gain {} after the attack ramp",
+            src.duck_gain()
+        );
+        handle.set_ducking(false);
+        pull(&mut src, hold);
+        assert!(
+            (src.duck_gain() - duck_gain()).abs() < 1e-6,
+            "source gain {} during the hold",
+            src.duck_gain()
+        );
+        pull(&mut src, (DUCK_RELEASE_MS as f64 / 1000.0 * fs) as usize);
+        assert!(
+            (src.duck_gain() - 1.0).abs() < 1e-6,
+            "source gain {} after the release ramp",
+            src.duck_gain()
+        );
+    }
+
+    #[test]
     fn multi_track_recipe_and_tts_ducking_scale_cleanly() {
         let mix = SoundscapeMix::from_recipe("sea_train");
         let (mut src, handle) = SoundscapeSource::with_mix_handle(&mix);
@@ -1695,7 +2291,8 @@ mod tests {
         let normal_rms = (normal_e / 44_100.0).sqrt();
 
         handle.set_ducking(true);
-        for _ in 0..22_050 {
+        // 600 ms 斜坡 + 1.2 s 保持：等到斜坡走完再量电平。
+        for _ in 0..44_100 {
             let _ = src.next().unwrap();
         }
         let mut ducked_e = 0.0_f64;

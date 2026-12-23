@@ -18,56 +18,28 @@ pub const DEGRADED_HINT_AFTER_MS: u64 = 400;
 /// 连续这么多段失败才停止整本书；单段失败只跳过该段。
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
 
-/// 听书时声景压低的目标增益（dB）。宿主当前只能向声景发布尔压低请求，
-/// 声景侧的落点增益为 0.24（≈ -12.4 dB），与本常量同量级。
-/// （仅由本文件单测消费，落地数值型接口后由 features.rs 使用。）
-#[allow(dead_code)]
-pub const DUCK_GAIN_DB: f32 = -12.0;
-/// 压低斜坡时长（毫秒）。**当前宿主无法按此斜坡驱动**：`SoundscapeHandle::set_ducking`
-/// 只接受布尔值，实际平滑由 `soundscape.rs` 的逐采样指数平滑决定（时间常数约 19 ms）。
-/// 本常量写明规格取值，落地需要声景侧暴露数值型压低接口（见 lane 报告「需要别人配合」）。
-#[allow(dead_code)]
-pub const DUCK_ATTACK_MS: u64 = 600;
-/// 朗读停止后延迟这么久才恢复声景，避免句间停顿把背景声景「抽走又弹回」。
-pub const DUCK_RELEASE_DELAY_MS: u64 = 1_200;
+/// 听书时声景压低的目标与时间参数的真源在声景侧（`crate::soundscape`）：
+/// −12 dB、600 ms 斜坡、停止后 1.2 s 保持、600 ms 恢复，由音频线程的 `DuckRamp` 执行。
+/// 本文件只保留宿主侧的「是否请求压低」直通门。
+///
+/// 压低斜坡时长（毫秒）与保持时长（毫秒）在此转出，宿主与测试都读同一处常量。
+#[allow(unused_imports)]
+pub use crate::soundscape::{DUCK_ATTACK_MS, DUCK_HOLD_MS, duck_gain};
 
-/// `DUCK_GAIN_DB` 对应的线性增益（约 0.251）。
-#[allow(dead_code)]
-pub fn duck_gain() -> f32 {
-    10f32.powf(DUCK_GAIN_DB / 20.0)
-}
-
-/// 声景压低的时间策略（纯逻辑）：听书时立刻压低，停止后延迟 [`DUCK_RELEASE_DELAY_MS`] 再恢复。
+/// 宿主侧压低请求的直通门：听书时请求压低，停止时立刻交还。
+///
+/// 1.2 s 保持原先由本结构体在宿主侧延迟；斜坡落地后已由声景侧 `DuckRamp` 执行，
+/// 两处都延迟会把恢复叠成 2.4 s，所以这里不再自带延迟（见 `docs/lanes/audio.md`）。
 #[derive(Debug, Default)]
 pub struct DuckEnvelope {
     ducked: bool,
-    last_wanted_at: Option<Instant>,
 }
 
 impl DuckEnvelope {
-    /// `want_duck` 是「此刻是否正在朗读」，`now` 由调用方给（便于单测）。
-    pub fn update(&mut self, want_duck: bool, now: Instant) -> bool {
-        if want_duck {
-            self.ducked = true;
-            self.last_wanted_at = Some(now);
-            return true;
-        }
-        if !self.ducked {
-            return false;
-        }
-        match self.last_wanted_at {
-            Some(at)
-                if now.saturating_duration_since(at)
-                    < Duration::from_millis(DUCK_RELEASE_DELAY_MS) =>
-            {
-                true
-            }
-            _ => {
-                self.ducked = false;
-                self.last_wanted_at = None;
-                false
-            }
-        }
+    /// `want_duck` 是「此刻是否正在朗读」；`now` 保留给调用方（声景侧已不需要时间）。
+    pub fn update(&mut self, want_duck: bool, _now: Instant) -> bool {
+        self.ducked = want_duck;
+        self.ducked
     }
 
     #[allow(dead_code)]
@@ -865,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn duck_envelope_ducks_at_once_and_releases_after_the_delay() {
+    fn duck_envelope_passes_the_request_through_to_the_soundscape_ramp() {
         let start = Instant::now();
         let mut env = DuckEnvelope::default();
         assert!(!env.ducked());
@@ -873,13 +845,8 @@ mod tests {
         assert!(env.update(true, start));
         assert!(env.ducked());
 
-        // 停止朗读后 1.2 s 内仍保持压低，避免句间停顿把背景声景抽走又弹回。
-        let just_after_stop = start + Duration::from_millis(DUCK_RELEASE_DELAY_MS - 1);
-        assert!(env.update(false, just_after_stop));
-        assert!(env.ducked());
-
-        let after_delay = start + Duration::from_millis(DUCK_RELEASE_DELAY_MS);
-        assert!(!env.update(false, after_delay));
+        // 停止朗读后立刻交还；1.2 s 保持与 600 ms 斜坡由声景侧 DuckRamp 执行。
+        assert!(!env.update(false, start + Duration::from_millis(1)));
         assert!(!env.ducked());
 
         // 未压低时不该被「停止」事件误触发。
@@ -892,6 +859,6 @@ mod tests {
         let gain = duck_gain();
         assert!((gain - 0.251).abs() < 0.005, "gain={gain}");
         assert_eq!(DUCK_ATTACK_MS, 600);
-        assert_eq!(DUCK_RELEASE_DELAY_MS, 1_200);
+        assert_eq!(DUCK_HOLD_MS, 1_200);
     }
 }
