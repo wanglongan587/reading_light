@@ -264,12 +264,20 @@ pub(super) fn breath_room_safety_note() -> (&'static str, &'static str) {
 // `glow_core::journal_prompts`）。没有划线就不显示任何提示——不再投放通用问题，
 // 不预写安慰，不调用模型。
 
-/// Mechanism parameters from Frattaroli 2006 (R11 §D1): kept private / never handed in,
-/// 15 minutes or more per session, at least three sessions.
-pub(super) fn writer_mechanism_note() -> (&'static str, &'static str) {
+/// 机制说明的两行（round4 视觉·手账 / R12 #3）：
+/// 隐私承诺常驻；写法建议单独成行、降到 `--muted-ink`，且只在写下第一篇随笔之前出现，之后收起。
+pub(super) fn writer_privacy_note() -> (&'static str, &'static str) {
     (
-        "只保存在本机，不上传、不上交。研究里的做法是：一次写满 15 分钟，至少写三次。",
-        "Saved on this device only — never uploaded or handed in. In the research, sessions ran 15 minutes or more, at least three times.",
+        "只保存在本机，不上传。",
+        "Saved on this device only, never uploaded.",
+    )
+}
+
+/// 不带研究主张的写法建议（评审：原文「研究里的做法是…」无可查证来源）。
+pub(super) fn writer_pace_note() -> (&'static str, &'static str) {
+    (
+        "建议一次写满 15 分钟，至少写三次。",
+        "Try writing for 15 minutes at a time, at least three times.",
     )
 }
 
@@ -320,6 +328,70 @@ impl DraftScheduler {
 
 pub(super) fn journal_draft_path(root: &std::path::Path) -> PathBuf {
     root.join(JOURNAL_DRAFT_FILE_NAME)
+}
+
+/// 提示去重文件（与草稿同口径）：一行一条已提示过的划线原文（折叠空白），
+/// 不进 `state.json`、不进同步快照、不进 `.glowbackup`、不进任何导出；锁态不读不写。
+pub(super) const JOURNAL_PROMPT_SEEN_FILE_NAME: &str = "journal-prompt-seen.txt";
+
+/// 去重文件最多保留多少条（超出按先进先出截断）。
+pub(super) const JOURNAL_PROMPT_SEEN_LIMIT: usize = 30;
+
+pub(super) fn journal_prompt_seen_path(root: &std::path::Path) -> PathBuf {
+    root.join(JOURNAL_PROMPT_SEEN_FILE_NAME)
+}
+
+/// 读回已提示过的划线（按写入顺序）；文件不存在时为空。
+pub(super) fn read_prompt_seen(root: &std::path::Path) -> Vec<String> {
+    fs::read_to_string(journal_prompt_seen_path(root))
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 记下这一条已提示过（已存在则不重复写）；超过上限时丢掉最早的。
+pub(super) fn append_prompt_seen(root: &std::path::Path, excerpt: &str) {
+    let key = excerpt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if key.is_empty() {
+        return;
+    }
+    let mut seen = read_prompt_seen(root);
+    if seen.iter().any(|line| *line == key) {
+        return;
+    }
+    seen.push(key);
+    if seen.len() > JOURNAL_PROMPT_SEEN_LIMIT {
+        seen.drain(..seen.len() - JOURNAL_PROMPT_SEEN_LIMIT);
+    }
+    let _ =
+        glow_core::store::atomic_write(&journal_prompt_seen_path(root), seen.join("\n").as_bytes());
+}
+
+/// 清空去重文件（所有候选都提示过之后从头再来）。
+pub(super) fn clear_prompt_seen(root: &std::path::Path) {
+    let _ = fs::remove_file(journal_prompt_seen_path(root));
+}
+
+/// 取一条未提示过的划线并记进 seen 文件；所有候选都提示过就清空去重文件从头再来
+/// （提示不会因为去重而永久消失）。
+pub(super) fn pick_unseen_prompt_line(
+    root: &std::path::Path,
+    candidates: &[glow_core::journal_prompts::PromptLine],
+) -> Option<glow_core::journal_prompts::PromptLine> {
+    let seen = read_prompt_seen(root);
+    let line = glow_core::journal_prompts::pick_prompt_line(candidates, &seen).or_else(|| {
+        clear_prompt_seen(root);
+        glow_core::journal_prompts::pick_prompt_line(candidates, &[])
+    });
+    if let Some(line) = &line {
+        append_prompt_seen(root, &line.excerpt);
+    }
+    line
 }
 
 /// 读回草稿；文件不存在或只有空白时返回 `None`。
@@ -426,6 +498,68 @@ pub(super) struct ReadingLogView {
 impl ReadingLogView {
     pub(super) fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+}
+
+/// 去掉「尚未翻开」的示范书名下的会话（DESIGN §3.1 v2.5），日 / 周汇总按剩下的会话重算。
+fn window_without_unopened_demo(
+    window: glow_core::SessionWindow,
+    unopened: &HashSet<String>,
+) -> glow_core::SessionWindow {
+    if unopened.is_empty() {
+        return window;
+    }
+    let sessions: Vec<glow_core::SessionEntry> = window
+        .sessions
+        .into_iter()
+        .filter(|session| {
+            !session
+                .book_id
+                .as_deref()
+                .is_some_and(|id| unopened.contains(id))
+        })
+        .collect();
+    let mut daily: std::collections::BTreeMap<String, (usize, u64, u64)> =
+        std::collections::BTreeMap::new();
+    let mut weekly: std::collections::BTreeMap<String, (usize, u64, u64)> =
+        std::collections::BTreeMap::new();
+    let mut total_minutes = 0u64;
+    let mut total_words = 0u64;
+    for session in &sessions {
+        let minutes = u64::from(session.minutes);
+        let words = u64::from(session.words);
+        total_minutes = total_minutes.saturating_add(minutes);
+        total_words = total_words.saturating_add(words);
+        let week = glow_core::parse_ymd(&session.date)
+            .map(|date| glow_core::format_ymd(glow_core::week_start(date)))
+            .unwrap_or_else(|| session.date.clone());
+        for (map, key) in [(&mut daily, session.date.clone()), (&mut weekly, week)] {
+            let bucket = map.entry(key).or_insert((0, 0, 0));
+            bucket.0 += 1;
+            bucket.1 = bucket.1.saturating_add(minutes);
+            bucket.2 = bucket.2.saturating_add(words);
+        }
+    }
+    let into_buckets = |map: std::collections::BTreeMap<String, (usize, u64, u64)>| {
+        map.into_iter()
+            .map(|(key, (count, minutes, words))| glow_core::SessionBucket {
+                key,
+                sessions: count,
+                minutes,
+                words,
+                average_wpm: glow_core::words_per_minute(words, minutes),
+            })
+            .collect()
+    };
+    glow_core::SessionWindow {
+        from: window.from,
+        to: window.to,
+        sessions,
+        daily: into_buckets(daily),
+        weekly: into_buckets(weekly),
+        total_minutes,
+        total_words,
+        average_wpm: glow_core::words_per_minute(total_words, total_minutes),
     }
 }
 
@@ -544,11 +678,16 @@ pub(super) fn reading_log_pace(wpm: u32, en: bool) -> Option<String> {
 }
 
 /// 单行度量：时长 · 字数 · 速度；缺哪项就不显示哪项，全部缺失时给出中性占位。
-pub(super) fn reading_log_metrics(row: &ReadingLogRow, en: bool) -> String {
+/// 字数 / 速度由开关控制（R01 #2：逐项可关，速度默认关）。
+pub(super) fn reading_log_metrics(row: &ReadingLogRow, en: bool, show: MetricVisibility) -> String {
     let mut parts = Vec::with_capacity(3);
     parts.extend(reading_log_duration(u64::from(row.minutes), en));
-    parts.extend(reading_log_words(u64::from(row.words), en));
-    parts.extend(reading_log_pace(row.wpm, en));
+    if show.word_count {
+        parts.extend(reading_log_words(u64::from(row.words), en));
+    }
+    if show.reading_pace {
+        parts.extend(reading_log_pace(row.wpm, en));
+    }
     if parts.is_empty() {
         if en {
             "Not recorded".to_owned()
@@ -561,7 +700,11 @@ pub(super) fn reading_log_metrics(row: &ReadingLogRow, en: bool) -> String {
 }
 
 /// 汇总行：会话次数 · 累计时长 · 累计字数。旧数据没有字数时只省略字数，不显示「0 字」。
-pub(super) fn reading_log_summary_line(summary: &ReadingLogSummary, en: bool) -> String {
+pub(super) fn reading_log_summary_line(
+    summary: &ReadingLogSummary,
+    en: bool,
+    show: MetricVisibility,
+) -> String {
     let sessions = summary.sessions;
     let count = if en {
         if sessions == 1 {
@@ -575,8 +718,23 @@ pub(super) fn reading_log_summary_line(summary: &ReadingLogSummary, en: bool) ->
     let mut parts = Vec::with_capacity(3);
     parts.push(count);
     parts.extend(reading_log_duration(summary.minutes, en));
-    parts.extend(reading_log_words(summary.words, en));
+    if show.word_count {
+        parts.extend(reading_log_words(summary.words, en));
+    }
     parts.join(" · ")
+}
+
+/// 阅读记录三项指标的可见性（R01 #2：周快照 / 字数 / 阅读速度逐项可关，速度默认关）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MetricVisibility {
+    pub weekly_snapshot: bool,
+    pub word_count: bool,
+    pub reading_pace: bool,
+}
+
+/// 关闭某项后的中性说明（不留空白）。
+pub(super) fn reading_log_off_note() -> (&'static str, &'static str) {
+    ("这一项已关闭", "This one is off")
 }
 
 pub(super) fn reading_log_summary_label(days: u32, en: bool) -> String {
@@ -613,6 +771,8 @@ impl ReadingApp {
             return None;
         }
         let today = today_ymd();
+        // DESIGN §3.1 v2.5：尚未翻开的示范书不进阅读记录。
+        let unopened = glow_core::journey::unopened_demo_book_ids(&self.store.state);
         let mut summaries = [ReadingLogSummary::default(); 2];
         for (slot, days) in summaries.iter_mut().zip(READING_LOG_SUMMARY_DAYS) {
             // 查询失败（日期异常等）时退化为空窗口，不显示假数据。
@@ -620,7 +780,8 @@ impl ReadingApp {
                 .store
                 .recent_session_window(days, &today)
                 .unwrap_or_else(|_| empty_session_window(&today));
-            *slot = ReadingLogSummary::from_window(&window);
+            *slot =
+                ReadingLogSummary::from_window(&window_without_unopened_demo(window, &unopened));
         }
         let list_window = self
             .store
@@ -628,7 +789,7 @@ impl ReadingApp {
             .unwrap_or_else(|_| empty_session_window(&today));
         Some(ReadingLogView {
             summaries,
-            rows: reading_log_rows(&list_window),
+            rows: reading_log_rows(&window_without_unopened_demo(list_window, &unopened)),
         })
     }
 
@@ -1042,6 +1203,7 @@ impl ReadingApp {
             return;
         };
         let db_path = self.store.root.join("glow.db");
+        let root = self.store.root.clone();
         cx.spawn(async move |this, cx| {
             let locked = this
                 .read_with(cx, |app, _| app.store.state.journal_locked)
@@ -1056,7 +1218,7 @@ impl ReadingApp {
                 glow_core::journal_prompts::RECENT_HIGHLIGHT_LIMIT,
             )
             .ok()
-            .and_then(|candidates| glow_core::journal_prompts::pick_prompt_line(&candidates, &[]));
+            .and_then(|candidates| pick_unseen_prompt_line(&root, &candidates));
             let _ = handle.update(cx, |_, window, cx| {
                 let _ = this.update(cx, |app, cx| {
                     if app.store.state.journal_locked {
@@ -1085,6 +1247,21 @@ impl ReadingApp {
             &today_ymd(),
             en,
         ))
+    }
+
+    /// 「换一个」：把当前这一句记进 seen 文件，再取下一条未提示过的划线；锁态下不读不写。
+    pub(super) fn cycle_journal_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.store.state.journal_locked {
+            return;
+        }
+        let next = glow_core::journal_prompts::recent_highlight_lines(
+            &self.store.root.join("glow.db"),
+            glow_core::journal_prompts::RECENT_HIGHLIGHT_LIMIT,
+        )
+        .ok()
+        .and_then(|candidates| pick_unseen_prompt_line(&self.store.root, &candidates));
+        *self.journal_prompt_line.borrow_mut() = Some(next);
+        cx.notify();
     }
 
     pub(super) fn close_journal_secondary_layers(&mut self) {
@@ -1118,18 +1295,12 @@ impl ReadingApp {
     }
 
     fn start_breathing_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (cadence_zh, cadence_en) = breath_pattern_cadence(&self.breath_pattern());
         self.journal_breathing_open = true;
         self.breathing_started = Some(Instant::now());
         self.last_breathing_sec = None;
         self.spoilers.insert(BREATH_SESSION_RAN_FLAG.to_owned());
         self.schedule_motion_frame(window, cx);
-        let notice = if self.locale().is_english() {
-            format!("Breathing started: {cadence_en}. It only helps you slow your breathing down.")
-        } else {
-            format!("已开始呼吸：{cadence_zh}。只帮你把呼吸放慢。")
-        };
-        self.set_notice(notice);
+        // 成功不发 Toast（AGENTS §1.4）：呼吸室自身已有就地文案（`breath_room_intro`）。
         cx.notify();
     }
 
@@ -1137,10 +1308,7 @@ impl ReadingApp {
         self.breathing_started = None;
         self.last_breathing_sec = None;
         self.spoilers.insert(BREATH_SESSION_RAN_FLAG.to_owned());
-        self.set_notice(self.tr(
-            "已结束呼吸引导，随时可以再坐一会儿。",
-            "Breathing guide ended. Return whenever you need a pause.",
-        ));
+        // 同上：结束也不发 Toast，就地文案由呼吸室自己给。
         cx.notify();
     }
 
@@ -1184,6 +1352,28 @@ impl ReadingApp {
                 .into_any_element();
         };
 
+        let show = MetricVisibility {
+            weekly_snapshot: self.store.state.show_weekly_snapshot,
+            word_count: self.store.state.show_word_count,
+            reading_pace: self.store.state.show_reading_pace,
+        };
+        let (off_zh, off_en) = reading_log_off_note();
+        let off_line = |selector: &'static str, zh: &'static str, en_text: &'static str| {
+            let label = self.tr(zh, en_text);
+            let note = self.tr(off_zh, off_en);
+            div()
+                .debug_selector(move || selector.into())
+                .w_full()
+                .text_size(px(TEXT_SM))
+                .font_family(self.ui_font())
+                .text_color(rgb(hex(&t.muted)))
+                .child(if en {
+                    format!("{label}: {note}")
+                } else {
+                    format!("{label}：{note}")
+                })
+        };
+
         let mut section = v_flex()
             .id("journal-reading-log")
             .debug_selector(|| "journal-reading-log".into())
@@ -1195,7 +1385,22 @@ impl ReadingApp {
                     .font_family(self.display_font())
                     .text_color(rgb(hex(&t.text)))
                     .child(self.tr("最近的阅读", "Recent Reading")),
-            );
+            )
+            // 关闭的指标给中性说明，不留空白（R01 #2）。
+            .when(!show.word_count, |el| {
+                el.child(off_line(
+                    "journal-reading-log-off-words",
+                    "字数",
+                    "Word count",
+                ))
+            })
+            .when(!show.reading_pace, |el| {
+                el.child(off_line(
+                    "journal-reading-log-off-pace",
+                    "阅读速度",
+                    "Reading pace",
+                ))
+            });
 
         if view.is_empty() {
             let (empty_zh, empty_en) = reading_log_empty_note();
@@ -1213,36 +1418,38 @@ impl ReadingApp {
                 .into_any_element();
         }
 
-        let mut summary_row = h_flex().gap_5().flex_wrap().items_start();
-        for (index, summary) in view.summaries.iter().enumerate() {
-            let selector = format!("journal-reading-log-summary-{index}");
-            summary_row = summary_row.child(
-                v_flex()
-                    .id(SharedString::from(selector.clone()))
-                    .debug_selector(move || selector.clone())
-                    .gap_0p5()
-                    .min_w(px(180.))
-                    .child(
-                        div()
-                            .text_size(px(TEXT_SM))
-                            .font_family(self.ui_font())
-                            .text_color(rgb(hex(&t.muted)))
-                            .child(reading_log_summary_label(
-                                READING_LOG_SUMMARY_DAYS[index],
-                                en,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(TEXT_BODY))
-                            .font_family(self.ui_font())
-                            .font_features(tabular_numeral_features())
-                            .text_color(rgb(hex(&t.text)))
-                            .child(reading_log_summary_line(summary, en)),
-                    ),
-            );
+        if show.weekly_snapshot {
+            let mut summary_row = h_flex().gap_5().flex_wrap().items_start();
+            for (index, summary) in view.summaries.iter().enumerate() {
+                let selector = format!("journal-reading-log-summary-{index}");
+                summary_row = summary_row.child(
+                    v_flex()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .gap_0p5()
+                        .min_w(px(180.))
+                        .child(
+                            div()
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(reading_log_summary_label(
+                                    READING_LOG_SUMMARY_DAYS[index],
+                                    en,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(TEXT_BODY))
+                                .font_family(self.ui_font())
+                                .font_features(tabular_numeral_features())
+                                .text_color(rgb(hex(&t.text)))
+                                .child(reading_log_summary_line(summary, en, show)),
+                        ),
+                );
+            }
+            section = section.child(summary_row);
         }
-        section = section.child(summary_row);
 
         let mut list = v_flex()
             .id("journal-reading-log-list")
@@ -1293,7 +1500,7 @@ impl ReadingApp {
                             .font_family(self.ui_font())
                             .font_features(tabular_numeral_features())
                             .text_color(rgb(hex(&t.muted)))
-                            .child(reading_log_metrics(row, en)),
+                            .child(reading_log_metrics(row, en, show)),
                     ),
             );
         }
@@ -1327,7 +1534,9 @@ impl ReadingApp {
                 .into_any_element();
         }
         let (ym, year, month) = current_ym();
-        let monthly =
+        // 周快照关闭：不查询月历、不渲染日格，只给中性说明（R01 #2）；阅读记录本身照常显示。
+        let show_weekly = self.store.state.show_weekly_snapshot;
+        let monthly = if show_weekly {
             self.store
                 .monthly_reading_summary(&ym)
                 .unwrap_or(glow_core::MonthlyReadingSummary {
@@ -1335,10 +1544,21 @@ impl ReadingApp {
                     total_minutes: 0,
                     active_days: 0,
                     daily_minutes: vec![],
-                });
+                })
+        } else {
+            glow_core::MonthlyReadingSummary {
+                year_month: ym.clone(),
+                total_minutes: 0,
+                active_days: 0,
+                daily_minutes: vec![],
+            }
+        };
         let total_days = days_in_month(year, month);
         let mut day_cells = h_flex().gap_1p5().flex_wrap().items_center();
         for day in 1..=total_days {
+            if !show_weekly {
+                break;
+            }
             let key = format!("{year:04}-{month:02}-{day:02}");
             let mins = monthly
                 .daily_minutes
@@ -1446,10 +1666,22 @@ impl ReadingApp {
                             )
                             .child(
                                 div()
+                                    .when(!show_weekly, |el| {
+                                        el.debug_selector(|| "journal-calendar-weekly-off".into())
+                                    })
                                     .text_size(px(TEXT_SM))
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
-                                    .child(if en {
+                                    .child(if !show_weekly {
+                                        let (off_zh, off_en) = reading_log_off_note();
+                                        let label = self.tr("周快照", "Weekly snapshot");
+                                        let note = self.tr(off_zh, off_en);
+                                        if en {
+                                            format!("{label}: {note}")
+                                        } else {
+                                            format!("{label}：{note}")
+                                        }
+                                    } else if en {
                                         format!(
                                             "{} reading days this month · {} min total · {} finished in library",
                                             monthly.active_days,
@@ -1479,7 +1711,7 @@ impl ReadingApp {
                     )),
             )
             .child(self.render_journal_reading_log())
-            .child(day_cells)
+            .when(show_weekly, |el| el.child(day_cells))
             .when(!recent_with_mood.is_empty(), |el| {
                 el.child(
                     h_flex()
@@ -2256,7 +2488,15 @@ impl ReadingApp {
         let trimmed_draft = raw_draft.trim();
         let input_count = trimmed_draft.chars().count();
         let is_editing = input_count > 0;
-        let (mechanism_zh, mechanism_en) = writer_mechanism_note();
+        let (privacy_zh, privacy_en) = writer_privacy_note();
+        let (pace_zh, pace_en) = writer_pace_note();
+        // 写法建议只在写下第一篇随笔之前出现，之后收起（R12 #3）；隐私承诺常驻。
+        let show_pace_note = !self
+            .store
+            .state
+            .journal
+            .iter()
+            .any(|entry| entry.kind == "mood");
         // 空态提示只来自读者自己的划线；没有划线（或已关闭）时不显示任何提示。
         let derived_prompt = self.journal_prompt_line_text(en);
         let writer_prompt_hidden = self.spoilers.contains(WRITER_PROMPT_HIDDEN_FLAG);
@@ -2297,11 +2537,22 @@ impl ReadingApp {
                     .border_color(self.border_subtle())
                     .child(
                         div()
+                            .debug_selector(|| "journal-writer-privacy-note".into())
                             .text_size(px(TEXT_SM))
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
-                            .child(self.tr(mechanism_zh, mechanism_en)),
+                            .child(self.tr(privacy_zh, privacy_en)),
                     )
+                    .when(show_pace_note, |el| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "journal-writer-pace-note".into())
+                                .text_size(px(TEXT_SM))
+                                .font_family(self.ui_font())
+                                .text_color(rgb(hex(&t.muted)))
+                                .child(self.tr(pace_zh, pace_en)),
+                        )
+                    })
                     .when_some(
                         (!is_editing && !writer_prompt_hidden)
                             .then(|| derived_prompt.clone())
@@ -2321,18 +2572,34 @@ impl ReadingApp {
                                             .text_color(rgb(hex(&t.text)).opacity(0.86))
                                             .child(prompt),
                                     )
-                                    .child(self.journal_inline_button(
-                                        "journal-writer-prompt-hide",
-                                        "journal-writer-prompt-hide",
-                                        self.tr("不再提示", "Hide"),
-                                        None,
-                                        |this, _, _, cx| {
-                                            this.spoilers
-                                                .insert(WRITER_PROMPT_HIDDEN_FLAG.to_owned());
-                                            cx.notify();
-                                        },
-                                        cx,
-                                    )),
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .child(self.journal_inline_button(
+                                                "journal-writer-prompt-next",
+                                                "journal-writer-prompt-next",
+                                                self.tr("换一个", "Another"),
+                                                None,
+                                                |this, _, _, cx| {
+                                                    this.cycle_journal_prompt(cx);
+                                                },
+                                                cx,
+                                            ))
+                                            .child(self.journal_inline_button(
+                                                "journal-writer-prompt-hide",
+                                                "journal-writer-prompt-hide",
+                                                self.tr("不再提示", "Don't show again"),
+                                                None,
+                                                |this, _, _, cx| {
+                                                    this.spoilers
+                                                        .insert(WRITER_PROMPT_HIDDEN_FLAG.to_owned());
+                                                    cx.notify();
+                                                },
+                                                cx,
+                                            )),
+                                    ),
                             )
                         },
                     )
@@ -2349,13 +2616,35 @@ impl ReadingApp {
                         )
                     })
                     .child(
-                        Textarea::new(&self.mood_input)
-                            .aria_label(self.tr("手账随笔", "Journal note"))
-                            // 与时间线卡片同一套正文字体角色（DESIGN §2.3），中英回退一致：
-                            // 写的字与回看的字是同一种。
-                            .font_family(self.editorial_font())
-                            .text_size(px(TEXT_HEADING))
-                            .w_full(),
+                        // 占位符自绘（round4 视觉·手账）：UI 字体 15px + --muted-ink，无 id 无 role
+                        // → 不进无障碍树；内建占位符已置空（`mod.rs`），读屏不会读两遍。
+                        // 叠在透明底的输入框下层，不拦截点击，也不遮住光标与已输入的字。
+                        div()
+                            .relative()
+                            .w_full()
+                            .when(!is_editing, |el| {
+                                el.child(
+                                    div()
+                                        .debug_selector(|| "journal-writer-placeholder".into())
+                                        .absolute()
+                                        .left(px(10.))
+                                        .top(px(8.))
+                                        .text_size(px(15.))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(self.tr("写下随笔后可以保存", "Write a note to save it")),
+                                )
+                            })
+                            .child(
+                                Textarea::new(&self.mood_input)
+                                    .aria_label(self.tr("手账随笔", "Journal note"))
+                                    // 与时间线卡片同一套正文字体角色（DESIGN §2.3），中英回退一致：
+                                    // 写的字与回看的字是同一种。
+                                    .font_family(self.editorial_font())
+                                    .text_size(px(TEXT_HEADING))
+                                    .bg(Hsla::transparent_black())
+                                    .w_full(),
+                            ),
                     )
                     .when(mood_picker_open, |el| {
                         let mut chips = h_flex().gap_1p5().flex_wrap().items_center();
@@ -2848,14 +3137,10 @@ impl ReadingApp {
                             self.tr("重试删除", "Retry Delete"),
                             Some(IconName::Trash),
                             move |this, _, _, cx| {
-                                match this.retry_failed_journal_delete(&token_for_retry) {
-                                    Ok(true) => {
-                                        this.set_notice(
-                                            this.tr("已完成手账删除。", "Deleted journal entry."),
-                                        );
-                                    }
-                                    Ok(false) => {}
-                                    Err(err) => this.set_error(err.to_string()),
+                                // 成功不发 Toast（AGENTS §1.4）：重试成功后撤销条消失、条目已不在时间线里，就地可见。
+                                if let Err(err) = this.retry_failed_journal_delete(&token_for_retry)
+                                {
+                                    this.set_error(err.to_string());
                                 }
                                 cx.notify();
                             },
@@ -2875,15 +3160,11 @@ impl ReadingApp {
                                 self.tr("撤销", "Undo"),
                                 Some(IconName::RefreshCw),
                                 move |this, _, _, cx| {
-                                    match this.undo_pending_journal_delete(&token_for_undo) {
-                                        Ok(true) => {
-                                            this.set_notice(this.tr(
-                                                "已恢复刚才删除的手账。",
-                                                "Restored deleted journal entry.",
-                                            ));
-                                        }
-                                        Ok(false) => {}
-                                        Err(err) => this.set_error(err.to_string()),
+                                    // 成功不发 Toast（AGENTS §1.4）：撤销成功后条目原位回到时间线。
+                                    if let Err(err) =
+                                        this.undo_pending_journal_delete(&token_for_undo)
+                                    {
+                                        this.set_error(err.to_string());
                                     }
                                     cx.notify();
                                 },
@@ -2953,7 +3234,7 @@ impl ReadingApp {
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(
-                                "在左侧写下随笔，或在书页中存下句子与完读纸签，都会沉淀在这里。",
+                                "在这里写下随笔，或在书页中存下句子与完读纸签，都会沉淀在这里。",
                                 "Notes you write, book passages, and closing slips will gather quietly here.",
                             )),
                     ),
@@ -3776,21 +4057,84 @@ mod mood_journal_breathing_and_prompt_tests {
     }
 
     #[test]
-    fn writer_mechanism_note_states_private_fifteen_minutes_and_three_sessions() {
-        let (zh, en) = writer_mechanism_note();
-        assert_clean_bilingual(zh, en, "writer mechanism note");
+    fn writer_notes_state_privacy_and_a_pace_suggestion_without_a_research_claim() {
+        let (privacy_zh, privacy_en) = writer_privacy_note();
+        assert_clean_bilingual(privacy_zh, privacy_en, "writer privacy note");
         assert!(
-            zh.contains("不上交"),
-            "must state the work is never handed in"
+            privacy_zh.contains("不上传"),
+            "must state nothing is uploaded"
         );
-        assert!(
-            zh.contains("15 分钟"),
-            "must state the >=15 min session parameter"
+        assert!(privacy_en.to_lowercase().contains("never uploaded"));
+
+        let (pace_zh, pace_en) = writer_pace_note();
+        assert_clean_bilingual(pace_zh, pace_en, "writer pace note");
+        assert!(pace_zh.contains("15 分钟"));
+        assert!(pace_zh.contains("三次"));
+        assert!(pace_en.contains("15 minutes"));
+        assert!(pace_en.to_lowercase().contains("three times"));
+        // 不带研究主张（DESIGN §9.4 禁用「研究表明」）。
+        for banned in ["研究", "表明", "research", "Research", "study", "Study"] {
+            assert!(
+                !pace_zh.contains(banned) && !pace_en.contains(banned),
+                "pace note must not claim research: {banned}"
+            );
+        }
+    }
+
+    /// 提示去重文件：与草稿同口径（数据目录纯文本），超出上限按先进先出截断。
+    #[test]
+    fn prompt_seen_file_round_trips_and_caps_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(read_prompt_seen(root).is_empty());
+        append_prompt_seen(root, "第一句  划线。");
+        append_prompt_seen(root, "第一句 划线。");
+        assert_eq!(read_prompt_seen(root), vec!["第一句 划线。".to_owned()]);
+        for index in 0..JOURNAL_PROMPT_SEEN_LIMIT {
+            append_prompt_seen(root, &format!("第 {index} 句。"));
+        }
+        let seen = read_prompt_seen(root);
+        assert_eq!(seen.len(), JOURNAL_PROMPT_SEEN_LIMIT);
+        assert!(!seen.iter().any(|line| line == "第一句 划线。"));
+        assert_eq!(
+            seen.last().unwrap(),
+            &format!("第 {} 句。", JOURNAL_PROMPT_SEEN_LIMIT - 1)
         );
-        assert!(zh.contains("三次"), "must state the >=3 sessions parameter");
-        assert!(en.to_lowercase().contains("handed in"));
-        assert!(en.contains("15 minutes"));
-        assert!(en.to_lowercase().contains("three times"));
+        clear_prompt_seen(root);
+        assert!(read_prompt_seen(root).is_empty());
+    }
+
+    /// 同一个候选集：先取最近一条；把它记进 seen 之后取到下一条；全部提示过则从头再来。
+    #[test]
+    fn picking_a_prompt_line_skips_lines_already_seen() {
+        use glow_core::journal_prompts::PromptLine;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let candidates = vec![
+            PromptLine {
+                entry_id: "h2".into(),
+                excerpt: "今天划下的这一句。".into(),
+                book_title: "书".into(),
+                created_at: "2026-12-19T09:00:00Z".into(),
+            },
+            PromptLine {
+                entry_id: "h1".into(),
+                excerpt: "昨天划下的那一句。".into(),
+                book_title: "书".into(),
+                created_at: "2026-12-18T09:00:00Z".into(),
+            },
+        ];
+        let first = pick_unseen_prompt_line(root, &candidates).unwrap();
+        assert_eq!(first.entry_id, "h2");
+        let second = pick_unseen_prompt_line(root, &candidates).unwrap();
+        assert_eq!(second.entry_id, "h1", "第二次会话不得重复同一句");
+        // 两条都提示过：清空 seen 文件后回到最近一条，提示不会永久消失。
+        let again = pick_unseen_prompt_line(root, &candidates).unwrap();
+        assert_eq!(again.entry_id, "h2");
+        assert_eq!(
+            read_prompt_seen(root),
+            vec!["今天划下的这一句。".to_owned()]
+        );
     }
 }
 
@@ -3799,6 +4143,18 @@ mod reading_log_tests {
     use super::*;
     use core::prelude::v1::test;
     use glow_core::{SessionDraft, SessionEntry, SessionWindow};
+
+    const ALL_METRICS: MetricVisibility = MetricVisibility {
+        weekly_snapshot: true,
+        word_count: true,
+        reading_pace: true,
+    };
+    /// 默认口径：速度关闭（R01 #2）。
+    const DEFAULT_METRICS: MetricVisibility = MetricVisibility {
+        weekly_snapshot: true,
+        word_count: true,
+        reading_pace: false,
+    };
 
     /// R11 §S1 / §S5：会话叙事只做回望，不得出现疗效宣称或任何绩效化、催促式文案。
     const FORBIDDEN_ZH: [&str; 20] = [
@@ -3941,15 +4297,21 @@ mod reading_log_tests {
         let legacy = row(25, 0, None, None);
         assert_eq!(reading_log_span(None, None, false), "章节未记录");
         assert_eq!(reading_log_span(None, None, true), "Chapters not recorded");
-        let metrics = reading_log_metrics(&legacy, false);
+        let metrics = reading_log_metrics(&legacy, false, ALL_METRICS);
         assert_eq!(metrics, "25 分钟");
         assert!(!metrics.contains("字"), "unknown words must not be shown");
-        assert_eq!(reading_log_metrics(&legacy, true), "25 min");
+        assert_eq!(reading_log_metrics(&legacy, true, ALL_METRICS), "25 min");
 
         // 0 分钟 + 0 字（导入 / 同步的异常行）也只给中性占位，不估算。
         let degenerate = row(0, 0, None, None);
-        assert_eq!(reading_log_metrics(&degenerate, false), "未记录");
-        assert_eq!(reading_log_metrics(&degenerate, true), "Not recorded");
+        assert_eq!(
+            reading_log_metrics(&degenerate, false, ALL_METRICS),
+            "未记录"
+        );
+        assert_eq!(
+            reading_log_metrics(&degenerate, true, ALL_METRICS),
+            "Not recorded"
+        );
     }
 
     #[test]
@@ -3969,12 +4331,30 @@ mod reading_log_tests {
 
         let rich = row(90, 12_345, Some("第三章"), Some("第五章"));
         assert_eq!(
-            reading_log_metrics(&rich, false),
+            reading_log_metrics(&rich, false, ALL_METRICS),
             "1 小时 30 分钟 · 12,345 字 · 137 字/分钟"
         );
         assert_eq!(
-            reading_log_metrics(&rich, true),
+            reading_log_metrics(&rich, true, ALL_METRICS),
             "1 h 30 min · 12,345 words · 137 wpm"
+        );
+        // 默认：速度关闭（R01 #2），行内不再出现速度。
+        assert_eq!(
+            reading_log_metrics(&rich, false, DEFAULT_METRICS),
+            "1 小时 30 分钟 · 12,345 字"
+        );
+        // 字数也关闭：只剩时长。
+        assert_eq!(
+            reading_log_metrics(
+                &rich,
+                false,
+                MetricVisibility {
+                    weekly_snapshot: true,
+                    word_count: false,
+                    reading_pace: false,
+                }
+            ),
+            "1 小时 30 分钟"
         );
         assert_eq!(reading_log_duration(0, false), None);
         assert_eq!(reading_log_duration(45, false).unwrap(), "45 分钟");
@@ -3993,12 +4373,25 @@ mod reading_log_tests {
             words: 12_345,
         };
         assert_eq!(
-            reading_log_summary_line(&summary, false),
+            reading_log_summary_line(&summary, false, ALL_METRICS),
             "3 次会话 · 1 小时 35 分钟 · 12,345 字"
         );
         assert_eq!(
-            reading_log_summary_line(&summary, true),
+            reading_log_summary_line(&summary, true, ALL_METRICS),
             "3 sessions · 1 h 35 min · 12,345 words"
+        );
+        // 字数关闭：汇总行不再出现字数。
+        assert_eq!(
+            reading_log_summary_line(
+                &summary,
+                false,
+                MetricVisibility {
+                    weekly_snapshot: true,
+                    word_count: false,
+                    reading_pace: false,
+                }
+            ),
+            "3 次会话 · 1 小时 35 分钟"
         );
         let single = ReadingLogSummary {
             sessions: 1,
@@ -4006,14 +4399,17 @@ mod reading_log_tests {
             words: 0,
         };
         assert_eq!(
-            reading_log_summary_line(&single, false),
+            reading_log_summary_line(&single, false, ALL_METRICS),
             "1 次会话 · 20 分钟",
             "legacy windows without words must not print `0 字`"
         );
         assert_eq!(
-            reading_log_summary_line(&single, true),
+            reading_log_summary_line(&single, true, ALL_METRICS),
             "1 session · 20 min"
         );
+        let (off_zh, off_en) = reading_log_off_note();
+        assert_eq!(off_zh, "这一项已关闭");
+        assert_eq!(off_en, "This one is off");
     }
 
     #[test]
@@ -4506,5 +4902,116 @@ mod journal_draft_lock_tests {
                 "保存成条目后清空草稿"
             );
         });
+    }
+
+    /// 书写区（round4 视觉·手账 / R12 #3）：占位符是自绘的 UI 字体层（内建占位符为空、
+    /// 不带 role）；写法建议只在写下第一篇随笔之前出现；成功事件不发 Toast。
+    #[gpui::test]
+    fn writer_pane_placeholder_pace_note_and_quiet_successes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Journal), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // 自绘占位符在；内建占位符已在 `mod.rs` 置空（读屏不会读两遍）。
+        assert!(cx.debug_bounds("journal-writer-placeholder").is_some());
+        assert!(cx.debug_bounds("journal-writer-privacy-note").is_some());
+        assert!(cx.debug_bounds("journal-writer-pace-note").is_some());
+
+        // 有字时占位符收起（不遮挡输入），清空后回来。
+        app.update_in(cx, |app, window, cx| {
+            app.mood_input
+                .update(cx, |state, cx| state.set_value("写下一句。", window, cx));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("journal-writer-placeholder").is_none());
+
+        // 写下第一篇随笔之后：写法建议收起，隐私承诺常驻。
+        app.update_in(cx, |app, window, cx| {
+            app.mood_input
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            app.store
+                .record(
+                    "mood",
+                    "第一篇随笔。".to_owned(),
+                    None,
+                    EchoResult {
+                        quotes: vec![],
+                        reply: String::new(),
+                        demo: false,
+                    },
+                    None,
+                )
+                .unwrap();
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("journal-writer-placeholder").is_some());
+        assert!(cx.debug_bounds("journal-writer-pace-note").is_none());
+        assert!(cx.debug_bounds("journal-writer-privacy-note").is_some());
+        // 没有划线时不显示任何提示行，也没有「换一个」。
+        assert!(cx.debug_bounds("journal-writer-prompt-next").is_none());
+        assert!(app.update_in(cx, |app, _, _| app.notice.is_none()));
+    }
+
+    /// 指标三开关（R01 #2）：关闭后阅读记录显示中性说明而不是空白；速度默认关。
+    #[gpui::test]
+    fn reading_log_metric_switches_show_a_neutral_note_when_off(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        store
+            .record_session(glow_core::SessionDraft {
+                book_id: None,
+                date: today_ymd(),
+                minutes: 30,
+                words: 3_000,
+                ..glow_core::SessionDraft::default()
+            })
+            .unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Journal), window, cx);
+            // 阅读记录在「更多 → 阅读记录」抽屉里。
+            app.spoilers.insert("__journal_drawer_calendar".into());
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // 默认：速度关（显示中性说明），周快照与字数开。
+        assert!(cx.debug_bounds("journal-reading-log-off-pace").is_some());
+        assert!(cx.debug_bounds("journal-reading-log-off-words").is_none());
+        assert!(cx.debug_bounds("journal-reading-log-summary-0").is_some());
+
+        // 关掉周快照与字数：两处都给中性说明。
+        app.update_in(cx, |app, window, cx| {
+            app.act(
+                Action::ToggleReadingMetric(ReadingMetric::WeeklySnapshot),
+                window,
+                cx,
+            );
+            app.act(
+                Action::ToggleReadingMetric(ReadingMetric::WordCount),
+                window,
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // 周快照关闭：月历日格与近 7 / 30 天汇总都不再渲染，改为中性说明；阅读记录本身照常。
+        assert!(cx.debug_bounds("journal-calendar-weekly-off").is_some());
+        assert!(cx.debug_bounds("journal-reading-log-off-words").is_some());
+        assert!(cx.debug_bounds("journal-reading-log-summary-0").is_none());
+        assert!(cx.debug_bounds("journal-reading-log-list").is_some());
+        // 开关写进 state.json。
+        assert!(
+            app.update_in(cx, |app, _, _| !app.store.state.show_weekly_snapshot
+                && !app.store.state.show_word_count
+                && !app.store.state.show_reading_pace)
+        );
     }
 }

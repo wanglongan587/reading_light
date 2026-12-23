@@ -1498,6 +1498,22 @@ pub struct State {
     pub next_ticket_no: u32,
     #[serde(default = "default_locale")]
     pub locale: String,
+    /// 阅读记录里的「近 7 / 30 天汇总」（周快照）是否显示（R01 #2「指标逐项可关」）。
+    #[serde(default = "default_true")]
+    pub show_weekly_snapshot: bool,
+    /// 阅读记录里的字数是否显示。
+    #[serde(default = "default_true")]
+    pub show_word_count: bool,
+    /// 阅读记录里的阅读速度是否显示；默认关闭，关闭后不进入任何导出、PNG 与分享。
+    #[serde(default)]
+    pub show_reading_pace: bool,
+    /// 书海窗景是否随二十四节气换季（纯本机日期，不联网、不取位置）。
+    #[serde(default = "default_true")]
+    pub seasonal_window_scene: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_locale() -> String {
@@ -1540,6 +1556,10 @@ impl Default for State {
             rss_feeds: vec![],
             next_ticket_no: 1,
             locale: default_locale(),
+            show_weekly_snapshot: true,
+            show_word_count: true,
+            show_reading_pace: false,
+            seasonal_window_scene: true,
         }
     }
 }

@@ -1,5 +1,218 @@
 use super::*;
 
+/// 二十四节气（DESIGN §2.3 v2.6「命名」：具体物象 + 时间）。
+/// 只用本机日期查表（R25 §S1 的黄经 / 日期表），不联网、不取位置、不引天文依赖；
+/// 日期表误差 ±1 天，对换景无影响。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SolarTerm {
+    LiChun,
+    YuShui,
+    JingZhe,
+    ChunFen,
+    QingMing,
+    GuYu,
+    LiXia,
+    XiaoMan,
+    MangZhong,
+    XiaZhi,
+    XiaoShu,
+    DaShu,
+    LiQiu,
+    ChuShu,
+    BaiLu,
+    QiuFen,
+    HanLu,
+    ShuangJiang,
+    LiDong,
+    XiaoXue,
+    DaXue,
+    DongZhi,
+    XiaoHan,
+    DaHan,
+}
+
+/// 窗景的四种形态：平晴 / 雨露 / 雁阵 / 落雪。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SceneKind {
+    Calm,
+    Rain,
+    Migrating,
+    Snow,
+}
+
+impl SolarTerm {
+    /// 一年里的顺序即黄经每 15° 一档的顺序（立春 315° 起）。
+    const ALL: [SolarTerm; 24] = [
+        SolarTerm::LiChun,
+        SolarTerm::YuShui,
+        SolarTerm::JingZhe,
+        SolarTerm::ChunFen,
+        SolarTerm::QingMing,
+        SolarTerm::GuYu,
+        SolarTerm::LiXia,
+        SolarTerm::XiaoMan,
+        SolarTerm::MangZhong,
+        SolarTerm::XiaZhi,
+        SolarTerm::XiaoShu,
+        SolarTerm::DaShu,
+        SolarTerm::LiQiu,
+        SolarTerm::ChuShu,
+        SolarTerm::BaiLu,
+        SolarTerm::QiuFen,
+        SolarTerm::HanLu,
+        SolarTerm::ShuangJiang,
+        SolarTerm::LiDong,
+        SolarTerm::XiaoXue,
+        SolarTerm::DaXue,
+        SolarTerm::DongZhi,
+        SolarTerm::XiaoHan,
+        SolarTerm::DaHan,
+    ];
+
+    /// 节气名（只显示当前语言）。
+    pub(super) fn name(self, en: bool) -> &'static str {
+        match (self, en) {
+            (SolarTerm::LiChun, false) => "立春",
+            (SolarTerm::YuShui, false) => "雨水",
+            (SolarTerm::JingZhe, false) => "惊蛰",
+            (SolarTerm::ChunFen, false) => "春分",
+            (SolarTerm::QingMing, false) => "清明",
+            (SolarTerm::GuYu, false) => "谷雨",
+            (SolarTerm::LiXia, false) => "立夏",
+            (SolarTerm::XiaoMan, false) => "小满",
+            (SolarTerm::MangZhong, false) => "芒种",
+            (SolarTerm::XiaZhi, false) => "夏至",
+            (SolarTerm::XiaoShu, false) => "小暑",
+            (SolarTerm::DaShu, false) => "大暑",
+            (SolarTerm::LiQiu, false) => "立秋",
+            (SolarTerm::ChuShu, false) => "处暑",
+            (SolarTerm::BaiLu, false) => "白露",
+            (SolarTerm::QiuFen, false) => "秋分",
+            (SolarTerm::HanLu, false) => "寒露",
+            (SolarTerm::ShuangJiang, false) => "霜降",
+            (SolarTerm::LiDong, false) => "立冬",
+            (SolarTerm::XiaoXue, false) => "小雪",
+            (SolarTerm::DaXue, false) => "大雪",
+            (SolarTerm::DongZhi, false) => "冬至",
+            (SolarTerm::XiaoHan, false) => "小寒",
+            (SolarTerm::DaHan, false) => "大寒",
+            (SolarTerm::LiChun, true) => "Start of Spring",
+            (SolarTerm::YuShui, true) => "Rain Water",
+            (SolarTerm::JingZhe, true) => "Awakening of Insects",
+            (SolarTerm::ChunFen, true) => "Spring Equinox",
+            (SolarTerm::QingMing, true) => "Pure Brightness",
+            (SolarTerm::GuYu, true) => "Grain Rain",
+            (SolarTerm::LiXia, true) => "Start of Summer",
+            (SolarTerm::XiaoMan, true) => "Grain Buds",
+            (SolarTerm::MangZhong, true) => "Grain in Ear",
+            (SolarTerm::XiaZhi, true) => "Summer Solstice",
+            (SolarTerm::XiaoShu, true) => "Minor Heat",
+            (SolarTerm::DaShu, true) => "Major Heat",
+            (SolarTerm::LiQiu, true) => "Start of Autumn",
+            (SolarTerm::ChuShu, true) => "End of Heat",
+            (SolarTerm::BaiLu, true) => "White Dew",
+            (SolarTerm::QiuFen, true) => "Autumn Equinox",
+            (SolarTerm::HanLu, true) => "Cold Dew",
+            (SolarTerm::ShuangJiang, true) => "Frost's Descent",
+            (SolarTerm::LiDong, true) => "Start of Winter",
+            (SolarTerm::XiaoXue, true) => "Minor Snow",
+            (SolarTerm::DaXue, true) => "Major Snow",
+            (SolarTerm::DongZhi, true) => "Winter Solstice",
+            (SolarTerm::XiaoHan, true) => "Minor Cold",
+            (SolarTerm::DaHan, true) => "Major Cold",
+        }
+    }
+
+    /// 节气起始日（公历月 / 日；R25 §S1 表里区间的前一天，误差 ±1 天）。
+    fn start(self) -> (u8, u8) {
+        match self {
+            SolarTerm::LiChun => (2, 4),
+            SolarTerm::YuShui => (2, 18),
+            SolarTerm::JingZhe => (3, 5),
+            SolarTerm::ChunFen => (3, 20),
+            SolarTerm::QingMing => (4, 4),
+            SolarTerm::GuYu => (4, 20),
+            SolarTerm::LiXia => (5, 5),
+            SolarTerm::XiaoMan => (5, 21),
+            SolarTerm::MangZhong => (6, 5),
+            SolarTerm::XiaZhi => (6, 21),
+            SolarTerm::XiaoShu => (7, 7),
+            SolarTerm::DaShu => (7, 22),
+            SolarTerm::LiQiu => (8, 7),
+            SolarTerm::ChuShu => (8, 23),
+            SolarTerm::BaiLu => (9, 7),
+            SolarTerm::QiuFen => (9, 23),
+            SolarTerm::HanLu => (10, 8),
+            SolarTerm::ShuangJiang => (10, 23),
+            SolarTerm::LiDong => (11, 7),
+            SolarTerm::XiaoXue => (11, 22),
+            SolarTerm::DaXue => (12, 7),
+            SolarTerm::DongZhi => (12, 21),
+            SolarTerm::XiaoHan => (1, 5),
+            SolarTerm::DaHan => (1, 20),
+        }
+    }
+
+    /// 公历月 / 日所在的节气：取起始日不晚于当天的那一档；1 月 5 日之前仍是上一年的 大寒。
+    pub(super) fn of(month: u8, day: u8) -> SolarTerm {
+        SolarTerm::ALL
+            .into_iter()
+            .filter(|term| term.start() <= (month, day))
+            .max_by_key(|term| term.start())
+            .unwrap_or(SolarTerm::DaHan)
+    }
+
+    /// `YYYY-MM-DD` 所在的节气；日期格式不对时返回 `None`。
+    pub(super) fn of_ymd(value: &str) -> Option<SolarTerm> {
+        let mut parts = value.trim().split('-');
+        let _year: i32 = parts.next()?.parse().ok()?;
+        let month: u8 = parts.next()?.parse().ok()?;
+        let day: u8 = parts.next()?.parse().ok()?;
+        (1..=12).contains(&month).then(|| SolarTerm::of(month, day))
+    }
+
+    /// 节气对应的窗景形态：雨露四节气落雨丝，立秋到霜降画雁阵，立冬到大寒给远山落雪。
+    pub(super) fn scene_kind(self) -> SceneKind {
+        match self {
+            SolarTerm::YuShui | SolarTerm::GuYu | SolarTerm::BaiLu | SolarTerm::HanLu => {
+                SceneKind::Rain
+            }
+            SolarTerm::LiQiu | SolarTerm::ChuShu | SolarTerm::QiuFen | SolarTerm::ShuangJiang => {
+                SceneKind::Migrating
+            }
+            SolarTerm::LiDong
+            | SolarTerm::XiaoXue
+            | SolarTerm::DaXue
+            | SolarTerm::DongZhi
+            | SolarTerm::XiaoHan
+            | SolarTerm::DaHan => SceneKind::Snow,
+            _ => SceneKind::Calm,
+        }
+    }
+}
+
+thread_local! {
+    /// 当日节气缓存：只在日期变了之后的第一次渲染（= 首次交互）重算，不引入定时器或持续帧。
+    static SOLAR_TERM_TODAY: std::cell::RefCell<Option<(String, Option<SolarTerm>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 本机今天所在的节气（按日期缓存）。
+pub(super) fn solar_term_today() -> Option<SolarTerm> {
+    let today = today_ymd();
+    SOLAR_TERM_TODAY.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((date, term)) = cache.as_ref()
+            && *date == today
+        {
+            return *term;
+        }
+        let term = SolarTerm::of_ymd(&today);
+        *cache = Some((today, term));
+        term
+    })
+}
+
 fn extract_demo_first_paragraph(content: &str, english: bool) -> String {
     let mut lines = Vec::new();
     for raw in content.lines() {
@@ -185,7 +398,6 @@ impl ReadingApp {
     /// 「载入公版示例」：把三本内置作品收进书房，不自动翻开。
     pub(super) fn load_sample_classics(&mut self, cx: &mut Context<Self>) {
         const SAMPLE_IDS: [&str; 3] = ["starlight-post", "taohuayuan", "stray-birds"];
-        let mut added = 0usize;
         let mut failure = None;
         for id in SAMPLE_IDS {
             let Some(entry) = catalog::find(id) else {
@@ -200,30 +412,15 @@ impl ReadingApp {
             {
                 continue;
             }
-            match self.store.install_catalog_book(id) {
-                Ok(_) => added += 1,
-                Err(error) => {
-                    failure = Some(error.to_string());
-                    break;
-                }
+            if let Err(error) = self.store.install_catalog_book(id) {
+                failure = Some(error.to_string());
+                break;
             }
         }
         self.save();
-        match failure {
-            Some(message) => self.set_error(message),
-            None => {
-                self.notice = Some(if added == 0 {
-                    self.tr(
-                        "这些示例已经在书房里了",
-                        "These samples are already on your shelf",
-                    )
-                    .to_owned()
-                } else if self.locale().is_english() {
-                    format!("Loaded {added} sample classics")
-                } else {
-                    format!("已载入 {added} 本公版示例")
-                });
-            }
+        // 成功不发 Toast（AGENTS §1.4）：载入后示范卡消失、书列原位出现这三本，就地可见。
+        if let Some(message) = failure {
+            self.set_error(message);
         }
         cx.notify();
     }
@@ -313,6 +510,17 @@ impl ReadingApp {
         book.source.as_ref().is_some_and(|source| !source.verified)
     }
 
+    /// 书列元信息的统一分隔符（间隔号，--muted-ink）：与续读卡「作者 · 章节」同一套。
+    fn meta_separator(&self) -> Div {
+        let t = self.theme();
+        div()
+            .flex_shrink_0()
+            .text_size(px(TEXT_SM))
+            .font_family(self.ui_font())
+            .text_color(rgb(hex(&t.muted)))
+            .child("·")
+    }
+
     /// 书卡行的可访问名称：书名 · 作者（· 来源名 · 未核验提示）。
     pub(super) fn book_card_aria_label(&self, book: &glow_core::Book) -> String {
         let author = localize_builtin_author(&book.author, self.locale().is_english());
@@ -365,6 +573,7 @@ impl ReadingApp {
 
     /// 静态窗景（远山 / 积云 / 海平线 / 暖灯小屋 / 飞鸟）：纯装饰，无 id 无 role → 不进 Tab 序与无障碍树。
     /// 只用现有令牌（paper / text / muted / accent）；`#D8A65A` 仅作光源。
+    /// 形态随本机日期的二十四节气换季（`State::seasonal_window_scene`，默认开；关闭时恒为平晴）。
     pub(super) fn online_window_scene(&self, narrow: bool) -> impl IntoElement {
         let t = self.theme();
         let ink = rgb(hex(&t.text));
@@ -373,6 +582,7 @@ impl ReadingApp {
         let accent = rgb(hex(&t.accent));
         let lamp = rgb(0xd8a65a);
         let height = if narrow { 96.0 } else { 148.0 };
+        let scene = self.window_scene_kind();
         canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -471,9 +681,47 @@ impl ReadingApp {
                     1.5,
                     lamp.opacity(0.95),
                 );
-                // 飞鸟
-                for (bx, by) in [(0.18, 0.24), (0.24, 0.20), (0.29, 0.26)] {
+                // 飞鸟：平晴三只；立秋到霜降是雁阵；立冬到大寒不画。
+                let birds: &[(f32, f32)] = match scene {
+                    SceneKind::Migrating => &[
+                        (0.14, 0.22),
+                        (0.19, 0.26),
+                        (0.24, 0.22),
+                        (0.29, 0.26),
+                        (0.34, 0.22),
+                    ],
+                    SceneKind::Snow => &[],
+                    SceneKind::Calm | SceneKind::Rain => {
+                        &[(0.18, 0.24), (0.24, 0.20), (0.29, 0.26)]
+                    }
+                };
+                for (bx, by) in birds {
                     quad(w * bx, h * by, 6.0, 2.0, 1.0, ink.opacity(0.45));
+                }
+                // 雨露四节气：细雨丝（位置由序号确定，不随机）。
+                if scene == SceneKind::Rain {
+                    for i in 0..14usize {
+                        let x = w * (0.05 + 0.068 * i as f32);
+                        let y = h * (0.08 + 0.42 * ((i * 37) % 11) as f32 / 11.0);
+                        quad(x, y, 1.0, 8.0, 0.5, muted.opacity(0.30));
+                    }
+                }
+                // 立冬到大寒：三座远山的山顶落雪（纸色）。
+                if scene == SceneKind::Snow {
+                    for (cx, top, half, cap_h) in [
+                        (0.21, 0.40, 0.07, 0.05),
+                        (0.45, 0.34, 0.06, 0.045),
+                        (0.69, 0.44, 0.05, 0.04),
+                    ] {
+                        quad(
+                            w * (cx - half),
+                            h * top,
+                            w * half * 2.0,
+                            h * cap_h,
+                            h * cap_h * 0.5,
+                            paper.opacity(0.96),
+                        );
+                    }
                 }
             },
         )
@@ -483,6 +731,14 @@ impl ReadingApp {
         .border_1()
         .border_color(self.border_subtle())
         .overflow_hidden()
+    }
+
+    /// 书海窗景的形态：开关关闭时恒为平晴；开启时取本机日期的节气。
+    fn window_scene_kind(&self) -> SceneKind {
+        if !self.store.state.seasonal_window_scene {
+            return SceneKind::Calm;
+        }
+        solar_term_today().map_or(SceneKind::Calm, SolarTerm::scene_kind)
     }
 
     /// 纸墨书脊签：无彩色封面，竖排书名（中日韩字逐字竖排，其余横向截断）。
@@ -717,11 +973,12 @@ impl ReadingApp {
                 };
 
                 let cover_thumb = if let Some(name) = &book.cover {
-                    img(self.store.root.join("books").join(&book.id).join(name))
-                        .w(px(40.))
-                        .h(px(56.))
-                        .object_fit(ObjectFit::Cover)
-                        .into_any_element()
+                    self.cover_image(
+                        self.store.root.join("books").join(&book.id).join(name),
+                        40.,
+                        56.,
+                        cover_colors[orig_idx % 4],
+                    )
                 } else {
                     div()
                         .relative()
@@ -817,6 +1074,7 @@ impl ReadingApp {
                                         cover_thumb,
                                         materials,
                                         "continue-reading-cover".into(),
+                                        40.,
                                     )))
                                     .child(
                                         v_flex()
@@ -989,7 +1247,6 @@ impl ReadingApp {
                 #[cfg(all(test, feature = "ui-test"))]
                 {
                     self.record_rendered_button_id("shelf-demo-read");
-                    self.record_rendered_button_id("shelf-demo-load-samples");
                 }
                 demo_actions = demo_actions.child(
                     Button::new("shelf-demo-read")
@@ -1006,20 +1263,6 @@ impl ReadingApp {
                         .primary(),
                 );
                 demo_actions = demo_actions.child(
-                    Button::new("shelf-demo-load-samples")
-                        .label(self.tr("载入公版示例", "Load sample classics"))
-                        .icon(IconName::LibraryBig)
-                        .ghost()
-                        .font_family(self.ui_font())
-                        .text_size(px(TEXT_BODY))
-                        .disabled(self.busy)
-                        .debug_selector(|| "shelf-demo-load-samples".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.load_sample_classics(cx);
-                        }))
-                        .outline(),
-                );
-                demo_actions = demo_actions.child(
                     self.button_with_icon(
                         self.tr("导入书籍", "Import Book"),
                         IconName::Plus,
@@ -1029,8 +1272,8 @@ impl ReadingApp {
                     .outline(),
                 );
                 // 首启时右上角还有一张隐私便签（1 项）：书房首屏 6 项预算
-                // = 菜单 + 示范卡 + 三条路径 + 便签，所以首启不再重复「浏览微光公版馆」；
-                // 载入示例或读完一段后，常规工具条（搜索 / 找书 / 导入）即回来。
+                // = 菜单 + 示范卡 + 读这一段 + 导入书籍 + 找书（工具条）+ 便签；
+                // 「载入公版示例」降级为示范卡内的文字链接（R26 #1），腾出 1 项给「找书」。
                 if !first_run {
                     demo_actions = demo_actions.child(
                         self.button(
@@ -1041,6 +1284,25 @@ impl ReadingApp {
                         .outline(),
                     );
                 }
+                // 文字链接：不是按钮，不占按钮位；命中区 ≥ 32px 高。
+                let load_samples_link = div()
+                    .id("shelf-demo-load-samples")
+                    .debug_selector(|| "shelf-demo-load-samples".into())
+                    .role(Role::Button)
+                    .aria_label(self.tr("载入公版示例", "Load sample classics").to_owned())
+                    .cursor_pointer()
+                    .min_h(px(32.))
+                    .px_1p5()
+                    .flex()
+                    .items_center()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.accent)))
+                    .underline()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.load_sample_classics(cx);
+                    }))
+                    .child(self.tr("载入公版示例", "Load sample classics"));
 
                 let preview_card = v_flex()
                     .id("shelf-empty-state")
@@ -1114,14 +1376,19 @@ impl ReadingApp {
                             .flex_wrap()
                             .gap_3()
                             .child(
-                                div()
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(self.tr(
-                                        "把 EPUB / PDF / MD / DOCX / TXT 拖进窗口就能读",
-                                        "Drop an EPUB, PDF, MD, DOCX, or TXT file here to read it",
-                                    )),
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(self.tr(
+                                                "把 EPUB / PDF / MD / DOCX / TXT 拖进窗口就能读",
+                                                "Drop an EPUB, PDF, MD, DOCX, or TXT file here to read it",
+                                            )),
+                                    )
+                                    .child(load_samples_link),
                             )
                             .child(demo_actions),
                     )
@@ -1234,11 +1501,12 @@ impl ReadingApp {
             };
 
             let cover = if let Some(name) = &b.cover {
-                img(self.store.root.join("books").join(&b.id).join(name))
-                    .w(px(38.))
-                    .h(px(52.))
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element()
+                self.cover_image(
+                    self.store.root.join("books").join(&b.id).join(name),
+                    38.,
+                    52.,
+                    cover_colors[i % 4],
+                )
             } else {
                 div()
                     .relative()
@@ -1309,14 +1577,16 @@ impl ReadingApp {
                             cover,
                             materials,
                             format!("book-cover-{i}").into(),
+                            38.,
                         )),
                 )
                 .child(
                     div()
                         .id(SharedString::from(format!("book-progress-text-{i}")))
                         .debug_selector(move || format!("book-progress-text-{i}"))
-                        .min_w(px(38.))
-                        .text_center()
+                        // 「0%」对齐到封面本体左缘（书脊色标宽 4px），不再居中到「书脊 + 封面」。
+                        .ml(px(4.))
+                        .w(px(38.))
                         .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
@@ -1326,7 +1596,9 @@ impl ReadingApp {
             let menu_book_id = b.id.clone();
             let right_click_book_id = b.id.clone();
 
-            let mut meta_line = h_flex().gap_2().items_center().min_w_0().child(
+            // 元信息统一一套分隔符（间隔号）：作者 · #标签 · 来源 · 许可（round4 视觉·书房）。
+            let source_name = b.source.as_ref().map(|source| source.name.trim());
+            let mut meta_line = h_flex().gap_1p5().items_center().min_w_0().child(
                 div()
                     .text_size(px(TEXT_SM))
                     .font_family(self.ui_font())
@@ -1338,25 +1610,32 @@ impl ReadingApp {
                     )),
             );
             for tag in b.tags.iter().take(2) {
-                meta_line = meta_line.child(
+                // 同一条来源不要既当标签又当徽标（round4 视觉·书房）：只保留徽标这一处。
+                if source_name.is_some_and(|name| tag.trim() == name) {
+                    continue;
+                }
+                meta_line = meta_line.child(self.meta_separator()).child(
                     div()
                         .flex_shrink_0()
                         .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
-                        .text_color(rgb(hex(&t.accent)))
+                        // 标签用 --muted-ink：强调色留给同屏唯一主操作「接着读」。
+                        .text_color(rgb(hex(&t.muted)))
                         .child(format!("#{tag}")),
                 );
             }
             // 来源徽标（provenance 全链路）：普通文本（来源名 + 许可），不做彩色胶囊/统计徽章。
             if let Some(badge) = self.book_source_badge_text(b) {
-                meta_line = meta_line.child(
+                meta_line = meta_line.child(self.meta_separator()).child(
                     div()
                         .id(SharedString::from(format!("book-source-badge-{i}")))
                         .debug_selector(move || format!("book-source-badge-{i}"))
                         .flex_shrink_0()
+                        .max_w(px(320.))
                         .text_size(px(TEXT_SM))
                         .font_family(self.ui_font())
                         .text_color(rgb(hex(&t.muted)))
+                        .text_ellipsis()
                         .child(badge),
                 );
             }
@@ -1689,6 +1968,33 @@ impl ReadingApp {
         // 只在真正挂载时构造：`button_with_icon` 会登记一个渲染出的按钮 id，无条件构造会让
         // 「空态只有 4 个按钮」这类计数断言多出一个屏幕上并不存在的「导入书籍」。
         let hero_card_present = hero_card.is_some();
+        // 「找书」触发键：常规工具条与首启工具条共用同一个键。
+        let find_books_button = || {
+            #[cfg(all(test, feature = "ui-test"))]
+            self.record_rendered_button_id("shelf-discover-trigger");
+            Button::new("shelf-discover-trigger")
+                .ghost()
+                .icon(IconName::BookOpen)
+                .label(self.tr("找书", "Find Books"))
+                .font_family(self.ui_font())
+                .text_size(px(TEXT_SM))
+                .debug_selector(|| "shelf-discover-trigger".into())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.shelf_discover_open = true;
+                    this.shelf_search_open = false;
+                    cx.notify();
+                }))
+        };
+        // 首启（隐私便签未点掉）且示范卡占住 hero 区时的工具条：只留「找书」，
+        // 让读者不必先点掉便签就能找书（R26 #1）；便签点掉后回到常规工具条。
+        let first_run_find_books_bar = || {
+            h_flex()
+                .id("shelf-find-books-bar")
+                .debug_selector(|| "shelf-find-books-bar".into())
+                .w_full()
+                .items_center()
+                .child(find_books_button())
+        };
         let compact_study_bar = || {
             let import_btn = self.button_with_icon(
                 self.tr("导入书籍", "Import"),
@@ -1731,20 +2037,7 @@ impl ReadingApp {
                                     cx.notify();
                                 })),
                         )
-                        .child(
-                            Button::new("shelf-discover-trigger")
-                                .ghost()
-                                .icon(IconName::BookOpen)
-                                .label(self.tr("找书", "Find Books"))
-                                .font_family(self.ui_font())
-                                .text_size(px(TEXT_SM))
-                                .debug_selector(|| "shelf-discover-trigger".into())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.shelf_discover_open = true;
-                                    this.shelf_search_open = false;
-                                    cx.notify();
-                                })),
-                        ),
+                        .child(find_books_button()),
                 )
                 .child(import_btn)
         };
@@ -1787,6 +2080,8 @@ impl ReadingApp {
                         ),
                     ),
             );
+        } else if show_demo_card && first_run && !is_searching {
+            root = root.child(first_run_find_books_bar());
         } else if !empty_library && !show_demo_card && !is_searching {
             root = root.child(compact_study_bar());
         }
@@ -4265,6 +4560,115 @@ const COVER_WARM_ANCHOR: u32 = 0xd8a65a;
 /// 封面圆角（DESIGN §2.2：纸面圆角 6px）。封面占位的书脊用同一个半径。
 const COVER_RADIUS: f32 = 6.;
 
+/// 封面宽高比容差带（R05 #1，Audiobookshelf 同一条）：与封面框比例差 > 0.15 才改 contain。
+const COVER_ASPECT_TOLERANCE: f32 = 0.15;
+
+/// 书脊压暗带宽度（R05 #1 / Citadel PR #286）：`max(2px, 0.063 × 封面宽)`，不再固定 3px。
+/// 38px 封面 → 2.4px（固定 3px 时是 7.9%），40px → 2.5px。
+fn cover_spine_width(cover_width: f32) -> f32 {
+    (0.063 * cover_width).max(2.)
+}
+
+/// 与封面框比例差是否超过容差带（读不出自然尺寸时按 Cover 处理，不改变现状）。
+fn cover_needs_contain(natural: Option<(u32, u32)>, frame_width: f32, frame_height: f32) -> bool {
+    natural.is_some_and(|(w, h)| {
+        w > 0
+            && h > 0
+            && (h as f32 / w as f32 - frame_height / frame_width).abs() > COVER_ASPECT_TOLERANCE
+    })
+}
+
+thread_local! {
+    /// 封面自然尺寸缓存：只读文件头，按路径缓存；渲染是事件驱动的，同一张封面只读一次盘。
+    static COVER_SIZE_CACHE: std::cell::RefCell<HashMap<String, Option<(u32, u32)>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// 读图片文件头取自然尺寸（PNG / JPEG / GIF / WebP / BMP）；读不出时返回 `None`。
+fn read_image_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut head)
+        .ok()?;
+    let be = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(head.get(at..at + 4)?.try_into().ok()?))
+    };
+    let le = |at: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(head.get(at..at + 4)?.try_into().ok()?))
+    };
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((be(16)?, be(20)?));
+    }
+    if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        return Some((
+            u32::from(u16::from_le_bytes(head.get(6..8)?.try_into().ok()?)),
+            u32::from(u16::from_le_bytes(head.get(8..10)?.try_into().ok()?)),
+        ));
+    }
+    if head.starts_with(b"BM") {
+        return Some((le(18)?, (le(22)? as i32).unsigned_abs()));
+    }
+    if head.starts_with(b"RIFF") && head.get(8..12)? == b"WEBP" {
+        return match head.get(12..16)? {
+            b"VP8 " => {
+                let w = u16::from_le_bytes(head.get(26..28)?.try_into().ok()?) & 0x3fff;
+                let h = u16::from_le_bytes(head.get(28..30)?.try_into().ok()?) & 0x3fff;
+                Some((u32::from(w), u32::from(h)))
+            }
+            b"VP8L" => {
+                let bits = le(21)?;
+                Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+            }
+            b"VP8X" => {
+                let w = u32::from_le_bytes([*head.get(24)?, *head.get(25)?, *head.get(26)?, 0]) + 1;
+                let h = u32::from_le_bytes([*head.get(27)?, *head.get(28)?, *head.get(29)?, 0]) + 1;
+                Some((w, h))
+            }
+            _ => None,
+        };
+    }
+    if head.starts_with(b"\xff\xd8") {
+        let mut at = 2usize;
+        while at + 9 < head.len() {
+            if head[at] != 0xff {
+                at += 1;
+                continue;
+            }
+            let marker = head[at + 1];
+            let is_sof = matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf);
+            if is_sof {
+                let h = u16::from_be_bytes(head.get(at + 5..at + 7)?.try_into().ok()?);
+                let w = u16::from_be_bytes(head.get(at + 7..at + 9)?.try_into().ok()?);
+                return Some((u32::from(w), u32::from(h)));
+            }
+            let len = usize::from(u16::from_be_bytes(
+                head.get(at + 2..at + 4)?.try_into().ok()?,
+            ));
+            if len < 2 {
+                return None;
+            }
+            at += 2 + len;
+        }
+    }
+    None
+}
+
+/// 封面图自然尺寸（按路径缓存）。
+fn cover_natural_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    let key = path.to_string_lossy().into_owned();
+    COVER_SIZE_CACHE.with(|cache| {
+        if let Some(cached) = cache.borrow().get(&key) {
+            return *cached;
+        }
+        let size = read_image_size(path);
+        cache.borrow_mut().insert(key, size);
+        size
+    })
+}
+
 impl ReadingApp {
     /// 封面占位的单条书脊：与封面等高（`top_0` + `bottom_0`）、同圆角（只圆装订侧两角），
     /// 不再由「浅灰条 + 深棕条」两块拼成（round4 视觉·书房）。
@@ -4288,13 +4692,36 @@ impl ReadingApp {
         )
     }
 
+    /// 封面框里的封面图：与框比例差 > 0.15 的封面改 `Contain` + 该书的主题封面色（上下留边同色，
+    /// 不加模糊背景），否则保持 `Cover`（R05 #1 的容差带）。
+    fn cover_image(&self, path: PathBuf, width: f32, height: f32, backdrop: u32) -> AnyElement {
+        let contain = cover_needs_contain(cover_natural_size(&path), width, height);
+        let image = img(path).w(px(width)).h(px(height)).object_fit(if contain {
+            ObjectFit::Contain
+        } else {
+            ObjectFit::Cover
+        });
+        if contain {
+            div()
+                .w(px(width))
+                .h(px(height))
+                .bg(rgb(backdrop))
+                .child(image)
+                .into_any_element()
+        } else {
+            image.into_any_element()
+        }
+    }
+
     /// 封面工艺（DESIGN §2.2）：纸面圆角 6px；仅装订侧一条 ≤4% 浅阴影，外侧页角
     /// ≤4% 静态暖晕，均在文字区之外；悬停只改不透明度，不发光、不霓虹。
+    /// `cover_width` 只用来按比例定书脊压暗带宽度（`cover_spine_width`）。
     pub(super) fn cover_craft(
         &self,
         cover: AnyElement,
         materials: bool,
         selector: SharedString,
+        cover_width: f32,
     ) -> Stateful<Div> {
         let t = self.theme();
         let debug_selector = selector.to_string();
@@ -4316,7 +4743,7 @@ impl ReadingApp {
                         .left_0()
                         .top_0()
                         .bottom_0()
-                        .w(px(3.))
+                        .w(px(cover_spine_width(cover_width)))
                         .bg(rgb(hex(&t.text)).opacity(0.04)),
                 )
                 .child(
@@ -4362,6 +4789,80 @@ mod shelf_cover_craft_tests {
             cover_materials(false, false, false) && COVER_WARM_ANCHOR == 0xd8a65a,
             "默认材质开启时使用固定暖色锚点"
         );
+    }
+
+    /// 书脊压暗带按封面宽度封顶（R05 #1）：38px → 2.4px，40px → 2.5px，下限 2px。
+    #[test]
+    fn spine_band_width_scales_with_the_cover_and_never_drops_below_two_px() {
+        assert!((cover_spine_width(38.) - 2.394).abs() < 1e-3);
+        assert!((cover_spine_width(40.) - 2.52).abs() < 1e-3);
+        assert!((cover_spine_width(20.) - 2.).abs() < f32::EPSILON);
+        assert!(cover_spine_width(38.) / 38. <= 0.063 + f32::EPSILON);
+    }
+
+    /// 封面容差带（R05 #1）：与框比例差 > 0.15 才改 contain；读不出尺寸时保持 Cover。
+    #[test]
+    fn covers_outside_the_aspect_tolerance_band_switch_to_contain() {
+        // 书列框 38×52 = 1.368：1.33（3:4）与 1.40 都在带内，0.75（竖长）与 2.0（超宽）在带外。
+        assert!(!cover_needs_contain(Some((600, 800)), 38., 52.));
+        assert!(!cover_needs_contain(Some((1000, 1400)), 38., 52.));
+        assert!(cover_needs_contain(Some((800, 600)), 38., 52.));
+        assert!(cover_needs_contain(Some((1000, 2000)), 38., 52.));
+        assert!(!cover_needs_contain(None, 38., 52.));
+        assert!(!cover_needs_contain(Some((0, 0)), 38., 52.));
+    }
+
+    /// 文件头解析：PNG / GIF 的自然尺寸（只用真实文件头字节，不解码像素）。
+    #[test]
+    fn image_headers_report_their_natural_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n"[..]);
+        png.extend_from_slice(&[0, 0, 0, 13, b'I', b'H', b'D', b'R']);
+        png.extend_from_slice(&600u32.to_be_bytes());
+        png.extend_from_slice(&800u32.to_be_bytes());
+        let png_path = dir.path().join("cover.png");
+        std::fs::write(&png_path, &png).unwrap();
+        assert_eq!(read_image_size(&png_path), Some((600, 800)));
+
+        let mut gif = Vec::from(&b"GIF89a"[..]);
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&240u16.to_le_bytes());
+        let gif_path = dir.path().join("cover.gif");
+        std::fs::write(&gif_path, &gif).unwrap();
+        assert_eq!(read_image_size(&gif_path), Some((320, 240)));
+        assert_eq!(read_image_size(&dir.path().join("missing.jpg")), None);
+    }
+
+    /// 二十四节气查表：只用本机日期，边界日落在当档，1 月 5 日之前仍是大寒。
+    #[test]
+    fn solar_terms_follow_the_local_date_table() {
+        assert_eq!(SolarTerm::of_ymd("2026-02-04"), Some(SolarTerm::LiChun));
+        assert_eq!(SolarTerm::of_ymd("2026-02-03"), Some(SolarTerm::DaHan));
+        assert_eq!(SolarTerm::of_ymd("2026-01-04"), Some(SolarTerm::DaHan));
+        assert_eq!(SolarTerm::of_ymd("2026-01-05"), Some(SolarTerm::XiaoHan));
+        assert_eq!(SolarTerm::of_ymd("2026-12-22"), Some(SolarTerm::DongZhi));
+        assert_eq!(SolarTerm::of_ymd("2026-13-01"), None);
+        assert_eq!(SolarTerm::of_ymd("not-a-date"), None);
+        assert_eq!(SolarTerm::of(3, 20), SolarTerm::ChunFen);
+        assert_eq!(SolarTerm::of(3, 19), SolarTerm::JingZhe);
+        // 形态：雨露四节气落雨丝，立秋到霜降是雁阵，立冬到大寒落雪，其余平晴。
+        assert_eq!(SolarTerm::YuShui.scene_kind(), SceneKind::Rain);
+        assert_eq!(SolarTerm::HanLu.scene_kind(), SceneKind::Rain);
+        assert_eq!(SolarTerm::QiuFen.scene_kind(), SceneKind::Migrating);
+        assert_eq!(SolarTerm::DaHan.scene_kind(), SceneKind::Snow);
+        assert_eq!(SolarTerm::XiaZhi.scene_kind(), SceneKind::Calm);
+        // 命名：只显示当前语言，24 个名字都不是功能词。
+        assert_eq!(SolarTerm::LiChun.name(false), "立春");
+        assert_eq!(SolarTerm::LiChun.name(true), "Start of Spring");
+        for term in SolarTerm::ALL {
+            for name in [term.name(false), term.name(true)] {
+                for banned in [
+                    "模式", "高效", "专注", "沉浸", "助手", "智能", "mode", "Mode",
+                ] {
+                    assert!(!name.contains(banned), "{name} 不得含功能词 {banned}");
+                }
+            }
+        }
     }
 }
 
@@ -4515,6 +5016,63 @@ mod tests {
         });
     }
 
+    /// DESIGN §3.1 v2.5：未翻开的示范书不出现在旅程五段与阅读记录里，也不写入会话；
+    /// 真正翻开（产生真实阅读位置）之后照常计入。
+    #[gpui::test]
+    fn unopened_demo_book_stays_out_of_journey_and_reading_log(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_dir, mut store) = empty_store(true);
+        store.install_sample().unwrap();
+        let demo_id = store.state.books[0].id.clone();
+        // 绕过宿主守卫直接写一条记在示范书名下的会话（模拟旧数据 / 其他写入点）。
+        store
+            .record_reading_session(Some(demo_id.clone()), 20, &today_ymd(), None)
+            .unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.update_in(cx, |app, _, _| {
+            assert!(glow_core::journey::demo_book_is_unopened(
+                &app.store.state.books[0]
+            ));
+            let snapshot = glow_core::journey::build_journey(
+                &app.store.state,
+                &today_ymd(),
+                glow_core::journey::JOURNEY_MONTHS,
+                &app.theme(),
+            );
+            assert!(
+                snapshot.is_empty(),
+                "未翻开的示范书不进旅程五段：{snapshot:?}"
+            );
+            let view = app.reading_log_view().expect("未上锁");
+            assert!(view.is_empty(), "未翻开的示范书不进阅读记录：{view:?}");
+            assert!(
+                view.summaries
+                    .iter()
+                    .all(|s| s.sessions == 0 && s.minutes == 0 && s.words == 0)
+            );
+            // 宿主守卫：会话写入点同样不记。
+            let before = app.store.state.reading_sessions.len();
+            app.store.state.last_book = Some(demo_id.clone());
+            app.record_reader_seconds(120);
+            assert_eq!(app.store.state.reading_sessions.len(), before);
+        });
+        app.update_in(cx, |app, _, _| {
+            app.store.state.books[0].location = Some(glow_core::Location {
+                book_id: demo_id.clone(),
+                cfi: "epubcfi(/6/2!/4/6/1:0)".into(),
+            });
+            let before = app.store.state.reading_sessions.len();
+            app.record_reader_seconds(120);
+            assert_eq!(
+                app.store.state.reading_sessions.len(),
+                before + 1,
+                "翻开后照常计入"
+            );
+            let view = app.reading_log_view().expect("未上锁");
+            assert!(!view.is_empty());
+        });
+    }
+
     /// 首启即书房：真实首启（随包示范已入库、隐私未读）直接看到示范首段与「读这一段」，
     /// 没有遮罩；「读这一段」派发随包那本，不重复入库。
     #[gpui::test]
@@ -4529,9 +5087,14 @@ mod tests {
         assert!(cx.debug_bounds("shelf-demo-read").is_some());
         assert!(cx.debug_bounds("first-run-privacy-note").is_some());
         assert!(cx.debug_bounds("welcome-onboarding-overlay").is_none());
-        // 首启把 6 项预算让给隐私便签：不再重复「浏览微光公版馆」，常规工具条也先收起。
+        // 首启把 6 项预算让给隐私便签：不再重复「浏览微光公版馆」，常规工具条先收起，
+        // 但「找书」仍可达（R26 #1：读者不必先点掉便签才能找书）。
         assert!(cx.debug_bounds("浏览微光公版馆").is_none());
         assert!(cx.debug_bounds("shelf-compact-bar").is_none());
+        assert!(cx.debug_bounds("shelf-find-books-bar").is_some());
+        assert!(cx.debug_bounds("shelf-discover-trigger").is_some());
+        // 「载入公版示例」是示范卡内的文字链接，不是按钮。
+        assert!(cx.debug_bounds("shelf-demo-load-samples").is_some());
 
         // 同上：测试环境无 WebView2，断言「不重复入库 + 派发目标是随包那一本」。
         app.update_in(cx, |app, window, cx| {
@@ -4556,7 +5119,8 @@ mod tests {
         });
     }
 
-    /// 首屏预算：空库 6 项（菜单 + 示范卡 + 4 个按钮），首启 6 项（菜单 + 示范卡 + 3 条路径 + 便签）。
+    /// 首屏预算：空库 5 项（菜单 + 示范卡 + 3 个按钮 + 卡内文字链接），首启 6 项
+    /// （菜单 + 示范卡 + 读这一段 + 导入书籍 + 找书 + 便签）。
     #[gpui::test]
     fn shelf_first_screen_stays_within_six_operations(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -4567,14 +5131,14 @@ mod tests {
         let steady_buttons = app.read_with(cx, |app, _| app.rendered_button_ids.borrow().clone());
         assert_eq!(
             steady_buttons.len(),
-            4,
-            "empty library renders exactly 4 buttons: {steady_buttons:?}"
+            3,
+            "empty library renders exactly 3 buttons (读这一段 / 导入书籍 / 浏览微光公版馆): {steady_buttons:?}"
         );
         assert!(cx.debug_bounds("sidebar-edge-trigger").is_some());
         assert!(cx.debug_bounds("shelf-compact-bar").is_none());
         assert!(cx.debug_bounds("shelf-discover-bar").is_none());
         assert!(cx.debug_bounds("shelf-search-bar").is_none());
-        // 菜单(1) + 示范卡(1) + 4 个按钮 = 6
+        // 菜单(1) + 示范卡(1) + 3 个按钮 = 5
         assert!(1 + 1 + steady_buttons.len() <= 6);
 
         let (_dir, mut store) = empty_store(false);
@@ -4586,10 +5150,10 @@ mod tests {
         assert_eq!(
             first_run_buttons.len(),
             4,
-            "3 paths + the privacy note's dismiss: {first_run_buttons:?}"
+            "读这一段 + 导入书籍 + 找书 + the privacy note's dismiss: {first_run_buttons:?}"
         );
         assert!(cx.debug_bounds("first-run-privacy-note").is_some());
-        // 菜单(1) + 示范卡(1) + 3 条路径 + 便签(1) = 6
+        // 菜单(1) + 示范卡(1) + 读这一段(1) + 导入书籍(1) + 找书(1) + 便签(1) = 6
         assert!(1 + 1 + first_run_buttons.len() <= 6);
     }
 

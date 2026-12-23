@@ -650,7 +650,7 @@ impl ReadingApp {
                                         if en {
                                             format!("Text contrast {ratio:.1}:1 · AAA ≥ 7.0:1")
                                         } else {
-                                            format!("当前正文对比度 {ratio:.1}:1 · AAA 标准 ≥ 7.0:1")
+                                            format!("当前正文对比度 {ratio:.1}:1 · AAA ≥ 7.0:1")
                                         }
                                     }),
                             ),
@@ -797,6 +797,7 @@ impl ReadingApp {
                 );
                 inner = inner
                     .child(self.settings_reading_card(cx))
+                    .child(self.settings_metrics_card(cx))
                     .child(self.settings_comfort_card(cx));
             }
             SettingsTab::Ai => {
@@ -1066,6 +1067,112 @@ impl ReadingApp {
     /// 偏好设置 → 阅读空间：护眼与动效开关 + 在线书源 UA 联系方式。
     ///
     /// 与 `settings_reading_card` 同属「阅读空间」流程，排在它之后，保证滚动到底即可触达。
+    /// 偏好设置 → 阅读空间：阅读记录的三项指标开关 + 书海窗景的节气换季。
+    /// 每一项单独可关（R01 #2）；阅读速度默认关闭；关闭后阅读记录里显示「这一项已关闭」。
+    fn settings_metrics_card(&self, cx: &Context<Self>) -> AnyElement {
+        let t = self.theme();
+        let is_dark = self.is_dark();
+        v_flex()
+            .id("settings-metrics-card")
+            .debug_selector(|| "settings-metrics-card".into())
+            .p_5()
+            .gap_4()
+            .rounded_2xl()
+            .bg(rgb(hex(&t.paper)).opacity(if is_dark { 0.90 } else { 0.94 }))
+            .border_1()
+            .border_color(self.border_subtle())
+            .shadow_sm()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.accent)))
+                            .child(self.tr("阅读记录与窗景", "Reading log & window scene")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_HEADING))
+                            .font_family(self.display_font())
+                            .text_color(rgb(hex(&t.text)))
+                            .child(self.tr("指标与窗景", "Metrics & window scene")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(self.tr(
+                                "三项指标逐项可关，关闭后显示「这一项已关闭」；书海窗景按本机日期的节气换季。",
+                                "Each metric can be turned off on its own and then reads \"This one is off\"; the Book Sea window scene follows the solar term of the local date.",
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2p5()
+                    .child(self.render_switch_setting_row(
+                        "toggle-metric-weekly",
+                        self.tr("周快照", "Weekly snapshot"),
+                        self.tr(
+                            "手账阅读记录里的近 7 天 / 近 30 天汇总与月度静读日历。",
+                            "The last-7-days and last-30-days summaries and the monthly calendar in the journal reading log.",
+                        ),
+                        self.store.state.show_weekly_snapshot,
+                        Action::ToggleReadingMetric(ReadingMetric::WeeklySnapshot),
+                        cx,
+                    ))
+                    .child(self.render_switch_setting_row(
+                        "toggle-metric-words",
+                        self.tr("字数", "Word count"),
+                        self.tr(
+                            "阅读记录里的字数。",
+                            "Word counts in the reading log.",
+                        ),
+                        self.store.state.show_word_count,
+                        Action::ToggleReadingMetric(ReadingMetric::WordCount),
+                        cx,
+                    ))
+                    .child(self.render_switch_setting_row(
+                        "toggle-metric-pace",
+                        self.tr("阅读速度", "Reading pace"),
+                        self.tr(
+                            "阅读记录里的阅读速度（字 / 分钟）。默认关闭，关闭后不进入任何导出、PNG 与分享。",
+                            "Reading pace (words per minute) in the reading log. Off by default; when off it never enters any export, PNG, or share.",
+                        ),
+                        self.store.state.show_reading_pace,
+                        Action::ToggleReadingMetric(ReadingMetric::ReadingPace),
+                        cx,
+                    ))
+                    .child(self.render_switch_setting_row(
+                        "toggle-seasonal-window-scene",
+                        self.tr("节气窗景", "Solar-term window scene"),
+                        {
+                            let base = self.tr(
+                                "书海窗景随二十四节气换季。只按本机日期，不联网、不取位置。",
+                                "The Book Sea window scene changes with the 24 solar terms. Local date only: no network, no location.",
+                            );
+                            match shelf::solar_term_today() {
+                                Some(term) if self.store.state.seasonal_window_scene => format!(
+                                    "{base} {}：{}",
+                                    self.tr("当前节气", "Current solar term"),
+                                    term.name(self.locale().is_english())
+                                ),
+                                _ => base.to_owned(),
+                            }
+                        }
+                        .as_str(),
+                        self.store.state.seasonal_window_scene,
+                        Action::ToggleSeasonalWindowScene,
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
     fn settings_comfort_card(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let is_dark = self.is_dark();
