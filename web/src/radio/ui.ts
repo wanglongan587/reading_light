@@ -73,6 +73,8 @@ const TOOLBAR_MASK_FLOOR_BRIGHT = 0.62;
 const DIAL_WHEEL_COMMIT_MS = 150;
 /** Global ArrowUp / ArrowDown volume step (5 %). */
 const VOLUME_KEY_STEP = 0.05;
+/** Mask alpha the top pills / pure-glow pill / entry hint have always used on the dark stages. */
+const PILL_MASK_FLOOR_PROCEDURAL = 0.54;
 /** Muted: the slider parks at its minimum and both the readout and the value text say 0 %. */
 const MUTED_SLIDER_VALUE = '0.05';
 
@@ -567,6 +569,25 @@ export class RadioUiController {
   }
 
   /**
+   * Computed text and icon colours of the top pills, the pure-glow pill and the entry hint. The
+   * pills carry labels (body text) and glyphs, and every descendant can override the inherited
+   * colour, so every node inside those surfaces is read.
+   */
+  private pillTextColors(): string[] {
+    const colors = new Set<string>();
+    const roots = Array.from(
+      document.querySelectorAll<HTMLElement>('.top-btn, #pure-glow-pill, #entry-ritual-hint'),
+    );
+    for (const root of roots) {
+      for (const el of [root, ...Array.from(root.querySelectorAll<HTMLElement>('*'))]) {
+        const color = window.getComputedStyle(el).color;
+        if (color) colors.add(color);
+      }
+    }
+    return [...colors];
+  }
+
+  /**
    * The 词卡透光 slider owns the card density; this floor owns readability. On the procedural
    * (near-black) stages it stays at the historical recipe. Behind a station artwork or a custom
    * picture it rises to whatever keeps every text colour on the card at 4.5:1 against the measured
@@ -595,6 +616,18 @@ export class RadioUiController {
       ? Math.min(CARD_MASK_MAX, Math.max(TOOLBAR_MASK_FLOOR_BRIGHT, solvedToolbar))
       : TOOLBAR_MASK_FLOOR_PROCEDURAL;
     this.root.style.setProperty('--toolbar-glass-floor', toolbarFloor.toFixed(3));
+
+    // Top pills / pure-glow pill / entry hint: same solver, same 3:1 necessary-graphics target and
+    // the same bright-backdrop minimum (R08 §2: 0.54 left a white label short of 3:1 on a bright
+    // picture and only survived on its text-shadow).
+    const solvedPills =
+      mediaBackdrop && this.backdropLuma !== null
+        ? requiredToolbarMaskAlpha(this.backdropLuma, this.pillTextColors())
+        : PILL_MASK_FLOOR_PROCEDURAL;
+    const pillFloor = mediaBackdrop
+      ? Math.min(CARD_MASK_MAX, Math.max(TOOLBAR_MASK_FLOOR_BRIGHT, solvedPills))
+      : PILL_MASK_FLOOR_PROCEDURAL;
+    this.root.style.setProperty('--pill-glass-floor', pillFloor.toFixed(3));
   }
 
   public syncStations(stations: RadioStationSummary[]): void {

@@ -1720,11 +1720,13 @@ html[data-reduced-motion="true"] .glass-popover {
 }
 
 /* Pills float over whatever the station artwork shows: keep them smoked enough (and give the
-   labels a soft shadow) that they stay readable on a bright daytime picture too. */
+   labels a soft shadow) that they stay readable on a bright daytime picture too. The alpha is
+   written by ui.ts::applyCardGlassFloor() (0.54 on the dark procedural stages, >= 0.62 behind a
+   bright picture, solved at the same 3:1 target as the right toolbar). */
 .top-btn,
 #pure-glow-pill,
 #entry-ritual-hint {
-  background: rgba(16, 12, 10, 0.54);
+  background: rgba(16, 12, 10, var(--pill-glass-floor, 0.54));
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
 }
 
