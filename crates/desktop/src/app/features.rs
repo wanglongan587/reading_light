@@ -558,8 +558,25 @@ impl ReadingApp {
         player
     }
 
+    /// 「读到本章末」定时还剩多少秒（估）；未启用或没在播 / 暂停时为 `None`。
+    pub(super) fn chapter_end_sleep_remaining_secs(&self) -> Option<u32> {
+        let sleep = self.sleep_chapter_end?;
+        if !self.tts_status.active || self.tts_status.paused {
+            return None;
+        }
+        Some(sleep.remaining_secs(
+            &self.tts_segments,
+            self.store.state.tts.rate,
+            Instant::now(),
+        ))
+    }
+
     /// 睡眠定时余量（秒）；未开定时或未开「随静读计时停播」时为 `None`（状态条不显示余量）。
+    /// 「读到本章末」档生效时给的是按当前语速估的读完本章秒数。
     pub(super) fn tts_sleep_remaining_secs(&self) -> Option<u32> {
+        if self.sleep_chapter_end.is_some() {
+            return self.chapter_end_sleep_remaining_secs();
+        }
         if !self.store.state.tts.sleep_with_timer {
             return None;
         }
@@ -1770,6 +1787,8 @@ impl ReadingApp {
                     &self.store.root,
                 );
                 self.stop_radio_if_playing();
+                // 新一次朗读：旧的「读到本章末」定时作废（新轴从头开始）。
+                self.clear_sleep_chapter_end(false);
                 self.tts_segments = segments.clone();
                 self.ensure_tts()
                     .start(segments, start_idx, voice, rate, 0.92, tts_cfg);
@@ -1789,6 +1808,8 @@ impl ReadingApp {
                 }
             }
             Action::TtsStop => {
+                let had_chapter_sleep = self.sleep_chapter_end.is_some();
+                self.clear_sleep_chapter_end(had_chapter_sleep);
                 if let Some(p) = &self.tts_player {
                     p.stop();
                 }
@@ -1819,6 +1840,7 @@ impl ReadingApp {
                 self.store.state.tts.voice = voice_id.clone();
                 self.save();
                 let label = tts::voice_by_id(&voice_id).label;
+                let sleep_anchor = self.sleep_chapter_end.map(|s| s.anchor_chapter);
                 if self.tts_status.active {
                     let previous_index = self.tts_status.segment_index;
                     let current = self.tts_segments.get(previous_index).cloned();
@@ -1857,6 +1879,17 @@ impl ReadingApp {
                         self.tts_segments = segs.clone();
                         self.ensure_tts()
                             .start(segs, resume_at, voice_id, rate, 0.92, tts_cfg);
+                        // 换音色重起朗读时保留「读到本章末」定时，并按新起点重新锚定。
+                        if let Some(anchor) = sleep_anchor {
+                            self.sleep_chapter_end = Some(tts::ChapterEndSleep::start(
+                                anchor,
+                                resume_at,
+                                Instant::now(),
+                            ));
+                            if let Some(p) = &self.tts_player {
+                                p.stop_at_chapter_end(Some(anchor));
+                            }
+                        }
                     }
                 }
                 self.notice = Some(format!("听书音色已切换为「{label}」。"));
@@ -3052,16 +3085,18 @@ impl ReadingApp {
                     );
                 }
                 self.store.state.tts.api_base_url = api_base_url;
-                self.store.state.tts.model = if model.is_empty() {
-                    "tts-1".into()
-                } else {
-                    model
-                };
+                // 默认模型不再写死：空串就存空串，由服务端 / provider 决定。
+                self.store.state.tts.model = model;
                 self.save();
+                let model_label = if self.store.state.tts.model.is_empty() {
+                    self.tr("服务端决定", "server decided").to_owned()
+                } else {
+                    self.store.state.tts.model.clone()
+                };
                 self.notice = Some(format!(
                     "听书语音配置已保存（轨道：{} · 模型：{}）。",
                     tts::provider_label(&self.store.state.tts.provider),
-                    self.store.state.tts.model
+                    model_label
                 ));
             }
             Action::TtsClearCache => {
@@ -5022,6 +5057,12 @@ impl ReadingApp {
         let en = self.locale().is_english();
         let st = &self.tts_status;
         let cur_voice = tts::voice_by_id(&self.store.state.tts.voice);
+        let runtime_cfg = tts::TtsRuntimeConfig::from_store(
+            &self.store.state.tts,
+            &self.store.state.ai,
+            &self.store.load_secrets(),
+            &self.store.root,
+        );
 
         let status_label = if st.loading {
             self.tr("正在合成语音…", "Synthesizing audio…").to_owned()
@@ -5323,7 +5364,42 @@ impl ReadingApp {
                     self.store.state.tts.sleep_with_timer,
                     Action::TtsToggleSleepTimer,
                     cx,
-                )),
+                ))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            v_flex()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.text)))
+                                        .child(self.tr("读到本章末停播", "Stop at Chapter End")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(TEXT_SM))
+                                        .font_family(self.ui_font())
+                                        .text_color(rgb(hex(&t.muted)))
+                                        .child(self.tr(
+                                            "读完当前章即渐弱停播（需正在朗读）。",
+                                            "Fades out and stops when the current chapter ends (while listening).",
+                                        )),
+                                ),
+                        )
+                        .child(self.pill_button(
+                            self.tr("读到本章末", "End of Chapter"),
+                            None,
+                            self.sleep_chapter_end.is_some(),
+                            Action::ToggleChapterEndSleepTimer,
+                            cx,
+                        )),
+                ),
         );
 
         // Dual-track engine selector & local cache status
@@ -5389,6 +5465,30 @@ impl ReadingApp {
                         .text_color(rgb(hex(&t.muted)))
                         .child(local_detail),
                 )
+                .when_some(runtime_cfg.openai_retirement_hint(en), |this, hint| {
+                    this.child(
+                        div()
+                            .id("tts-openai-retirement-hint")
+                            .debug_selector(|| "tts-openai-retirement-hint".into())
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .line_height(relative(1.45))
+                            .text_color(rgb(self.warning_hex()))
+                            .child(hint),
+                    )
+                })
+                .when(runtime_cfg.uses_cloud_voice(), |this| {
+                    this.child(
+                        div()
+                            .id("tts-cloud-voice-disclosure")
+                            .debug_selector(|| "tts-cloud-voice-disclosure".into())
+                            .text_size(px(TEXT_SM))
+                            .font_family(self.ui_font())
+                            .line_height(relative(1.45))
+                            .text_color(rgb(hex(&t.muted)))
+                            .child(tts::cloud_voice_disclosure(en)),
+                    )
+                })
                 .child(
                     h_flex()
                         .justify_between()
@@ -6523,8 +6623,8 @@ impl ReadingApp {
                                     .font_family(self.ui_font())
                                     .text_color(rgb(hex(&t.muted)))
                                     .child(self.tr(
-                                        "语音模型名（OpenAI tts-1 / Kokoro kokoro）",
-                                        "Speech Model (OpenAI tts-1 / Kokoro)",
+                                        "语音模型名（留空由服务决定；Kokoro 可填 kokoro）",
+                                        "Speech Model (blank lets the server decide; Kokoro: kokoro)",
                                     )),
                             )
                             .child(Input::new(&self.tts_model_input)),
@@ -6546,6 +6646,30 @@ impl ReadingApp {
                         )
                     }),
             )
+            .when_some(runtime_cfg.openai_retirement_hint(en), |this, hint| {
+                this.child(
+                    div()
+                        .id("settings-tts-openai-retirement-hint")
+                        .debug_selector(|| "settings-tts-openai-retirement-hint".into())
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .line_height(relative(1.45))
+                        .text_color(rgb(self.warning_hex()))
+                        .child(hint),
+                )
+            })
+            .when(runtime_cfg.uses_cloud_voice(), |this| {
+                this.child(
+                    div()
+                        .id("settings-tts-cloud-voice-disclosure")
+                        .debug_selector(|| "settings-tts-cloud-voice-disclosure".into())
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .line_height(relative(1.45))
+                        .text_color(rgb(hex(&t.muted)))
+                        .child(tts::cloud_voice_disclosure(en)),
+                )
+            })
             .child(
                 h_flex()
                     .justify_between()

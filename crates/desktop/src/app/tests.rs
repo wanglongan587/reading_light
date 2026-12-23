@@ -13795,3 +13795,237 @@ fn a_modal_over_the_reader_stage_shows_no_loading_skeleton(cx: &mut TestAppConte
     assert!(cx.debug_bounds("reader-loading-skeleton").is_some());
     assert!(cx.debug_bounds("reader-stage-covered").is_none());
 }
+
+/// ③ OpenAI 轨道退役处理：设置页与听书抽屉在 host 为 api.openai.com 时显示关停日期提示；
+/// 云端音色披露「合成语音」；本地 Kokoro / 纯离线系统语音不披露；默认模型不再回写 tts-1。
+#[gpui::test]
+fn tts_settings_hint_openai_shutdown_date_and_disclose_synthesized_cloud_voice(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    store.install_sample().unwrap();
+    let book_id = store.state.books[0].id.clone();
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::Page(Page::Themes), window, cx);
+        app.act(Action::SettingsTab(SettingsTab::Tts), window, cx);
+        // 默认模型不再写死 tts-1：留空保存后仍是空串。
+        app.tts_api_base_input.update(cx, |s, cx| {
+            s.set_value("http://127.0.0.1:8880/v1", window, cx)
+        });
+        app.tts_model_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        app.act(Action::SaveTtsSettings, window, cx);
+        assert_eq!(app.store.state.tts.model, "");
+        assert!(
+            !app.notice.as_deref().unwrap_or("").contains("tts-1"),
+            "default must not write tts-1 back: {:?}",
+            app.notice
+        );
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("settings-tts-card").is_some());
+    assert!(
+        cx.debug_bounds("settings-tts-openai-retirement-hint")
+            .is_none()
+    );
+    assert!(
+        cx.debug_bounds("settings-tts-cloud-voice-disclosure")
+            .is_none()
+    );
+
+    // 本地 Kokoro（非 api.openai.com、本地端点）：不提示退役、不披露云端合成语音。
+    app.update_in(cx, |app, window, cx| {
+        app.tts_model_input
+            .update(cx, |s, cx| s.set_value("kokoro", window, cx));
+        app.act(Action::SaveTtsSettings, window, cx);
+        assert_eq!(app.store.state.tts.model, "kokoro");
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("settings-tts-openai-retirement-hint")
+            .is_none(),
+        "Kokoro 自建服务也用 tts-1 类模型名，不能误报 OpenAI 退役"
+    );
+    assert!(
+        cx.debug_bounds("settings-tts-cloud-voice-disclosure")
+            .is_none()
+    );
+
+    // 指向 api.openai.com + 显式模型 + 本机密钥：退役提示（2027-01-06）与「合成语音」披露都出现。
+    app.update_in(cx, |app, window, cx| {
+        app.store
+            .save_secrets(&LocalSecrets {
+                ai_api_key: "sk-test".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        app.act(Action::TtsProvider("openai_compatible".into()), window, cx);
+        app.tts_api_base_input.update(cx, |s, cx| {
+            s.set_value("https://api.openai.com/v1", window, cx)
+        });
+        app.tts_model_input
+            .update(cx, |s, cx| s.set_value("tts-1", window, cx));
+        app.act(Action::SaveTtsSettings, window, cx);
+        assert_eq!(app.store.state.tts.model, "tts-1");
+    });
+    let hint_text = tts::openai_retirement_hint_text(false);
+    assert!(hint_text.contains("2027-01-06"));
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("settings-tts-card").is_some());
+    assert!(
+        cx.debug_bounds("settings-tts-openai-retirement-hint")
+            .is_some(),
+        "设置页必须提示 OpenAI 关停日期"
+    );
+    assert!(
+        cx.debug_bounds("settings-tts-cloud-voice-disclosure")
+            .is_some(),
+        "云端音色必须披露「合成语音」"
+    );
+
+    // 听书抽屉同样显示两条披露。
+    app.update_in(cx, |app, window, cx| {
+        app.activate_book_session(&book_id, true, window, cx);
+        app.page = Page::Reader;
+        app.opened = true;
+        app.drawer = "tts".into();
+        cx.notify();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("tts-openai-retirement-hint").is_some());
+    assert!(cx.debug_bounds("tts-cloud-voice-disclosure").is_some());
+
+    // 纯离线系统语音：不披露「合成语音」。
+    app.update_in(cx, |app, _, _| {
+        app.store.state.tts.provider = "system".into();
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("tts-cloud-voice-disclosure").is_none(),
+        "离线系统语音不披露合成语音"
+    );
+}
+
+/// ④ 听书定时新档「读到本章末」：锚定当前章、与静读计时互斥、状态条给估算余量、
+/// 播放器在锚定章末停播（extra 打标）后走与静读计时相同的收尾链。
+#[gpui::test]
+fn tts_sleep_at_chapter_end_anchors_current_chapter_and_reuses_the_sleep_finish_chain(
+    cx: &mut TestAppContext,
+) {
+    cx.update(gpui_kit::init);
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    store.state.privacy_seen = true;
+    let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+    app.update_in(cx, |app, window, cx| {
+        app.page = Page::Reader;
+        app.tts_segments = vec![
+            glow_core::book_context::TtsSegment {
+                chapter_index: 0,
+                chapter_title: "第一章".into(),
+                text: "甲".repeat(45),
+                char_start: 0,
+                char_end: 45,
+            },
+            glow_core::book_context::TtsSegment {
+                chapter_index: 0,
+                chapter_title: "第一章".into(),
+                text: "乙".repeat(45),
+                char_start: 45,
+                char_end: 90,
+            },
+            glow_core::book_context::TtsSegment {
+                chapter_index: 1,
+                chapter_title: "第二章".into(),
+                text: "丙".repeat(90),
+                char_start: 0,
+                char_end: 90,
+            },
+        ];
+        // 没在朗读：拒绝，不能挂一个空定时。
+        app.tts_status.active = false;
+        app.act(Action::ToggleChapterEndSleepTimer, window, cx);
+        assert!(app.sleep_chapter_end.is_none());
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("读到本章末")),
+            "error={:?}",
+            app.error
+        );
+
+        // 正在朗读第 0 章第 1 段：锚定第 0 章。
+        app.tts_status.active = true;
+        app.tts_status.segment_index = 0;
+        app.act(Action::ToggleChapterEndSleepTimer, window, cx);
+        let sleep = app.sleep_chapter_end.expect("chapter-end timer armed");
+        assert_eq!(sleep.anchor_chapter, 0);
+        assert_eq!(sleep.current_segment(), 0);
+        // 状态条睡眠余量给估算值：90 字 / 4.5 字每秒 ≈ 20 s。
+        let rem = app
+            .tts_sleep_remaining_secs()
+            .expect("status bar shows chapter-end remaining");
+        assert!((18..=20).contains(&rem), "rem={rem}");
+        // 跳到下一章后 chapter_passed 为真（真实章界，不靠计时）。
+        assert!(tts::chapter_passed(
+            &app.tts_segments,
+            2,
+            sleep.anchor_chapter
+        ));
+        assert!(!tts::chapter_passed(
+            &app.tts_segments,
+            1,
+            sleep.anchor_chapter
+        ));
+
+        // 播放器在锚定章末停播（extra 打标）→ tick 走与静读计时相同的收尾链。
+        app.tts_extra.chapter_end_stopped = true;
+        app.tts_status.active = false;
+        app.tick(window, cx);
+        assert!(app.sleep_chapter_end.is_none(), "收尾后定时必须清掉");
+        assert!(
+            app.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("已读到本章末")),
+            "notice={:?}",
+            app.notice
+        );
+    });
+
+    app.update_in(cx, |app, window, cx| {
+        app.tts_extra = tts::TtsExtra::default();
+        app.tts_status.active = true;
+        app.tts_status.segment_index = 0;
+        // 再触发即取消（toggle）。
+        app.act(Action::ToggleChapterEndSleepTimer, window, cx);
+        assert!(app.sleep_chapter_end.is_some());
+        app.act(Action::ToggleChapterEndSleepTimer, window, cx);
+        assert!(app.sleep_chapter_end.is_none());
+        // 与静读计时互斥：本章末定时开启后启动 25 分钟静读计时 → 本章末定时让位。
+        app.act(Action::ToggleChapterEndSleepTimer, window, cx);
+        assert!(app.sleep_chapter_end.is_some());
+        app.act(Action::StartFocusTimer(25), window, cx);
+        assert!(app.sleep_chapter_end.is_none());
+        assert!(app.focus_timer_started.is_some());
+        app.act(Action::StopFocusTimer, window, cx);
+        assert!(app.focus_timer_started.is_none());
+    });
+
+    // 静读计时面板里有「读到本章末」这一档，且当前生效时标注选中。
+    app.update_in(cx, |app, window, cx| {
+        app.tts_status.active = true;
+        app.tts_status.segment_index = 0;
+        app.act(Action::ToggleChapterEndSleepTimer, window, cx);
+        assert!(app.sleep_chapter_end.is_some());
+        app.act(Action::ToggleTimerPicker, window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(
+        cx.debug_bounds("读到本章末").is_some(),
+        "静读计时面板必须渲染「读到本章末」档"
+    );
+}

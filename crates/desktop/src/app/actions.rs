@@ -130,7 +130,7 @@ impl ReadingApp {
                 if self.store.state.tts.sleep_with_timer {
                     let remaining = total_secs.saturating_sub(elapsed_secs);
                     if remaining <= 60 {
-                        let fade = (remaining as f32 / 60.0).clamp(0.08, 1.0);
+                        let fade = tts::sleep_fade_factor(remaining as u32);
                         if let Some(player) = &self.tts_player
                             && self.tts_status.active
                         {
@@ -148,6 +148,46 @@ impl ReadingApp {
                 if modal_visible && self.last_focus_timer_sec != Some(remaining_secs) {
                     self.last_focus_timer_sec = Some(remaining_secs);
                     cx.notify();
+                }
+            }
+        }
+        // 「读到本章末」睡眠定时：末 60 s 渐弱与静读计时走同一条公式；
+        // 停播点是播放器在锚定章末的最后一段播完后停机（真实章界，不靠估值）。
+        if let Some(mut sleep) = self.sleep_chapter_end {
+            if self.tts_extra.chapter_end_stopped {
+                self.finish_sleep_at_chapter_end(sleep, cx);
+            } else if !self.tts_status.active {
+                // 用户自己停了朗读或整本读完：定时随之结束，不重复收尾。
+                self.clear_sleep_chapter_end(true);
+                cx.notify();
+            } else if self.tts_status.paused {
+                sleep.observe(self.tts_status.segment_index, true, Instant::now());
+                self.sleep_chapter_end = Some(sleep);
+            } else if tts::chapter_passed(
+                &self.tts_segments,
+                self.tts_status.segment_index,
+                sleep.anchor_chapter,
+            ) {
+                // 用户跳到锅定章之后：立即停播并走同一收尾链。
+                if let Some(player) = &self.tts_player {
+                    player.stop();
+                }
+                self.finish_sleep_at_chapter_end(sleep, cx);
+            } else {
+                let now = Instant::now();
+                sleep.observe(self.tts_status.segment_index, false, now);
+                self.sleep_chapter_end = Some(sleep);
+                let remaining =
+                    sleep.remaining_secs(&self.tts_segments, self.store.state.tts.rate, now);
+                if remaining <= tts::SLEEP_FADE_SECS {
+                    let fade = tts::sleep_fade_factor(remaining);
+                    if let Some(player) = &self.tts_player {
+                        player.set_volume(fade);
+                    }
+                    if let Some((_, sink, _)) = &self.audio {
+                        let base = self.theme().volume.clamp(0.05, 1.0);
+                        sink.set_volume((base * fade).clamp(0.02, 1.0));
+                    }
                 }
             }
         }
@@ -256,6 +296,38 @@ impl ReadingApp {
             cx.notify();
         }
     }
+    /// 取消「读到本章末」定时（不写时长、不弹声）：通知播放器清除锚定章，并交还音量。
+    pub(super) fn clear_sleep_chapter_end(&mut self, restore_volume: bool) {
+        self.sleep_chapter_end = None;
+        if let Some(player) = &self.tts_player {
+            player.stop_at_chapter_end(None);
+            if restore_volume {
+                player.set_volume(1.0);
+            }
+        }
+    }
+
+    /// 「读到本章末」到点收尾：与静读计时完成走同一条链路（恢复音量、淡出声景、记下时长、善后提示）。
+    fn finish_sleep_at_chapter_end(&mut self, sleep: tts::ChapterEndSleep, cx: &mut Context<Self>) {
+        self.sleep_chapter_end = None;
+        if let Some(player) = &self.tts_player {
+            player.set_volume(1.0);
+        }
+        self.stop_audio_smoothly();
+        let elapsed_mins = (sleep.started.elapsed().as_secs() / 60) as u32;
+        if elapsed_mins > 0 {
+            let today = today_ymd();
+            let _ = self.store.add_reading_minutes(elapsed_mins, &today);
+        }
+        self.set_notice(if self.locale().is_english() {
+            "Reached the end of the chapter. Playback faded out; good night."
+        } else {
+            "已读到本章末，声音已轻声淡出，晚安。"
+        });
+        self.begin_reader_session();
+        cx.notify();
+    }
+
     pub(super) fn recover_stalled_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let stalled = self
             .reader_load_started
@@ -1986,6 +2058,8 @@ impl ReadingApp {
             Action::StartFocusTimer(minutes) => {
                 let en = self.locale().is_english();
                 let mins = minutes.clamp(1, 180);
+                // 与「读到本章末」定时互斥：开始时清掉另一档并交还音量。
+                self.clear_sleep_chapter_end(true);
                 // Close the ordinary span before the explicit focus timer begins so
                 // elapsed minutes are neither lost nor double-counted at page leave.
                 self.flush_reader_session();
@@ -2024,10 +2098,16 @@ impl ReadingApp {
             }
             Action::StopFocusTimer => {
                 let en = self.locale().is_english();
+                let had_focus_timer = self.focus_timer_started.is_some();
+                let chapter_sleep = self.sleep_chapter_end;
+                self.clear_sleep_chapter_end(true);
                 let elapsed_mins = self
                     .focus_timer_started
                     .take()
                     .map(|started| (started.elapsed().as_secs() / 60) as u32)
+                    .or_else(|| {
+                        chapter_sleep.map(|sleep| (sleep.started.elapsed().as_secs() / 60) as u32)
+                    })
                     .unwrap_or(0);
                 self.last_focus_timer_sec = None;
                 if self.is_timer_picker_open() {
@@ -2050,10 +2130,57 @@ impl ReadingApp {
                             "已结束静读计时，为你记下刚才的 {elapsed_mins} 分钟（今日共 {total_today} 分钟）。"
                         )
                     });
+                } else if chapter_sleep.is_some() && !had_focus_timer {
+                    self.set_notice(
+                        self.tr("已结束读到本章末定时。", "End-of-chapter timer stopped."),
+                    );
                 } else {
                     self.set_notice(self.tr("已结束本次静读计时。", "Focus timer stopped."));
                 }
                 self.begin_reader_session();
+            }
+            Action::ToggleChapterEndSleepTimer => {
+                let en = self.locale().is_english();
+                if self.sleep_chapter_end.is_some() {
+                    self.clear_sleep_chapter_end(true);
+                    self.set_notice(
+                        self.tr("已取消读到本章末定时。", "End-of-chapter timer canceled."),
+                    );
+                } else {
+                    anyhow::ensure!(
+                        self.tts_status.active && !self.tts_segments.is_empty(),
+                        "{}",
+                        self.tr(
+                            "开始听书后可用「读到本章末」",
+                            "Start listening first to use end of chapter"
+                        )
+                    );
+                    let idx = self
+                        .tts_status
+                        .segment_index
+                        .min(self.tts_segments.len() - 1);
+                    let anchor = self.tts_segments[idx].chapter_index;
+                    // 与静读计时互斥：换档时不写时长，只换定时。
+                    if self.focus_timer_started.is_some() {
+                        self.focus_timer_started = None;
+                        self.last_focus_timer_sec = None;
+                    }
+                    self.sleep_chapter_end =
+                        Some(tts::ChapterEndSleep::start(anchor, idx, Instant::now()));
+                    if let Some(player) = &self.tts_player {
+                        player.stop_at_chapter_end(Some(anchor));
+                    }
+                    if self.is_timer_picker_open() {
+                        self.close_modal(window, cx);
+                    } else {
+                        window.focus(&self.focus, cx);
+                    }
+                    self.set_notice(if en {
+                        "Stopping at the end of this chapter.".to_owned()
+                    } else {
+                        "读到本章末即轻声淡出停播。".to_owned()
+                    });
+                }
             }
             Action::Favorite(id) => {
                 anyhow::ensure!(

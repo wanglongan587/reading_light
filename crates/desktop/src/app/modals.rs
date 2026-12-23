@@ -1508,6 +1508,9 @@ impl ReadingApp {
         let dark = self.is_dark();
         let en = self.locale().is_english();
         let focus_status = self.focus_timer_progress();
+        let chapter_end_active = self.sleep_chapter_end.is_some();
+        let chapter_end_remaining = self.chapter_end_sleep_remaining_secs();
+        let tts_active = self.tts_status.active;
         let vial_ratio = self.overall_reading_progress();
         let custom_raw = self.focus_timer_input.read(cx).value().trim().to_owned();
         let custom_mins = custom_raw
@@ -1679,7 +1682,27 @@ impl ReadingApp {
                                                     .text_size(px(TEXT_HEADING))
                                                     .font_family(self.display_font())
                                                     .text_color(rgb(hex(&t.text)))
-                                                    .child(if let Some((_, rem)) = focus_status {
+                                                    .child(if let Some(rem) = chapter_end_remaining {
+                                                        if en {
+                                                            format!(
+                                                                "Stopping at chapter end · about {:02}:{:02} left",
+                                                                rem / 60,
+                                                                rem % 60
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "读到本章末 · 约剩 {:02}:{:02}",
+                                                                rem / 60,
+                                                                rem % 60
+                                                            )
+                                                        }
+                                                    } else if chapter_end_active {
+                                                        self.tr(
+                                                            "读到本章末 · 等待朗读",
+                                                            "Chapter-end timer · waiting for playback",
+                                                        )
+                                                        .to_owned()
+                                                    } else if let Some((_, rem)) = focus_status {
                                                         if en {
                                                             format!(
                                                                 "Focusing · {:02}:{:02} left",
@@ -1728,6 +1751,50 @@ impl ReadingApp {
                                     .child(self.tr("快捷时长（点击即刻开始）", "Quick Durations (click to start)")),
                             )
                             .child(preset_pills),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(TEXT_SM))
+                                    .font_family(self.ui_font())
+                                    .text_color(rgb(hex(&t.muted)))
+                                    .child(self.tr(
+                                        "听书定时 · 读完当前章即停",
+                                        "Listening timer · stop when this chapter ends",
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .child(self.pill_button(
+                                        self.tr("读到本章末", "End of Chapter"),
+                                        Some(IconName::Moon),
+                                        chapter_end_active,
+                                        Action::ToggleChapterEndSleepTimer,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(TEXT_SM))
+                                            .font_family(self.ui_font())
+                                            .text_color(rgb(hex(&t.muted)))
+                                            .child(if tts_active {
+                                                self.tr(
+                                                    "读到本章末即渐弱停播；与静读计时互斥",
+                                                    "Fades out and stops at the chapter end",
+                                                )
+                                            } else {
+                                                self.tr(
+                                                    "开始听书后可用",
+                                                    "Available while listening",
+                                                )
+                                            }),
+                                    ),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -1790,7 +1857,7 @@ impl ReadingApp {
                             .gap_2p5()
                             .justify_end()
                             .items_center()
-                            .when(focus_status.is_some(), |this| {
+                            .when(focus_status.is_some() || chapter_end_active, |this| {
                                 this.child(
                                     self.button_with_icon(
                                         self.tr("结束当前静读", "Stop Session"),
@@ -3987,6 +4054,238 @@ mod tests {
         app.read_with(cx, |app, _| {
             assert_eq!(app.palette_selected, 2, "指针移动必须改选中");
             assert!(app.is_palette_open(), "指针移动不得执行命令");
+        });
+    }
+
+    /// 「Esc 退子页」的 DESIGN 裁决（§1.2「`Esc` 每次只退一层」）：命令面板没有子页 ——
+    /// 它是顶层单层弹层（`active_modal` 单值；执行命令先关面板再跳转）。
+    /// 所以不需要也不新造子页：按 Esc 就关闭面板，且不连带退掉下层（侧栏 / 专注）；
+    /// 再按一次才轮到下一层。
+    #[gpui::test]
+    fn palette_escape_backs_out_one_layer_without_touching_lower_layers(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys(bindings());
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.state.privacy_seen = true;
+        store.install_sample().unwrap();
+        let book_id = store.state.books[0].id.clone();
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.activate_book_session(&book_id, true, window, cx);
+            app.page = Page::Reader;
+            app.opened = true;
+            app.focus_mode = true;
+            app.reader_sidebar_open = true;
+            app.act(Action::TogglePalette, window, cx);
+            app.palette_input
+                .update(cx, |s, cx| s.set_value("主题", window, cx));
+            assert!(app.is_palette_open());
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_keystrokes("escape");
+        app.read_with(cx, |app, _| {
+            assert!(
+                !app.is_palette_open(),
+                "Esc 必须关闭命令面板（单层弹层，没有子页要退）"
+            );
+            assert_eq!(app.page, Page::Reader, "Esc 退面板不得连带跳页");
+            assert!(app.reader_sidebar_open, "Esc 只退一层：下层侧栏不动");
+            assert!(app.focus_mode, "Esc 只退一层：下层专注不动");
+        });
+        cx.simulate_keystrokes("escape");
+        app.read_with(cx, |app, _| {
+            assert!(!app.reader_sidebar_open, "第二次 Esc 才退下一层（侧栏）");
+            assert!(app.focus_mode);
+        });
+        cx.simulate_keystrokes("escape");
+        app.read_with(cx, |app, _| assert!(!app.focus_mode, "第三次 Esc 退专注"));
+    }
+
+    /// 书摘卡接线专属 ui-test（lane/quotecard-ui 登记的最大验证缺口）：
+    /// 开模态 → 默认信笺的真实预览非空 → ←/→ 切版式（`quote_card_export` 跟着变 + 预览重渲，不翻页）
+    /// → 长图只在当前书 3–8 条划线时可选、否则跳过 → 导出锁口径（锁态 / epoch 不符拒绝且不写文件）。
+    #[gpui::test]
+    fn quote_card_wiring_switches_layouts_by_keyboard_and_gates_long_image_and_lock(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys(bindings());
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.state.privacy_seen = true;
+        store.install_sample().unwrap();
+        let book_id = store.state.books[0].id.clone();
+        // 只有 1 条划线：不足长图 3 条下限。
+        store
+            .add_highlight(
+                &book_id,
+                "第一句划线".into(),
+                "epubcfi(/6/2!/4/2/1:0)".into(),
+            )
+            .unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.activate_book_session(&book_id, true, window, cx);
+            app.opened = true;
+            let draft = QuoteCardDraft::from_active_theme(
+                app.theme(),
+                "夜里的一盏灯，照见眼前这一页。".into(),
+                "《夜读》".into(),
+                Some("批注一行".into()),
+                false,
+            );
+            app.act(Action::OpenQuoteCard(Box::new(draft)), window, cx);
+            assert!(matches!(app.active_modal, Some(ActiveModal::QuoteCard(_))));
+            assert_eq!(
+                app.quote_card_export,
+                QuoteCardExport::Template(QuoteCardTemplate::Classic)
+            );
+            assert!(
+                app.quote_card_preview.is_some(),
+                "开模态就必须渲出真实 PNG 预览"
+            );
+            assert!(app.quote_card_preview_error.is_none());
+            assert!(
+                app.quote_card_long_draft.is_none(),
+                "1 条划线不足长图 3 条下限"
+            );
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // 版式单选组键盘切换（←/→ 走应用级拦截器，不能被根绑定当翻页）。
+        let expected_without_long = [
+            (
+                "right",
+                QuoteCardExport::Template(QuoteCardTemplate::PaperSlip),
+            ),
+            (
+                "right",
+                QuoteCardExport::Template(QuoteCardTemplate::Postcard),
+            ),
+            (
+                "right",
+                QuoteCardExport::Template(QuoteCardTemplate::Nightfall),
+            ),
+            ("right", QuoteCardExport::Template(QuoteCardTemplate::Wide)),
+            // 长图不可用：从宽幅再向右跳过长图回到信笺。
+            (
+                "right",
+                QuoteCardExport::Template(QuoteCardTemplate::Classic),
+            ),
+            ("left", QuoteCardExport::Template(QuoteCardTemplate::Wide)),
+        ];
+        for (key, expected) in expected_without_long {
+            cx.simulate_keystrokes(key);
+            app.update_in(cx, |app, _, _| {
+                assert_eq!(app.quote_card_export, expected, "按键 {key} 后选中项");
+                assert!(
+                    app.quote_card_preview.is_some(),
+                    "每次切换版式都要重渲出预览"
+                );
+                assert!(app.quote_card_preview_error.is_none());
+                assert_eq!(app.page, Page::Reader, "书摘卡里的 ←/→ 不得翻页");
+                assert!(
+                    matches!(app.active_modal, Some(ActiveModal::QuoteCard(_))),
+                    "切版式不得关闭模态"
+                );
+            });
+        }
+
+        // 补齐到 3 条划线后重开：长图可用，→ 可选中长图并渲出长图预览。
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::CloseQuoteCard, window, cx);
+            assert!(app.active_modal.is_none());
+            assert!(app.quote_card_preview.is_none());
+            assert!(app.quote_card_long_draft.is_none());
+            app.store
+                .add_highlight(
+                    &book_id,
+                    "第二句划线".into(),
+                    "epubcfi(/6/2!/4/2/1:2)".into(),
+                )
+                .unwrap();
+            app.store
+                .add_highlight(
+                    &book_id,
+                    "第三句划线".into(),
+                    "epubcfi(/6/2!/4/2/1:4)".into(),
+                )
+                .unwrap();
+            let draft = QuoteCardDraft::from_active_theme(
+                app.theme(),
+                "夜里的一盏灯，照见眼前这一页。".into(),
+                "《夜读》".into(),
+                None,
+                false,
+            );
+            app.act(Action::OpenQuoteCard(Box::new(draft)), window, cx);
+            assert!(app.quote_card_long_draft.is_some(), "3 条划线应让长图可用");
+        });
+        for _ in 0..5 {
+            cx.simulate_keystrokes("right");
+        }
+        app.update_in(cx, |app, _, _| {
+            assert_eq!(app.quote_card_export, QuoteCardExport::LongImage);
+            assert!(app.quote_card_preview.is_some(), "长图预览也必须非空");
+            assert!(app.quote_card_preview_error.is_none());
+            assert_eq!(app.page, Page::Reader, "切到长图不得翻页");
+        });
+
+        // 导出锁口径：手账来源锁态 / epoch 不符均拒绝且不写文件；正常时写出真实 PNG。
+        let out = dir.path().join("quote-card.png");
+        app.update_in(cx, |app, _, _| {
+            let draft = QuoteCardDraft::from_active_theme(
+                app.theme(),
+                "手账摘录一句。".into(),
+                "《手账》".into(),
+                None,
+                false,
+            );
+            let epoch = app.journal_lock_epoch;
+            app.store.state.journal_locked = true;
+            let err = app
+                .commit_save_quote_card_export(
+                    QuoteCardExport::Template(QuoteCardTemplate::Classic),
+                    &draft,
+                    None,
+                    true,
+                    &out,
+                    epoch,
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("私密锁"), "{err}");
+            assert!(!out.exists(), "锁态下不得写出任何文件");
+            app.store.state.journal_locked = false;
+            let err = app
+                .commit_save_quote_card_export(
+                    QuoteCardExport::Template(QuoteCardTemplate::Classic),
+                    &draft,
+                    None,
+                    true,
+                    &out,
+                    epoch.wrapping_add(1),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("已取消"), "{err}");
+            assert!(!out.exists(), "epoch 不符不得写出任何文件");
+            app.commit_save_quote_card_export(
+                QuoteCardExport::Template(QuoteCardTemplate::Classic),
+                &draft,
+                None,
+                true,
+                &out,
+                epoch,
+            )
+            .unwrap();
+            assert!(
+                out.exists() && std::fs::metadata(&out).unwrap().len() > 1024,
+                "正常导出应写出真实 PNG"
+            );
         });
     }
 }

@@ -320,6 +320,8 @@ enum Action {
     ToggleTimerWithAudio,
     StartFocusTimer(u32),
     StopFocusTimer,
+    /// 听书定时新档：「读到本章末」（锚定当前章，播到章末即渐弱停播；再次触发则取消）。
+    ToggleChapterEndSleepTimer,
     Favorite(String),
     DeleteEntry(String),
     ClearJournal,
@@ -1194,6 +1196,8 @@ pub struct ReadingApp {
     last_focus_timer_sec: Option<u32>,
     focus_timer_input: Entity<InputState>,
     focus_timer_with_audio: bool,
+    /// 听书定时新档「读到本章末」：生效时记录锚定章与段内计时起点；与静读计时互斥。
+    sleep_chapter_end: Option<tts::ChapterEndSleep>,
     shelf_search: Entity<InputState>,
     shelf_filter: ShelfFilter,
     shelf_tab: ShelfTab,
@@ -1590,8 +1594,8 @@ impl ReadingApp {
         });
         let tts_model_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder(ph(
-                "语音模型名（默认 tts-1，本地 Kokoro 可填 kokoro）",
-                "Voice model (default tts-1, or kokoro for local)",
+                "语音模型名（留空由服务决定；本地 Kokoro 可填 kokoro）",
+                "Voice model (blank lets the server decide; Kokoro: kokoro)",
             ));
             s.set_value(tts_model_val, window, cx);
             s
@@ -2019,6 +2023,7 @@ impl ReadingApp {
             last_focus_timer_sec: None,
             focus_timer_input,
             focus_timer_with_audio: false,
+            sleep_chapter_end: None,
             shelf_search,
             shelf_filter: ShelfFilter::All,
             shelf_tab: ShelfTab::Library,
@@ -2625,8 +2630,8 @@ impl ReadingApp {
         self.tts_model_input.update(cx, |s, cx| {
             s.set_placeholder(
                 ph(
-                    "语音模型名（默认 tts-1，本地 Kokoro 可填 kokoro）",
-                    "Voice model (default tts-1, or kokoro for local)",
+                    "语音模型名（留空由服务决定；本地 Kokoro 可填 kokoro）",
+                    "Voice model (blank lets the server decide; Kokoro: kokoro)",
                 ),
                 window,
                 cx,
@@ -3969,6 +3974,30 @@ impl ReadingApp {
                         consider(to_next_sec.min(rem), "focus_timer_fade_step");
                     }
                 }
+            }
+        }
+        // 「读到本章末」睡眠定时：只有当音频真的在前进时才预约唤醒（暂停时不空转）。
+        if let Some(sleep) = self.sleep_chapter_end
+            && self.tts_status.active
+            && !self.tts_status.paused
+        {
+            let remaining = sleep.remaining_secs(
+                &self.tts_segments,
+                self.store.state.tts.rate,
+                Instant::now(),
+            );
+            if self.is_window_foreground_visible()
+                && matches!(self.active_modal, Some(ActiveModal::FocusTimer))
+            {
+                consider(Duration::from_secs(1), "sleep_chapter_end_visible_sec");
+            }
+            if remaining > tts::SLEEP_FADE_SECS {
+                consider(
+                    Duration::from_secs((remaining - tts::SLEEP_FADE_SECS) as u64),
+                    "sleep_chapter_end_fade_start",
+                );
+            } else if remaining > 0 {
+                consider(Duration::from_secs(1), "sleep_chapter_end_fade_step");
             }
         }
         if let Some(started) = self.radio_sleep_started {

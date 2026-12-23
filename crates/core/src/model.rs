@@ -480,7 +480,8 @@ impl Default for TtsSettings {
         Self {
             provider: "auto".into(),
             api_base_url: String::new(),
-            model: "tts-1".into(),
+            // 默认模型不再写死 `tts-1`（OpenAI 官方语音模型 2027-01-06 关停）；留空表示由服务端 / provider 决定。
+            model: String::new(),
             voice: "zh-CN-XiaoxiaoNeural".into(),
             rate: 1.0,
             duck_soundscape: true,

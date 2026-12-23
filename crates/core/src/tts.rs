@@ -3,10 +3,73 @@ use anyhow::{Result, anyhow, ensure};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
     time::Duration,
 };
+
+/// OpenAI 官方语音端点主机名：只有指向它时才提示 `tts-1` 系列退役（自建 Kokoro-FastAPI 也常用 `tts-1` 作模型名）。
+pub const OPENAI_SPEECH_HOST: &str = "api.openai.com";
+/// OpenAI 官方弃用表：`tts-1` / `tts-1-hd` / `gpt-4o-mini-tts`（含日期快照）于该日关停；
+/// 官方替代 `gpt-realtime-2.1-mini` 不支持 `/v1/audio/speech`，不能作为逐句高亮的音源。
+pub const OPENAI_SPEECH_SHUTDOWN_DATE: &str = "2027-01-06";
+/// 指向 OpenAI 官方端点的退役提示（中 / 英）；文案只陈述官方关停日期与迁移路径。
+pub fn openai_retirement_hint_text(en: bool) -> &'static str {
+    if en {
+        "OpenAI shuts down its speech models (tts-1, tts-1-hd, gpt-4o-mini-tts) on 2027-01-06. After that this endpoint can no longer read aloud; switch to the offline system voice or another compliant speech service."
+    } else {
+        "OpenAI 将于 2027-01-06 关停语音模型（tts-1 / tts-1-hd / gpt-4o-mini-tts）。届时该端点无法继续朗读；改用本机离线系统语音或其它合规语音服务。"
+    }
+}
+/// 云端神经音色披露（R09 A1）：设置页与首次开始朗读时各显示一次；离线系统语音不披露。
+pub fn cloud_voice_disclosure(en: bool) -> &'static str {
+    if en {
+        "This is synthesized speech, not a human recording."
+    } else {
+        "这是合成语音，不是真人录音。"
+    }
+}
+/// `/audio/speech` 返回的非成功 HTTP 状态码（带类型，调用方按状态码决定是否整体落系统语音）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeechHttpStatusError(pub u16);
+
+impl fmt::Display for SpeechHttpStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "语音服务返回状态码 {}", self.0)
+    }
+}
+
+impl std::error::Error for SpeechHttpStatusError {}
+
+/// 引擎整体不可用（401 认证失败 / 404 模型或端点不存在）→ 自动落本机离线系统语音。
+pub fn should_fall_back_to_system(status: u16) -> bool {
+    matches!(status, 401 | 404)
+}
+
+/// 从配置的 `api_base_url` 里取小写主机名（去掉 scheme、端口、路径与查询串）。
+fn endpoint_host_lower(api_base_url: &str) -> String {
+    let lower = api_base_url.trim().to_ascii_lowercase();
+    let lower = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+        .unwrap_or(lower.as_str());
+    let host = lower.split(['/', '?']).next().unwrap_or("");
+    if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .unwrap_or(host)
+            .trim_start_matches('[')
+            .to_owned()
+    } else {
+        host.split(':').next().unwrap_or(host).to_owned()
+    }
+}
+
+/// 指向的语音端点是否是 OpenAI 官方主机（`api.openai.com`）。
+pub fn is_openai_speech_endpoint(api_base_url: &str) -> bool {
+    let host = endpoint_host_lower(api_base_url);
+    host == OPENAI_SPEECH_HOST || host.ends_with(".api.openai.com")
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct VoiceOption {
@@ -138,7 +201,8 @@ impl Default for TtsRuntimeConfig {
         Self {
             provider: "auto".into(),
             api_base_url: String::new(),
-            model: "tts-1".into(),
+            // 默认模型不再写死 `tts-1`：空串表示由 provider 决定（见 `effective_model`）。
+            model: String::new(),
             api_key: String::new(),
             cache_dir: None,
         }
@@ -159,11 +223,8 @@ impl TtsRuntimeConfig {
         } else {
             String::new()
         };
-        let model = if tts.model.trim().is_empty() {
-            "tts-1".to_owned()
-        } else {
-            tts.model.trim().to_owned()
-        };
+        // 空串保留为空（由 provider 决定），不再回落到写死的 `tts-1`。
+        let model = tts.model.trim().to_owned();
         Self {
             provider: tts.provider.trim().to_ascii_lowercase(),
             api_base_url: base_url,
@@ -201,30 +262,42 @@ impl TtsRuntimeConfig {
     }
 
     pub fn is_local_endpoint(&self) -> bool {
-        let lower = self.api_base_url.trim().to_ascii_lowercase();
-        let host = lower
-            .strip_prefix("http://")
-            .or_else(|| lower.strip_prefix("https://"))
-            .unwrap_or(&lower)
-            .split(['/', '?'])
-            .next()
-            .unwrap_or("");
-        let host_no_port = if host.starts_with('[') {
-            host.split(']')
-                .next()
-                .unwrap_or(host)
-                .trim_start_matches('[')
-        } else {
-            host.split(':').next().unwrap_or(host)
-        };
-        matches!(host_no_port, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
-            || host_no_port.starts_with("192.168.")
+        let host_no_port = endpoint_host_lower(&self.api_base_url);
+        matches!(
+            host_no_port.as_str(),
+            "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
+        ) || host_no_port.starts_with("192.168.")
             || host_no_port.starts_with("10.")
     }
 
+    /// 配置的语音端点是否是 OpenAI 官方主机（`api.openai.com`）。
+    pub fn is_openai_host(&self) -> bool {
+        is_openai_speech_endpoint(&self.api_base_url)
+    }
+
+    /// 实际发给 `/audio/speech` 的模型名：显式填写的模型优先；空串返回 `None`，由服务端 / provider 决定。
+    pub fn effective_model(&self) -> Option<&str> {
+        let model = self.model.trim();
+        (!model.is_empty()).then_some(model)
+    }
+
+    /// 指向 OpenAI 官方端点时的退役提示（含 2027-01-06 关停日期）；其它主机返回 `None`。
+    pub fn openai_retirement_hint(&self, en: bool) -> Option<&'static str> {
+        self.is_openai_host()
+            .then(|| openai_retirement_hint_text(en))
+    }
+
+    /// 这次配置是否会走云端神经音色（非本地端点、非纯系统轨道且 API 可用）→ 需要「合成语音」披露。
+    pub fn uses_cloud_voice(&self) -> bool {
+        self.provider != "system" && self.can_use_api() && !self.is_local_endpoint()
+    }
+
     pub fn can_use_api(&self) -> bool {
+        // OpenAI 官方端点没有可长期依赖的默认模型：没有显式模型名时不走 API（自动双轨落系统语音）。
+        let model_ok = !self.is_openai_host() || self.effective_model().is_some();
         self.resolved_speech_endpoint().is_some()
             && (!self.api_key.is_empty() || self.is_local_endpoint())
+            && model_ok
     }
 }
 
@@ -382,7 +455,7 @@ impl OpenAiCompatibleTtsProvider {
         }
         Some(Self {
             endpoint: cfg.resolved_speech_endpoint()?,
-            model: cfg.model.clone(),
+            model: cfg.effective_model().unwrap_or_default().to_owned(),
             api_key: cfg.api_key.clone(),
             is_local: cfg.is_local_endpoint(),
             cache_dir: cfg.cache_dir.clone(),
@@ -442,13 +515,16 @@ impl TtsProvider for OpenAiCompatibleTtsProvider {
             .build()
             .map_err(|e| anyhow!("无法初始化语音客户端：{e}"))?;
 
-        let payload = json!({
-            "model": self.model,
+        let mut payload = json!({
             "input": text,
             "voice": opt.openai_voice,
             "speed": speed,
             "response_format": "mp3"
         });
+        // 默认模型不再写死：调用方没填模型时不发 `model` 字段，由兼容服务端决定。
+        if let Some(model) = (!self.model.trim().is_empty()).then_some(self.model.as_str()) {
+            payload["model"] = json!(model);
+        }
         let mut builder = client.post(&self.endpoint).json(&payload);
         if !self.api_key.is_empty() {
             builder = builder.bearer_auth(&self.api_key);
@@ -457,7 +533,7 @@ impl TtsProvider for OpenAiCompatibleTtsProvider {
             .send()
             .map_err(|e| anyhow!("合规语音接口连接失败：{e}"))?;
         if !resp.status().is_success() {
-            return Err(anyhow!("语音服务返回状态码 {}", resp.status().as_u16()));
+            return Err(SpeechHttpStatusError(resp.status().as_u16()).into());
         }
         let bytes = resp
             .bytes()
@@ -508,31 +584,118 @@ pub fn synthesize_with_providers(
     Ok((audio, fallback.label()))
 }
 
+/// 一次合成实际用的引擎与是否因为云端整体不可用（401 / 404）而落到了系统语音。
+#[derive(Debug)]
+pub struct SynthResult {
+    pub audio: SynthAudio,
+    pub engine_label: &'static str,
+    /// `true` 表示这次是 401 / 404 触发的自动落系统语音；调用方应把后续段落也钉在系统语音上。
+    pub fell_back_to_system: bool,
+}
+
+fn is_system_fallback_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<SpeechHttpStatusError>()
+        .is_some_and(|status| should_fall_back_to_system(status.0))
+}
+
+/// 与 [`synthesize_with_config`] 同一条降级链，但允许注入兜底 provider（单测用）并报告是否发生了 401 / 404 降级。
+pub fn synthesize_with_config_and_fallback(
+    cfg: &TtsRuntimeConfig,
+    text: &str,
+    voice: &str,
+    rate: f32,
+    fallback: &dyn TtsProvider,
+) -> Result<SynthResult> {
+    let req = TtsRequest { text, voice, rate };
+    if cfg.provider == "system" {
+        let audio = fallback.synthesize(&req)?;
+        return Ok(SynthResult {
+            audio,
+            engine_label: fallback.label(),
+            fell_back_to_system: false,
+        });
+    }
+    let api_provider = OpenAiCompatibleTtsProvider::from_config(cfg);
+    if cfg.provider == "openai_compatible" {
+        let Some(api) = api_provider else {
+            return Err(if cfg.is_openai_host() && cfg.effective_model().is_none() {
+                anyhow!(
+                    "OpenAI 官方语音端点没有默认模型（tts-1 系列 2027-01-06 关停）：在「偏好设置 → 听书语音」填写模型名，或改用纯离线系统语音"
+                )
+            } else {
+                anyhow!(
+                    "尚未配置合规语音接口（在「偏好设置 → 听书语音」填写本地或云端语音服务地址）"
+                )
+            });
+        };
+        match api.synthesize(&req) {
+            Ok(audio) => {
+                return Ok(SynthResult {
+                    audio,
+                    engine_label: api.label(),
+                    fell_back_to_system: false,
+                });
+            }
+            // 401 / 404：整条云端轨道不可用 → 自动落系统语音（不静默，调用方提示一次）。
+            Err(err) if is_system_fallback_error(&err) => {
+                let audio = fallback.synthesize(&req)?;
+                return Ok(SynthResult {
+                    audio,
+                    engine_label: fallback.label(),
+                    fell_back_to_system: true,
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    // auto：优先云端 / 本地 API；任何失败都落系统语音，其中 401 / 404 报告出来以便把后续段落钉在系统语音上。
+    if let Some(api) = api_provider {
+        match api.synthesize(&req) {
+            Ok(audio) => {
+                return Ok(SynthResult {
+                    audio,
+                    engine_label: api.label(),
+                    fell_back_to_system: false,
+                });
+            }
+            Err(err) => {
+                let fell_back_to_system = is_system_fallback_error(&err);
+                if let Ok(audio) = fallback.synthesize(&req) {
+                    return Ok(SynthResult {
+                        audio,
+                        engine_label: fallback.label(),
+                        fell_back_to_system,
+                    });
+                }
+                return Err(err);
+            }
+        }
+    }
+    let audio = fallback.synthesize(&req)?;
+    Ok(SynthResult {
+        audio,
+        engine_label: fallback.label(),
+        fell_back_to_system: false,
+    })
+}
+
+/// 听书与电台共用的合成入口（系统兜底固定为本机原生语音）。
+pub fn synthesize_with_config_detailed(
+    cfg: &TtsRuntimeConfig,
+    text: &str,
+    voice: &str,
+    rate: f32,
+) -> Result<SynthResult> {
+    synthesize_with_config_and_fallback(cfg, text, voice, rate, &SystemNativeTtsProvider)
+}
+
 pub fn synthesize_with_config(
     cfg: &TtsRuntimeConfig,
     text: &str,
     voice: &str,
     rate: f32,
 ) -> Result<(SynthAudio, &'static str)> {
-    let req = TtsRequest { text, voice, rate };
-    let system = SystemNativeTtsProvider;
-    if cfg.provider == "system" {
-        return synthesize_with_providers(&req, None, &system);
-    }
-    let api_provider = OpenAiCompatibleTtsProvider::from_config(cfg);
-    if cfg.provider == "openai_compatible" {
-        let Some(api) = api_provider else {
-            return Err(anyhow!(
-                "尚未配置合规语音接口（请在「偏好设置 → 听书语音」填写本地或云端语音服务地址）"
-            ));
-        };
-        return api.synthesize(&req).map(|a| (a, api.label()));
-    }
-    synthesize_with_providers(
-        &req,
-        api_provider.as_ref().map(|p| p as &dyn TtsProvider),
-        &system,
-    )
+    synthesize_with_config_detailed(cfg, text, voice, rate).map(|r| (r.audio, r.engine_label))
 }
 
 pub fn synthesize_for_radio(
@@ -765,5 +928,323 @@ mod tests {
                 .iter()
                 .all(|s| s.kind == crate::tts::TtsSegmentKind::Sentence)
         );
+    }
+
+    fn stub_status_server(status: u16) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let body = "{\"error\":{\"message\":\"stub\"}}";
+                let resp = format!(
+                    "HTTP/1.1 {status} Stub\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    fn stub_ok_server() -> (
+        String,
+        std::sync::mpsc::Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => head.push(byte[0]),
+                    }
+                }
+                let header = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let content_len = header
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_len];
+                let _ = stream.read_exact(&mut body);
+                let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+                let audio = vec![0xFFu8; 256];
+                let resp_head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    audio.len()
+                );
+                let _ = stream.write_all(resp_head.as_bytes());
+                let _ = stream.write_all(&audio);
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}/v1"), rx, handle)
+    }
+
+    #[test]
+    fn default_model_is_not_hardcoded_to_tts_1() {
+        let cfg = TtsRuntimeConfig::default();
+        assert_eq!(cfg.model, "");
+        assert!(cfg.effective_model().is_none());
+
+        // 新库的 TtsSettings 默认也不写死模型；from_store 原样保留空串。
+        let defaults = TtsSettings::default();
+        assert_eq!(defaults.model, "");
+        let dir = tempfile::tempdir().unwrap();
+        let tts = TtsSettings {
+            api_base_url: "http://127.0.0.1:8880/v1".into(),
+            ..Default::default()
+        };
+        let cfg = TtsRuntimeConfig::from_store(
+            &tts,
+            &AiSettings::default(),
+            &LocalSecrets::default(),
+            dir.path(),
+        );
+        assert_eq!(cfg.model, "");
+        assert!(cfg.effective_model().is_none());
+        let tts = TtsSettings {
+            model: "kokoro".into(),
+            ..tts
+        };
+        let cfg = TtsRuntimeConfig::from_store(
+            &tts,
+            &AiSettings::default(),
+            &LocalSecrets::default(),
+            dir.path(),
+        );
+        assert_eq!(cfg.effective_model(), Some("kokoro"));
+    }
+
+    #[test]
+    fn openai_host_gets_the_shutdown_date_hint_and_other_hosts_do_not() {
+        let openai = TtsRuntimeConfig {
+            api_base_url: "https://api.openai.com/v1".into(),
+            model: "tts-1".into(),
+            api_key: "sk-test".into(),
+            ..Default::default()
+        };
+        assert!(openai.is_openai_host());
+        let zh = openai
+            .openai_retirement_hint(false)
+            .expect("OpenAI host hint");
+        let en = openai
+            .openai_retirement_hint(true)
+            .expect("OpenAI host hint");
+        assert!(zh.contains("2027-01-06"), "{zh}");
+        assert!(en.contains("2027-01-06"), "{en}");
+        assert!(en.contains("tts-1"));
+        assert_eq!(zh, openai_retirement_hint_text(false));
+
+        // 自建 Kokoro-FastAPI 也常用 tts-1 作模型名：只有 api.openai.com 才提示。
+        let kokoro = TtsRuntimeConfig {
+            api_base_url: "http://127.0.0.1:8880/v1".into(),
+            model: "tts-1".into(),
+            ..Default::default()
+        };
+        assert!(!kokoro.is_openai_host());
+        assert!(kokoro.openai_retirement_hint(false).is_none());
+        assert!(kokoro.openai_retirement_hint(true).is_none());
+        assert!(is_openai_speech_endpoint("https://API.OpenAI.com/v1"));
+        assert!(!is_openai_speech_endpoint(
+            "https://api.openai.com.evil.example/v1"
+        ));
+    }
+
+    #[test]
+    fn openai_host_without_explicit_model_refuses_the_api_instead_of_sending_tts_1() {
+        let cfg = TtsRuntimeConfig {
+            api_base_url: "https://api.openai.com/v1".into(),
+            api_key: "sk-test".into(),
+            ..Default::default()
+        };
+        assert!(cfg.effective_model().is_none());
+        assert!(!cfg.can_use_api());
+        assert!(OpenAiCompatibleTtsProvider::from_config(&cfg).is_none());
+        // 自动双轨：没有显式模型就不调 OpenAI，直接落本机离线系统语音。
+        let auto = synthesize_with_config_and_fallback(
+            &cfg,
+            "你好",
+            "zh-CN-XiaoxiaoNeural",
+            1.0,
+            &StubOfflineProvider,
+        )
+        .expect("auto track falls back to the offline voice");
+        assert_eq!(auto.engine_label, "offline-stub");
+        assert!(!auto.fell_back_to_system);
+        // 显式要求神经语音 API 轨道：报错里写明关停日期，而不是静默发 tts-1。
+        let explicit_track = TtsRuntimeConfig {
+            provider: "openai_compatible".into(),
+            ..cfg.clone()
+        };
+        let err = synthesize_with_config_and_fallback(
+            &explicit_track,
+            "你好",
+            "zh-CN-XiaoxiaoNeural",
+            1.0,
+            &StubOfflineProvider,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("2027-01-06"), "{err}");
+        assert!(err.contains("tts-1"), "{err}");
+
+        // 显式填了模型（如旧配置里的 tts-1）才走 API，并仍提示关停日期。
+        let explicit = TtsRuntimeConfig {
+            model: "tts-1".into(),
+            ..cfg
+        };
+        assert!(explicit.can_use_api());
+        assert!(OpenAiCompatibleTtsProvider::from_config(&explicit).is_some());
+        assert!(explicit.openai_retirement_hint(false).is_some());
+    }
+
+    #[test]
+    fn cloud_voice_discloses_synthesized_speech_and_offline_voice_does_not() {
+        assert_eq!(
+            cloud_voice_disclosure(false),
+            "这是合成语音，不是真人录音。"
+        );
+        assert_eq!(
+            cloud_voice_disclosure(true),
+            "This is synthesized speech, not a human recording."
+        );
+        let cloud = TtsRuntimeConfig {
+            provider: "auto".into(),
+            api_base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-4o-mini-tts".into(),
+            api_key: "sk-test".into(),
+            cache_dir: None,
+        };
+        assert!(cloud.uses_cloud_voice());
+        let local = TtsRuntimeConfig {
+            api_base_url: "http://127.0.0.1:8880/v1".into(),
+            ..cloud.clone()
+        };
+        assert!(local.can_use_api());
+        assert!(!local.uses_cloud_voice(), "本地 Kokoro 不算云端音色");
+        let system = TtsRuntimeConfig {
+            provider: "system".into(),
+            ..cloud.clone()
+        };
+        assert!(!system.uses_cloud_voice(), "纯离线系统语音不披露");
+        let unconfigured = TtsRuntimeConfig::default();
+        assert!(!unconfigured.uses_cloud_voice());
+    }
+
+    #[test]
+    fn empty_model_is_not_sent_on_the_wire() {
+        let (base, body_rx, handle) = stub_ok_server();
+        let cfg = TtsRuntimeConfig {
+            provider: "openai_compatible".into(),
+            api_base_url: base,
+            model: String::new(),
+            api_key: String::new(),
+            cache_dir: None,
+        };
+        let out = synthesize_with_config_and_fallback(
+            &cfg,
+            "今晚慢慢来",
+            "zh-CN-XiaoxiaoNeural",
+            1.0,
+            &StubOfflineProvider,
+        )
+        .unwrap();
+        assert_eq!(out.engine_label, "本地神经语音服务");
+        assert!(!out.fell_back_to_system);
+        let body = body_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!body.contains("\"model\""), "默认模型不再写死：{body}");
+        assert!(body.contains("\"input\":\"今晚慢慢来\""), "{body}");
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn openai_compatible_track_falls_back_to_system_only_on_401_and_404() {
+        assert!(should_fall_back_to_system(401));
+        assert!(should_fall_back_to_system(404));
+        assert!(!should_fall_back_to_system(400));
+        assert!(!should_fall_back_to_system(429));
+        assert!(!should_fall_back_to_system(500));
+        assert!(!should_fall_back_to_system(503));
+
+        for status in [401u16, 404] {
+            let (base, handle) = stub_status_server(status);
+            let cfg = TtsRuntimeConfig {
+                provider: "openai_compatible".into(),
+                api_base_url: base,
+                model: "tts-1".into(),
+                api_key: "sk-test".into(),
+                cache_dir: None,
+            };
+            let out = synthesize_with_config_and_fallback(
+                &cfg,
+                "你好",
+                "zh-CN-XiaoxiaoNeural",
+                1.0,
+                &StubOfflineProvider,
+            )
+            .expect("401/404 must fall back to the system voice");
+            assert_eq!(out.engine_label, "offline-stub");
+            assert!(
+                out.fell_back_to_system,
+                "status {status} must report fallback"
+            );
+            let _ = handle.join();
+        }
+
+        // 其它错误（500）在显式 openai_compatible 轨道仍报错，不假装成功；auto 轨道照旧兜底但不钉死系统语音。
+        let (base, handle) = stub_status_server(500);
+        let explicit = TtsRuntimeConfig {
+            provider: "openai_compatible".into(),
+            api_base_url: base.clone(),
+            model: "tts-1".into(),
+            api_key: "sk-test".into(),
+            cache_dir: None,
+        };
+        let err = synthesize_with_config_and_fallback(
+            &explicit,
+            "你好",
+            "zh-CN-XiaoxiaoNeural",
+            1.0,
+            &StubOfflineProvider,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<SpeechHttpStatusError>(),
+            Some(&SpeechHttpStatusError(500))
+        );
+        let _ = handle.join();
+
+        let (base, handle) = stub_status_server(401);
+        let auto = TtsRuntimeConfig {
+            provider: "auto".into(),
+            api_base_url: base,
+            model: "tts-1".into(),
+            api_key: "sk-test".into(),
+            cache_dir: None,
+        };
+        let out = synthesize_with_config_and_fallback(
+            &auto,
+            "你好",
+            "zh-CN-XiaoxiaoNeural",
+            1.0,
+            &StubOfflineProvider,
+        )
+        .unwrap();
+        assert_eq!(out.engine_label, "offline-stub");
+        assert!(out.fell_back_to_system);
+        let _ = handle.join();
     }
 }

@@ -35,6 +35,12 @@ pub const HEAD_KEEP_MS: u32 = 50;
 /// 收尾后保留的余量（毫秒）：裁剪不把尾音切干净。
 pub const TAIL_KEEP_MS: u32 = 120;
 
+/// 睡前渐弱窗口（秒）：与静读计时最后 60 秒的渐弱共用 `sleep_fade_factor`。
+pub const SLEEP_FADE_SECS: u32 = 60;
+/// 「读到本章末」睡眠定时估算朗读速度用的系数（非空白字符 / 秒，语速 1.0）。
+/// 只用于决定末 60 s 渐弱何时开始；真正的停播点是片段表里的实际章边界。
+pub const CHAPTER_END_CHARS_PER_SEC: f32 = 4.5;
+
 /// 听书时声景压低的目标与时间参数的真源在声景侧（`crate::soundscape`）：
 /// −12 dB、600 ms 斜坡、停止后 1.2 s 保持、600 ms 恢复，由音频线程的 `DuckRamp` 执行。
 /// 本文件只保留宿主侧的「是否请求压低」直通门。
@@ -85,6 +91,12 @@ pub enum TtsHint {
     Stopped,
     /// 单段合成失败，已跳过继续往下读。
     Skipped,
+    /// 云端语音整体不可用（401 / 404），已自动改用本机离线系统语音。
+    CloudUnavailable,
+    /// 首次使用云端神经音色时的合成语音披露。
+    SynthesizedSpeech,
+    /// 读到锚定章末，已停播。
+    ChapterEnd,
 }
 
 /// 取当前 locale 下的提示文案。
@@ -98,6 +110,17 @@ pub fn tts_hint(en: bool, hint: TtsHint) -> String {
         TtsHint::Skipped => (
             "有一句没能合成，已跳过，继续往下读。",
             "One line could not be synthesized and was skipped; reading on.",
+        ),
+        TtsHint::CloudUnavailable => (
+            "云端语音不可用（401/404），已自动改用本机离线系统语音。",
+            "The cloud voice is unavailable (401/404); switched to the offline system voice.",
+        ),
+        TtsHint::SynthesizedSpeech => {
+            return cloud_voice_disclosure(en).to_owned();
+        }
+        TtsHint::ChapterEnd => (
+            "已读到本章末，已停播。",
+            "Reached the end of this chapter; playback stopped.",
         ),
     };
     if en {
@@ -116,6 +139,8 @@ pub struct TtsExtra {
     pub degraded: bool,
     /// 给状态条的一句温和提示（不弹窗、不终止朗读）。
     pub hint: Option<String>,
+    /// 播放器因「读到本章末」定时在锚定章末停播（宿主据此走与静读计时相同的渐弱收尾链）。
+    pub chapter_end_stopped: bool,
 }
 
 /// 单段失败的处置结果。
@@ -218,6 +243,95 @@ pub fn pause_for_boundary(boundary: SegmentBoundary, sentence_pause_ms: u64) -> 
     }
 }
 
+/// 睡前渐弱系数：剩余 ≤ 60 s 开始线性压低，下限 0.08（与静读计时最后 60 秒同一条公式）。
+pub fn sleep_fade_factor(remaining_secs: u32) -> f32 {
+    (remaining_secs as f32 / SLEEP_FADE_SECS as f32).clamp(0.08, 1.0)
+}
+
+fn spoken_chars(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// 第 `chapter_index` 章从 `current_idx` 起还剩多少非空白字符未读（含当前段）。
+pub fn remaining_chapter_chars(
+    segments: &[TtsSegment],
+    current_idx: usize,
+    chapter_index: usize,
+) -> usize {
+    segments
+        .iter()
+        .enumerate()
+        .skip(current_idx)
+        .take_while(|(_, seg)| seg.chapter_index == chapter_index)
+        .map(|(_, seg)| spoken_chars(&seg.text))
+        .sum()
+}
+
+/// 当前播放段是否已经越过锚定章（真实章界，不靠时间估算）。
+pub fn chapter_passed(segments: &[TtsSegment], current_idx: usize, anchor_chapter: usize) -> bool {
+    segments
+        .get(current_idx)
+        .is_some_and(|seg| seg.chapter_index > anchor_chapter)
+}
+
+/// 「读到本章末」睡眠定时：锚定章 + 当前段计时起点（段内平滑递减，段切换自动纠偏）。
+#[derive(Clone, Copy, Debug)]
+pub struct ChapterEndSleep {
+    pub anchor_chapter: usize,
+    pub started: Instant,
+    current_seg: usize,
+    seg_started: Instant,
+}
+
+impl ChapterEndSleep {
+    pub fn start(anchor_chapter: usize, current_seg: usize, now: Instant) -> Self {
+        Self {
+            anchor_chapter,
+            started: now,
+            current_seg,
+            seg_started: now,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn current_segment(&self) -> usize {
+        self.current_seg
+    }
+
+    /// 记录当前段：段推进或暂停时从此刻重新计时（暂停期间估值不前进）。
+    pub fn observe(&mut self, current_idx: usize, paused: bool, now: Instant) {
+        if paused || self.current_seg != current_idx {
+            self.current_seg = current_idx;
+            self.seg_started = now;
+        }
+    }
+
+    /// 估计还需多少秒读完锚定章：当前段剩余字符按已过时间线性递减，后续段按字符数累加。
+    pub fn remaining_secs(&self, segments: &[TtsSegment], rate: f32, now: Instant) -> u32 {
+        let rate = rate.clamp(0.5, 2.0);
+        let cps = CHAPTER_END_CHARS_PER_SEC * rate;
+        let Some(current) = segments.get(self.current_seg) else {
+            return 0;
+        };
+        if current.chapter_index != self.anchor_chapter {
+            // 还在锚定章之前（或已越过）：按整章字符数估算。
+            let chars: usize = segments
+                .iter()
+                .filter(|seg| seg.chapter_index == self.anchor_chapter)
+                .map(|seg| spoken_chars(&seg.text))
+                .sum();
+            return (chars as f32 / cps).ceil() as u32;
+        }
+        let current_chars = spoken_chars(&current.text) as f32;
+        let elapsed = now
+            .saturating_duration_since(self.seg_started)
+            .as_secs_f32();
+        let current_left = (current_chars - elapsed * cps).max(0.0);
+        let after = remaining_chapter_chars(segments, self.current_seg + 1, self.anchor_chapter);
+        ((current_left + after as f32) / cps).ceil() as u32
+    }
+}
+
 /// 一个 10 ms 能量帧占多少个交错采样（声道数 × 每声道采样数，至少 1）。
 pub fn frame_len_samples(channels: u16, sample_rate: u32) -> usize {
     let per_channel = (sample_rate as usize * SILENCE_FRAME_MS as usize) / 1_000;
@@ -314,6 +428,8 @@ enum TtsCommand {
     Stop,
     Jump(usize),
     SetRate(f32),
+    /// 设置「读到本章末」的锚定章（`None` 取消）；播完锚定章末段后停播。
+    SleepAtChapterEnd(Option<usize>),
     #[allow(dead_code)]
     SetVolume(f32),
 }
@@ -331,6 +447,8 @@ struct SynthOutcome {
     generation: u64,
     index: usize,
     result: Result<(SynthAudio, &'static str), String>,
+    /// 云端轨道因 401 / 404 自动落到了系统语音（本轮之后钉在系统语音上并提示一次）。
+    fell_back_to_system: bool,
 }
 
 struct SharedTtsStatus {
@@ -475,6 +593,13 @@ impl TtsPlayer {
         self.gap_ms.store(ms.min(2_000), Ordering::Relaxed);
     }
 
+    /// 设定 / 取消「读到本章末」停播（锚定章下标）。
+    pub fn stop_at_chapter_end(&self, anchor_chapter: Option<usize>) {
+        let _ = self
+            .cmd_tx
+            .send(TtsCommand::SleepAtChapterEnd(anchor_chapter));
+    }
+
     #[allow(dead_code)]
     pub fn gap_ms(&self) -> u64 {
         self.gap_ms.load(Ordering::Relaxed)
@@ -506,13 +631,18 @@ fn update_state(shared: &Arc<SharedTtsStatus>, edit: impl FnOnce(&mut TtsStatus,
 
 fn synth_worker_loop(job_rx: mpsc::Receiver<SynthJob>, out_tx: mpsc::Sender<SynthOutcome>) {
     for job in job_rx {
-        let result = synthesize_with_config(&job.config, &job.text, &job.voice, job.rate)
+        let detailed =
+            synthesize_with_config_detailed(&job.config, &job.text, &job.voice, job.rate);
+        let fell_back_to_system = detailed.as_ref().is_ok_and(|r| r.fell_back_to_system);
+        let result = detailed
+            .map(|r| (r.audio, r.engine_label))
             .map_err(|err| err.to_string());
         if out_tx
             .send(SynthOutcome {
                 generation: job.generation,
                 index: job.index,
                 result,
+                fell_back_to_system,
             })
             .is_err()
         {
@@ -549,6 +679,13 @@ struct Playback {
     announced: Option<usize>,
     degraded_flagged: bool,
     failures: FailureTracker,
+    /// 「读到本章末」的锚定章（`None` 表示未启用）。
+    sleep_chapter_end: Option<usize>,
+    /// 首次云端音色朗读时披露一次「合成语音」。
+    cloud_disclosure_pending: bool,
+    cloud_disclosed: bool,
+    /// 本轮会话已经提示过 401 / 404 落系统语音。
+    fallback_noted: bool,
 }
 
 impl Playback {
@@ -604,6 +741,10 @@ fn tts_worker_loop(
         announced: None,
         degraded_flagged: false,
         failures: FailureTracker::default(),
+        sleep_chapter_end: None,
+        cloud_disclosure_pending: false,
+        cloud_disclosed: false,
+        fallback_noted: false,
     };
 
     loop {
@@ -626,6 +767,7 @@ fn tts_worker_loop(
                     config: next_config,
                 } => {
                     pb.halt();
+                    let disclose_cloud = next_config.uses_cloud_voice();
                     pb.segments = next_segs;
                     pb.voice = next_voice;
                     pb.rate = next_rate.clamp(0.5, 2.0);
@@ -637,6 +779,9 @@ fn tts_worker_loop(
                     pb.played_any = false;
                     pb.announced = None;
                     pb.failures = FailureTracker::default();
+                    pb.sleep_chapter_end = None;
+                    pb.fallback_noted = false;
+                    pb.cloud_disclosure_pending = disclose_cloud && !pb.cloud_disclosed;
                     update_state(&shared, |s, e| {
                         s.active = pb.active;
                         s.paused = false;
@@ -650,6 +795,9 @@ fn tts_worker_loop(
                         }
                         *e = TtsExtra::default();
                     });
+                }
+                TtsCommand::SleepAtChapterEnd(anchor) => {
+                    pb.sleep_chapter_end = anchor;
                 }
                 TtsCommand::Pause => {
                     pb.paused = true;
@@ -726,6 +874,19 @@ fn tts_worker_loop(
             if outcome.generation != my_gen {
                 continue;
             }
+            if outcome.fell_back_to_system {
+                // 401 / 404：这条云端轨道整体不可用，后续段落直接走系统语音，并提示一次。
+                pb.config.provider = "system".to_owned();
+                if !pb.fallback_noted {
+                    pb.fallback_noted = true;
+                    update_state(&shared, |_, e| {
+                        e.hint = Some(tts_hint(
+                            shared.english.load(Ordering::Relaxed),
+                            TtsHint::CloudUnavailable,
+                        ));
+                    });
+                }
+            }
             if pb.in_flight == Some(outcome.index) {
                 pb.in_flight = None;
             }
@@ -757,7 +918,32 @@ fn tts_worker_loop(
             pb.played_any = true;
             pb.failures.record_success();
             let finished = pb.current_idx;
-            pb.current_idx += 1;
+            let next_index = pb.current_idx + 1;
+            let boundary = boundary_after(&pb.segments[finished], pb.segments.get(next_index));
+            // 「读到本章末」：播完锚定章最后一段就停，不跨到下一章。
+            if let Some(anchor) = pb.sleep_chapter_end
+                && pb.segments[finished].chapter_index == anchor
+                && matches!(
+                    boundary,
+                    SegmentBoundary::Chapter | SegmentBoundary::BookEnd
+                )
+            {
+                pb.sleep_chapter_end = None;
+                pb.halt();
+                pb.active = false;
+                update_state(&shared, |s, e| {
+                    s.active = false;
+                    s.paused = false;
+                    s.loading = false;
+                    e.chapter_end_stopped = true;
+                    e.hint = Some(tts_hint(
+                        shared.english.load(Ordering::Relaxed),
+                        TtsHint::ChapterEnd,
+                    ));
+                });
+                continue;
+            }
+            pb.current_idx = next_index;
             if pb.current_idx >= pb.segments.len() {
                 pb.halt();
                 pb.active = false;
@@ -769,7 +955,6 @@ fn tts_worker_loop(
                 continue;
             }
             // 停顿分三档：句 / 段 / 章（首尾静音已在解码时裁掉，这里只叠一次）。
-            let boundary = boundary_after(&pb.segments[finished], pb.segments.get(pb.current_idx));
             pb.gap_until =
                 Some(Instant::now() + pause_for_boundary(boundary, gap_ms.load(Ordering::Relaxed)));
             continue;
@@ -791,6 +976,11 @@ fn tts_worker_loop(
         // 播放第 N 段之前先把状态推到宿主（宿主据此发 tts_highlight）。
         if pb.announced != Some(pb.current_idx) {
             pb.announced = Some(pb.current_idx);
+            let disclose = pb.cloud_disclosure_pending;
+            if disclose {
+                pb.cloud_disclosure_pending = false;
+                pb.cloud_disclosed = true;
+            }
             update_state(&shared, |s, e| {
                 s.active = true;
                 s.loading = true;
@@ -800,6 +990,12 @@ fn tts_worker_loop(
                 s.current_text = seg.text.clone();
                 s.error = None;
                 e.degraded = false;
+                if disclose {
+                    e.hint = Some(tts_hint(
+                        shared.english.load(Ordering::Relaxed),
+                        TtsHint::SynthesizedSpeech,
+                    ));
+                }
             });
         }
 
@@ -1180,5 +1376,99 @@ mod tests {
         );
         assert!(kept.len() < original, "首尾静音必须被裁掉");
         assert!(kept.iter().any(|s| s.abs() > 0.4), "有声部分必须保留");
+    }
+
+    fn seg_text(chapter_index: usize, text: &str) -> TtsSegment {
+        TtsSegment {
+            chapter_index,
+            chapter_title: format!("第 {chapter_index} 章"),
+            text: text.to_owned(),
+            char_start: 0,
+            char_end: text.chars().count(),
+        }
+    }
+
+    #[test]
+    fn sleep_fade_factor_reuses_the_focus_timer_curve() {
+        // 与静读计时末 60 s 同一条公式：remaining / 60，clamp 到 0.08..=1.0。
+        assert_eq!(sleep_fade_factor(60), 1.0);
+        assert_eq!(sleep_fade_factor(120), 1.0);
+        assert!((sleep_fade_factor(30) - 0.5).abs() < 1e-6);
+        assert!((sleep_fade_factor(6) - 0.1).abs() < 1e-6);
+        assert_eq!(sleep_fade_factor(2), 0.08);
+        assert_eq!(sleep_fade_factor(0), 0.08);
+        assert_eq!(SLEEP_FADE_SECS, 60);
+    }
+
+    #[test]
+    fn chapter_end_sleep_tracks_remaining_chars_and_the_real_chapter_boundary() {
+        // 第 0 章两段（45 + 45 个非空白字符），第 1 章一段（45 字符）。
+        let segs = vec![
+            seg_text(0, &"甲".repeat(45)),
+            seg_text(0, &"乙".repeat(45)),
+            seg_text(1, &"丙".repeat(45)),
+        ];
+        let t0 = Instant::now();
+        assert_eq!(remaining_chapter_chars(&segs, 0, 0), 90);
+        assert_eq!(remaining_chapter_chars(&segs, 1, 0), 45);
+        assert_eq!(remaining_chapter_chars(&segs, 2, 0), 0);
+
+        // 4.5 字符/秒：第 0 章从第 0 段起共 90 字 → 20 s。
+        let mut sleep = ChapterEndSleep::start(0, 0, t0);
+        assert_eq!(sleep.current_segment(), 0);
+        assert_eq!(sleep.remaining_secs(&segs, 1.0, t0), 20);
+        // 在首段内过了 5 s（消耗 22.5 字）→ 剩 67.5 字 → 15 s。
+        assert_eq!(
+            sleep.remaining_secs(&segs, 1.0, t0 + Duration::from_secs(5)),
+            15
+        );
+        // 倍速 2.0 → 字符/秒翻倍 → 10 s。
+        assert_eq!(sleep.remaining_secs(&segs, 2.0, t0), 10);
+        // 段推进：从第二段起点重新计时，只剩本段 45 字 → 10 s。
+        sleep.observe(1, false, t0 + Duration::from_secs(10));
+        assert_eq!(sleep.current_segment(), 1);
+        assert_eq!(
+            sleep.remaining_secs(&segs, 1.0, t0 + Duration::from_secs(10)),
+            10
+        );
+        // 暂停期间不前进：同一时刻估值不变。
+        let paused_at = t0 + Duration::from_secs(13);
+        sleep.observe(1, true, paused_at);
+        assert_eq!(sleep.remaining_secs(&segs, 1.0, paused_at), 10);
+        // 真实章界：第 1 章的第 2 段（下标 2）已越过锚定章 0；仍在第 0 章则没有。
+        assert!(!chapter_passed(&segs, 0, 0));
+        assert!(!chapter_passed(&segs, 1, 0));
+        assert!(chapter_passed(&segs, 2, 0));
+        assert!(!chapter_passed(&segs, 5, 0));
+        // 锚定章是最后一章：估值为该章全部字符。
+        let last = ChapterEndSleep::start(1, 2, t0);
+        assert_eq!(last.remaining_secs(&segs, 1.0, t0), 10);
+    }
+
+    #[test]
+    fn tts_hints_carry_cloud_fallback_disclosure_and_chapter_end_in_both_locales() {
+        for hint in [
+            TtsHint::CloudUnavailable,
+            TtsHint::SynthesizedSpeech,
+            TtsHint::ChapterEnd,
+        ] {
+            let zh = tts_hint(false, hint);
+            let en = tts_hint(true, hint);
+            assert!(!zh.trim().is_empty(), "{hint:?} zh");
+            assert!(!en.trim().is_empty(), "{hint:?} en");
+            assert_ne!(zh, en, "{hint:?} 必须中英成对");
+        }
+        assert!(tts_hint(false, TtsHint::CloudUnavailable).contains("401"));
+        assert!(tts_hint(true, TtsHint::CloudUnavailable).contains("401"));
+        assert_eq!(
+            tts_hint(false, TtsHint::SynthesizedSpeech),
+            "这是合成语音，不是真人录音。"
+        );
+        assert_eq!(
+            tts_hint(true, TtsHint::SynthesizedSpeech),
+            "This is synthesized speech, not a human recording."
+        );
+        assert!(tts_hint(false, TtsHint::ChapterEnd).contains("本章末"));
+        assert!(tts_hint(true, TtsHint::ChapterEnd).contains("chapter"));
     }
 }
