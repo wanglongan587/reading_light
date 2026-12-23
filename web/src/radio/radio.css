@@ -589,7 +589,30 @@ html[data-pure-glow="true"] #fm-ribbon {
 .vol-icon-label {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-inline-size: 32px;
+  min-block-size: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
   color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.vol-icon-label .icon-vol-muted {
+  display: none;
+}
+
+.vol-icon-label[aria-pressed="true"] {
+  color: var(--ink-primary);
+}
+
+.vol-icon-label[aria-pressed="true"] .icon-vol-on {
+  display: none;
+}
+
+.vol-icon-label[aria-pressed="true"] .icon-vol-muted {
+  display: block;
 }
 
 #volume-slider {
@@ -1447,6 +1470,7 @@ input[type="range"]:focus-visible,
   .popover-close,
   .slot-save-btn,
   .switch-row,
+  .vol-icon-label,
   .entry-hint-close {
     min-inline-size: 44px;
     min-block-size: 44px;
@@ -1536,6 +1560,7 @@ input[type="range"]:focus-visible,
   .slot-apply-btn,
   .slot-save-btn,
   .switch-row,
+  .vol-icon-label,
   .entry-hint-close {
     background: ButtonFace;
     color: ButtonText;
@@ -1722,7 +1747,7 @@ html[data-renderer="canvas2d"] #lyric-card {
   backdrop-filter: var(--glass-filter-fallback);
 }
 
-/* 静帧护眼 is a WCAG 2.2.2 pause: the lyric may still change, but it must not animate. */
+/* 静帧暖光 is a WCAG 2.2.2 pause: the lyric may still change, but it must not animate. */
 html[data-frozen="true"] #lyric-stage,
 html[data-frozen="true"] #lyric-card,
 html[data-frozen="true"] #lyric-line {

@@ -41,7 +41,12 @@ export type RadioVisualSlot = { name: string, lamp_color: string, lamp_mode: str
 
 export type RadioStationSummary = { id: string, frequency_mhz: number, name: string, subtitle: string, mood_line: string, kind: string, badge_label: string, scene_url: string, suggested_lamp: string, default_scene: string, is_favorite: boolean, is_custom: boolean, tags: Array<string>, };
 
-export type RadioBridgeState = { locale: string, reduced_motion: boolean, font_url?: string, font_family: string, playing: boolean, paused: boolean, tuning: boolean, connecting: boolean, fallback_offline: boolean, host_speaking: boolean, station_id: string, station_name: string, frequency_mhz: number, now_playing_title: string, current_line: string, source_hint: string, stream_meta?: string, lamp_color: string, lamp_mode: string, volume: number, pure_glow: boolean, sidebar_hidden: boolean, can_back_to_reader: boolean, sleep_remaining_secs?: number, dim_factor: number, visual: RadioVisualParams, visual_slots: Array<RadioVisualSlot>, custom_bg_url?: string, custom_bg_is_video: boolean, };
+export type RadioBridgeState = { locale: string, reduced_motion: boolean, font_url?: string, font_family: string, playing: boolean, paused: boolean, tuning: boolean, connecting: boolean, fallback_offline: boolean, host_speaking: boolean, station_id: string, station_name: string, frequency_mhz: number, now_playing_title: string, current_line: string, source_hint: string, stream_meta?: string, lamp_color: string, lamp_mode: string, volume: number, 
+/**
+ * Optional: `None` when the host does not know about mute (old host), `Some(true)` while the
+ * stage is muted. `volume` keeps the remembered level in both cases.
+ */
+muted?: boolean, pure_glow: boolean, sidebar_hidden: boolean, can_back_to_reader: boolean, sleep_remaining_secs?: number, dim_factor: number, visual: RadioVisualParams, visual_slots: Array<RadioVisualSlot>, custom_bg_url?: string, custom_bg_is_video: boolean, };
 
 export type RadioBridgeCommand = { "kind": "sync_stations", stations: Array<RadioStationSummary>, } | { "kind": "sync_state", state_rev: number, state: RadioBridgeState, } | { "kind": "set_active", active: boolean, } | { "kind": "toast", message: string, is_error: boolean, };
 
@@ -49,9 +54,9 @@ export type RadioBridgeCommandEnvelope = { version: number, session: string, req
 
 export type RadioUiAction = "ready" | "toggle_play" | "prev_station" | "next_station" | "next_segment" | "cycle_sleep_timer" | { "extend_sleep_timer": { minutes: number, } } | "toggle_pure_glow" | "toggle_sidebar" | "save_line_to_journal" | "open_explore_drawer" | "back_to_shelf" | "back_to_reader" | "open_palette" | "escape" | "pick_custom_backdrop" | "clear_custom_backdrop";
 
-export type RadioBridgeEvent = { "kind": "action", action: RadioUiAction, } | { "kind": "tune_station", station_id: string, } | { "kind": "tune_mhz", mhz: number, } | { "kind": "toggle_favorite", station_id: string, } | { "kind": "set_volume", volume: number, } | { "kind": "set_lamp", color?: string, mode?: string, } | { "kind": "update_visual", params: RadioVisualParams, } | { "kind": "save_visual_slot", index: number, name: string, } | { "kind": "apply_visual_slot", index: number, } | { "kind": "backdrop_error", reason: string, };
+export type RadioBridgeEvent = { "kind": "action", action: RadioUiAction, } | { "kind": "tune_station", station_id: string, } | { "kind": "tune_mhz", mhz: number, } | { "kind": "toggle_favorite", station_id: string, } | { "kind": "set_volume", volume: number, } | { "kind": "set_muted", muted: boolean, } | { "kind": "set_lamp", color?: string, mode?: string, } | { "kind": "update_visual", params: RadioVisualParams, } | { "kind": "save_visual_slot", index: number, name: string, } | { "kind": "apply_visual_slot", index: number, } | { "kind": "backdrop_error", reason: string, };
 
-export type RadioBridgeEventEnvelope = { version: number, session: string, request_id: number, } & ({ "kind": "action", action: RadioUiAction, } | { "kind": "tune_station", station_id: string, } | { "kind": "tune_mhz", mhz: number, } | { "kind": "toggle_favorite", station_id: string, } | { "kind": "set_volume", volume: number, } | { "kind": "set_lamp", color?: string, mode?: string, } | { "kind": "update_visual", params: RadioVisualParams, } | { "kind": "save_visual_slot", index: number, name: string, } | { "kind": "apply_visual_slot", index: number, } | { "kind": "backdrop_error", reason: string, });
+export type RadioBridgeEventEnvelope = { version: number, session: string, request_id: number, } & ({ "kind": "action", action: RadioUiAction, } | { "kind": "tune_station", station_id: string, } | { "kind": "tune_mhz", mhz: number, } | { "kind": "toggle_favorite", station_id: string, } | { "kind": "set_volume", volume: number, } | { "kind": "set_muted", muted: boolean, } | { "kind": "set_lamp", color?: string, mode?: string, } | { "kind": "update_visual", params: RadioVisualParams, } | { "kind": "save_visual_slot", index: number, name: string, } | { "kind": "apply_visual_slot", index: number, } | { "kind": "backdrop_error", reason: string, });
 
 export const RADIO_TELEMETRY_LEN = 35 as const;
 

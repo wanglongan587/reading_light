@@ -143,7 +143,7 @@ impl ReadingApp {
         self.last_radio_sleep_sec = None;
         self.last_radio_sleep_min = None;
         if let Some(player) = &self.radio_player {
-            player.set_fade_multiplier(1.0);
+            player.set_fade_multiplier(self.radio_fade_target());
         }
         let mins = (total / 60).max(1);
         self.set_radio_toast(
@@ -492,7 +492,8 @@ impl ReadingApp {
             ([0.0; 32], 0)
         };
         let mut packet = [0.0_f32; RADIO_TELEMETRY_LEN];
-        if playing_active {
+        // A muted stage has no audible energy: never let the stage animate on bands nobody hears.
+        if playing_active && !self.store.state.radio.muted {
             for (dst, &src) in packet[..32].iter_mut().zip(raw32.iter()) {
                 *dst = if src.is_finite() {
                     src.clamp(0.0, 1.0)
@@ -691,6 +692,7 @@ impl ReadingApp {
             lamp_color: self.store.state.radio.lamp_color.clone(),
             lamp_mode: self.store.state.radio.lamp_mode.clone(),
             volume: self.store.state.radio.volume.clamp(0.05, 1.0),
+            muted: Some(self.store.state.radio.muted),
             pure_glow: self.radio_pure_glow,
             sidebar_hidden: self.radio_hide_sidebar,
             can_back_to_reader: self.active_book.is_some(),
@@ -900,6 +902,49 @@ impl ReadingApp {
         Some((0.05 + frac * 0.95).clamp(0.05, 1.0))
     }
 
+    /// What the native volume bar shows: the remembered level, or 0 while the stage is muted.
+    fn radio_volume_display(&self) -> f32 {
+        if self.store.state.radio.muted {
+            0.0
+        } else {
+            self.store.state.radio.volume.clamp(0.05, 1.0)
+        }
+    }
+
+    /// Bed fade: 0 while muted (so the metered samples stop claiming a silent stage has energy),
+    /// the sleep-timer dim otherwise.
+    fn radio_fade_target(&self) -> f32 {
+        if self.store.state.radio.muted {
+            0.0
+        } else {
+            self.radio_sleep_remaining_and_dim().1
+        }
+    }
+
+    /// Push the mute state to the player. The sinks get 0.0 while `volume` keeps the remembered
+    /// level, so unmuting restores it (radio.rs::effective_radio_volume).
+    fn apply_radio_mute(&mut self) {
+        if let Some(player) = &self.radio_player {
+            player.set_muted(self.store.state.radio.muted);
+            player.set_fade_multiplier(self.radio_fade_target());
+        }
+    }
+
+    /// `set_muted` from the stage (DESIGN §7.1 optional variant). Adjusting the volume anywhere
+    /// cancels the mute and adopts the new level; this only flips the flag.
+    pub(super) fn set_radio_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        if self.store.state.radio.muted == muted {
+            return;
+        }
+        self.store.state.radio.muted = muted;
+        self.apply_radio_mute();
+        self.save();
+        if self.radio_webview_ready {
+            self.sync_radio_state_if_changed(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn begin_radio_vol_drag(
         &mut self,
         pos: Point<Pixels>,
@@ -923,8 +968,11 @@ impl ReadingApp {
         }
         if let Some(vol) = self.volume_from_bar_x(pos.x) {
             self.store.state.radio.volume = vol;
+            self.store.state.radio.muted = false;
             if let Some(p) = &self.radio_player {
                 p.set_volume(vol);
+                p.set_muted(false);
+                p.set_fade_multiplier(self.radio_fade_target());
             }
         }
     }
@@ -1041,6 +1089,9 @@ impl ReadingApp {
                 with_static,
                 tts_cfg,
             );
+            // A fresh playback starts from `vol` and fade 1.0; re-apply the mute so a station
+            // change never makes a muted stage audible again.
+            self.apply_radio_mute();
         } else {
             // Deterministic virtual audio sink for unit tests and unattended
             // smoke runs on headless runners without hardware audio devices.
@@ -1215,7 +1266,7 @@ impl ReadingApp {
             } else {
                 let (_, dim) = self.radio_sleep_remaining_and_dim();
                 if let Some(player) = &self.radio_player {
-                    player.set_fade_multiplier(dim);
+                    player.set_fade_multiplier(if self.store.state.radio.muted { 0.0 } else { dim });
                 }
                 let rem_secs = (total - elapsed).max(0.0).ceil() as u32;
                 let rem_mins = rem_secs.div_ceil(60).max(1);
@@ -1325,6 +1376,9 @@ impl ReadingApp {
                 }
                 RadioBridgeEvent::SetVolume { volume } => {
                     self.act(Action::RadioSetVolume(volume), window, cx);
+                }
+                RadioBridgeEvent::SetMuted { muted } => {
+                    self.set_radio_muted(muted, cx);
                 }
                 RadioBridgeEvent::SetLamp { color, mode } => {
                     if let Some(c) = color {
@@ -1627,17 +1681,21 @@ impl ReadingApp {
                 let steps = (self.store.state.radio.volume * 20.0).round() as i32 + delta as i32;
                 let clamped = (steps as f32 / 20.0).clamp(0.05, 1.0);
                 self.store.state.radio.volume = clamped;
+                self.store.state.radio.muted = false;
                 if let Some(p) = &self.radio_player {
                     p.set_volume(clamped);
                 }
+                self.apply_radio_mute();
                 self.save();
             }
             Action::RadioSetVolume(vol) => {
                 let clamped = vol.clamp(0.05, 1.0);
                 self.store.state.radio.volume = clamped;
+                self.store.state.radio.muted = false;
                 if let Some(p) = &self.radio_player {
                     p.set_volume(clamped);
                 }
+                self.apply_radio_mute();
                 self.save();
             }
             Action::RadioTogglePureGlow => {
@@ -1685,7 +1743,7 @@ impl ReadingApp {
                     self.radio_sleep_started = None;
                     self.last_radio_sleep_sec = None;
                     if let Some(p) = &self.radio_player {
-                        p.set_fade_multiplier(1.0);
+                        p.set_fade_multiplier(self.radio_fade_target());
                     }
                     self.set_radio_toast(
                         self.tr("已关闭电台伴眠定时。", "Radio sleep timer turned off."),
@@ -1696,7 +1754,7 @@ impl ReadingApp {
                     self.radio_sleep_started = Some(Instant::now());
                     self.last_radio_sleep_sec = Some(next_mins * 60);
                     if let Some(p) = &self.radio_player {
-                        p.set_fade_multiplier(1.0);
+                        p.set_fade_multiplier(self.radio_fade_target());
                     }
                     self.set_radio_toast(
                         if self.locale().is_english() {
@@ -3762,7 +3820,7 @@ impl ReadingApp {
             );
         }
 
-        let vol_pct = (self.store.state.radio.volume.clamp(0.05, 1.0) * 100.0).round() as u32;
+        let vol_pct = (self.radio_volume_display() * 100.0).round() as u32;
         let drawer_open = self.is_radio_drawer_open();
         let bottom_dock = h_flex()
             .relative()
@@ -3947,7 +4005,7 @@ impl ReadingApp {
                                         }),
                                     )
                                     .child(prism::radio_volume_bar_canvas(
-                                        self.store.state.radio.volume,
+                                        self.radio_volume_display(),
                                         lamp_color,
                                         self.radio_vol_dragging,
                                         Arc::clone(&self.radio_vol_bounds),
