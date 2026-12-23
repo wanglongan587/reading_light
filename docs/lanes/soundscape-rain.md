@@ -133,6 +133,10 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 252 filtered out; fi
 2. 试听：需要一个能听的人确认雨层电平（见「未完成与风险」第 1 条）。
 3. `cargo clippy -D warnings` 目前在 `app/tests.rs` / `app/shelf.rs` 上有 27 条既有 error（非本 lane 文件），
    `task lint:rust` 因此不会绿；请拥有这两个文件的人处理。
+4. **文案待裁决（本 lane 未改）**：`soundscape.rs:167` 的轨道名「治愈琴韵」与 `:251` 的配方描述含「治愈」。
+   §9 第 4 条的禁用词表写的是「疗愈」不是「治愈」，所以本轮**未动**；但「治愈」同属疗效暗示，
+   建议收尾 lane 与评审一并裁决（改名会连带 `MIXER_RECIPES` / 界面文案 / 可能的测试断言）。
+   本 lane 已核：`soundscape.rs` 与本报告里没有禁用词表中的任何一词。
 
 ## 未完成与风险
 
