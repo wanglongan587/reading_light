@@ -2780,6 +2780,11 @@ const POSTCARD_HEIGHT: usize = 1080;
 const NIGHT_WIDTH: usize = 1080;
 #[allow(dead_code)]
 const NIGHT_HEIGHT: usize = 1350;
+/// 宽幅画布：16:9（R07 S3 第 5 套：Readwise 2026-12-11 新增 Landscape 16:9）。
+#[allow(dead_code)]
+const WIDE_WIDTH: usize = 1920;
+#[allow(dead_code)]
+const WIDE_HEIGHT: usize = 1080;
 
 /// 长图固定宽度（R13 S3：宽度固定 1080，按段落数纵向拼接）。
 #[allow(dead_code)]
@@ -2818,15 +2823,18 @@ pub enum QuoteCardTemplate {
     Postcard,
     /// 夜色：深色卡，暗色纸 + 暖光边。
     Nightfall,
+    /// 宽幅：16:9 横版，左栏摘录 + 右栏出处与品牌。
+    Wide,
 }
 
 #[allow(dead_code)]
 impl QuoteCardTemplate {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Classic,
         Self::PaperSlip,
         Self::Postcard,
         Self::Nightfall,
+        Self::Wide,
     ];
 
     pub fn label_for(self, en: bool) -> &'static str {
@@ -2835,10 +2843,12 @@ impl QuoteCardTemplate {
             (Self::PaperSlip, false) => "纸签",
             (Self::Postcard, false) => "明信片",
             (Self::Nightfall, false) => "夜色",
+            (Self::Wide, false) => "宽幅",
             (Self::Classic, true) => "Stationery",
             (Self::PaperSlip, true) => "Paper Slip",
             (Self::Postcard, true) => "Postcard",
             (Self::Nightfall, true) => "Nightfall",
+            (Self::Wide, true) => "Wide",
         }
     }
 }
@@ -2913,11 +2923,12 @@ pub enum QuoteCardExport {
 
 #[allow(dead_code)]
 impl QuoteCardExport {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Template(QuoteCardTemplate::Classic),
         Self::Template(QuoteCardTemplate::PaperSlip),
         Self::Template(QuoteCardTemplate::Postcard),
         Self::Template(QuoteCardTemplate::Nightfall),
+        Self::Template(QuoteCardTemplate::Wide),
         Self::LongImage,
     ];
 
@@ -3073,6 +3084,7 @@ fn render_template_traced(
         QuoteCardTemplate::PaperSlip => render_slip_traced(card, opts, font_system),
         QuoteCardTemplate::Postcard => render_postcard_traced(card, opts, font_system),
         QuoteCardTemplate::Nightfall => render_nightfall_traced(card, opts, font_system),
+        QuoteCardTemplate::Wide => render_wide_traced(card, opts, font_system),
     }
 }
 
@@ -3938,6 +3950,153 @@ fn render_nightfall_traced(
         TemplateLayout {
             width: NIGHT_WIDTH,
             height: NIGHT_HEIGHT,
+        },
+        ctx.overflow,
+    ))
+}
+
+/// 宽幅 16:9（R07 S3 第 5 套）：左栏摘录 + 批注，右栏出处与品牌，中间一道竖分隔线。
+/// 数值取自 R07 S3 表格：卡片 (96,96,1728,888)、左栏 168/1040、右栏 1296/456、分隔线 x=1248。
+#[allow(dead_code)]
+fn render_wide_traced(
+    card: &QuoteCardDraft,
+    opts: CardRenderOptions<'_>,
+    font_system: &mut FontSystem,
+) -> Result<TracedTemplate> {
+    ensure!(
+        font_system.db().faces().next().is_some(),
+        "未找到可用系统字体，无法渲染宽幅书摘卡文字，已中止导出以免生成空白图片。"
+    );
+    let mut ctx = TextCtx::new(font_system);
+    ctx.paged = opts.paged;
+    let palette = card.resolved_palette();
+    let (bg_top_hex, bg_bot_hex) = quote_card_bg_stops(&palette);
+    let card_alpha = if palette.is_dark { 0.96 } else { 0.95 };
+    let inks = resolve_inks(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let surfaces = card_surfaces(&palette, card_alpha, bg_top_hex, bg_bot_hex);
+    let bg_top = QuoteCardPalette::rgb_bytes(bg_top_hex);
+    let bg_mid = QuoteCardPalette::rgb_bytes(palette.bg_hex);
+    let bg_bot = QuoteCardPalette::rgb_bytes(bg_bot_hex);
+    let accent = QuoteCardPalette::rgb_bytes(palette.accent_hex);
+    let note_bg = QuoteCardPalette::rgb_bytes(palette.note_bg_hex);
+    let ink = QuoteCardPalette::rgb_bytes(inks.body);
+    let muted = QuoteCardPalette::rgb_bytes(inks.muted);
+    let accent_text = QuoteCardPalette::rgb_bytes(inks.accent_text);
+    let on_accent = QuoteCardPalette::rgb_bytes(inks.on_accent);
+    let decor = QuoteCardPalette::rgb_bytes(contrast_safe(
+        palette.accent_hex,
+        &surfaces,
+        GRAPHIC_CONTRAST_MIN,
+    ));
+
+    let mut canvas = Canvas::new(WIDE_WIDTH, WIDE_HEIGHT);
+    canvas.fill_vertical_gradient(&[(0.0, bg_top), (0.50, bg_mid), (1.0, bg_bot)]);
+    canvas.fill_radial_glow(
+        320.0,
+        240.0,
+        380.0,
+        QuoteCardPalette::rgb_bytes(glow_core::theme::blend_over(
+            palette.paper_hex,
+            0.55,
+            palette.bg_hex,
+        )),
+        if palette.is_dark { 0.16 } else { 0.32 },
+    );
+    canvas.fill_radial_glow(
+        WIDE_WIDTH as f32 - 320.0,
+        WIDE_HEIGHT as f32 - 240.0,
+        400.0,
+        accent,
+        if palette.is_dark { 0.14 } else { 0.12 },
+    );
+
+    let card_rect = BoxRect::new(96, 96, 1728, 888);
+    paint_paper_card(&mut canvas, card_rect, 30.0, &palette, card_alpha);
+
+    // 竖分隔线：用对比度安全的 decor 色（必要图形 ≥ 3:1），不用低透明度的 border。
+    let divider_x = 1248;
+    canvas.fill_rounded_rect(BoxRect::new(divider_x, 168, 2, 744), 1.0, decor, 0.85);
+
+    // 左栏：页眉胶囊 + 摘录 / 批注（整组垂直居中）。
+    let pad_x = 168;
+    let content_w = 1040;
+    let pill_y = 152;
+    draw_header_pill(
+        &mut canvas,
+        &mut ctx,
+        &palette.header_tag_with_ink(card.english, opts.ink),
+        pad_x,
+        pill_y,
+        accent,
+        accent_text,
+        header_dot_color(&surfaces, accent, opts.ink),
+    );
+    let region = BoxRect::new(pad_x, 236, content_w, 820 - 236);
+    let quote = normalize_card_text(
+        &card.text,
+        if opts.paged {
+            usize::MAX
+        } else {
+            TEMPLATE_EXCERPT_MAX_CHARS
+        },
+    );
+    draw_quote_group(
+        &mut canvas,
+        &mut ctx,
+        region,
+        &quote,
+        card.note.as_deref(),
+        template_body_style(ink),
+        template_note_style(ink),
+        accent,
+        accent_text,
+        note_bg,
+        card.english,
+    );
+
+    // 右栏：出处 + 品牌（不含任何编号、条数、日期或统计）。
+    let right_x = 1296;
+    let right_w = 456;
+    draw_attribution(
+        &mut canvas,
+        &mut ctx,
+        &card.attribution,
+        right_x,
+        236,
+        right_w,
+        muted,
+        accent,
+    );
+    draw_brand(
+        &mut canvas,
+        &mut ctx,
+        right_x,
+        868,
+        right_w,
+        ink,
+        muted,
+        accent,
+        on_accent,
+        card.english,
+    );
+
+    ensure!(
+        ctx.requested_chars == 0 || ctx.drawn_pixels > 0,
+        "系统字体缺少所需字形，未能渲染任何文字像素，已中止导出以免生成空白宽幅卡。"
+    );
+    ensure_safe_area_in(
+        &ctx.trace,
+        "宽幅",
+        WIDE_WIDTH,
+        WIDE_HEIGHT,
+        TEMPLATE_SAFE_MARGIN,
+    )?;
+    Ok((
+        encode_png_rgb(WIDE_WIDTH as u32, WIDE_HEIGHT as u32, &canvas.rgb),
+        ctx.trace,
+        TemplateLayout {
+            width: WIDE_WIDTH,
+            height: WIDE_HEIGHT,
         },
         ctx.overflow,
     ))
@@ -5455,6 +5614,7 @@ mod tests {
                 (POSTCARD_WIDTH, POSTCARD_HEIGHT),
             ),
             (QuoteCardTemplate::Nightfall, (NIGHT_WIDTH, NIGHT_HEIGHT)),
+            (QuoteCardTemplate::Wide, (WIDE_WIDTH, WIDE_HEIGHT)),
         ] {
             let card = template_card(QuoteCardStyle::Sky);
             let (bytes, trace, layout) = template_render(&card, template);
@@ -5621,6 +5781,10 @@ mod tests {
                     // 夜色：卡片左缘的暖光描边 vs 卡内纸面。
                     QuoteCardTemplate::Nightfall => {
                         (BoxRect::new(66, 670, 8, 10), px_at(w, &rgb, 110, 675))
+                    }
+                    // 宽幅：竖分隔线 vs 其右侧的卡内纸面。
+                    QuoteCardTemplate::Wide => {
+                        (BoxRect::new(1246, 400, 6, 12), px_at(w, &rgb, 1300, 406))
                     }
                 };
                 let decor_px = most_different_px(w, h, &rgb, decor_rect, decor_paper);
@@ -5800,6 +5964,7 @@ mod tests {
             (QuoteCardTemplate::PaperSlip, "paper-slip"),
             (QuoteCardTemplate::Postcard, "postcard"),
             (QuoteCardTemplate::Nightfall, "nightfall"),
+            (QuoteCardTemplate::Wide, "wide"),
         ] {
             let (bytes, _, _) = template_render(&template_card(QuoteCardStyle::Sky), template);
             std::fs::write(dir.join(format!("{name}.png")), &bytes).expect("写样张");
