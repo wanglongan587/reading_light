@@ -52,6 +52,7 @@
 |---|---|
 | `web/src/**` | `cd web && npm run build`（= `task lint:web` 的 `tsc --noEmit` + esbuild）；`task test:web`；`task test:a11y` |
 | `web/src/**` 里的手写颜色 / 曲线 / 时长 / 圆角 / 字体 / `!important` | `task check:css-audit`（= `node scripts/check-css-audit.mjs`；**非阻塞基线**：现状逐条登记在 `design/slop-exemptions.json`，每条带 `reason` 与 `deleteWhen`；退出码 1 = 有未登记的新违规、豁免腐烂或豁免表非法。不得为了变绿放宽规则。**每修一处必须同步调低对应条目的 `count`**，否则报「豁免腐烂」） |
+| 界面文案（`web/src/shared/i18n.ts`、`crates/core/src/i18n.rs`、`tr()` / `pick()` 成对文案、`web/src/**/*.html` 文本节点） | `node scripts/check-copy.mjs`（零依赖；**非阻塞基线**：现状逐条登记在 `design/copy-exemptions.json`，每条带 `reason` 与 `deleteWhen`；退出码 1 = 有未登记的新违规、豁免腐烂或豁免表非法。**未接进 Taskfile**，`task check:copy` 入口待 tooling lane 补）。规则：`key-parity` / `banned-claim`（DESIGN §9.4）/ `perf-word`（§9.5）/ `cjk-spacing` / `label-punctuation` / `button-length` |
 | 任何颜色 / `design/tokens/**` | `task check:tokens-build`（= `node scripts/tokens-build.mjs --check`；漂移就跑 `node scripts/tokens-build.mjs` 重新生成并提交生成物）；`task check:contrast`（= `node scripts/check-contrast.mjs`）；`task check:tokens`（= `node scripts/check-token-drift.mjs`） |
 | `web/src/radio/shaders/**` | `task check:shaders`（= `node scripts/check-shader-origin.mjs`；已接进 CI 的 `design-gates`，**阻塞**；也在 `task ci` 与 `task test:all` 里） |
 | `crates/**` | `cargo fmt --all`（`task fmt:check`）；`cargo clippy --workspace --all-targets --locked -- -D warnings`（`task lint:rust`）；`cargo test -p glow-core --all-features --locked`（`task test:core`）；`cargo test -p glow-reading --features ui-test --locked`（`task test:ui`） |
