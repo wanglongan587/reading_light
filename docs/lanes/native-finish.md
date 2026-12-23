@@ -18,6 +18,16 @@
 - `crates/core/src/db.rs:619` `monthly_reading_summary()` 改为逐行取 `date, book_id, minutes` 后在 Rust 侧按日累加（`saturating_add`），跳过 `book_id` 命中未翻开示范书的会话；`book_id` 为 `NULL` 或指向已删书的孤儿会话照常计入。`Store::monthly_reading_summary` 签名不变，桌面侧无需改动。
 - 新增 4 条单测（`db.rs` tests）：未翻开示范书不进日历 / 翻开后照常计入 / 只划过线也算翻开 / 无归属书与孤儿会话不被误删。
 
+### ③ 首启可交互项 7 vs 6 的裁决与修正（已完成）
+
+**裁决：文字链接按「独立操作」计 1 项；首启不渲染它。**
+
+- **理由**：DESIGN §1.2 的口径是「逐个计**独立操作**、输入、内容集合及进度」，不是「数按钮」。「载入公版示例」有独立动作、可点击、`role(Role::Button)`、有 `aria_label`，就是一个独立操作；把它排除在预算外等于把预算口径偷偷改成「数 `rendered_button_ids`」，预算就失去意义。另一条路（移出首启）代价最小：首启 6 项已满，点掉便签后的空库首屏才多出这一项，仍是 6。
+- `crates/desktop/src/app/shelf.rs:1288`：`load_samples_link` 改为 `(!first_run).then(|| …)`，挂载点改为 `.when_some(...)`（`shelf.rs:1391`）；首启不再渲染该链接。
+- 预算核对：首启 = 菜单 + 示范卡 + 读这一段 + 导入书籍 + 找书 + 便签 = **6**；空库（非首启）= 菜单 + 示范卡 + 读这一段 + 导入书籍 + 浏览微光公版馆 + 文字链接 = **6**。
+- ui-test 计数断言（`shelf.rs:5122` `shelf_first_screen_stays_within_six_operations`）：把原来的 `assert!(… <= 6)` 改成**显式等式** `assert_eq!(1 + 1 + steady_buttons.len() + 1, 6)` 与 `assert_eq!(1 + 1 + first_run_buttons.len(), 6)`，并新增 `assert!(cx.debug_bounds("shelf-demo-load-samples").is_none())`（首启）与 `.is_some()`（非首启空库）；同时把自相矛盾的文档注释改成口径说明。
+- `shelf.rs:5104` 的 `first_run_opens_on_the_study_with_a_readable_demo_and_no_overlay` 相应改为断言首启**不**渲染该链接（原来断言 `.is_some()`）。
+
 ## 验证证据
 
 | 命令 | 结果 |
@@ -28,6 +38,7 @@
 | 变异验证（临时给占位符层加 `.role(Role::Label)` 后跑同一条测试，再还原） | `FAILED … 占位符层不得带无障碍角色（等价于 aria-hidden）：Some(Label)` —— 证明断言不是空转；已 `git diff` 确认还原 |
 | `RUST_MIN_STACK=8388608 cargo test -p glow-core --all-features --locked db` | `8 passed; 0 failed`（含 4 条新单测） |
 | `RUST_MIN_STACK=8388608 cargo test -p glow-core --all-features --locked` | `220 passed; 0 failed`（含 `store.rs` 里既有月度口径断言） |
+| `RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked -- shelf` | `20 passed; 0 failed`（含改写后的 `shelf_first_screen_stays_within_six_operations` 与 `first_run_opens_on_the_study_with_a_readable_demo_and_no_overlay`） |
 
 ## 需要修订 DESIGN.md 的条目
 

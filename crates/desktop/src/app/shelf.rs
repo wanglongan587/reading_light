@@ -1273,7 +1273,8 @@ impl ReadingApp {
                 );
                 // 首启时右上角还有一张隐私便签（1 项）：书房首屏 6 项预算
                 // = 菜单 + 示范卡 + 读这一段 + 导入书籍 + 找书（工具条）+ 便签；
-                // 「载入公版示例」降级为示范卡内的文字链接（R26 #1），腾出 1 项给「找书」。
+                // 「载入公版示例」降级为示范卡内的文字链接（R26 #1）并**在首启不渲染**，
+                // 腾出 1 项给「找书」。
                 if !first_run {
                     demo_actions = demo_actions.child(
                         self.button(
@@ -1285,24 +1286,30 @@ impl ReadingApp {
                     );
                 }
                 // 文字链接：不是按钮，不占按钮位；命中区 ≥ 32px 高。
-                let load_samples_link = div()
-                    .id("shelf-demo-load-samples")
-                    .debug_selector(|| "shelf-demo-load-samples".into())
-                    .role(Role::Button)
-                    .aria_label(self.tr("载入公版示例", "Load sample classics").to_owned())
-                    .cursor_pointer()
-                    .min_h(px(32.))
-                    .px_1p5()
-                    .flex()
-                    .items_center()
-                    .text_size(px(TEXT_SM))
-                    .font_family(self.ui_font())
-                    .text_color(rgb(hex(&t.accent)))
-                    .underline()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.load_sample_classics(cx);
-                    }))
-                    .child(self.tr("载入公版示例", "Load sample classics"));
+                // 预算口径（DESIGN §1.2「逐个计独立操作」）：它是一个有独立动作的可点击项，
+                // 因此**计 1 项**。首启 6 项已满（菜单 + 示范卡 + 读这一段 + 导入书籍 + 找书 + 便签），
+                // 所以首启不渲染它；点掉便签后的空库首屏才是
+                // 菜单 + 示范卡 + 读这一段 + 导入书籍 + 浏览微光公版馆 + 本链接 = 6。
+                let load_samples_link = (!first_run).then(|| {
+                    div()
+                        .id("shelf-demo-load-samples")
+                        .debug_selector(|| "shelf-demo-load-samples".into())
+                        .role(Role::Button)
+                        .aria_label(self.tr("载入公版示例", "Load sample classics").to_owned())
+                        .cursor_pointer()
+                        .min_h(px(32.))
+                        .px_1p5()
+                        .flex()
+                        .items_center()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.accent)))
+                        .underline()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_sample_classics(cx);
+                        }))
+                        .child(self.tr("载入公版示例", "Load sample classics"))
+                });
 
                 let preview_card = v_flex()
                     .id("shelf-empty-state")
@@ -1388,7 +1395,7 @@ impl ReadingApp {
                                                 "Drop an EPUB, PDF, MD, DOCX, or TXT file here to read it",
                                             )),
                                     )
-                                    .child(load_samples_link),
+                                    .when_some(load_samples_link, |el, link| el.child(link)),
                             )
                             .child(demo_actions),
                     )
@@ -5093,8 +5100,9 @@ mod tests {
         assert!(cx.debug_bounds("shelf-compact-bar").is_none());
         assert!(cx.debug_bounds("shelf-find-books-bar").is_some());
         assert!(cx.debug_bounds("shelf-discover-trigger").is_some());
-        // 「载入公版示例」是示范卡内的文字链接，不是按钮。
-        assert!(cx.debug_bounds("shelf-demo-load-samples").is_some());
+        // 首启不渲染「载入公版示例」文字链接：它按「独立操作」计 1 项，
+        // 首启 6 项已满（菜单 + 示范卡 + 读这一段 + 导入书籍 + 找书 + 便签）。
+        assert!(cx.debug_bounds("shelf-demo-load-samples").is_none());
 
         // 同上：测试环境无 WebView2，断言「不重复入库 + 派发目标是随包那一本」。
         app.update_in(cx, |app, window, cx| {
@@ -5119,8 +5127,10 @@ mod tests {
         });
     }
 
-    /// 首屏预算：空库 5 项（菜单 + 示范卡 + 3 个按钮 + 卡内文字链接），首启 6 项
-    /// （菜单 + 示范卡 + 读这一段 + 导入书籍 + 找书 + 便签）。
+    /// 首屏预算（DESIGN §1.2「逐个计独立操作」）：
+    /// 口径——按钮、卡内文字链接、菜单触发位、示范卡、隐私便签各计 1 项。
+    /// 空库（非首启）= 菜单 + 示范卡 + 3 个按钮 + 载入公版示例（文字链接）= 6；
+    /// 首启 = 菜单 + 示范卡 + 4 个按钮（含便签的关闭）+ 0 个文字链接 = 6。
     #[gpui::test]
     fn shelf_first_screen_stays_within_six_operations(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -5135,11 +5145,14 @@ mod tests {
             "empty library renders exactly 3 buttons (读这一段 / 导入书籍 / 浏览微光公版馆): {steady_buttons:?}"
         );
         assert!(cx.debug_bounds("sidebar-edge-trigger").is_some());
+        assert!(cx.debug_bounds("shelf-empty-state").is_some());
         assert!(cx.debug_bounds("shelf-compact-bar").is_none());
         assert!(cx.debug_bounds("shelf-discover-bar").is_none());
         assert!(cx.debug_bounds("shelf-search-bar").is_none());
-        // 菜单(1) + 示范卡(1) + 3 个按钮 = 5
-        assert!(1 + 1 + steady_buttons.len() <= 6);
+        // 非首启才渲染「载入公版示例」文字链接（它计 1 项）。
+        assert!(cx.debug_bounds("shelf-demo-load-samples").is_some());
+        // 菜单(1) + 示范卡(1) + 3 个按钮 + 文字链接(1) = 6
+        assert_eq!(1 + 1 + steady_buttons.len() + 1, 6);
 
         let (_dir, mut store) = empty_store(false);
         store.install_sample().unwrap();
@@ -5153,8 +5166,13 @@ mod tests {
             "读这一段 + 导入书籍 + 找书 + the privacy note's dismiss: {first_run_buttons:?}"
         );
         assert!(cx.debug_bounds("first-run-privacy-note").is_some());
+        // 首启不渲染文字链接：否则 菜单 + 示范卡 + 4 个按钮 + 链接 = 7，超出硬上限 6。
+        assert!(
+            cx.debug_bounds("shelf-demo-load-samples").is_none(),
+            "首启不得渲染「载入公版示例」文字链接（首屏预算已满 6 项）"
+        );
         // 菜单(1) + 示范卡(1) + 读这一段(1) + 导入书籍(1) + 找书(1) + 便签(1) = 6
-        assert!(1 + 1 + first_run_buttons.len() <= 6);
+        assert_eq!(1 + 1 + first_run_buttons.len(), 6);
     }
 
     /// 情绪入口选中后书列只列映射到的那几本；再点一次回到全馆（分类 / 心情排序条同时回来）。
