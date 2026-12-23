@@ -2623,8 +2623,12 @@ impl ReadingApp {
                         )
                     })
                     .child({
-                        // 占位符自绘（round4 视觉·手账）：UI 字体 15px + --muted-ink，无 id 无 role
-                        // → 不进无障碍树；内建占位符已置空（`mod.rs`），读屏不会读两遍。
+                        // 占位符自绘（round4 视觉·手账）：UI 字体 15px + --muted-ink。
+                        // 读屏口径 = aria-hidden="true"：GPUI 没有 aria-hidden setter，元素必须同时
+                        // 具备 id 与 a11y_role 才进无障碍树；本层刻意不给 role、不给任何 aria_* 属性，
+                        // 文本用无 id 的 `SharedString`（不是自带 id 的 `text!` 宏），因此不产生无障碍节点。
+                        // 内建占位符已在 `mod.rs` 置空，读屏不会读两遍。
+                        // ui-test 用 `test_support()` 观测本层的无障碍快照并断言 role 为 None。
                         // 叠在透明底的输入框下层，不拦截点击，也不遮住光标与已输入的字。
                         let (placeholder_zh, placeholder_en) = writer_placeholder();
                         div()
@@ -2633,6 +2637,7 @@ impl ReadingApp {
                             .when(!is_editing, |el| {
                                 el.child(
                                     div()
+                                        .id("journal-writer-placeholder")
                                         .debug_selector(|| "journal-writer-placeholder".into())
                                         .absolute()
                                         .left(px(10.))
@@ -2640,7 +2645,9 @@ impl ReadingApp {
                                         .text_size(px(15.))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.muted)))
-                                        .child(self.tr(placeholder_zh, placeholder_en)),
+                                        .child(self.tr(placeholder_zh, placeholder_en))
+                                        // 只观测、不改语义：test-support 关闭时原样返回。
+                                        .test_support(),
                                 )
                             })
                             .child(
@@ -4965,6 +4972,42 @@ mod journal_draft_lock_tests {
         // 没有划线时不显示任何提示行，也没有「换一个」。
         assert!(cx.debug_bounds("journal-writer-prompt-next").is_none());
         assert!(app.update_in(cx, |app, _, _| app.notice.is_none()));
+    }
+
+    /// 自绘占位符层必须等价于 `aria-hidden="true"`：它可被 ui-test 观测到，但无障碍快照里
+    /// 没有角色、也没有任何可读名称（GPUI 只把「有 id 且有 a11y_role」的节点报给 AccessKit），
+    /// 所以读屏不会把它和输入框读两遍。
+    #[cfg(feature = "ui-test")]
+    #[gpui::test]
+    fn writer_placeholder_layer_stays_out_of_the_accessibility_tree(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        store.state.privacy_seen = true;
+        let (app, cx) = cx.add_window_view(|window, cx| ReadingApp::new(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Journal), window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let snapshot = cx
+            .update(|window, _cx| window.try_find("journal-writer-placeholder"))
+            .expect("占位符层必须已挂上 test_support 观测");
+        assert!(
+            snapshot.role().is_none(),
+            "占位符层不得带无障碍角色（等价于 aria-hidden）：{:?}",
+            snapshot.role()
+        );
+        assert_eq!(snapshot.label(), None, "占位符层不得暴露可访问名称");
+        assert_eq!(snapshot.value(), None, "占位符层不得把文案当值报给读屏");
+        assert_eq!(snapshot.description(), None);
+        assert!(
+            snapshot.bounds().size.width > px(0.),
+            "占位符层仍然真实绘制（只是不进无障碍树）：{:?}",
+            snapshot.bounds()
+        );
     }
 
     /// 指标三开关（R01 #2）：关闭后阅读记录显示中性说明而不是空白；速度默认关。

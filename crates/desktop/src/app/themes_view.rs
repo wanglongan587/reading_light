@@ -39,8 +39,8 @@ impl ReadingApp {
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.text)))
                             .child(self.tr(
-                                "护眼与动效已移至「阅读空间」",
-                                "Eye comfort & motion moved to Spaces",
+                                "暖光与动效已移至「阅读空间」",
+                                "Warm light & motion moved to Spaces",
                             )),
                     )
                     .child(
@@ -49,7 +49,7 @@ impl ReadingApp {
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(
-                                "昼夜节律、护眼暖光滤镜与减少动态开关现在位于「偏好设置 → 阅读空间」，在线书源 UA 联系方式也在那里。",
+                                "昼夜节律、暖光滤镜与减少动态开关现在位于「偏好设置 → 阅读空间」，在线书源 UA 联系方式也在那里。",
                                 "Daylight rhythm, warm tint, reduced motion, and the online source UA contact now live in Preferences → Spaces.",
                             )),
                     ),
@@ -79,7 +79,7 @@ impl ReadingApp {
             )
     }
 
-    /// 护眼开关行：与 `render_switch_setting_row` 相同的既有视觉语言，但以 Button 承载，
+    /// 暖光开关行：与 `render_switch_setting_row` 相同的既有视觉语言，但以 Button 承载，
     /// 让这三个控件进入 Tab 顺序并支持 Enter / Space 激活。
     #[allow(clippy::too_many_arguments)]
     fn comfort_switch_row(
@@ -1064,9 +1064,6 @@ impl ReadingApp {
             .into_any_element()
     }
 
-    /// 偏好设置 → 阅读空间：护眼与动效开关 + 在线书源 UA 联系方式。
-    ///
-    /// 与 `settings_reading_card` 同属「阅读空间」流程，排在它之后，保证滚动到底即可触达。
     /// 偏好设置 → 阅读空间：阅读记录的三项指标开关 + 书海窗景的节气换季。
     /// 每一项单独可关（R01 #2）；阅读速度默认关闭；关闭后阅读记录里显示「这一项已关闭」。
     fn settings_metrics_card(&self, cx: &Context<Self>) -> AnyElement {
@@ -1173,6 +1170,8 @@ impl ReadingApp {
             .into_any_element()
     }
 
+    /// 偏好设置 → 阅读空间：暖光与动效开关 + 在线书源 UA 联系方式。
+    /// 与 `settings_reading_card` 同属「阅读空间」流程，排在它之后，保证滚动到底即可触达。
     fn settings_comfort_card(&self, cx: &Context<Self>) -> AnyElement {
         let t = self.theme();
         let is_dark = self.is_dark();
@@ -1196,7 +1195,7 @@ impl ReadingApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.accent)))
-                            .child(self.tr("护眼与动效", "Eye comfort & motion")),
+                            .child(self.tr("暖光与动效", "Warm light & motion")),
                     )
                     .child(
                         div()
@@ -1233,7 +1232,7 @@ impl ReadingApp {
                     ))
                     .child(self.comfort_switch_row(
                         "toggle-warm-filter",
-                        self.tr("护眼暖光滤镜", "Warm Eye-Care Tint"),
+                        self.tr("暖光滤镜", "Warm Tint"),
                         self.tr(
                             "在阅读页与全屏模式下叠加低饱和琥珀柔光，夜间久读更舒适。",
                             "Adds a soft low-glare amber veil across the reading stage at night.",

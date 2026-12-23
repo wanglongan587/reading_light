@@ -582,27 +582,70 @@ impl Database {
         Ok(hits)
     }
 
-    /// Aggregates reading sessions for a given `YYYY-MM` month for the anti-anxiety glow calendar.
-    pub fn monthly_reading_summary(&self, year_month: &str) -> Result<MonthlyReadingSummary> {
-        let prefix = format!("{year_month}-%");
-        let mut stmt = self.conn.prepare(
-            "SELECT date, SUM(minutes)
-             FROM reading_sessions
-             WHERE date LIKE ?1
-             GROUP BY date
-             ORDER BY date ASC",
-        )?;
-        let mut daily = Vec::new();
-        let mut total = 0u32;
-        for row in stmt.query_map(params![prefix], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
-        })? {
-            let (date, mins) = row?;
-            if mins > 0 {
-                total = total.saturating_add(mins);
-                daily.push((date, mins));
+    /// 本库里「尚未翻开」的示范书 id（DESIGN §3.1 v2.5）。
+    /// 与 `journey::unopened_demo_book_ids` 同口径；`books.book_json` 不带划线，
+    /// 划线用 `highlights` 表的计数补齐。解析不了的书按「已翻开」处理，不误删真实记录。
+    fn unopened_demo_book_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut highlight_counts: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT book_id, COUNT(*) FROM highlights GROUP BY book_id")?;
+            for row in stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })? {
+                let (book_id, count) = row?;
+                highlight_counts.insert(book_id, count);
             }
         }
+        let mut ids = std::collections::HashSet::new();
+        let mut stmt = self.conn.prepare("SELECT id, book_json FROM books")?;
+        for row in stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (id, json) = row?;
+            let Ok(book) = serde_json::from_str::<Book>(&json) else {
+                continue;
+            };
+            let has_highlights = highlight_counts.get(&id).copied().unwrap_or(0) > 0;
+            if crate::journey::demo_book_is_unopened_with(&book, has_highlights) {
+                ids.insert(id);
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Aggregates reading sessions for a given `YYYY-MM` month for the anti-anxiety glow calendar.
+    /// DESIGN §3.1 v2.5：尚未翻开的示范书不进月度静读日历；一旦翻开就按普通书计入。
+    pub fn monthly_reading_summary(&self, year_month: &str) -> Result<MonthlyReadingSummary> {
+        let prefix = format!("{year_month}-%");
+        let unopened = self.unopened_demo_book_ids()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT date, book_id, minutes
+             FROM reading_sessions
+             WHERE date LIKE ?1
+             ORDER BY date ASC",
+        )?;
+        let mut daily: BTreeMap<String, u32> = BTreeMap::new();
+        for row in stmt.query_map(params![prefix], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                session_u32(row, 2)?,
+            ))
+        })? {
+            let (date, book_id, minutes) = row?;
+            if book_id.as_deref().is_some_and(|id| unopened.contains(id)) {
+                continue;
+            }
+            let entry = daily.entry(date).or_insert(0);
+            *entry = entry.saturating_add(minutes);
+        }
+        let daily: Vec<(String, u32)> = daily.into_iter().filter(|(_, mins)| *mins > 0).collect();
+        let total = daily
+            .iter()
+            .fold(0u32, |acc, (_, mins)| acc.saturating_add(*mins));
         Ok(MonthlyReadingSummary {
             year_month: year_month.to_owned(),
             total_minutes: total,
@@ -1106,6 +1149,156 @@ mod tests {
         let inverted = db.session_window("2026-12-16", "2026-12-14").unwrap();
         assert!(inverted.sessions.is_empty());
         assert_eq!(inverted.total_minutes, 0);
+    }
+
+    /// 随程序附带的示范短篇（与 `journey::is_bundled_demo_book` 同口径）。
+    fn demo_book(id: &str) -> Book {
+        Book {
+            id: id.into(),
+            title: "在林间，慢慢来".into(),
+            author: "微光阅读 · 原创示例".into(),
+            format: "epub".into(),
+            imported_at: "2026-12-01T00:00:00Z".into(),
+            cover: None,
+            location: None,
+            bookmarks: vec![],
+            highlights: vec![],
+            progress: None,
+            chapter: None,
+            encoding: None,
+            updated_at: None,
+            companion: None,
+            shelf_status: None,
+            tags: vec![],
+            finished_at: None,
+            finish_letter: None,
+            completion_ticket_no: None,
+            total_reading_minutes: 0,
+            source: None,
+        }
+    }
+
+    fn own_book(id: &str) -> Book {
+        Book {
+            title: "自己的书".into(),
+            author: "某位作者".into(),
+            ..demo_book(id)
+        }
+    }
+
+    fn session_on(id: &str, book_id: &str, date: &str, minutes: u32) -> ReadingSession {
+        ReadingSession {
+            id: id.into(),
+            book_id: Some(book_id.into()),
+            date: date.into(),
+            minutes,
+            recorded_at: format!("{date}T21:00:00Z"),
+            ..session("unused", date, minutes, 0, "read")
+        }
+    }
+
+    /// DESIGN §3.1 v2.5：尚未翻开的示范书不进月度静读日历。
+    #[test]
+    fn unopened_demo_book_sessions_stay_out_of_the_monthly_calendar() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("glow.db")).unwrap();
+        let state = State {
+            books: vec![demo_book("demo"), own_book("own")],
+            reading_sessions: vec![
+                session_on("demo-1", "demo", "2026-12-14", 25),
+                session_on("own-1", "own", "2026-12-14", 30),
+                session_on("demo-2", "demo", "2026-12-20", 40),
+            ],
+            ..State::default()
+        };
+        db.save_state(&state).unwrap();
+
+        let monthly = db.monthly_reading_summary("2026-12").unwrap();
+        assert_eq!(monthly.total_minutes, 30, "未翻开示范书的会话不得计入");
+        assert_eq!(monthly.active_days, 1);
+        assert_eq!(
+            monthly.daily_minutes,
+            vec![("2026-12-14".to_owned(), 30)],
+            "只剩读者自己那本书的会话"
+        );
+    }
+
+    /// 真正翻开之后（有真实阅读位置）照常计入。
+    #[test]
+    fn opened_demo_book_sessions_count_in_the_monthly_calendar() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("glow.db")).unwrap();
+        let mut demo = demo_book("demo");
+        demo.location = Some(crate::model::Location {
+            book_id: "demo".into(),
+            cfi: "epubcfi(/6/2!/4/6/1:0)".into(),
+        });
+        let state = State {
+            books: vec![demo],
+            reading_sessions: vec![
+                session_on("demo-1", "demo", "2026-12-14", 25),
+                session_on("demo-2", "demo", "2026-12-20", 40),
+            ],
+            ..State::default()
+        };
+        db.save_state(&state).unwrap();
+
+        let monthly = db.monthly_reading_summary("2026-12").unwrap();
+        assert_eq!(monthly.total_minutes, 65);
+        assert_eq!(monthly.active_days, 2);
+        assert_eq!(
+            monthly.daily_minutes,
+            vec![("2026-12-14".to_owned(), 25), ("2026-12-20".to_owned(), 40)]
+        );
+    }
+
+    /// 划线存在 `highlights` 表里（不在 `book_json` 里）：示范书只要真划过线就算翻开了。
+    #[test]
+    fn demo_book_with_a_real_highlight_counts_as_opened_in_the_monthly_calendar() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("glow.db")).unwrap();
+        let mut demo = demo_book("demo");
+        demo.highlights = vec![Highlight {
+            id: "h1".into(),
+            text: "一句。".into(),
+            cfi: "epubcfi(/6/2!/4/6/1:20)".into(),
+            created_at: "2026-12-14T09:00:00Z".into(),
+            color: None,
+            note: None,
+        }];
+        let state = State {
+            books: vec![demo],
+            reading_sessions: vec![session_on("demo-1", "demo", "2026-12-14", 25)],
+            ..State::default()
+        };
+        db.save_state(&state).unwrap();
+
+        let monthly = db.monthly_reading_summary("2026-12").unwrap();
+        assert_eq!(monthly.total_minutes, 25, "真划过线的示范书照常计入");
+        assert_eq!(monthly.active_days, 1);
+    }
+
+    /// 没有归属书的会话（`book_id` 为 NULL）与已删书留下的孤儿会话照常计入，不被误删。
+    #[test]
+    fn sessions_without_a_book_or_with_a_missing_book_still_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open(&dir.path().join("glow.db")).unwrap();
+        let state = State {
+            books: vec![],
+            reading_sessions: vec![
+                ReadingSession {
+                    book_id: None,
+                    ..session_on("orphan", "gone", "2026-12-14", 20)
+                },
+                session_on("missing", "gone", "2026-12-15", 10),
+            ],
+            ..State::default()
+        };
+        db.save_state(&state).unwrap();
+
+        let monthly = db.monthly_reading_summary("2026-12").unwrap();
+        assert_eq!(monthly.total_minutes, 30);
+        assert_eq!(monthly.active_days, 2);
     }
 
     #[test]

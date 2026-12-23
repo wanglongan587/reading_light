@@ -143,10 +143,16 @@ pub fn is_bundled_demo_book(book: &Book) -> bool {
 /// 示范书是否「尚未真正翻开」：没有真实阅读位置、进度、划线，也没有读完。
 /// DESIGN §3.1 v2.5：翻开之前不计入阅读史、旅程与任何统计；一旦翻开就按普通书处理。
 pub fn demo_book_is_unopened(book: &Book) -> bool {
+    demo_book_is_unopened_with(book, !book.highlights.is_empty())
+}
+
+/// 与 [`demo_book_is_unopened`] 同口径，但划线由调用方告知：数据库侧的 `books.book_json`
+/// 不带划线（划线在 `highlights` 表里），月度静读日历按该表的计数补齐这一项。
+pub fn demo_book_is_unopened_with(book: &Book, has_highlights: bool) -> bool {
     is_bundled_demo_book(book)
         && book.location.is_none()
         && book.progress.is_none()
-        && book.highlights.is_empty()
+        && !has_highlights
         && book.finished_at.is_none()
 }
 
