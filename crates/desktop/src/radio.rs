@@ -1570,7 +1570,25 @@ enum RadioCommand {
     Resume,
     Stop,
     SetVolume(f32),
+    SetMuted(bool),
     NextSegment,
+}
+
+/// Volume the sinks get: true silence while muted, the remembered level otherwise. Every sink
+/// creation site and both setters go through this one rule, so a station change can never undo a
+/// mute that was applied while the previous station was playing.
+fn effective_radio_volume(volume: f32, muted: bool) -> f32 {
+    if muted { 0.0 } else { volume }
+}
+
+/// Voice sink level: unchanged (`(vol * 1.12).clamp(0.08, 1.0)`) for every audible volume, and a
+/// real 0 when the stage is muted (the clamp floor would leave the host voice at 8 %).
+fn voice_sink_volume(vol: f32) -> f32 {
+    if vol <= 0.0 {
+        0.0
+    } else {
+        (vol * 1.12).clamp(0.08, 1.0)
+    }
 }
 
 struct SharedRadioStatus {
@@ -1762,6 +1780,12 @@ impl RadioPlayer {
             .send(RadioCommand::SetVolume(volume.clamp(0.05, 1.0)));
     }
 
+    /// True mute: the sinks get 0.0 while the remembered volume stays where it was, so unmuting
+    /// restores it. Goes through the same command queue as `set_volume`.
+    pub fn set_muted(&self, muted: bool) {
+        let _ = self.cmd_tx.send(RadioCommand::SetMuted(muted));
+    }
+
     pub fn next_segment(&self) {
         let _ = self.cmd_tx.send(RadioCommand::NextSegment);
     }
@@ -1820,7 +1844,7 @@ impl ActivePlayback {
     fn set_volume(&self, vol: f32) {
         self.primary_sink.set_volume(vol);
         if let Some(vs) = &self.voice_sink {
-            vs.set_volume((vol * 1.12).clamp(0.08, 1.0));
+            vs.set_volume(voice_sink_volume(vol));
         }
     }
 
@@ -1904,7 +1928,7 @@ fn start_bed_playback(
     let primary_sink = rodio::Sink::try_new(&handle)?;
     let voice_sink = rodio::Sink::try_new(&handle)?;
     primary_sink.set_volume(volume);
-    voice_sink.set_volume((volume * 1.12).clamp(0.08, 1.0));
+    voice_sink.set_volume(voice_sink_volume(volume));
 
     if with_static {
         primary_sink.append(TuningStaticSource::new(340));
@@ -1949,6 +1973,8 @@ fn radio_worker_loop(
     let mut active_playback: Option<ActivePlayback> = None;
     let mut current_station: Option<RadioStation> = None;
     let mut volume = 0.72_f32;
+    let mut remembered_volume = volume;
+    let mut muted = false;
     let mut paused = false;
     let mut host_voice = tts::VOICES[0].id.to_owned();
     let mut tts_config = tts::TtsRuntimeConfig::default();
@@ -2012,7 +2038,15 @@ fn radio_worker_loop(
                     });
                 }
                 RadioCommand::SetVolume(vol) => {
-                    volume = vol;
+                    remembered_volume = vol;
+                    volume = effective_radio_volume(remembered_volume, muted);
+                    if let Some(pb) = &active_playback {
+                        pb.set_volume(volume);
+                    }
+                }
+                RadioCommand::SetMuted(next_muted) => {
+                    muted = next_muted;
+                    volume = effective_radio_volume(remembered_volume, muted);
                     if let Some(pb) = &active_playback {
                         pb.set_volume(volume);
                     }
@@ -2079,7 +2113,8 @@ fn radio_worker_loop(
                     paused_flag.store(false, Ordering::SeqCst);
                     audio_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
                     telemetry.publish_zero();
-                    volume = next_vol;
+                    remembered_volume = next_vol;
+                    volume = effective_radio_volume(remembered_volume, muted);
                     host_voice = next_voice;
                     tts_config = next_tts_config;
                     paused = false;
@@ -2116,7 +2151,11 @@ fn radio_worker_loop(
                                     .ok()
                                     .and_then(|(s, h)| {
                                         rodio::Sink::try_new(&h).ok().map(|sink| {
-                                            sink.set_volume((volume * 0.82).clamp(0.08, 0.75));
+                                            sink.set_volume(if volume <= 0.0 {
+                                                0.0
+                                            } else {
+                                                (volume * 0.82).clamp(0.08, 0.75)
+                                            });
                                             sink.append(TuningStaticSource::new(420));
                                             (s, sink)
                                         })
@@ -3152,5 +3191,21 @@ mod tests {
         }
         let (snap_v, _) = tel.snapshot();
         assert!(snap_v[5].is_finite() && (0.0..=1.0).contains(&snap_v[5]));
+    }
+
+    /// 真静音（DESIGN §7.1 可选变体 `set_muted`）：muted 时每个 sink 拿到 0.0，取消静音后恢复
+    /// 记住的音量；muted=false 的路径与改动前逐字一致。
+    #[test]
+    fn muted_sinks_get_zero_and_unmuting_restores_the_remembered_volume() {
+        assert_eq!(effective_radio_volume(0.72, true), 0.0);
+        assert_eq!(effective_radio_volume(0.72, false), 0.72);
+
+        // 语音 sink：静音必须是真正的 0，而不是 clamp 下限 0.08（那正是第五轮拒绝的假静音）。
+        assert_eq!(voice_sink_volume(0.0), 0.0);
+
+        // 回归：非静音路径与改动前完全一致。
+        assert_eq!(voice_sink_volume(0.72), (0.72_f32 * 1.12).clamp(0.08, 1.0));
+        assert_eq!(voice_sink_volume(0.05), 0.08);
+        assert_eq!(voice_sink_volume(1.0), 1.0);
     }
 }

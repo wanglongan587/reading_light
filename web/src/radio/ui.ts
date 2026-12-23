@@ -73,6 +73,10 @@ const TOOLBAR_MASK_FLOOR_BRIGHT = 0.62;
 const DIAL_WHEEL_COMMIT_MS = 150;
 /** Global ArrowUp / ArrowDown volume step (5 %). */
 const VOLUME_KEY_STEP = 0.05;
+/** Mask alpha the top pills / pure-glow pill / entry hint have always used on the dark stages. */
+const PILL_MASK_FLOOR_PROCEDURAL = 0.54;
+/** Muted: the slider parks at its minimum and both the readout and the value text say 0 %. */
+const MUTED_SLIDER_VALUE = '0.05';
 
 /**
  * Lane-local strings for the controls this lane added (the shared copy table in
@@ -86,6 +90,10 @@ const RADIO_LOCAL_COPY: Record<
     lyricReasonOffline: string;
     lyricReasonEmpty: string;
     volumeAnnouncement: (pct: number) => string;
+    mute: string;
+    unmute: string;
+    announcedMuted: string;
+    announcedUnmuted: string;
   }
 > = {
   'zh-CN': {
@@ -94,6 +102,10 @@ const RADIO_LOCAL_COPY: Record<
     lyricReasonOffline: '离线中，金句暂不更新。',
     lyricReasonEmpty: '这一台暂时没有可显示的段落。',
     volumeAnnouncement: (pct) => `音量 ${pct}%`,
+    mute: '静音',
+    unmute: '取消静音',
+    announcedMuted: '已静音',
+    announcedUnmuted: '已取消静音',
   },
   'en-US': {
     lyricHold: 'Keep the current line',
@@ -101,6 +113,10 @@ const RADIO_LOCAL_COPY: Record<
     lyricReasonOffline: 'Offline, so the line stays as it is.',
     lyricReasonEmpty: 'This station has no line to show right now.',
     volumeAnnouncement: (pct) => `Volume ${pct}%`,
+    mute: 'Mute',
+    unmute: 'Unmute',
+    announcedMuted: 'Muted',
+    announcedUnmuted: 'Unmuted',
   },
 };
 
@@ -253,6 +269,8 @@ export class RadioUiController {
   private backdropLuma: number | null = null;
   private backdropLumaObserver: MutationObserver | null = null;
   private lastAnnounced = '';
+  /** Host-owned mute (`state.muted`); flipped optimistically and corrected by the next sync. */
+  private muted = false;
   private dialHintDismissed = false;
   private dialHintWanted = false;
   private dialHintTimer: number | undefined;
@@ -283,6 +301,8 @@ export class RadioUiController {
   private readonly fmReadout = document.getElementById('fm-readout')!;
   private readonly volumeSlider = document.getElementById('volume-slider') as HTMLInputElement;
   private readonly volumeReadout = document.getElementById('volume-readout')!;
+  private readonly volumeWrap = document.getElementById('volume-wrap')!;
+  private readonly btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
   private readonly toastRegion = document.getElementById('toast-region')!;
   private readonly srLive = document.getElementById('sr-live')!;
   private readonly sleepHint = document.getElementById('sleep-hint')!;
@@ -473,7 +493,7 @@ export class RadioUiController {
   }
 
   /**
-   * The top clock only ticks while the stage is live: parked, hidden or frozen (静帧护眼) it stops,
+   * The top clock only ticks while the stage is live: parked, hidden or frozen (静帧暖光) it stops,
    * so a frozen stage has no self-updating text left (WCAG 2.2.2).
    */
   private syncClockTimer(): void {
@@ -494,7 +514,7 @@ export class RadioUiController {
     }
   }
 
-  /** 静帧护眼 freezes the stage; the chrome follows so nothing keeps moving on its own. */
+  /** 静帧暖光 freezes the stage; the chrome follows so nothing keeps moving on its own. */
   private applyFrozenState(): void {
     this.root.dataset.frozen = this.frozen ? 'true' : 'false';
     this.syncClockTimer();
@@ -549,6 +569,25 @@ export class RadioUiController {
   }
 
   /**
+   * Computed text and icon colours of the top pills, the pure-glow pill and the entry hint. The
+   * pills carry labels (body text) and glyphs, and every descendant can override the inherited
+   * colour, so every node inside those surfaces is read.
+   */
+  private pillTextColors(): string[] {
+    const colors = new Set<string>();
+    const roots = Array.from(
+      document.querySelectorAll<HTMLElement>('.top-btn, #pure-glow-pill, #entry-ritual-hint'),
+    );
+    for (const root of roots) {
+      for (const el of [root, ...Array.from(root.querySelectorAll<HTMLElement>('*'))]) {
+        const color = window.getComputedStyle(el).color;
+        if (color) colors.add(color);
+      }
+    }
+    return [...colors];
+  }
+
+  /**
    * The 词卡透光 slider owns the card density; this floor owns readability. On the procedural
    * (near-black) stages it stays at the historical recipe. Behind a station artwork or a custom
    * picture it rises to whatever keeps every text colour on the card at 4.5:1 against the measured
@@ -577,6 +616,18 @@ export class RadioUiController {
       ? Math.min(CARD_MASK_MAX, Math.max(TOOLBAR_MASK_FLOOR_BRIGHT, solvedToolbar))
       : TOOLBAR_MASK_FLOOR_PROCEDURAL;
     this.root.style.setProperty('--toolbar-glass-floor', toolbarFloor.toFixed(3));
+
+    // Top pills / pure-glow pill / entry hint: same solver, same 3:1 necessary-graphics target and
+    // the same bright-backdrop minimum (R08 §2: 0.54 left a white label short of 3:1 on a bright
+    // picture and only survived on its text-shadow).
+    const solvedPills =
+      mediaBackdrop && this.backdropLuma !== null
+        ? requiredToolbarMaskAlpha(this.backdropLuma, this.pillTextColors())
+        : PILL_MASK_FLOOR_PROCEDURAL;
+    const pillFloor = mediaBackdrop
+      ? Math.min(CARD_MASK_MAX, Math.max(TOOLBAR_MASK_FLOOR_BRIGHT, solvedPills))
+      : PILL_MASK_FLOOR_PROCEDURAL;
+    this.root.style.setProperty('--pill-glass-floor', pillFloor.toFixed(3));
   }
 
   public syncStations(stations: RadioStationSummary[]): void {
@@ -668,9 +719,15 @@ export class RadioUiController {
     }
 
     const vol = clamp(state.volume, 0.05, 1.0);
-    this.volumeSlider.value = vol.toFixed(2);
-    this.volumeReadout.textContent = `${Math.round(vol * 100)}%`;
-    this.syncVolumeValueText(vol);
+    this.muted = state.muted === true;
+    this.applyMuteChrome();
+    if (this.muted) {
+      this.showMutedVolume();
+    } else {
+      this.volumeSlider.value = vol.toFixed(2);
+      this.volumeReadout.textContent = `${Math.round(vol * 100)}%`;
+      this.syncVolumeValueText(vol);
+    }
     this.syncSleepHint(state);
 
     this.syncVisualControls(state.visual, this.lampColor, this.lampMode, Boolean(state.custom_bg_url));
@@ -749,6 +806,7 @@ export class RadioUiController {
     document.getElementById('fm-ribbon')?.setAttribute('aria-label', copy.fmRibbonLabel);
     this.fmDial.setAttribute('aria-label', copy.fmSliderLabel);
     this.volumeSlider.setAttribute('aria-label', copy.volumeLabel);
+    this.applyMuteChrome();
 
     for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-i18n-text]'))) {
       const key = el.dataset.i18nText as keyof typeof copy | undefined;
@@ -919,7 +977,7 @@ export class RadioUiController {
     if (text === this.lastLyricText) return;
     this.lastLyricText = text;
     if (this.frozen) {
-      // 静帧护眼 is a WCAG 2.2.2 pause: the line still changes, but instantly — no debounce window
+      // 静帧暖光 is a WCAG 2.2.2 pause: the line still changes, but instantly — no debounce window
       // and no card transition (see html[data-frozen] in radio.css).
       this.pendingLyricText = null;
       if (this.lyricTimer !== undefined) {
@@ -1225,6 +1283,8 @@ export class RadioUiController {
 
     this.btnDismissEntryHint.addEventListener('click', () => this.dismissEntryHint());
 
+    this.btnMute.addEventListener('click', () => this.toggleMuted());
+
     this.btnLyricHold.addEventListener('click', () => {
       this.lyricHold = !this.lyricHold;
       this.saveFxPrefs();
@@ -1500,6 +1560,11 @@ export class RadioUiController {
     });
     this.volumeSlider.addEventListener('change', () => {
       const vol = clamp(Number(this.volumeSlider.value), 0.05, 1.0);
+      // Adjusting the volume cancels the mute and adopts the new level (host side does the same).
+      if (this.muted) {
+        this.muted = false;
+        this.applyMuteChrome();
+      }
       this.callbacks.onEmit({ kind: 'set_volume', volume: vol });
     });
   }
@@ -1945,6 +2010,14 @@ export class RadioUiController {
         return;
       }
 
+      // M mutes the stage (DESIGN §6.4). It is a state, not a volume: the host keeps the
+      // remembered level and the sinks go to 0.
+      if ((event.key === 'm' || event.key === 'M') && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        this.toggleMuted();
+        return;
+      }
+
       // Mineradio-style effect hotkeys: [ ] cycle presets, G toggles glass dispersion
       if (!event.ctrlKey && !event.metaKey && !event.altKey && (event.key === '[' || event.key === ']')) {
         event.preventDefault();
@@ -2012,27 +2085,69 @@ export class RadioUiController {
 
   /** Global ArrowUp / ArrowDown: same clamp and same event as the volume slider itself. */
   private nudgeVolume(delta: number): void {
-    const current = clamp(Number(this.volumeSlider.value), 0.05, 1.0);
-    const next = clamp(Math.round((current + delta) * 100) / 100, 0.05, 1.0);
+    // While muted the slider parks at its minimum, so the step has to start from the level the
+    // host remembers; unmuting then returns to that level plus the step.
+    const base =
+      this.muted && this.state
+        ? clamp(this.state.volume, 0.05, 1.0)
+        : clamp(Number(this.volumeSlider.value), 0.05, 1.0);
+    const next = clamp(Math.round((base + delta) * 100) / 100, 0.05, 1.0);
     this.volumeSlider.value = next.toFixed(2);
     this.volumeReadout.textContent = `${Math.round(next * 100)}%`;
     this.syncVolumeValueText(next);
     this.syncRangeVisuals();
+    if (this.muted) {
+      this.muted = false;
+      this.applyMuteChrome();
+    }
     this.callbacks.onEmit({ kind: 'set_volume', volume: next });
     const copy = RADIO_LOCAL_COPY[this.locale] ?? RADIO_LOCAL_COPY['zh-CN'];
     this.announce(copy.volumeAnnouncement(Math.round(next * 100)));
   }
 
+  /** Mute is a state, not a volume: the button says so and the volume row is marked as muted. */
+  private applyMuteChrome(): void {
+    const copy = RADIO_LOCAL_COPY[this.locale] ?? RADIO_LOCAL_COPY['zh-CN'];
+    const label = this.muted ? copy.unmute : copy.mute;
+    this.btnMute.setAttribute('aria-pressed', String(this.muted));
+    this.btnMute.setAttribute('aria-label', label);
+    this.btnMute.title = label;
+    this.volumeWrap.dataset.muted = String(this.muted);
+  }
+
+  /** Muted: the slider parks at its minimum and both the readout and the value text say 0 %. */
+  private showMutedVolume(): void {
+    this.volumeSlider.value = MUTED_SLIDER_VALUE;
+    this.volumeReadout.textContent = '0%';
+    this.syncVolumeValueText(0);
+  }
+
+  private toggleMuted(): void {
+    const next = !this.muted;
+    this.muted = next;
+    this.applyMuteChrome();
+    if (next) {
+      this.showMutedVolume();
+    } else {
+      const vol = clamp(this.state?.volume ?? Number(this.volumeSlider.value), 0.05, 1.0);
+      this.volumeSlider.value = vol.toFixed(2);
+      this.volumeReadout.textContent = `${Math.round(vol * 100)}%`;
+      this.syncVolumeValueText(vol);
+    }
+    this.syncRangeVisuals();
+    this.emitMuted(next);
+    const copy = RADIO_LOCAL_COPY[this.locale] ?? RADIO_LOCAL_COPY['zh-CN'];
+    this.announce(next ? copy.announcedMuted : copy.announcedUnmuted);
+  }
+
   /**
-   * The one place that will send the mute state once the host grows an optional `set_muted` event
-   * (DESIGN §7.1: optional variant, omitted by default, old hosts ignore it). Not wired to any key
-   * yet: the frozen v1 bridge only carries `set_volume`, and the host clamps volume to >= 0.05, so
-   * a "mute" that merely drops the volume to 5 % would still be audible and would lie in the UI.
-   * TODO(native lane, see docs/lanes/radio.md 「需要别人配合」): emit `{ kind: 'set_muted', muted }`
-   * here and bind `M` to it.
+   * The one place that sends the mute state: the optional `set_muted` bridge variant (DESIGN §7.1:
+   * never sent by an old page, dropped whole by an old host). The frozen v1 bridge also carries
+   * `set_volume`, but the host clamps volume to >= 0.05, so a mute built on it would still be
+   * audible and would lie in the UI.
    */
-  private emitMuted(_muted: boolean): void {
-    // Intentionally empty until the optional bridge variant exists.
+  private emitMuted(muted: boolean): void {
+    this.callbacks.onEmit({ kind: 'set_muted', muted });
   }
 
   private announce(message: string): void {

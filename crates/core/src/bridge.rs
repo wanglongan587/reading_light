@@ -426,6 +426,11 @@ pub struct RadioBridgeState {
     pub lamp_color: String,
     pub lamp_mode: String,
     pub volume: f32,
+    /// Optional: `None` when the host does not know about mute (old host), `Some(true)` while the
+    /// stage is muted. `volume` keeps the remembered level in both cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub muted: Option<bool>,
     pub pure_glow: bool,
     pub sidebar_hidden: bool,
     pub can_back_to_reader: bool,
@@ -512,6 +517,12 @@ pub enum RadioBridgeEvent {
     },
     SetVolume {
         volume: f32,
+    },
+    /// Optional variant (DESIGN §7.1): never sent by an old page, and an old host drops the whole
+    /// event because `parse_radio_event` rejects the unknown `kind`. `set_volume` cannot express
+    /// silence because the host clamps volume to 0.05..=1.0.
+    SetMuted {
+        muted: bool,
     },
     SetLamp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -772,6 +783,7 @@ pub fn parse_radio_event(input: &str, session: &str) -> Result<RadioBridgeEventE
         "tune_station" | "toggle_favorite" => &["kind", "station_id"],
         "tune_mhz" => &["kind", "mhz"],
         "set_volume" => &["kind", "volume"],
+        "set_muted" => &["kind", "muted"],
         "set_lamp" => &["kind", "color", "mode"],
         "update_visual" => &["kind", "params"],
         "save_visual_slot" => &["kind", "index", "name"],
@@ -834,6 +846,7 @@ pub fn parse_radio_event(input: &str, session: &str) -> Result<RadioBridgeEventE
                 "无效音量"
             );
         }
+        RadioBridgeEvent::SetMuted { .. } => {}
         RadioBridgeEvent::SetLamp { color, mode } => {
             ensure!(
                 color
@@ -1339,6 +1352,7 @@ mod tests {
                     lamp_color: "amber".into(),
                     lamp_mode: "audio".into(),
                     volume: 0.72,
+                    muted: None,
                     pure_glow: false,
                     sidebar_hidden: false,
                     can_back_to_reader: true,
@@ -1356,6 +1370,7 @@ mod tests {
         };
         let cmd_json = serde_json::to_string(&cmd_env).unwrap();
         assert!(!cmd_json.contains("\"font_url\""));
+        assert!(!cmd_json.contains("\"muted\""));
         let cmd_roundtrip: RadioBridgeCommandEnvelope = serde_json::from_str(&cmd_json).unwrap();
         assert_eq!(cmd_roundtrip, cmd_env);
 
@@ -1399,6 +1414,7 @@ mod tests {
                 station_id: "lofi-rain".into(),
             },
             RadioBridgeEvent::SetVolume { volume: 0.8 },
+            RadioBridgeEvent::SetMuted { muted: true },
             RadioBridgeEvent::SetLamp {
                 color: Some("ember".into()),
                 mode: None,
@@ -1577,5 +1593,50 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// 可选变体 `set_muted`（DESIGN §7.1 三条件之一）：旧正文不发，旧宿主 `parse_radio_event`
+    /// 拒收未知 `kind` 后整条丢弃；`RadioBridgeState.muted` / `RadioSettings.muted` 缺省不传，
+    /// 旧状态与旧 `state.json` 读回来仍然可用。
+    #[test]
+    fn radio_mute_stays_optional_in_both_directions() {
+        let parsed = parse_radio_event(
+            r#"{"version":1,"session":"radio-s1","request_id":1,"kind":"set_muted","muted":true}"#,
+            "radio-s1",
+        )
+        .unwrap();
+        assert_eq!(parsed.event, RadioBridgeEvent::SetMuted { muted: true });
+
+        // 缺 `muted`、多余字段、错类型一律拒收（等同旧宿主丢弃无法解析的事件）。
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":2,"kind":"set_muted"}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":3,"kind":"set_muted","muted":true,"volume":0.5}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_radio_event(
+                r#"{"version":1,"session":"radio-s1","request_id":4,"kind":"set_muted","muted":"yes"}"#,
+                "radio-s1"
+            )
+            .is_err()
+        );
+
+        // 旧 `state.json` 没有 `muted`：读回 false，记住的音量不变。
+        let legacy: crate::model::RadioSettings =
+            serde_json::from_str(r#"{"volume":0.4,"lamp_color":"amber"}"#).unwrap();
+        assert!(!legacy.muted);
+        assert_eq!(legacy.volume, 0.4);
+        let muted: crate::model::RadioSettings =
+            serde_json::from_str(r#"{"volume":0.4,"muted":true}"#).unwrap();
+        assert!(muted.muted);
     }
 }

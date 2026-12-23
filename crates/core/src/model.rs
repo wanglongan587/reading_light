@@ -1145,6 +1145,10 @@ pub struct RadioSettings {
     /// "audio" | "breathe_478" | "steady"
     pub lamp_mode: String,
     pub volume: f32,
+    /// True mute (DESIGN §7.1 optional `set_muted` event). `volume` keeps the remembered level,
+    /// so unmuting restores it; an old `state.json` without this field reads back as `false`.
+    #[serde(default)]
+    pub muted: bool,
     pub favorites: Vec<String>,
     pub custom_stations: Vec<CustomRadioStation>,
     /// Local machine audio folder for the personal tape station (never synced).
@@ -1165,6 +1169,7 @@ impl Default for RadioSettings {
             lamp_color: "amber".into(),
             lamp_mode: "audio".into(),
             volume: 0.72,
+            muted: false,
             favorites: vec!["glow-night-talk".into(), "lofi-rain".into()],
             custom_stations: vec![],
             local_audio_folder: None,
