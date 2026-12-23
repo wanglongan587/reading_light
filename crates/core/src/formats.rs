@@ -1468,7 +1468,7 @@ pub fn pdf_to_epub(bytes: &[u8], fallback_title: &str) -> Result<NormalizedEpub>
         String::new()
     };
     let reflow_preface = format!(
-        "<p><em>PDF 护眼重排 · 原稿共 {total_pages} 页{col_note}（已自动去除多余白边与重复页眉页脚，适配暖光纸面、划线与听书）</em></p><hr/>"
+        "<p><em>PDF 版面重排 · 原稿共 {total_pages} 页{col_note}（已自动去除多余白边与重复页眉页脚，适配暖光纸面、划线与听书）</em></p><hr/>"
     );
 
     let detected_headings = page_blocks

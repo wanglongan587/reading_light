@@ -191,7 +191,7 @@ const ZH_COPY: RadioCopy = {
   sleepEndingHint: '还有一分钟就要安静了 · 定时关闭后不会自动续播',
   sleepExtend: '再听 15 分钟',
   dialHint: '←/→ 调频 ±0.1 MHz · PageUp/PageDown 跳台 · Home/End 到频段两端',
-  freezeFrame: '静帧护眼',
+  freezeFrame: '定格画面',
   unfreezeFrame: '恢复动态',
   pureGlowEnter: '纯享微光',
   pureGlowExit: '退出纯享',
