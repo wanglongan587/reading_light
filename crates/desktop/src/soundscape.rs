@@ -13,6 +13,74 @@ const CHANNELS: u16 = 2;
 const FADE_IN_SECONDS: f64 = 0.35;
 const FADE_OUT_SECONDS: f64 = 0.26;
 
+/// TTS ducking target in dB (DESIGN §8 第 18 项).
+pub const DUCK_GAIN_DB: f32 = -12.0;
+/// Linear ducking floor: the soundscape sits at [`DUCK_GAIN_DB`] while a book is read.
+pub fn duck_gain() -> f32 {
+    10f32.powf(DUCK_GAIN_DB / 20.0)
+}
+/// Attack ramp: the soundscape takes this long to fall from unity to [`duck_gain`].
+pub const DUCK_ATTACK_MS: u64 = 600;
+/// Hold: after the duck request is withdrawn the soundscape stays down this long, so a
+/// pause between two sentences does not pull the bed away and bounce it back.
+pub const DUCK_HOLD_MS: u64 = 1_200;
+/// Release ramp back to unity. DESIGN §8 第 18 项 does not name a release length; the
+/// attack length is reused so the bed comes back as gently as it left (researcher's
+/// setting, flagged in `docs/lanes/audio.md`).
+pub const DUCK_RELEASE_MS: u64 = 600;
+
+/// Attack / hold / release envelope for TTS ducking (DESIGN §8 第 18 项).
+///
+/// The host used to hand over a boolean that was smoothed with a one-pole filter
+/// (τ ≈ 19 ms), which made the bed jump out from under the voice. The ramp is linear in
+/// amplitude and derived from the sampling rate, so its duration is the specified one at
+/// any rate; the state is `f64` so a 600 ms ramp does not accumulate rounding drift.
+struct DuckRamp {
+    gain: f64,
+    hold_frames: u64,
+    hold_frames_max: u64,
+    attack_step: f64,
+    release_step: f64,
+}
+
+impl DuckRamp {
+    fn new(fs: f64) -> Self {
+        let floor = duck_gain() as f64;
+        let attack_frames = (DUCK_ATTACK_MS as f64 / 1000.0 * fs).max(1.0);
+        let release_frames = (DUCK_RELEASE_MS as f64 / 1000.0 * fs).max(1.0);
+        Self {
+            gain: 1.0,
+            hold_frames: 0,
+            hold_frames_max: (DUCK_HOLD_MS as f64 / 1000.0 * fs).round() as u64,
+            attack_step: (1.0 - floor) / attack_frames,
+            release_step: (1.0 - floor) / release_frames,
+        }
+    }
+
+    /// Advance one frame and return the gain to apply. `want_duck` is the host's duck
+    /// request for this frame; re-requesting during a release resumes the attack from
+    /// the current level instead of jumping.
+    fn advance(&mut self, want_duck: bool) -> f32 {
+        let floor = duck_gain() as f64;
+        if want_duck {
+            self.hold_frames = self.hold_frames_max;
+            self.gain = (self.gain - self.attack_step).max(floor);
+        } else if self.gain < 1.0 {
+            if self.hold_frames > 0 {
+                self.hold_frames -= 1;
+            } else {
+                self.gain = (self.gain + self.release_step).min(1.0);
+            }
+        }
+        self.gain as f32
+    }
+
+    #[cfg(test)]
+    fn gain(&self) -> f32 {
+        self.gain as f32
+    }
+}
+
 /// `ln(1000)` — amplitude decay of 60 dB expressed as a natural-log exponent.
 const LN_1000: f64 = 6.907_755_278_982_137;
 
@@ -257,7 +325,7 @@ impl SoundscapeEventSignals {
 pub struct SoundscapeHandle {
     stop_flag: Arc<AtomicBool>,
     track_gains: Arc<[AtomicU32; 6]>,
-    duck_target: Arc<AtomicU32>,
+    duck_requested: Arc<AtomicBool>,
 }
 
 impl SoundscapeHandle {
@@ -278,10 +346,14 @@ impl SoundscapeHandle {
         self.track_gains[track.index()].store(gain.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// Smoothly duck background soundscape volume while TTS audiobook playback is active.
+    /// Duck background soundscape volume while TTS audiobook playback is active.
+    ///
+    /// The timing (600 ms attack, 1.2 s hold, 600 ms release, −12 dB) lives in the audio
+    /// thread's [`DuckRamp`], so every caller only has to say *whether* a book is being
+    /// read. All six call sites (`app/features.rs` ×2, `app/mod.rs` ×2, `radio.rs` ×2)
+    /// already pass a bool, so the signature is unchanged.
     pub fn set_ducking(&self, active: bool) {
-        let target: f32 = if active { 0.24 } else { 1.0 };
-        self.duck_target.store(target.to_bits(), Ordering::Relaxed);
+        self.duck_requested.store(active, Ordering::Relaxed);
     }
 }
 
@@ -1316,8 +1388,8 @@ pub struct SoundscapeSource {
     fade_out_frame: Option<u32>,
     track_gains: Arc<[AtomicU32; 6]>,
     smoothed_gains: [f32; 6],
-    duck_target: Arc<AtomicU32>,
-    smoothed_duck: f32,
+    duck_requested: Arc<AtomicBool>,
+    duck: DuckRamp,
     engines: [TrackEngine; 6],
     event_signals: Option<Arc<SoundscapeEventSignals>>,
 }
@@ -1326,6 +1398,12 @@ impl SoundscapeSource {
     #[cfg(test)]
     pub fn new(preset: SoundscapePreset) -> Self {
         Self::with_handle(preset).0
+    }
+
+    /// Gain the ducking envelope is applying right now (test support).
+    #[cfg(test)]
+    pub fn duck_gain(&self) -> f32 {
+        self.duck.gain()
     }
 
     #[allow(dead_code)]
@@ -1374,12 +1452,12 @@ impl SoundscapeSource {
             AtomicU32::new(initial[4].to_bits()),
             AtomicU32::new(initial[5].to_bits()),
         ]);
-        let duck_target = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
+        let duck_requested = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let handle = SoundscapeHandle {
             stop_flag: Arc::clone(&stop_flag),
             track_gains: Arc::clone(&track_gains),
-            duck_target: Arc::clone(&duck_target),
+            duck_requested: Arc::clone(&duck_requested),
         };
         let engines = [
             TrackEngine::new(0x51A7_9E23_8841_C0D1, fs),
@@ -1400,8 +1478,8 @@ impl SoundscapeSource {
             fade_out_frame: None,
             track_gains,
             smoothed_gains: initial,
-            duck_target,
-            smoothed_duck: 1.0,
+            duck_requested,
+            duck: DuckRamp::new(fs),
             engines,
             event_signals,
         };
@@ -1431,9 +1509,8 @@ impl SoundscapeSource {
             1.0
         };
 
-        let target_duck = f32::from_bits(self.duck_target.load(Ordering::Relaxed)).clamp(0.1, 1.0);
-        self.smoothed_duck += (target_duck - self.smoothed_duck) * 0.0012;
-        let fade = fade_in * fade_out * self.smoothed_duck;
+        let want_duck = self.duck_requested.load(Ordering::Relaxed);
+        let fade = fade_in * fade_out * self.duck.advance(want_duck);
 
         let mut mix_l = 0.0_f32;
         let mut mix_r = 0.0_f32;
@@ -1680,6 +1757,129 @@ mod tests {
     }
 
     #[test]
+    fn ducking_ramps_over_600ms_holds_1200ms_and_releases_over_600ms() {
+        let floor = duck_gain();
+        // −12 dB is the DESIGN §8 第 18 项 target; the old code landed on 0.24 (−12.4 dB).
+        assert!((20.0 * floor.log10() + 12.0).abs() < 1e-3, "floor={floor}");
+        for fs in [44_100.0_f64, 48_000.0] {
+            let attack = (DUCK_ATTACK_MS as f64 / 1000.0 * fs) as usize;
+            let hold = (DUCK_HOLD_MS as f64 / 1000.0 * fs) as usize;
+            let release = (DUCK_RELEASE_MS as f64 / 1000.0 * fs) as usize;
+            let mut ramp = DuckRamp::new(fs);
+
+            // Attack: monotone, linear, and it takes the whole 600 ms.
+            let mut previous = ramp.advance(true);
+            for frame in 1..attack {
+                let gain = ramp.advance(true);
+                assert!(gain <= previous, "fs={fs}: attack not monotone at {frame}");
+                previous = gain;
+                if frame == attack / 2 {
+                    let mid = (1.0 + floor) / 2.0;
+                    assert!(
+                        (gain - mid).abs() < 1e-3,
+                        "fs={fs}: halfway gain {gain} vs {mid}"
+                    );
+                }
+            }
+            let landed = ramp.advance(true);
+            assert!(
+                (landed - floor).abs() < 1e-6,
+                "fs={fs}: gain {landed} after {attack} frames, want {floor}"
+            );
+            // Two frames short of the ramp it is still above the floor.
+            let mut early = DuckRamp::new(fs);
+            for _ in 0..(attack - 2) {
+                early.advance(true);
+            }
+            let two_steps = 2.0 * (1.0 - floor as f64) / attack as f64;
+            assert!(
+                (early.gain() as f64 - floor as f64 - two_steps).abs() < 1e-6,
+                "fs={fs}: ramp finished early at {}",
+                early.gain()
+            );
+
+            // Hold: withdrawing the request leaves the bed down for the full 1.2 s.
+            for _ in 0..hold {
+                let gain = ramp.advance(false);
+                assert!(
+                    (gain - floor).abs() < 1e-6,
+                    "fs={fs}: bed moved during hold"
+                );
+            }
+            // Release: back to unity 600 ms after the hold ends.
+            let mut released = ramp.advance(false);
+            for _ in 1..release {
+                released = ramp.advance(false);
+            }
+            assert!(
+                (released - 1.0).abs() < 1e-6,
+                "fs={fs}: gain {released} after hold + release"
+            );
+            assert!((ramp.advance(false) - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn ducking_re_requested_during_a_release_resumes_from_the_current_level() {
+        let fs = 44_100.0;
+        let mut ramp = DuckRamp::new(fs);
+        for _ in 0..((DUCK_ATTACK_MS as f64 / 1000.0 * fs) as usize + 10) {
+            ramp.advance(true);
+        }
+        for _ in 0..((DUCK_HOLD_MS as f64 / 1000.0 * fs) as usize + 1_000) {
+            ramp.advance(false);
+        }
+        let mid_release = ramp.gain();
+        assert!(
+            mid_release > duck_gain() && mid_release < 1.0,
+            "{mid_release}"
+        );
+        // A new request must not jump: the next frame moves by at most one ramp step.
+        let after = ramp.advance(true);
+        let step = (1.0 - duck_gain() as f64) / (DUCK_ATTACK_MS as f64 / 1000.0 * fs);
+        assert!(
+            (mid_release - after).abs() < (step as f32) * 1.5,
+            "jump of {} vs step {step}",
+            mid_release - after
+        );
+    }
+
+    #[test]
+    fn soundscape_source_drives_its_duck_gain_from_the_handle() {
+        let (mut src, handle) = SoundscapeSource::with_handle(SoundscapePreset::Breeze);
+        let fs = SAMPLE_RATE as f64;
+        let attack = (DUCK_ATTACK_MS as f64 / 1000.0 * fs) as usize;
+        let hold = (DUCK_HOLD_MS as f64 / 1000.0 * fs) as usize;
+        let pull = |src: &mut SoundscapeSource, frames: usize| {
+            for _ in 0..frames {
+                src.next().unwrap();
+                src.next().unwrap();
+            }
+        };
+        assert_eq!(src.duck_gain(), 1.0);
+        handle.set_ducking(true);
+        pull(&mut src, attack);
+        assert!(
+            (src.duck_gain() - duck_gain()).abs() < 1e-6,
+            "source gain {} after the attack ramp",
+            src.duck_gain()
+        );
+        handle.set_ducking(false);
+        pull(&mut src, hold);
+        assert!(
+            (src.duck_gain() - duck_gain()).abs() < 1e-6,
+            "source gain {} during the hold",
+            src.duck_gain()
+        );
+        pull(&mut src, (DUCK_RELEASE_MS as f64 / 1000.0 * fs) as usize);
+        assert!(
+            (src.duck_gain() - 1.0).abs() < 1e-6,
+            "source gain {} after the release ramp",
+            src.duck_gain()
+        );
+    }
+
+    #[test]
     fn multi_track_recipe_and_tts_ducking_scale_cleanly() {
         let mix = SoundscapeMix::from_recipe("sea_train");
         let (mut src, handle) = SoundscapeSource::with_mix_handle(&mix);
@@ -1695,7 +1895,8 @@ mod tests {
         let normal_rms = (normal_e / 44_100.0).sqrt();
 
         handle.set_ducking(true);
-        for _ in 0..22_050 {
+        // 600 ms 斜坡 + 1.2 s 保持：等到斜坡走完再量电平。
+        for _ in 0..44_100 {
             let _ = src.next().unwrap();
         }
         let mut ducked_e = 0.0_f64;
