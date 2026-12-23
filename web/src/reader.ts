@@ -207,6 +207,26 @@ const fnBrief=document.querySelector<HTMLElement>('#fn-brief')!;
 const fnNote=document.querySelector<HTMLElement>('#fn-note')!;
 const fnClose=document.querySelector<HTMLButtonElement>('#fn-close')!;
 const hlDots=Array.from(document.querySelectorAll<HTMLButtonElement>('.hl-dot'));
+// The ink the reader used last stays marked on the bar (`aria-pressed`), so "which pen am I holding"
+// survives closing the bar and reopening a book inside the same session. The visual ring for it is
+// CSS-side; this only owns the state.
+const LAST_INK_STORAGE_KEY='glow.reader.lastInk';
+function readLastInk():string{
+ try{
+  const stored=sessionStorage.getItem(LAST_INK_STORAGE_KEY);
+  if(stored&&HIGHLIGHT_COLORS_LIGHT[stored])return stored;
+ }catch{}
+ return 'amber';
+}
+let lastInkColor=readLastInk();
+function syncInkPressed(){
+ for(const dot of hlDots)dot.setAttribute('aria-pressed',dot.dataset.color===lastInkColor?'true':'false');
+}
+function rememberInk(color:string){
+ lastInkColor=HIGHLIGHT_COLORS_LIGHT[color]?color:'amber';
+ try{sessionStorage.setItem(LAST_INK_STORAGE_KEY,lastInkColor);}catch{}
+ syncInkPressed();
+}
 const zenBar=document.querySelector<HTMLElement>('#zen-bar')!;
 const zenBottomBar=document.querySelector<HTMLElement>('#zen-bottom-bar')!;
 const zenTitle=document.querySelector<HTMLElement>('#zen-title');
@@ -681,48 +701,58 @@ type SelectionGeometry={
  union:BoxRect;
  activeLine:BoxRect;
  lineAbove:BoxRect|null;
+ lineBelow:BoxRect|null;
+ textLines:BoxRect[];
  frameOffset:{left:number;top:number};
  clip:BoxRect;
 };
-// The nearest rendered text line strictly above the selection. The micro-ink bar avoids it just
-// like the selected lines, so it can never cover the previous line and settles into a paragraph
-// gap when there is room (visual audit A3).
-function nearestTextLineAbove(doc:Document,frame:DOMRect,scaleX:number,scaleY:number,clip:BoxRect,union:BoxRect):BoxRect|null{
- if(!doc.body)return null;
- const candidates:BoxRect[]=[];
+// Every rendered text line inside the visible clip, merged per line. One tree walk feeds the
+// micro-ink bar's neighbours (the line above, the next line) and the "cover as little text as
+// possible" ranking, so the bar can never be placed without knowing what is around it.
+function collectVisibleTextLines(doc:Document,frame:DOMRect,scaleX:number,scaleY:number,clip:BoxRect):BoxRect[]{
+ const rects:BoxRect[]=[];
+ if(!doc.body)return rects;
  const walker=doc.createTreeWalker(doc.body,NodeFilter.SHOW_TEXT);
  let node:Node|null;
  while((node=walker.nextNode())){
   if(!/\S/.test(node.nodeValue||''))continue;
-  let rects:DOMRect[];
+  let clientRects:DOMRect[];
   try{
    const range=doc.createRange();
    range.selectNodeContents(node);
-   rects=Array.from(range.getClientRects());
+   clientRects=Array.from(range.getClientRects());
   }catch{continue;}
-  for(const r of rects){
+  for(const r of clientRects){
    if(r.width<=0.5||r.height<=0.5)continue;
+   const top=frame.top+r.top*scaleY;
    const bottom=frame.top+r.bottom*scaleY;
-   if(bottom>union.top-1||bottom<=clip.top)continue;
-   const top=Math.max(clip.top,frame.top+r.top*scaleY);
-   const left=Math.max(clip.left,frame.left+r.left*scaleX);
-   const right=Math.min(clip.right,frame.left+r.right*scaleX);
-   if(right-left<=0.5||bottom-top<=0.5)continue;
-   candidates.push(makeBox(left,top,right,bottom));
+   const left=frame.left+r.left*scaleX;
+   const right=frame.left+r.right*scaleX;
+   if(bottom<=clip.top||top>=clip.bottom||right<=clip.left||left>=clip.right)continue;
+   const box=makeBox(Math.max(clip.left,left),Math.max(clip.top,top),Math.min(clip.right,right),Math.min(clip.bottom,bottom));
+   if(box.width<=0.5||box.height<=0.5)continue;
+   rects.push(box);
   }
  }
- if(!candidates.length)return null;
- let lineBottom=-Infinity;
- for(const c of candidates)if(c.bottom>lineBottom)lineBottom=c.bottom;
- let uL=Infinity,uT=Infinity,uR=-Infinity,uB=-Infinity;
- for(const c of candidates){
-  if(Math.abs(c.bottom-lineBottom)>3)continue;
-  if(c.left<uL)uL=c.left;
-  if(c.top<uT)uT=c.top;
-  if(c.right>uR)uR=c.right;
-  if(c.bottom>uB)uB=c.bottom;
+ rects.sort((a,b)=>(Math.abs(a.top-b.top)>3?a.top-b.top:a.left-b.left));
+ const lines:BoxRect[]=[];
+ for(const rect of rects){
+  const prev=lines.at(-1);
+  // Same rendered line when the two boxes overlap vertically by at least half of the smaller one
+  // (inline ruby, superscripts and images make a line's boxes differ in height).
+  const overlap=prev?Math.min(prev.bottom,rect.bottom)-Math.max(prev.top,rect.top):0;
+  if(prev&&overlap>0&&overlap>=Math.min(prev.height,rect.height)*0.5){
+   lines[lines.length-1]=makeBox(
+    Math.min(prev.left,rect.left),
+    Math.min(prev.top,rect.top),
+    Math.max(prev.right,rect.right),
+    Math.max(prev.bottom,rect.bottom),
+   );
+  }else{
+   lines.push(rect);
+  }
  }
- return makeBox(uL,uT,uR,uB);
+ return lines;
 }
 function getVisibleSelectionGeometry(doc:Document|null,content:any):SelectionGeometry|null{
  if(!doc||!content)return null;
@@ -799,7 +829,20 @@ function getVisibleSelectionGeometry(doc:Document|null,content:any):SelectionGeo
    }
   }
  }
- return {lines,union,activeLine,lineAbove:nearestTextLineAbove(doc,frame,scaleX,scaleY,clip,union),frameOffset:{left:frame.left,top:frame.top},clip};
+ const textLines=collectVisibleTextLines(doc,frame,scaleX,scaleY,clip);
+ // The nearest rendered text lines strictly above and strictly below the selection. The micro-ink
+ // bar avoids both just like the selected lines, so it can never cover the previous line and never
+ // lands on the text of the next one (visual audit A3 / round-4 §3).
+ let lineAbove:BoxRect|null=null;
+ let lineBelow:BoxRect|null=null;
+ for(const line of textLines){
+  if(line.bottom<=union.top-1){
+   if(!lineAbove||line.bottom>lineAbove.bottom)lineAbove=line;
+  }else if(line.top>=union.bottom+1){
+   if(!lineBelow||line.top<lineBelow.top)lineBelow=line;
+  }
+ }
+ return {lines,union,activeLine,lineAbove,lineBelow,textLines,frameOffset:{left:frame.left,top:frame.top},clip};
 }
 function nudgeScrolledContainerForOverlay(deltaScrollY:number):boolean{
  if(mode!=='scrolled'||!rendition?.manager?.container||Math.abs(deltaScrollY)<1)return false;
@@ -820,14 +863,22 @@ function nudgeScrolledContainerForOverlay(deltaScrollY:number):boolean{
  }
  return Math.abs(container.scrollTop-prevTop)>=1;
 }
-// Micro-ink bar geometry (DESIGN §4.1, R03 §S1 #12/#13). Six constants, one place: the gap to the
-// selection, the safe edge to all four viewport sides, the clearance kept from the selection
-// handle when the bar flips below, and the width ceiling. The remaining two are CSS-side and
-// mirrored in reader.css: PILL_WRAP (the bar wraps as a whole instead of clipping a button) and
-// PILL_EXIT_MS (100ms fade-out on selection loss, scroll, Esc or a pointer press outside).
+// Micro-ink bar geometry (DESIGN §4.1 v2.5 ③, round-4 visual audit §3). Six constants, one place:
+// the gap to the selection, the safe edge to all four viewport sides, the clearance kept from the
+// selection handle when the bar sits under the selection, the flip threshold (how close the bar may
+// come to a neighbouring text line before that slot is rejected), the flip order, and the width
+// ceiling. PILL_WRAP (the bar wraps as a whole instead of clipping a button) and PILL_EXIT_MS (the
+// 100ms fade-out) are CSS-side and mirrored in reader.css.
 const PILL_GAP_PX=10;
 const PILL_SAFE_PX=8;
 const PILL_HANDLE_PX=24;
+const PILL_FLIP_CLEARANCE_PX=2;
+// Above the selected sentence first; when that cannot be clean, the whitespace between the
+// selection's own line and the next one; then under the next text line (never on it); then beside
+// the selection. A slot is "clean" when it stays inside the safe viewport and touches neither the
+// selected lines, nor the line above, nor the next line.
+const PILL_FLIP_STRATEGY=['above','gap','below','right','left'] as const;
+type PillSlot=(typeof PILL_FLIP_STRATEGY)[number];
 const PILL_MAX_WIDTH_PX=520;
 const PILL_MAX_WIDTH_VW=0.92;
 function positionSelectionPill(geom:SelectionGeometry,allowScrollNudge=true):SelectionGeometry{
@@ -838,49 +889,73 @@ function positionSelectionPill(geom:SelectionGeometry,allowScrollNudge=true):Sel
   const pillW=Math.min(pill.offsetWidth||280,maxW);
   const pillH=pill.offsetHeight||44;
   const centerX=Math.max(margin,Math.min(vw-pillW-margin,(g.union.left+g.union.right)/2-pillW/2));
-  const obstacles=g.lineAbove?[...g.lines,g.lineAbove]:g.lines;
-  const fitsClean=(b:BoxRect)=>
-   b.left>=margin-0.5&&b.top>=margin-0.5&&b.right<=vw-margin+0.5&&b.bottom<=vh-margin+0.5
-   &&obstacles.every(line=>boxIntersectionArea(b,line)<=0.01);
-  // 1. Preferred above the selected sentence (DESIGN §4.1)
-  const above=makeBox(centerX,g.union.top-pillH-gap,centerX+pillW,g.union.top-gap);
-  if(fitsClean(above))return above;
-  // 2. Flip below when space above is insufficient; the selection handle sits at the active end,
-  //    so the bar keeps PILL_HANDLE_PX clear of it.
-  const belowTop=g.union.bottom+gap+PILL_HANDLE_PX;
-  const below=makeBox(centerX,belowTop,centerX+pillW,belowTop+pillH);
-  if(fitsClean(below))return below;
-  // 3. Try left/right of selection if vertical space is exhausted
-  const rightX=g.union.right+gap;
-  if(rightX+pillW<=vw-margin){
-   const rightY=Math.max(margin,Math.min(vh-pillH-margin,g.activeLine.top));
-   const rightBox=makeBox(rightX,rightY,rightX+pillW,rightY+pillH);
-   if(fitsClean(rightBox))return rightBox;
-  }
-  const leftX=g.union.left-pillW-gap;
-  if(leftX>=margin){
-   const leftY=Math.max(margin,Math.min(vh-pillH-margin,g.activeLine.top));
-   const leftBox=makeBox(leftX,leftY,leftX+pillW,leftY+pillH);
-   if(fitsClean(leftBox))return leftBox;
-  }
-  return null;
+  const keyLines=[...g.lines,...(g.lineAbove?[g.lineAbove]:[]),...(g.lineBelow?[g.lineBelow]:[])];
+  const inView=(b:BoxRect)=>
+   b.left>=margin-0.5&&b.top>=margin-0.5&&b.right<=vw-margin+0.5&&b.bottom<=vh-margin+0.5;
+  const touches=(b:BoxRect,o:BoxRect)=>boxIntersectionArea(b,makeBox(
+   o.left-PILL_FLIP_CLEARANCE_PX,
+   o.top-PILL_FLIP_CLEARANCE_PX,
+   o.right+PILL_FLIP_CLEARANCE_PX,
+   o.bottom+PILL_FLIP_CLEARANCE_PX,
+  ))>0.01;
+  const isClean=(b:BoxRect)=>inView(b)&&keyLines.every(o=>!touches(b,o));
+  const coveredText=(b:BoxRect)=>g.textLines.reduce((sum,line)=>sum+boxIntersectionArea(b,line),0);
+  const coversSelection=(b:BoxRect)=>g.lines.some(line=>boxIntersectionArea(b,line)>0.01);
+  const box=(left:number,top:number)=>makeBox(left,top,left+pillW,top+pillH);
+  // Beside the selection the bar stays on the selection's own line band, between the previous and
+  // the next text line, so it reaches neither of them.
+  const beside=(left:number):BoxRect|null=>{
+   if(left<margin||left+pillW>vw-margin)return null;
+   const lowest=g.lineAbove?g.lineAbove.bottom+PILL_FLIP_CLEARANCE_PX:margin;
+   const highest=g.lineBelow?g.lineBelow.top-PILL_FLIP_CLEARANCE_PX-pillH:vh-margin-pillH;
+   if(highest<lowest)return null;
+   return box(left,Math.max(lowest,Math.min(highest,g.activeLine.top)));
+  };
+  const slots:Record<PillSlot,BoxRect|null>={
+   above:box(centerX,g.union.top-gap-pillH),
+   gap:box(centerX,g.union.bottom+gap+PILL_HANDLE_PX),
+   below:g.lineBelow?box(centerX,g.lineBelow.bottom+PILL_FLIP_CLEARANCE_PX):null,
+   right:beside(g.union.right+gap),
+   left:beside(g.union.left-gap-pillW),
+  };
+  const ranked=PILL_FLIP_STRATEGY
+   .map((slot,index)=>({slot,index,box:slots[slot]}))
+   .filter((entry):entry is {slot:PillSlot;index:number;box:BoxRect}=>entry.box!==null);
+  // Clean slots are ordered by the text they still cover, then by the flip order, so a slot that
+  // covers nothing (above, a real line gap, the page margin) always wins.
+  const clean=ranked
+   .filter(entry=>isClean(entry.box))
+   .sort((a,b)=>coveredText(a.box)-coveredText(b.box)||a.index-b.index)[0];
+  if(clean)return {clean:clean.box as BoxRect|null,fallback:null as BoxRect|null};
+  // Nothing is clean: stay inside the viewport, keep off the selected lines, cover as little text
+  // as possible.
+  const fallback=ranked
+   .filter(entry=>inView(entry.box))
+   .sort((a,b)=>Number(coversSelection(a.box))-Number(coversSelection(b.box))||coveredText(a.box)-coveredText(b.box)||a.index-b.index)[0];
+  return {clean:null as BoxRect|null,fallback:fallback?.box??null};
  };
  let currentGeom=geom;
- let chosen=place(currentGeom);
+ let placed=place(currentGeom);
+ let chosen=placed.clean;
  if(!chosen&&allowScrollNudge&&mode==='scrolled'){
   const {vh}=viewportBounds();
   const pillH=pill.offsetHeight||44;
   const neededAbove=(pillH+gap+margin)-currentGeom.union.top;
-  const neededBelow=(currentGeom.union.bottom+gap+PILL_HANDLE_PX+pillH+margin)-vh;
+  const belowTop=currentGeom.lineBelow
+   ?currentGeom.lineBelow.bottom+PILL_FLIP_CLEARANCE_PX
+   :currentGeom.union.bottom+gap+PILL_HANDLE_PX;
+  const neededBelow=(belowTop+pillH+margin)-vh;
   const delta=neededAbove>0&&neededAbove<=neededBelow?-neededAbove:(neededBelow>0?neededBelow:0);
   if(delta&&nudgeScrolledContainerForOverlay(delta)){
    const refreshed=getVisibleSelectionGeometry(activeSelectionDoc,activeSelectionContent);
    if(refreshed){
     currentGeom=refreshed;
-    chosen=place(currentGeom);
+    placed=place(currentGeom);
+    chosen=placed.clean;
    }
   }
  }
+ if(!chosen)chosen=placed.fallback;
  if(!chosen){
   const {vw,vh}=viewportBounds();
   const maxW=Math.min(vw*PILL_MAX_WIDTH_VW,PILL_MAX_WIDTH_PX);
@@ -1134,6 +1209,26 @@ function scheduleMarginMarkersSync(){
  markerSyncRaf=requestAnimationFrame(()=>{
   markerSyncRaf=0;
   syncMarginMarkers();
+ });
+}
+// Scroll bookkeeping is split from layout work (DESIGN §6.3, R22 #3): the scroll event itself only
+// records that the reader moved, and one frame callback per frame does the layout reads (margin
+// markers plus the stable anchor). `anchorCapturePending` also tells manager.counter() that the
+// stored anchor is older than the current scroll position.
+let scrollFrameRaf=0;
+let anchorCapturePending=false;
+function flushScrollFrame(){
+ const captureAnchor=anchorCapturePending;
+ anchorCapturePending=false;
+ if(markerSyncRaf){cancelAnimationFrame(markerSyncRaf);markerSyncRaf=0;}
+ syncMarginMarkers();
+ if(captureAnchor)captureStableAnchorFromViewport();
+}
+function scheduleScrollFrame(){
+ if(scrollFrameRaf||disposed)return;
+ scrollFrameRaf=requestAnimationFrame(()=>{
+  scrollFrameRaf=0;
+  flushScrollFrame();
  });
 }
 function syncMarginMarkers(){
@@ -1408,10 +1503,30 @@ function styles(){
   'p':{'line-height':'var(--glow-line-height) !important','margin-bottom':'0.95em !important'},
   'h1':{'font-size':'1.35em !important','font-weight':'500','margin':'1.6em 0 !important'},
   'h2':{'font-size':'1.2em !important'},
-  'img':{'max-width':'100% !important','height':'auto !important'},
+  'img':{'max-width':'100% !important','height':'auto !important','break-inside':'avoid'},
+  // Element spec pack (R06 #3). One-way override: these declarations beat the publisher's normal
+  // rules, while a publisher `!important` on geometry still wins, so nothing here fights the book.
+  // Colours and font families keep the existing `!important` level.
+  'figure':{'margin-block':'1.6em','break-inside':'avoid'},
+  'figcaption':{'font-size':'.82em','line-height':'1.5','margin-block-start':'.5em','margin-inline':'auto','max-inline-size':'34em','text-align':'center','text-wrap':'balance'},
   'a':{'color':'var(--glow-accent) !important'},
+  'a:any-link:where(:not(:hover))':{'text-decoration':'none'},
   'code, pre, kbd, samp':{'font-family':'Consolas, "Courier New", monospace !important','color':'var(--glow-ink) !important'},
-  'blockquote':{'color':'var(--glow-ink) !important','border-inline-start':'1px solid color-mix(in oklab, var(--glow-ink) 12%, transparent)','padding-inline-start':'1em'},
+  // Inline code is the one 4px radius on the reading surface (the 6-8px rule is for paper and
+  // containers); block code keeps 6px and scrolls instead of stretching the column.
+  'code':{'font-size':'.9em','padding':'0 .2em','border-radius':'4px'},
+  'pre':{'overflow-x':'auto','padding':'12px 14px','border-radius':'6px','font-size':'.86em','line-height':'1.55','tab-size':'2','margin-block':'1.2em'},
+  'pre code':{'font-size':'inherit','padding':'0','border-radius':'0'},
+  'blockquote':{'color':'var(--glow-ink) !important','border-inline-start':'1px solid color-mix(in oklab, var(--glow-ink) 12%, transparent)','padding-inline-start':'2em','margin-block':'1.2em'},
+  // Tables keep only 1px / 12% horizontal structure lines. `display:block` turns the table itself
+  // into the horizontal scroll container for a wide table (a DOM wrapper would shift CFI node
+  // indices); `break-word` is deliberate, `anywhere` collapses the narrowest column to one glyph.
+  'table':{'display':'block','max-width':'100%','overflow-x':'auto','border-collapse':'collapse','border':'0','margin-block':'1.4em'},
+  'th, td':{'padding':'6px 10px','border':'0','border-block-end':'1px solid color-mix(in oklab, var(--glow-ink) 12%, transparent)','overflow-wrap':'break-word'},
+  'sup':{'font-size':'.72em','line-height':'0','vertical-align':'baseline','position':'relative','top':'-.45em','font-weight':'500'},
+  'hr':{'border':'0','border-block-start':'1px solid color-mix(in oklab, var(--glow-ink) 12%, transparent)','margin-block':'2em'},
+  'ruby':{'ruby-position':'over'},
+  'rt':{'font-size':'.5em'},
   '::selection':{'background':'color-mix(in oklab, var(--glow-ink) 12%, transparent)'},
   'html[data-reduced-motion="yes"] *':{'animation':'none !important','transition':'none !important'},
   // Book body style (DESIGN §2.3 / clreq): 2em first-line indent, justified, zero paragraph gap.
@@ -1610,6 +1725,7 @@ function applyLocale(){
    dot.setAttribute('aria-label',label);
   }
  }
+ syncInkPressed();
  const setLabel=(btn:HTMLButtonElement,zh:string,enText:string,zhAria:string,enAria:string)=>{
   const span=btn.querySelector('span');
   if(span)span.textContent=en?enText:zh;
@@ -1776,11 +1892,82 @@ async function syncIframeFont(doc:Document){
   }).catch(()=>{});
  }
 }
+// EPUB ARIA: DPUB roles for `epub:type` (R23 #4). `endnote` is deprecated and stays unmapped, and
+// so do the landmark types (bodymatter, frontmatter, backmatter, titlepage, cover), which only
+// work with an author-supplied label. An author role is never replaced, and no element is created
+// or moved, so CFIs stay exactly as they were.
+const EPUB_TYPE_ATTRIBUTE='epub:type';
+const EPUB_TYPE_NAMESPACE='http://www.idpf.org/2007/ops';
+const DPUB_ROLE_BY_EPUB_TYPE:Record<string,string>={
+ abstract:'doc-abstract',
+ acknowledgments:'doc-acknowledgments',
+ afterword:'doc-afterword',
+ appendix:'doc-appendix',
+ backlink:'doc-backlink',
+ biblioentry:'doc-biblioentry',
+ bibliography:'doc-bibliography',
+ biblioref:'doc-biblioref',
+ chapter:'doc-chapter',
+ colophon:'doc-colophon',
+ conclusion:'doc-conclusion',
+ credit:'doc-credit',
+ credits:'doc-credits',
+ dedication:'doc-dedication',
+ epigraph:'doc-epigraph',
+ epilogue:'doc-epilogue',
+ errata:'doc-errata',
+ example:'doc-example',
+ footnote:'doc-footnote',
+ foreword:'doc-foreword',
+ glossary:'doc-glossary',
+ glossref:'doc-glossref',
+ index:'doc-index',
+ introduction:'doc-introduction',
+ noteref:'doc-noteref',
+ notice:'doc-notice',
+ pagebreak:'doc-pagebreak',
+ pagelist:'doc-pagelist',
+ part:'doc-part',
+ preface:'doc-preface',
+ prologue:'doc-prologue',
+ pullquote:'doc-pullquote',
+ qna:'doc-qna',
+ subtitle:'doc-subtitle',
+ tip:'doc-tip',
+ toc:'doc-toc',
+};
+function syncContentDocumentA11y(doc:Document){
+ const root=doc.documentElement;
+ if(!root)return;
+ // WCAG 2.2 SC 3.1.1: a chapter without the publisher's own language gets one - the book's declared
+ // language, else the reading surface's. An existing lang / xml:lang is never overwritten.
+ if(!root.getAttribute('lang')&&!root.getAttribute('xml:lang')){
+  const bookLanguage=String(book?.packaging?.metadata?.language||'').trim();
+  root.setAttribute('lang',bookLanguage||document.documentElement.lang||'zh-CN');
+ }
+ if(!doc.body)return;
+ for(const el of Array.from(doc.body.querySelectorAll('*'))){
+  const raw=el.getAttribute(EPUB_TYPE_ATTRIBUTE)??el.getAttributeNS(EPUB_TYPE_NAMESPACE,'type');
+  if(!raw)continue;
+  const types=raw.split(/\s+/).filter(Boolean).map(type=>type.toLowerCase());
+  if(!el.hasAttribute('role')){
+   const role=types.map(type=>DPUB_ROLE_BY_EPUB_TYPE[type]).find(Boolean);
+   if(role)el.setAttribute('role',role);
+  }
+  if(types.includes('pagebreak')&&!el.hasAttribute('aria-label')){
+   // The page number is the accessible name. The element keeps its own tag: a page break is never
+   // turned into a link.
+   const label=(el.textContent||'').replace(/\s+/g,' ').trim()||(el.getAttribute('title')||'').trim();
+   if(label)el.setAttribute('aria-label',label.slice(0,64));
+  }
+ }
+}
 async function prepareContent(content:any){
  const doc:Document=content.document;
  phase('content:start');
  syncIframeCssVars(doc);
  syncFrameTitle(content);
+ syncContentDocumentA11y(doc);
  // Inject CSS-variable stylesheet once per iframe document; subsequent theme/typography updates mutate CSS vars in-place.
  if(doc.documentElement.dataset.glowStyled!=='yes'){
   // Read the publisher's own alignment before our stylesheet exists, so book style can keep
@@ -1953,8 +2140,93 @@ function formatExcerpt(text:string){
  if(isEnglish())return title?`\u201C${body}\u201D \u2014 ${title}`:`\u201C${body}\u201D`;
  return title?`\u300C${body}\u300D\u2014\u2014 \u300A${title}\u300B`:`\u300C${body}\u300D`;
 }
+// Context sentences for the excerpt (R25 #10): the quote a reader copies carries the sentence before
+// and the sentence after, both taken from the selection's own block so a heading or another paragraph
+// is never pulled in. A sentence that would push the quote past the cap is left out instead of being
+// cut, and the selection itself is never truncated. The formatting rules above are untouched.
+const EXCERPT_MAX_CHARS=300;
+const SENTENCE_TERMINATORS=new Set(Array.from('。！？；…!?;'));
+const SENTENCE_CLOSERS=new Set(Array.from('”’」』）)"\''));
+function sentenceEndAt(text:string,index:number):number{
+ const ch=text[index];
+ if(!SENTENCE_TERMINATORS.has(ch))return -1;
+ // A Latin full stop only ends a sentence before whitespace, a closing mark or the end of the text,
+ // so "3.14" does not split a sentence.
+ if(ch==='.'&&index+1<text.length&&!/\s/.test(text[index+1])&&!SENTENCE_CLOSERS.has(text[index+1]))return -1;
+ let end=index+1;
+ while(end<text.length&&SENTENCE_CLOSERS.has(text[end]))end++;
+ return end;
+}
+// The last complete sentence before the selection, with the whitespace that separated it from the
+// selection. A fragment of the selection's own sentence is never prepended.
+function previousSentenceText(before:string):string{
+ let lastEnd=-1;
+ let start=0;
+ for(let i=0;i<before.length;i++){
+  const end=sentenceEndAt(before,i);
+  if(end<0)continue;
+  start=lastEnd<0?0:lastEnd;
+  lastEnd=end;
+ }
+ if(lastEnd<0)return before;
+ const tail=before.slice(lastEnd);
+ return before.slice(start,lastEnd)+(/^\s*$/.test(tail)?tail:'');
+}
+// The first sentence that ends after the selection, whitespace included.
+function followingSentenceText(after:string):string{
+ for(let i=0;i<after.length;i++){
+  const end=sentenceEndAt(after,i);
+  if(end>=0)return after.slice(0,end);
+ }
+ return after;
+}
+function blockOf(node:Node|null):Element|null{
+ const el=node?(node.nodeType===Node.ELEMENT_NODE?(node as Element):node.parentElement):null;
+ return el?.closest('p,li,dd,dt,blockquote,td,th,figcaption,h1,h2,h3,h4,h5,h6,div')||null;
+}
+function excerptBody():string{
+ const doc=activeSelectionDoc;
+ const selection=doc?.getSelection?.();
+ if(!doc||!selection||selection.isCollapsed||!selection.rangeCount)return selectedText;
+ const range=selection.getRangeAt(0);
+ const raw=range.toString();
+ const selected=raw.trim();
+ if(!selected)return '';
+ let before='';
+ let after='';
+ try{
+  const startBlock=blockOf(range.startContainer);
+  const endBlock=blockOf(range.endContainer);
+  if(startBlock){
+   const pre=doc.createRange();
+   pre.selectNodeContents(startBlock);
+   pre.setEnd(range.startContainer,range.startOffset);
+   before=pre.toString();
+  }
+  if(endBlock){
+   const post=doc.createRange();
+   post.selectNodeContents(endBlock);
+   post.setStart(range.endContainer,range.endOffset);
+   after=post.toString();
+  }
+ }catch{
+  return selected;
+ }
+ const room=EXCERPT_MAX_CHARS-selected.length;
+ if(room<=0)return selected;
+ const previous=previousSentenceText(before);
+ const next=followingSentenceText(after);
+ let body=raw;
+ let used=0;
+ if(previous.trim()&&used+previous.trim().length<=room){
+  body=previous+body;
+  used+=previous.trim().length;
+ }
+ if(next.trim()&&used+next.trim().length<=room)body=body+next;
+ return body;
+}
 function requestExcerpt(){
- const quote=formatExcerpt(selectedText);
+ const quote=formatExcerpt(excerptBody());
  if(!quote)return;
  send({kind:'copy',text:quote,...(selectedCfi?{cfi:selectedCfi}:{})});
  announceLive(t('已摘录这句','Excerpt copied'));
@@ -1964,14 +2236,40 @@ function requestExcerpt(){
 }
 function requestHighlight(color:string|null,openNote:boolean){
  if(!selectedText||!selectedCfi)return;
+ // One highlight per chapter that holds a selection. The bridge has no cross-chapter field, so the
+ // parts travel as separate highlight events; the write side is idempotent by range CFI (§7.2).
+ const live=collectLiveSelections();
+ const targets=live.length?live.map(part=>({text:part.text,cfi:part.fullCfi})):[{text:selectedText,cfi:selectedCfi}];
+ // A part without a CFI cannot be written at all: refuse the whole request and say so, never drop
+ // it silently and never write a wrong range (DESIGN §4.1).
+ if(targets.some(target=>!target.cfi)){
+  announceLive(t(
+   '跨章选区无法整段划线。分章选中后再划线。',
+   'This selection crosses chapters and cannot be highlighted at once. Select one chapter at a time.',
+  ));
+  return;
+ }
  const existingIdx=bookHighlights.findIndex(h=>h.cfi===selectedCfi);
  const resolvedColor=color||(existingIdx>=0&&bookHighlights[existingIdx].color)||'amber';
- const item:Highlight={id:`local-${Date.now()}`,cfi:selectedCfi,text:selectedText,color:resolvedColor};
- if(existingIdx>=0)bookHighlights[existingIdx]={...bookHighlights[existingIdx],color:resolvedColor,text:selectedText};
- else bookHighlights.push(item);
- addHighlight(item);
- send({kind:'highlight',text:selectedText,cfi:selectedCfi,color:resolvedColor,open_note:openNote});
- if(!openNote)announceLive(t('已留下划线','Highlight saved'));
+ const seen=new Set<string>();
+ let written=0;
+ for(const target of targets){
+  if(seen.has(target.cfi))continue;
+  seen.add(target.cfi);
+  const targetIdx=bookHighlights.findIndex(h=>h.cfi===target.cfi);
+  const item:Highlight={id:`local-${Date.now()}-${written}`,cfi:target.cfi,text:target.text,color:resolvedColor};
+  if(targetIdx>=0)bookHighlights[targetIdx]={...bookHighlights[targetIdx],color:resolvedColor,text:target.text};
+  else bookHighlights.push(item);
+  addHighlight(item);
+  send({kind:'highlight',text:target.text,cfi:target.cfi,color:resolvedColor,open_note:openNote});
+  written++;
+ }
+ if(color)rememberInk(color);
+ if(!openNote){
+  announceLive(written>1
+   ?t(`已跨 ${written} 章留下划线`,`Highlight saved across ${written} chapters`)
+   :t('已留下划线','Highlight saved'));
+ }
  clearIframeSelections();
  hideEcho();
  returnFocusToSelection();
@@ -2066,15 +2364,20 @@ function extractSelectionActiveEnd(doc:Document,content:any,selection:Selection)
  }catch{}
  return {reversed,activeEndCfi};
 }
-function captureLiveSelection(allowOutOfViewport=false):SavedSelection|null{
- if(!rendition)return null;
+// Every chapter that currently holds a live selection, in reading order. A browser selection
+// cannot span two iframe documents, so a reader who keeps selecting across a chapter boundary ends
+// up with one selection per chapter; returning only the first one silently dropped the rest (R07 #1).
+function collectLiveSelections(allowOutOfViewport=false):SavedSelection[]{
+ if(!rendition)return [];
  const containerRect=reader.getBoundingClientRect();
  const hasViewport=containerRect.width>0&&containerRect.height>0;
  const currentSectionIdx=currentCfi?book?.spine?.get?.(currentCfi)?.index:undefined;
+ const parts:SavedSelection[]=[];
  for(const content of rendition.getContents()){
   try{
    const doc:Document=content.document;
    const sel=doc?.getSelection?.();
+   if((window as any).__glowDbg)console.log('[DBG content]',content.sectionIndex,!!doc,!!sel,sel?.isCollapsed,sel?.rangeCount,(sel?.toString()||'').slice(0,12),JSON.stringify(containerRect));
    if(!sel||sel.isCollapsed||!sel.rangeCount)continue;
    const text=sel.toString().trim();
    if(!text)continue;
@@ -2098,7 +2401,8 @@ function captureLiveSelection(allowOutOfViewport=false):SavedSelection|null{
    }
    const fullCfi=content.cfiFromRange(range)||'';
    const {reversed,activeEndCfi}=extractSelectionActiveEnd(doc,content,sel);
-   return {
+   if((window as any).__glowDbg)console.log('[DBG part]',content.sectionIndex,JSON.stringify({text:text.slice(0,12),fullCfi,frameTop:(content?.window?.frameElement as HTMLElement|null)?.getBoundingClientRect().top}));
+   parts.push({
     doc,
     content,
     anchorNode:sel.anchorNode!,
@@ -2109,10 +2413,18 @@ function captureLiveSelection(allowOutOfViewport=false):SavedSelection|null{
     fullCfi,
     activeEndCfi:activeEndCfi||fullCfi,
     text,
-   };
+   });
   }catch{}
  }
- return null;
+ parts.sort((a,b)=>(a.content?.sectionIndex??0)-(b.content?.sectionIndex??0));
+ return parts;
+}
+// The selection the reading surface acts on: the chapter the reader touched last while it still
+// holds a live selection, otherwise the first one in reading order.
+function captureLiveSelection(allowOutOfViewport=false):SavedSelection|null{
+ const parts=collectLiveSelections(allowOutOfViewport);
+ if(!parts.length)return null;
+ return (activeSelectionDoc?parts.find(part=>part.doc===activeSelectionDoc):undefined)??parts[0];
 }
 function restoreLiveSelection(savedSel:SavedSelection|null,repositionPill:boolean,repositionFootnote=false){
  if(!savedSel||!savedSel.anchorNode.isConnected||!savedSel.focusNode.isConnected)return false;
@@ -2663,7 +2975,10 @@ function patchViewManager(manager:any){
    return;
   }
   if(anchorPinActive||relocating)return;
-  if(!pendingReflow&&!pendingModeRemount&&lastStableAnchor){
+  // The reader scrolled after the last anchor capture, so lastStableAnchor is older than the
+  // current position: epub.js' own delta compensation keeps a prepended chapter from shifting the
+  // viewport, and the pending frame callback re-captures the anchor afterwards.
+  if(!pendingReflow&&!pendingModeRemount&&lastStableAnchor&&!anchorCapturePending){
    syncScrolledBottomSpacer();
    if(restoreAnchorPosition(lastStableAnchor))return;
   }
@@ -2853,11 +3168,11 @@ function mountRendition(){
      if(!isProgEcho){
       lastProgrammaticScroll=null;
       userScrollSeq++;
+      anchorCapturePending=true;
       if(isManualPopoverOpen(pill)||!echo.hidden)hideEcho();
-      captureStableAnchorFromViewport();
      }
     }
-    scheduleMarginMarkersSync();
+    scheduleScrollFrame();
     scheduleScrollSettleCapture();
    },{passive:true});
   }
@@ -3343,6 +3658,7 @@ const ttsBarClose=document.querySelector<HTMLButtonElement>('#tts-bar-close');
 let ttsBarVisible=false;
 let ttsBarPlaying=true;
 let ttsBarHideTimer:number|undefined;
+let ttsBarShowRaf=0;
 /** v2.5 exit token (--dur-exit); the bar leaves in 100ms and only then leaves the DOM. */
 const TTS_BAR_EXIT_MS=100;
 // 用户手动滚动 / 触摸之后，自动跟随暂停这么久（毫秒），期间只换高亮不滚动。
@@ -3398,17 +3714,25 @@ function syncTtsBarLabels(){
 }
 function showTtsBar(){
  if(!ttsBar)return;
+ // Idempotent: a bar that is already shown (class on, or its enter frame already queued) needs no
+ // frame at all. While the sleep timer runs the host re-sends the same tts_highlight every second,
+ // and requesting a frame for each one produced a steady 1 FPS at rest (DESIGN §6.3).
+ if(ttsBarVisible&&!ttsBar.hidden&&(ttsBar.classList.contains('is-visible')||ttsBarShowRaf))return;
  if(ttsBarHideTimer!==undefined){clearTimeout(ttsBarHideTimer);ttsBarHideTimer=undefined;}
  ttsBar.hidden=false;
  ttsBarVisible=true;
  // The class has to land one frame after `hidden` is lifted, otherwise display:none -> flex and
  // the enter transition start in the same frame and the transition never runs (#jump-back does
  // the same).
- requestAnimationFrame(()=>{if(ttsBarVisible)ttsBar.classList.add('is-visible');});
+ ttsBarShowRaf=requestAnimationFrame(()=>{
+  ttsBarShowRaf=0;
+  if(ttsBarVisible)ttsBar.classList.add('is-visible');
+ });
 }
 function hideTtsBar(){
  if(!ttsBar)return;
  ttsBarVisible=false;
+ if(ttsBarShowRaf){cancelAnimationFrame(ttsBarShowRaf);ttsBarShowRaf=0;}
  ttsBar.classList.remove('is-visible');
  if(ttsBarHideTimer!==undefined)clearTimeout(ttsBarHideTimer);
  ttsBarHideTimer=window.setTimeout(()=>{
@@ -3932,6 +4256,8 @@ function checkRestoreState(preCfi:string,expectedMode:string){
   selectionLines:lines,
   activeLine:geom?geom.activeLine:null,
   lineAbove:geom?geom.lineAbove:null,
+  lineBelow:geom?geom.lineBelow:null,
+  textLineCount:geom?geom.textLines.length:0,
   activeEndSelectionCfi,
   activeSelectionReversed,
   pillOpen,
@@ -3941,6 +4267,8 @@ function checkRestoreState(preCfi:string,expectedMode:string){
   footnoteRect:cardBox,
   overlapPillVsLines:sumOverlap(pillBox),
   overlapPillVsLineAbove:pillBox&&geom?.lineAbove?boxIntersectionArea(pillBox,geom.lineAbove):0,
+  overlapPillVsLineBelow:pillBox&&geom?.lineBelow?boxIntersectionArea(pillBox,geom.lineBelow):0,
+  coveredTextByPill:pillBox&&geom?geom.textLines.reduce((acc,l)=>acc+boxIntersectionArea(pillBox,l),0):0,
   overlapCardVsLines:sumOverlap(cardBox),
   overlapCardVsPill:pillBox&&cardBox?boxIntersectionArea(pillBox,cardBox):0,
  };
@@ -3987,5 +4315,5 @@ window.visualViewport?.addEventListener('resize',()=>{
   if(isManualPopoverOpen(footnoteCard))positionFootnoteCard(false);
  }
 });
-window.addEventListener('beforeunload',()=>{disposed=true;clearTimeout(resizeTimer);if(markerSyncRaf)cancelAnimationFrame(markerSyncRaf);rendition?.destroy();book?.destroy();});
+window.addEventListener('beforeunload',()=>{disposed=true;clearTimeout(resizeTimer);if(markerSyncRaf)cancelAnimationFrame(markerSyncRaf);if(scrollFrameRaf)cancelAnimationFrame(scrollFrameRaf);rendition?.destroy();book?.destroy();});
 send({kind:'ready'});
