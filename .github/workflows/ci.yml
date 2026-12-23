@@ -5,7 +5,7 @@
 #   rust-crates     – rustfmt, clippy, glow-core / glow-mobile-ffi tests, fixtures, bridge contract drift
 #   e2e-integration – glow-e2e loopback-stub + restart suites (real HTTP sockets + child processes)
 #   gpui-ui         – GPUI UI regression tests (glow-reading --features ui-test, Linux only)
-#   design-gates    – zero-dependency design gates: token artifacts, WCAG contrast, Rust/token drift (blocking)
+#   design-gates    – zero-dependency design gates: token artifacts, WCAG contrast, Rust/token drift, shader origin (blocking) + CSS/HTML audit (non-blocking)
 #   web-e2e         – WebView reader & radio Playwright matrix (reader, radio-webgl, radio-fallback) + web/dist sync check, 3 platforms
 #   web-a11y        – axe-core WCAG gate over the reading surface and the radio page (blocking)
 #   web-visual      – screenshot baselines (NON-BLOCKING: baselines are bound to the machine that produced them)
@@ -74,6 +74,10 @@ jobs:
               - 'scripts/tokens-build.mjs'
               - 'scripts/check-contrast.mjs'
               - 'scripts/check-token-drift.mjs'
+              - 'scripts/check-shader-origin.mjs'
+              - 'scripts/check-css-audit.mjs'
+              - 'design/slop-exemptions.json'
+              - 'web/src/radio/shaders/**'
             smoke:
               - *shared
               - 'scripts/smoke-windows.ps1'
@@ -185,7 +189,7 @@ jobs:
           name: gpui-ui-diagnostics
           path: target/ui-test.log
 
-  # 零依赖的设计门禁（不需要 npm ci，也不碰 web/node_modules）。三个脚本都是纯 Node，秒级完成。
+  # 零依赖的设计门禁（不需要 npm ci，也不碰 web/node_modules）。五个脚本都是纯 Node，秒级完成。
   # 令牌真源同时被 web/src/tokens.generated.css 与 crates/core 的手写常量消费，所以 web / rust 改动也要跑。
   design-gates:
     needs: changes
@@ -203,6 +207,13 @@ jobs:
         run: node scripts/check-contrast.mjs --quiet
       - name: Rust color constants match the token source
         run: node scripts/check-token-drift.mjs --quiet
+      - name: Radio shaders carry an origin declaration and no third-party signatures
+        run: node scripts/check-shader-origin.mjs --quiet
+      # 非阻塞：design/slop-exemptions.json 是首跑基线（284 处逐条登记），先只提供信号。
+      # 转阻塞的条件写在 docs/DESIGN_REVIEW.md §7，不在这里放宽阈值。
+      - name: CSS/HTML audit (non-blocking baseline)
+        continue-on-error: true
+        run: node scripts/check-css-audit.mjs --quiet
 
 
   web-e2e:

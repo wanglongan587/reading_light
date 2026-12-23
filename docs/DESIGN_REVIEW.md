@@ -117,6 +117,19 @@
 - 规格审查通过不能替代实测（DESIGN §9）。评审只判定「是否符合规格」，不代替实现 lane 的验收。
 - 发现越界问题时只记录，不顺手改别人的模块；需要裁决的写进报告的「需要主会话裁决的事项」。
 
+**R-06「静止态 0 FPS」怎么量**
+
+计数器只是必要条件，所以必须先说清「量的是什么」：
+
+1. **Web 侧只读探针**：`node web/tools/idle-frames.mjs [--page reader|radio] [--seconds 10] [--settle 3000] [--json]`（需要先 `task fixtures` 与 `task build:web`）。
+   它在页面里给 `requestAnimationFrame` / `setTimeout` / `setInterval` 各包一层**计数**（不替页面申请帧），再加上 LoAF（`long-animation-frame`）条目数与 CDP `Performance.getMetrics` 的 `LayoutCount` / `RecalcStyleCount` / `ScriptDuration` / `TaskDuration`；收口后读一次、Node 侧静默 N 秒、再读一次，只比增量。
+   测量窗口内**不向页面发任何指令**（`waitForFunction` / `expect.poll` 默认按 rAF 轮询，会自己产帧）。
+   退出码：`0` = rAF 申请增量与 LoAF 条目增量都是 0；`1` = 静止态仍在申请帧；`2` = 探针自身失败。
+2. **判读口径**：`0` 只说明「页面没有申请帧、没有长动画帧」，不等于「屏幕上什么都没变」——仍需人工看一眼静止画面（DESIGN §6.3 的「不能以计数器代替实际帧」）。
+   反向对照用 `--url 'data:text/html,<script>function t(){requestAnimationFrame(t)}t()</script>'`，它必须报 FAIL，否则探针本身失效。
+3. **电台**：`--page radio` 量的是**停放态**（不注入 active）；DESIGN §6.3 的「前台暂停呼吸」是唯一例外，不断言 0。
+4. **原生侧**：`crates/desktop/src/app/mod.rs` 的 `motion_frame_requests` 增量 + 一次真实窗口截图，两者都取。
+
 ## 5　取证命令与锚点
 
 命令以仓库实际入口为准（`Taskfile.yml`、`web/package.json`、`web/playwright.config.ts`）：
@@ -167,10 +180,14 @@ cd web && GLOW_E2E_PORT=<任务指定端口> npx playwright test --project=reade
 | Rust 颜色常量漂移 | `node scripts/check-token-drift.mjs` | `task check:tokens`（已进 `task ci`） | `design-gates` | 是 | 退出码 `1` = 数值漂移 / 未覆盖 / 豁免失效（以哪边为准由主会话裁决）；`2` = Rust 结构与门禁登记不符（同步更新脚本顶部登记处，不许放宽解析）。详见 §6 |
 | Web 无障碍 | `npx playwright test --project=a11y` | `task test:a11y`（已进 `task ci`） | `web-a11y` | 是 | 阅读面或电台页出现 `critical` / `serious` 违规，或有未登记的 `moderate` / `minor`。`incomplete` 只上报 |
 | Web 视觉基线 | `npx playwright test --project=visual` | `task test:visual`（**不在** `task ci`） | `web-visual` | **否**（`continue-on-error: true`） | 截图与基线不一致。基线与生成它的机器绑定（OS、浏览器构建、GPU/软件 GL、字体、电源），仓库目前只有 `-win32` 基线；红了先人工看 diff PNG，确认是回归就修代码，是预期变化就走「基线更新」流程 |
-| 着色器来源 | `node scripts/check-shader-origin.mjs` | `task check:shaders` | **未接** | — | 有着色器文件缺来源声明，或命中第三方特征标识 / 版权行。**当前仓库有 4 个文件缺声明**，所以先不进 CI；补齐后由主会话决定是否并入 `design-gates` |
-| 本机技能完整性 | `node scripts/verify-skills.mjs` | 手动 | 不进 CI | — | 本机 `~/.agents/skills` / `~/.pi/agent/skills` 里的技能被改写、被替换、新增或缺失。基线与机器绑定（`docs/review/skills-baseline.json`），确认是本人升级后跑 `--update-baseline` |
+| 着色器来源 | `node scripts/check-shader-origin.mjs` | `task check:shaders`（已进 `task ci` 与 `task test:all`） | `design-gates` | 是 | 有着色器文件缺来源声明，或命中第三方特征标识 / 版权行 / 未登记的 `sd*` 函数。2026-12-23 实测：7 个着色器文件来源声明齐全、0 违规（`check-shader-origin` 早已绿，旧版写的「4 个文件缺声明」已过期），本轮接入 `design-gates` 并把 `scripts/check-shader-origin.mjs` 与 `web/src/radio/shaders/**` 加进 `changes.design` 过滤器 |
+| CSS/HTML 反 slop 审计 | `node scripts/check-css-audit.mjs` | `task check:css-audit`（**不在** `task ci` / `task test:all`） | `design-gates` 的非阻塞步骤（`continue-on-error: true`） | **否**（首跑基线） | `web/src/**` 里出现手写色值、硬编码曲线 / 时长、`transition: all`、越界圆角、禁用字体或 `!important`，且不在 `design/slop-exemptions.json` 的登记里。2026-12-23 首跑 284 处命中已逐条登记。转阻塞的条件：web lane 把 reader.css / reader.ts 的颜色迁到令牌、docs lane 对玻璃表面圆角与舞台转场时长给出裁决，并把对应豁免删到 0；在此之前只提供信号，**不得**为了变绿放宽规则 |
+| 本机技能完整性 | `node scripts/verify-skills.mjs` | `task check:skills` | 不进 CI | — | 本机 `~/.agents/skills` / `~/.pi/agent/skills` 里的技能被改写、被替换、新增或缺失。基线与机器绑定（`docs/review/skills-baseline.json`），确认是本人升级后跑 `--update-baseline` |
+| 本机技能 IOC 排查 | `node scripts/scan-skill-ioc.mjs` | `task check:skill-ioc` | 不进 CI | — | 技能来源命中 `surge.sh` / 名字以 `-kit` 结尾的仓库 / 已知中继，或出现 `dxgibudget.exe` 载荷、自带 `node_modules/`、`Action-Required`、「加载即执行」命令行、`PRESET_GRAMMAR` 特征串。命中即按 Vercel 2026-12-21 公告处置（断网、换干净设备改密码、吊销会话、轮换密钥）。未在 lock 里登记的技能只列为提示，不算命中 |
 
-**接线范围（如实记录）**　本轮只新增 `design-gates`、`web-a11y`、`web-visual` 三个 job 与 `changes` 的 `design` 过滤器，并把 `design-gates` / `web-a11y` 加进 `ci-ok` 的聚合；`rust-crates`、`e2e-integration`、`gpui-ui`、`web-e2e`、`smoke-windows` 的行为未改。`web-visual` 有意不进 `ci-ok`。
+**接线范围（如实记录）**　第三轮新增 `design-gates`、`web-a11y`、`web-visual` 三个 job 与 `changes` 的 `design` 过滤器，并把 `design-gates` / `web-a11y` 加进 `ci-ok` 的聚合。本轮（tooling lane）在此基础上：① 把已绿的 `check-shader-origin` 接进 `design-gates`（阻塞）并补全 `changes.design` 过滤器；② `design-gates` 追加一个非阻塞的 `check-css-audit` 步骤；③ `task test:all` 补上 `check:tokens-build` / `check:contrast` / `check:shaders` / `test:a11y`，`task ci` 补上 `check:shaders`；④ 给 `verify-skills` 与新的 IOC 排查脚本各加一个本地 task 入口（都不进 CI）。`rust-crates`、`e2e-integration`、`gpui-ui`、`web-e2e`、`smoke-windows` 的行为未改；`web-visual` 与 `check-css-audit` 有意不进 `ci-ok`。
+
+**口径差异（待 docs lane 裁决）**　`check-css-audit` 的时长白名单按 `AGENTS.md` §2.1 的 v2.5 令牌表（进入 140ms / 退出 100ms），而本文件 R-05 仍写「一般转场 140–200ms」；两者不一致，以 `AGENTS.md` §2.1 为准，R-05 的措辞需要同步修订。
 
 **治理规则**
 

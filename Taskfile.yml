@@ -113,6 +113,21 @@ tasks:
     cmds:
       - node scripts/check-shader-origin.mjs
 
+  check:css-audit:
+    desc: 'Zero-dependency CSS/HTML audit (hand-written colors, hard-coded easing/duration, "transition: all", radius, banned fonts, !important); non-blocking while design/slop-exemptions.json is a baseline'
+    cmds:
+      - node scripts/check-css-audit.mjs
+
+  check:skills:
+    desc: Installed agent-skill integrity against docs/review/skills-baseline.json (machine-bound; never in CI)
+    cmds:
+      - node scripts/verify-skills.mjs
+
+  check:skill-ioc:
+    desc: Read-only IOC scan of the local skill directories (surge.sh / -kit sources, dxgibudget.exe payload, load-time exec markers)
+    cmds:
+      - node scripts/scan-skill-ioc.mjs
+
   ###################################################
   ############## Tests ##############################
   ###################################################
@@ -178,7 +193,7 @@ tasks:
       - cargo run -p glow-core --example fixtures -- target/fixtures
 
   test:all:
-    desc: Every local check CI runs (fmt, clippy, contracts, web-dist, core, ffi, ui, e2e, web)
+    desc: Every local check CI runs (fmt, clippy, contracts, web-dist, core, ffi, ui, e2e, web, tokens, contrast, shaders, a11y)
     cmds:
       - task: fmt:check
       - task: lint:rust
@@ -190,6 +205,10 @@ tasks:
       - task: test:ui
       - task: test:web
       - task: check:tokens
+      - task: check:tokens-build
+      - task: check:contrast
+      - task: check:shaders
+      - task: test:a11y
 
   ci:
     desc: Same gate as CI on Linux (everything except the Windows-only native smoke and the machine-bound visual baselines)
@@ -201,6 +220,7 @@ tasks:
       - task: check:tokens-build
       - task: check:contrast
       - task: check:tokens
+      - task: check:shaders
       - task: test:core
       - task: test:e2e
       - task: test:ui

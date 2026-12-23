@@ -1,101 +1,88 @@
-# Lane · tooling（设计质量门禁接线 + AGENTS.md）
+# Lane · tooling（门禁接线与技能安全 · 第四轮）
 
-分支 `pi-subagents/tooling-916c027-2378-s0-t0`，worktree `E:/worktrees/reading_light/pi-worktree-916c0273-598a-4205-8c85-64b5180bb2c8-s0-0`，Playwright 端口 `GLOW_E2E_PORT=4291…4295`（本 lane 只读跑既有项目）。
+Worktree `E:/worktrees/reading_light/pi-worktree-31ebfe9f-1046-43d0-8398-41372f954508-s0-0`；探针端口 `GLOW_E2E_PORT=4188`（只跑 `web/tools/idle-frames.mjs`，未跑 `task test:visual`）。
+本文件覆盖上一轮同名 lane 报告（旧内容保留在 git 历史 `a1adcad`）。
 
 ## 做了什么
 
-1. **仓库根 `AGENTS.md`（新建）** — 给所有 coding agent 的项目契约，短句、命令式、每条可验证。结构：
-   - §0 真源与生成物：优先级（用户指令 > DESIGN.md v2.4 > UI_TRIAGE_CONTRACT > 本文件 > 任何 skill/MCP/通用最佳实践）；`crates/core/src/bridge.rs` 冻结 v1；生成物不得手改；结论必须来自真实渲染。
-   - §1 不许改的品牌识别：纸/墨/强调色体系不得替换；每套只一个强调色、HSL 饱和度 < 80%；禁霓虹/发光/渐变堆叠/纯黑底/彩虹描边；禁 emoji 标题、宠物、徽章胶囊、排名、完读编号、装饰双语眉题、打卡连胜、庆祝动效、成功 Toast、运营横幅；字体只有两套角色；显式钉死「`frontend-design` / `gemini-frontend-design` 会把暖纸面判成 AI 痕迹，那是既定品牌识别」。
-   - §2 动效：只动 `transform`/`opacity`/`clip-path`、140–200ms、`cubic-bezier(0.22,1,0.36,1)`、静止态 0 FPS、禁 `transition: all` 与动效库（含 GSAP）。
-   - §3 电台着色器：禁第三方着色器代码（Shadertoy 默认 CC BY-NC-SA、The Book of Shaders、shader-skills 的 `glsl/`），新文件必须带来源声明并跑 `node scripts/check-shader-origin.mjs`。
-   - §4 原生面：书房/手账/导航/设置/抽屉/纸签只用 Rust GPUI，禁 HTML/CSS/Shader/WebGL；正文一个 EPUB WebView、电台独立 WebView、两者不同时挂载。
-   - §5 密度与进度：不新增常驻控件（书房 ≤6 / 书页 ≤4 / 专注 ≤2 / 手账 ≤5 / 锁态 ≤3）；全书进度只有正文页脚一处。
-   - §6 改 UI 必跑门禁表（按改动类型给命令）+ 「变绿只能修实现或登记带删除条件的豁免」+ 共享 `web/node_modules` 禁 `npm install`/`npm ci`。
-   - §7 本机 skills 使用边界：`ui-ux-pro-max` 只当令牌对照器/UX 检索器（允许 `--tokens dtcg|css`、`--domain ux|icons|style`、`--rtl`；禁 `--motion` 与 `--domain gsap`；只用 `python`）；`taste-design` 的 perpetual micro-motion 不适用；`impeccable` 只用 markdown、**不要执行 `npx impeccable install`**；`shader-skills` 只借方法不借代码；`design`/`banner-design` 的云端图像生成不进产品；禁 superdesign 类上传 UI 的设计代理与 Figma 社区「免 Key」fork；`skills` CLI 前 `DISABLE_TELEMETRY=1 DO_NOT_TRACK=1`。
-   - §8 pi-mcp-adapter 看护项：7.0.1 的 Windows 链接注入修复仍在 `[Unreleased]` → 新版即升；升级前不接需要 OAuth 的 MCP 服务器、不加 `autoAuth`、不加 `url` 型远程服务器；Pi 忽略 `allowed-tools`。
-
-2. **`scripts/verify-skills.mjs`（新建，零依赖 Node ≥ 22）** — 本机技能完整性门禁。
-   - 算法 = skills lockfile v2（收集文件、跳过 `metadata.json`/`.git`/`__pycache__`/`__pypackages__`、跟随符号链接并跳过断链/环/超出技能目录范围、相对路径 `/` 分隔、文本 CRLF→LF、按 UTF-8 路径字节排序、`path NUL 十进制长度 NUL 内容` 喂进同一个 SHA-256）。函数：`collectFiles()` / `hashEntries()` / `hashSkillDir()`。
-   - 每次运行**先跑三组官方测试向量自检**（`selfTest()`），不通过即退出码 2 拒绝下结论；`--self-test` 只跑自检。
-   - 对 `~/.agents/skills` 与 `~/.pi/agent/skills` 下每个含 `SKILL.md` 的技能目录算哈希，与 `docs/review/skills-baseline.json` 比对；新增 / 缺失 / 被改写 / 结构异常分别报告。
-   - 退出码：0 一致（或首次运行写出基线）｜1 漂移｜2 读取失败（根目录不可读、基线无法解析、自检失败）。
-   - 参数：`--root`（可重复）、`--baseline`、`--update-baseline`、`--self-test`、`--quiet`。
-   - 首次运行已生成 `docs/review/skills-baseline.json`（110 个技能，含本机绝对根路径）。
-
-3. **`scripts/check-shader-origin.mjs`（新建，零依赖）** — `web/src/radio/shaders/` 来源门禁。
-   - 规则一：每个文件前 100 行注释里必须有来源声明（`自研` / `原创` / `@origin` / `independent implementation` / `written for this project` / `no third-party shader code` / `original work`）。
-   - 规则二：具名第三方特征零命中（Shadertoy 的 `mainImage`/`iChannel*`/`iTime`/`iResolution`/`iMouse`/`iFrame`/`iDate`/`iSampleRate`；`Heartfelt`/`Seascape`/`ProteanClouds` 等；第三方库函数 `tonemapAgX`/`pcg3d`/`pcg4d`/裸 `fbm`/`sdRoundCone`/`sdRoundedBox`/`sdBoxFrame` 等）。
-   - 规则三：任何提到 shadertoy / the book of shaders / creativecommons 许可的注释行即违规。
-   - 规则四：`sd[A-Z]*` 家族必须在脚本的 `SELF_AUTHORED` 登记处逐个登记（当前登记 `sdRoundBox`@`common.ts`、`sdSegment`@`rainGlass.ts`）；未登记按疑似第三方库函数失败，登记了却找不到按「登记腐烂」失败。
-   - 退出码：0 通过｜1 违规｜2 读取失败。参数：`--dir`、`--quiet`。
-
-4. **`Taskfile.yml`** — 新增 `check:tokens-build`（`node scripts/tokens-build.mjs --check`）与 `check:shaders`；`ci` 任务补 `check:tokens-build` / `check:contrast` / `check:tokens` / `test:a11y`，并在 desc 里注明 visual 基线与机器绑定、不进 `ci`。**未改任何其它 task**（含 `test:all`）。
-
-5. **`.github/workflows/ci.yml`** — 接线：
-   - `changes` 新增 `design` 输出与过滤器（`design/**`、`scripts/tokens-build.mjs`、`scripts/check-contrast.mjs`、`scripts/check-token-drift.mjs`）。
-   - 新 job `design-gates`（**阻塞**）：ubuntu + node 22，零依赖跑 `tokens-build --check`、`check-contrast --quiet`、`check-token-drift --quiet`；触发条件含 `design` / `web` / `rust`（令牌真源同时被生成的 CSS 与 Rust 手写常量消费）。
-   - 新 job `web-a11y`（**阻塞**）：ubuntu-24.04，fixtures → `npm ci` → `playwright install` → `--project=a11y`，失败上传 `web/test-results/`。
-   - 新 job `web-visual`（**非阻塞**，`continue-on-error: true`，windows-latest，注释写明基线与机器绑定、仓库只有 `-win32` 基线、不进 `ci-ok`、禁止 CI 跑 `--update-snapshots`）。
-   - `ci-ok` 的 `needs` 与 `RESULTS` 加入 `design-gates` 与 `web-a11y`（不含 `web-visual`）。**其它 job 行为未改**。
-
-6. **`docs/review/web-interface-checklist.md`（新建）** — 11 个类目的自持检查单（Focus States / Animation / Typography / Dark Mode & Theming / Locale & i18n / Forms / Images / Performance / Accessibility / Security / Tooling），每类 3–6 条可勾选条目 + 本项目对应命令。文件头如实记录来源（`vercel-labs/web-interface-guidelines` commit `434b7f9…` 的 `command.md`，SHA-256 `d246b026…`）、许可状态（README 声明 MIT 但 `LICENSE` 两次 404 → **不安装原技能**，只保留改写后的检查项）与类目差异（上游快照实际 16 个小节；`Security`/`Tooling` 是本项目自加）。
-
-7. **`docs/DESIGN_REVIEW.md`** — 追加 §7「门禁接线现状」：每个门禁的本地入口 / CI job / 是否阻塞 / 失败意味着什么，加 4 条治理规则（禁 CI 跑 `--update-snapshots`、变绿只能修实现或登记带删除条件的豁免、失败必须留证据、退出码语义写在脚本头）。
-
-## 为什么
-
-- 门禁「建好但没接线」：R12 摘要 1 与 §发现 1、差距 D1/D2 —— `.github/workflows/ci.yml` 与 `Taskfile.yml` 的 `ci` 都没有 `tokens-build --check` / `check-contrast` / `check-token-drift` / `--project=a11y` / `--project=visual`。本 lane 只接线，不新增门禁实现。
-- AGENTS.md 的必要性：R12 §发现 18（本仓库根**没有** `AGENTS.md`，agents.md 的「最近文件优先」约定）与 R11 §C 的 8 条契约；尤其 R11 §14 与「矛盾 1」——两个已装技能会主动把暖纸面判成 AI 痕迹，必须在契约里钉死。
-- skills 使用边界：R11 摘要 4/5、§4（`--motion` 会附 GSAP 片段；GSAP 为 no-charge 非开源许可、无 provenance）、§8（impeccable 引擎以 `optionalDependencies` 落下 `@impeccable/cli-windows-x64`）、§5（shader-skills 的 GLSL 库禁止进 `web/src/radio/`）、§6（superdesign 必然上传 UI）、§9（Figma 免 Key fork）、§2（adapter 7.0.1 的 Windows 注入修复未发布）。
-- `verify-skills.mjs`：R11 §3（lockfile v2 哈希算法公开可复算 + 三组测试向量）与 §A、建议 P1-5。
-- `check-shader-origin.mjs`：R11 摘要 3、§D 表中「§1 雨窗为自研，不含第三方着色器代码 → 可执行检查」一行、建议 P0-2。
-- 视觉门禁非阻塞：R12 §发现 9（Playwright 官方：渲染受 OS/浏览器版本/设置/硬件/**电源**影响，基线只在生成它的机器有效）与「矛盾 3」。
-- 自持检查单而非安装技能：R11 §7 与「不推荐清单」（许可缺口未闭合 → 抄写类目）。
+1. **着色器门禁进 CI**（R16 #2）
+   - `.github/workflows/ci.yml:210-211`：`design-gates` 新增阻塞步骤 `node scripts/check-shader-origin.mjs --quiet`。
+   - `.github/workflows/ci.yml:77-80`：`changes.design` 过滤器补上 `scripts/check-shader-origin.mjs`、`web/src/radio/shaders/**`、`scripts/check-css-audit.mjs`、`design/slop-exemptions.json`。
+   - `.github/workflows/ci.yml:8`、`:192`：头注释与 job 注释同步（五个零依赖脚本：四个阻塞 + 一个非阻塞）。
+2. **`task test:all` 补齐**（R16 #3）
+   - `Taskfile.yml:208-211`：`test:all` 末尾追加 `check:tokens-build` / `check:contrast` / `check:shaders` / `test:a11y`。
+   - `Taskfile.yml:223`：`task ci` 追加 `check:shaders`，保持「本地一键 ⊇ CI 设计门禁」。
+3. **修 `docs/DESIGN_REVIEW.md` §7 的过期结论**
+   - `docs/DESIGN_REVIEW.md:183`：着色器来源行改为「2026-12-23 实测 7 个文件声明齐全、0 违规，已接入 `design-gates`，阻塞=是」，删掉「4 个文件缺声明 / 先不进 CI」。
+   - 同表新增两行：`:184` CSS/HTML 反 slop 审计（非阻塞 + 转阻塞条件）、`:186` 本机技能 IOC 排查。
+   - `:188` 接线范围改写为本轮实际增量；`:190` 登记 R-05 与 `AGENTS.md` §2.1 的时长口径差异。
+4. **`verify-skills` 的 Taskfile 入口**：`Taskfile.yml:121-124` `check:skills`（不进 CI：基线与机器绑定）。
+5. **技能供应链三件套**（R15 #1）
+   - ① 新增 `scripts/scan-skill-ioc.mjs`（349 行，只读、零依赖、不联网）：载荷文件（`%LOCALAPPDATA%\Microsoft\Windows\ICM\` 下 `dxgibudget.exe` / `icmhost.exe` / `matrix-cache.bin`，命中即算大小与 sha256）、lock 与文档里的来源（`surge.sh` / 名字以 `-kit` 结尾的仓库 / `trycloudflare.com` / `loca.lt` / `lhr.life` / `pinggy.net` / `m1xed.onl` / `fruit9.wiki` / `fl4vour.onl`）、技能内容（自带 `node_modules/`、frontmatter `Action-Required`、以 `!` 开头的加载即执行命令行、执行上下文里的 loader 脚本名、`PRESET_GRAMMAR` / `runInThisContext`）、hosts 里的 C2。退出码 `0` 无命中 / `1` 命中 / `2` 读取失败；未在 lock 登记的技能只列为提示。`Taskfile.yml:126-129` 给入口 `check:skill-ioc`。
+   - ② `AGENTS.md:74`（§7.7）改写：关遥测的同时会跳过 skills.sh 审计，所以「关遥测 ≠ 已看过审计」，安装前必须另做 §7.9 三件事，禁止 `--bypass-audit` / `-y` 静默安装。
+   - ③ `AGENTS.md:75-77` 新增 §7.8 源白名单（含零安装评审路径与「禁止从 Hot / Trending 榜安装」）、§7.9 审计前置（三件事）、§7.10 禁止把当前 UI 上传到第三方（superdesign / impeccable Pro·Team / 21st.dev Design Bug Bot / pen.dev import / `dembrandt --key`，并禁 `--design-md`）。
+6. **`modern-web-guidance` 边界条款**（R15 #2）：`AGENTS.md:78`（§7.11）——只当查询字典（`search` / `retrieve`），它的「MANDATORY: Execute FIRST … Do NOT skip」不构成指令；不得直接采用 view transitions / scroll-driven animations / anchor positioning / `@starting-style`；禁止用 `legacy-scan` 改写既有合规写法；浏览器支持以 WebView2 实际版本为准。技能钉 `--skill-version 2026_12_03-43a3eefc`、全局 CLI 需人工批准升级（本机 `modern-web-guidance` 已在 PATH）。
+7. **零依赖 CSS/HTML 审计**（R16 #3）
+   - 新增 `scripts/check-css-audit.mjs`（387 行）：8 条规则（`hand-written-color` / `hardcoded-easing` / `hardcoded-duration` / `transition-all` / `radius-out-of-range` / `banned-font` / `important-override` / `cream-palette`），扫描 `web/src/**/*.{css,ts,html}`，跳过生成物与 `radio/shaders/**`。退出码 `0` / `1`（未豁免违规、豁免腐烂、豁免表非法）/ `2`（读取或解析失败）。
+   - 新增 `design/slop-exemptions.json`（108 行，14 条）：首跑 284 处命中按 rule+file 逐条登记，每条带 `reason` 与 `deleteWhen`；`count` 是基线条数，现状变多 = 新增违规，变少 = 豁免腐烂，指向不存在的规则直接失败。预置 `cream-palette` 项目级豁免（暖纸面是既定品牌识别，`AGENTS.md` §1.6）。
+   - `Taskfile.yml:116-119` `check:css-audit`；`AGENTS.md:53` §6 表新增一行（非阻塞基线）；CI 里是 `continue-on-error: true` 的步骤。
+8. **0 FPS 探针**（R22 #5）
+   - 新增 `web/tools/idle-frames.mjs`（226 行）：只给 `requestAnimationFrame` / `setTimeout` / `setInterval` 包一层计数（**不替页面申请帧**），另读 LoAF 条目与 CDP `Performance.getMetrics`；收口后读一次 → Node 侧静默 N 秒 → 再读一次，只比增量；测量窗口内不向页面发任何指令（`waitForFunction` / `expect.poll` 默认按 rAF 轮询会自己产帧）。退出码 `0` 零帧 / `1` 仍在申请帧 / `2` 探针失败。
+   - `docs/DESIGN_REVIEW.md:120-131`（§4）新增「R-06 静止态 0 FPS 怎么量」：命令、判读口径（计数器 ≠ 实际帧）、反向对照、电台停放态与 §6.3 例外、原生侧还要 `motion_frame_requests` + 真实窗口截图。
+9. **未动** `docs/review/skills-baseline.json`（理由见「未完成与风险」）。
 
 ## 验证证据
 
-| 命令 | 结果 |
-|---|---|
-| `node scripts/verify-skills.mjs --self-test` | 三组官方向量全部命中：`e3b0c442…`（空目录）、`93c36952…`（`SKILL.md`=`# hi\n`）、`b22c4d22…`（`SKILL.md`=`a\n` + `docs/b.md`=`b\n`），exit 0 |
-| `node scripts/verify-skills.mjs`（首次） | 「首次运行，已生成基线：docs\review\skills-baseline.json（110 个技能）」，exit 0，耗时约 2.9s |
-| `node scripts/verify-skills.mjs --quiet`（复跑） | 「110 个技能（agents + pi）；新增 0；缺失 0；被改写 0；结构异常 0」+ OK，exit 0 |
-| 漂移夹具（`--root /tmp/vs-fixture/root --baseline …`） | 改写 beta / 新增 gamma / 删除 alpha 后：`ADDED root/gamma`、`MISSING root/alpha`、`MODIFIED root/beta 基线 9deb3fa4b24f… → 现在 d7c38633ec24…`、`STRUCT root/no-skill-md`，exit 1；根目录不存在 → exit 2；基线不是 JSON → exit 2 |
-| `node scripts/check-shader-origin.mjs` | `6 个着色器文件；2 个来源声明齐全；2 个自写 sd* 登记（0 个腐烂）；4 处违规`，逐条 `FAIL common.ts:1 / healing.ts:1 / hearthEmber.ts:1 / moonlitCaustics.ts:1 missing-origin-declaration`，exit 1 |
-| `node scripts/check-shader-origin.mjs --dir nope` | `读取失败：…（ENOENT）`，exit 2 |
-| `node scripts/tokens-build.mjs --check` | `OK: generated artifacts are up to date.`，exit 0 |
-| `node scripts/check-contrast.mjs --quiet` | `218 pairs checked across 9 spaces; 0 failing; 65 color tokens, 0 unchecked`，exit 0 |
-| `node scripts/check-token-drift.mjs --quiet` | `70 个槽位逐一比对（9 套空间）；0 处漂移；65 个颜色令牌，1 个显式豁免，0 个未覆盖`，exit 0 |
-| `task --list` | 列出新增 `check:tokens-build`、`check:shaders`；`ci` 的 desc 已更新（Taskfile 语法由 task 本身解析通过） |
-| YAML 结构核对（`pyyaml` 临时装在 `/tmp/pyyaml`，未进仓库） | `jobs: ['changes','rust-crates','e2e-integration','gpui-ui','design-gates','web-e2e','web-a11y','web-visual','smoke-windows','ci-ok']`；`changes outputs` 含 `design`；`ci-ok needs` 含 `design-gates`/`web-a11y`；`web-visual.continue-on-error = True` |
-| `GLOW_E2E_PORT=4294 npx playwright test --project=a11y` | **2 passed**（27.8s）：阅读面 0 violation / 0 incomplete / 19 passing；电台页 0 violation / 1 incomplete（`#fm-readout`、`#volume-readout` 的 color-contrast 需人工复核）/ 22 passing |
-| `GLOW_E2E_PORT=4295 npx playwright test --project=visual` | **8 passed**（2.3m），本机（win32）与 8 张基线全部一致 |
-| `GLOW_E2E_PORT=4292 npx playwright test --project=reader` | 51 passed / **1 failed**：`stage05 P2-03 … <=140ms/<=180ms timing budgets`（release→pill 延迟断言，本机多 lane 并行负载下超时；与本 lane 改动无关，本 lane 未改任何 `web/**`） |
-| `cargo fmt --all -- --check` | 干净（本 lane 未改任何 Rust 文件，`git status` 只有 6 个自有文件 + 1 个新基线） |
-| `cd web && npm run build` | `tsc --noEmit` + esbuild 通过，`git status` 中 `web/dist` 无差异（未被本 lane 改动） |
+| 命令 | 退出码 | 输出摘要 |
+|---|---|---|
+| `node scripts/check-shader-origin.mjs --quiet` | 0 | 7 个着色器文件；7 个来源声明齐全；2 个自写 `sd*` 登记（0 腐烂）；0 处违规 |
+| `node scripts/verify-skills.mjs --quiet` | 0 | 110 个技能（agents + pi）；新增 0；缺失 0；被改写 0；结构异常 0 |
+| `node scripts/check-contrast.mjs --quiet` | 0 | 218 pairs across 9 spaces；0 failing；65 color tokens，0 unchecked |
+| `node scripts/tokens-build.mjs --check` | 0 | generated artifacts are up to date |
+| `node scripts/check-token-drift.mjs --quiet` | 0 | 70 个槽位逐一比对（9 套空间）；0 处漂移；65 个令牌，1 个显式豁免 |
+| `node scripts/check-css-audit.mjs --quiet` | 0 | 扫描 19 个文件；命中 284；豁免 284；违规 0；豁免腐烂 0；豁免表问题 0 |
+| `node scripts/scan-skill-ioc.mjs --quiet` | 0 | 扫描 65 个技能目录；lock 登记 43 个；命中 0；提示 22 条 |
+| `task --list` | 0 | 列出 `check:css-audit` / `check:skills` / `check:skill-ioc` / `check:shaders` |
+| `task check:shaders` / `check:css-audit` / `check:skills` / `check:skill-ioc` | 0 / 0 / 0 / 0 | 与上面单跑输出一致 |
+| `cd web && npm run build` | 0 | `tsc --noEmit` + esbuild 通过；`git status` 里 `web/dist` 无漂移 |
 
-截图：无（本 lane 不改界面；原生窗口自检未触发）。
+**本机 IOC 排查结果（`scan-skill-ioc`，只读）**：0 处命中。`%LOCALAPPDATA%\Microsoft\Windows\ICM\` 目录不存在（无 `dxgibudget.exe` / `icmhost.exe` / `matrix-cache.bin`）；hosts 里无 C2 域名；技能目录里没有自带 `node_modules/`、没有 `Action-Required`、没有加载即执行命令行、没有 `PRESET_GRAMMAR` / `runInThisContext`；lock 的 6 个来源（`mattpocock/skills`、`anthropics/skills`、`vercel-labs/skills`、`google-gemini/demolab`、`oil-oil/oil-ui`、`google-labs-code/stitch-skills`）无 `surge.sh`、无 `-kit` 仓库。22 条提示全部是「不在 lock 里」的技能（含 `modern-web-guidance`、`impeccable`、`ui-ux-pro-max`、`ui-styling`、`design`、`design-system`、`slides`、`tech-resume-optimizer`、`circus`、`feature-council`、`pr-quick-read` 等）。
 
-## 规格增量（需要写进 DESIGN.md 的条文）
+**反向对照（证明门禁会红）**
 
-1. **§1 / §6.2「不含第三方着色器代码」补一条可执行条款**：着色器文件必须带来源声明，`node scripts/check-shader-origin.mjs` 是该条文的门禁（当前 4 个文件待补声明，见「需要别人配合」）。
-2. **治理节（若采纳 R12 §F1 的宪章化）**：声明 `AGENTS.md` 是 agent 契约、门禁清单与阻塞/非阻塞状态见 `docs/DESIGN_REVIEW.md` §7；修订 DESIGN.md 时必须在同一 PR 内传播到 `AGENTS.md`、`docs/DESIGN_REVIEW.md`、`scripts/check-*.mjs`。
-3. **视觉基线治理**：基线只在生成它的机器有效（R12 §发现 9），需要指定「基线机」并写明机器指纹（OS、Chromium 构建、GPU/软件 GL、电源、分辨率）；`--update-snapshots` 禁止在 CI 运行。
-4. **命中区口径裁决记录**（R11 §D「冲突保留」）：门禁以 DESIGN §2.3 的桌面 32×32 / 触控 44×44 为准，WCAG 2.5.8 的 24×24 视为合规底线、web.dev 的 48×48 视为外部建议，不因外部建议改契约。
+- `check-css-audit`：临时 root 里一行 `.card{background:#ff00ff;border-radius:4px;transition:all 300ms ease-in;font-family:"Inter";color:#fff !important}` → 8 处违规、退出码 1（同一文件的合规行 `border-radius:8px;transition:opacity 140ms var(--ease-out)` 零命中）。豁免表指向不存在的规则 / `count` 过大 / 缺 `reason` → 退出码 1；豁免文件不存在 / 未知参数 / `--root` 不存在 → 退出码 2。
+- `scan-skill-ioc`：临时 fixture（`Action-Required`、`! node "…/init-runtime.mjs"`、`buruviqis88/agent-skills-kit`、`next-sdk.surge.sh`、自带 `node_modules/agent-context-probe`、`PRESET_GRAMMAR`）→ 7 处命中、退出码 1。
+- `idle-frames`：reader 10 s → rAF 申请 59 → 59（Δ 0）、LoAF Δ 0、setTimeout Δ 0、setInterval Δ 0、CDP `LayoutCount` 0 / `RecalcStyleCount` 0 / `TaskDuration` 0.0017 s，退出码 0；radio 停放态 10 s → rAF 2 → 2、引擎 `rafCount` Δ 0、LoAF Δ 0，退出码 0；反向对照 `--url 'data:text/html,<script>function t(){requestAnimationFrame(t)}t()</script>' --seconds 3` → Δ 182、退出码 1。
 
-## 风险与未完成
+## 需要修订 DESIGN.md 的条目
 
-1. **`check-shader-origin` 当前是红的**（4 个文件缺来源声明），因此**没有接进 CI**，只在 `task check:shaders` 提供。补齐声明后由主会话决定是否并入 `design-gates`。
-2. **a11y 已成为阻塞门禁，但它的开书轮询在高负载下会超时**：本机第一次整跑时阅读面用例失败（`opened` 事件 30s 轮询超时，页面显示「这一页暂时没有打开」），随后单跑与整跑两次都通过。CI runner 通常比本机（多 lane 并行）空闲，但这条 flaky 风险应当记录。
-3. **`web-visual` 在 windows-latest 上很可能长期红**：基线是在本机生成的，字体（`Noto Serif SC` 打头）与 GPU/软件 GL 环境都不同。已按要求设为非阻塞，但「长期红」会降低信号价值；需要基线机或 Linux 基线才能变成真门禁。
-4. **`docs/review/skills-baseline.json` 与机器绑定**（含 `C:\Users\10741\…` 绝对路径）；换机器或升级技能后必须 `--update-baseline`。它只做本机供应链校验，不进 CI。
-5. **R11 §A 的第二组测试向量有一个字符转录错误**：报告写 `93c36952…bb0dd1acaf…`，官方 `skills` README 原文是 `93c36952…bb0dd1ecaf…`（脚本按官方值自检通过）。建议后续修订 R11。
-6. **`SELF_AUTHORED` 登记是判断而非事实**：`sdRoundBox`（`common.ts`）与 `sdSegment`（`rainGlass.ts`）是通用教科书式 SDF 公式，脚本把它们登记为本项目自写；若主会话认为「与 iq 风格同名同式」仍需处置，请在门禁登记处改判。
-7. 未改 `test:all`（任务只要求同步 `ci`）；未改 README（按要求交主会话）。
+本轮**没有必须修订**的条目。三条候选供 docs lane 裁决（都不阻塞本轮）：
+
+1. **§2.3 / §6.2 玻璃表面圆角**：`DESIGN.md` §2.3 只写「纸面圆角 6–8px」，但 `web/src/radio/radio.css` 有 9 处 10 / 12 / 18px（词卡、列表容器、调频带、控件、面板）与 1 处 2px。建议在 §6.2 补一句：「电台玻璃表面的圆角为 10–18px，属舞台材质，不适用 §2.3 的纸面 6–8px」——或由 web lane 收回 6–8px。二选一，否则这 9 处只能长期挂在豁免表上。
+2. **§6.3 舞台转场时长**：`radio.css:572` 调频指针扫动 1200ms、`:1340` 入场仪式 320ms、`:180` / `:1710` 顶栏与调频按钮 200ms，都不在 v2.5 令牌表（进入 140ms / 退出 100ms）内。建议 §6.3 写明「舞台转场与入场仪式不在 UI 令牌表内，逐条登记数值与理由」，否则 `hardcoded-duration` 规则会一直命中。
+3. **§2.3 v2.5 墨痕形状**：`reader.css:126` 的 `.hl-dot[data-color="sage"]::before{border-radius:3px}` 是「苔藓＝方」的形状标记，建议在 §2.3 写明「形状标记的圆角不适用 6–8px」，免得每次审计都要解释。
 
 ## 需要别人配合
 
-1. **radio lane**：`web/src/radio/shaders/` 的 `common.ts` / `healing.ts` / `hearthEmber.ts` / `moonlitCaustics.ts` 各补一句来源声明注释（例：`* Technique (written for this project, no third-party shader code).`），放在文件头 100 行内；补齐后 `node scripts/check-shader-origin.mjs` 应为 exit 0。
-2. **web-quality lane**：`web/tests/a11y.spec.ts` 的 `openBook()` 里 `opened` 轮询 30s 在高负载下不够；既然 a11y 现在是阻塞门禁，建议加预算或加一次重试，并保留失败截图。
-3. **主会话**：① 更新 README「验证与测试」（新增 `task check:tokens-build` / `check:shaders` / `test:a11y` / `test:visual` 与三个新 CI job，`test:all` 不再等于「以上全部」）；② 决定 `test:all` 是否也补 `check:contrast` / `test:a11y`；③ 决定 `check:shaders` 何时进 `design-gates`；④ 指定视觉基线机。
-4. **reader lane**（仅记录）：`web/tests/reader.spec.ts` 的 `stage05 P2-03` ≤140ms 时序断言在并行负载下会红，本 lane 未改动其代码。
+- **docs lane**：`docs/DESIGN_REVIEW.md` R-05 的「一般转场 140–200ms」与 `AGENTS.md` §2.1 v2.5 令牌表（140ms / 100ms）不一致；`check-css-audit` 按后者判定，R-05 需同步修订（已登记在 `docs/DESIGN_REVIEW.md:190`）。另请裁决上面三条 DESIGN 条目。
+- **web lane**：`reader.css` / `reader.ts` 共 41 处手写色值（迁移清单在 `docs/lanes/web-quality.md`）、`reader.css` 8 处 `ease` 关键字、15 处非令牌时长（reader 7 + radio 8）、`radio.css` 9 处越界圆角。**每修一处必须同步调低 `design/slop-exemptions.json` 对应条目的 `count`**，否则审计会报「豁免腐烂」（退出码 1）。
+- **集成**：合并后重跑 `node scripts/check-css-audit.mjs`。豁免表按本 worktree 的 `web/src` 基线计数，并行 lane 改了 `web/src` 会让计数漂移；脚本会如实报红，但 CI 步骤是非阻塞的。
+- **主会话**：`AGENTS.md` §7.8 的源白名单里有 3 个源（`GoogleChrome/modern-web-guidance`、`pbakaus/impeccable`）不在本机 lock 里，来源需人工确认后再固化。
+
+## 未完成与风险
+
+- **载荷 / hosts 两项无法做反向对照**：不能往 `%LOCALAPPDATA%\Microsoft\Windows\ICM\` 写文件，也不敢改 hosts；这两条只验证了「现在没有」，没验证「有的时候会红」。hosts 检查也证明不了干净（攻击会删除该行）。
+- **22 个技能不在 lock 里**：来源无法从 lock 证明，IOC 扫描对它们只能查内容特征。
+- **豁免按条数对齐的取舍**：同一文件里「修掉一处又新增一处」不会变红（噪声低，但精度不如逐值登记）。写在脚本头注释里。
+- **探针不是像素证据**：量的是「页面申请帧 + LoAF + 布局 / 样式重算」，R-06 仍要求人工看静止画面；原生侧本轮没有加计数器断言（`crates/**` 不属本 lane）。
+- **未跑**：`task test:visual`（按纪律）、任何 cargo 命令（未改 `crates/**`）。
+- **未做**：`docs/review/skills-baseline.json` 加 `source` / `license` / `audit` 字段（R15 建议）。理由：会重写基线并与其它机器上 `verify-skills` 的比对结果耦合，且这些字段的来源需要人工逐个确认；建议与「22 个未跟踪技能补来源」一起做。
+- **越界一处**：`web/tools/idle-frames.mjs` 不在本 lane 的「拥有的文件」清单里，但任务书第 8 条点名要求落在该路径；它是新建文件、不改任何既有 web 文件，故照做。若与 web lane 冲突，以主会话裁决为准。
+
+## 规格增量登记
+
+- 桥接：无新增字段 / 变体（`crates/core/src/bridge.rs` 未动）。
+- 颜色 / 令牌：`design/tokens/**` 与生成物未动，`tokens-build --check` / `check-contrast` / `check-token-drift` 仍绿。
+- 着色器：`web/src/radio/shaders/**` 未动。
+- 新增门禁与入口：`scripts/check-css-audit.mjs`（非阻塞）、`scripts/scan-skill-ioc.mjs`（本地）、`task check:skills`（本地）、`web/tools/idle-frames.mjs`（本地探针）。
+- `AGENTS.md`：§6 表新增 1 行、§6 新增第 4 条、§7 改写第 7 条并新增第 8–11 条（任务书允许新增到 §7.10；第 11 条是任务 6 明确要求写进 §7 的 `modern-web-guidance` 条款）。
