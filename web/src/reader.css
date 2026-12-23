@@ -78,6 +78,10 @@ html[data-theme="lantern"] #paper-vignette{opacity:1;box-shadow:inset 0 0 42px r
 #paper-grain{display:none;position:fixed;inset:0;pointer-events:none;z-index:0;background-color:var(--ink);opacity:.035;-webkit-mask-image:var(--glow-grain),linear-gradient(to right,#000 calc(50% - var(--glow-width,680px)/2 - 80px),transparent calc(50% - var(--glow-width,680px)/2 - 32px),transparent calc(50% + var(--glow-width,680px)/2 + 32px),#000 calc(50% + var(--glow-width,680px)/2 + 80px));mask-image:var(--glow-grain),linear-gradient(to right,#000 calc(50% - var(--glow-width,680px)/2 - 80px),transparent calc(50% - var(--glow-width,680px)/2 - 32px),transparent calc(50% + var(--glow-width,680px)/2 + 32px),#000 calc(50% + var(--glow-width,680px)/2 + 80px));-webkit-mask-composite:source-in;mask-composite:intersect;-webkit-mask-size:180px 180px,100% 100%;mask-size:180px 180px,100% 100%;-webkit-mask-repeat:repeat,no-repeat;mask-repeat:repeat,no-repeat}
 html[data-grain="yes"] #paper-grain{display:block}
 html[data-grain="no"] #paper-grain,html[data-reduced-motion="yes"] #paper-grain,html[data-eink="yes"] #paper-grain{display:none}
+/* The two media-query halves of the 「去材质总开关」are defended here as well as in reader.ts
+   (which writes data-grain / data-eink): the same specificity as the switch-on rule plus a later
+   source order wins without an override flag. */
+@media (prefers-reduced-motion:reduce){html[data-grain="yes"] #paper-grain{display:none}}
 /* Warm filter: the base state carries the exit parameters and the switched-on state the enter
    parameters, because a transition uses the timing of the state it is changing *to* (the old
    single 180ms declaration was neither the 140ms enter nor the 100ms exit of the v2.5 table). */
@@ -175,6 +179,10 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
 .hl-dot[data-color="prism"]::after{inline-size:31.98px;block-size:31.98px;clip-path:polygon(43.37% 12.13%,44.79% 10.96%,46.41% 10.09%,48.17% 9.56%,50.00% 9.38%,51.83% 9.56%,53.59% 10.09%,55.21% 10.96%,56.63% 12.13%,87.87% 43.37%,89.04% 44.79%,89.91% 46.41%,90.44% 48.17%,90.62% 50.00%,90.44% 51.83%,89.91% 53.59%,89.04% 55.21%,87.87% 56.63%,56.63% 87.87%,55.21% 89.04%,53.59% 89.91%,51.83% 90.44%,50.00% 90.62%,48.17% 90.44%,46.41% 89.91%,44.79% 89.04%,43.37% 87.87%,12.13% 56.63%,10.96% 55.21%,10.09% 53.59%,9.56% 51.83%,9.38% 50.00%,9.56% 48.17%,10.09% 46.41%,10.96% 44.79%,12.13% 43.37%)}
 .hl-dot:active{transform:scale(.94)}
 .pill-sep{display:block;inline-size:0;block-size:18px;border-inline-start:1px solid color-mix(in oklab,var(--ink) 12%,transparent);margin:0 2px}
+/* Cross-chapter label: plain muted text, no background / border / capsule (DESIGN §2.2 forbids
+   badges and capsules), hidden unless the selection spans more than one chapter. reader.ts writes
+   the number of entries this stroke actually writes. */
+.pill-scope{color:var(--muted-ink);font-size:12px;line-height:1.2;padding-inline:4px;white-space:nowrap}
 /* Hover / active paint changes are instantaneous (no transition on background, border or colour:
    those are not compositable and `ease` is not one of the three v2.5 curves); only the press
    scale keeps a transition, on the enter tokens. */
