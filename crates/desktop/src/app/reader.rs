@@ -878,7 +878,7 @@ impl ReadingApp {
                             .items_center()
                             .child(self.render_toggle_switch(
                                 "compact-warm-filter",
-                                self.tr("护眼暖光", "Warm"),
+                                self.tr("夜间暖光", "Warm"),
                                 self.store.state.warm_filter,
                                 Action::ToggleWarmFilter,
                                 cx,
@@ -1411,7 +1411,7 @@ impl ReadingApp {
                                 .line_height(relative(1.65))
                                 .text_color(rgb(hex(&t.muted)))
                                 .child(self.tr(
-                                    "选中喜欢的句子后，在悬浮微光条里点任意色点即可直接划线并写下批注。",
+                                    "选中喜欢的句子后，在悬浮微光条里点任意色点，直接划线并写下批注。",
                                     "Select any passage and pick a color dot on the floating pill to highlight or add a note.",
                                 )),
                         ),
@@ -1806,7 +1806,7 @@ impl ReadingApp {
             )
             .child(self.render_switch_setting_row(
                 "reader-warm-filter",
-                self.tr("护眼暖光滤镜", "Warm Eye-Care Filter"),
+                self.tr("夜间暖光滤镜", "Warm Light Filter"),
                 self.tr(
                     "柔和滤去屏幕冷蓝光，久读不累",
                     "Softens harsh blue light for comfortable night reading",

@@ -12929,7 +12929,7 @@ fn spaces_tab_scrolls_to_comfort_switches_and_online_contact_at_2048x1104(cx: &m
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
 
-    // 阅读空间页签：正文排印卡 + 新增的护眼与动效卡都已挂载。
+    // 阅读空间页签：正文排印卡 + 新增的暖光与动效卡都已挂载。
     assert!(cx.debug_bounds("settings-reading-card").is_some());
     assert!(cx.debug_bounds("settings-comfort-card").is_some());
     let comfort_before = cx
@@ -13467,7 +13467,7 @@ fn run_spaces_comfort_keyboard_flow(
         );
     }
 
-    // 从当前焦点逐次 Tab，直到真正到达第一枚护眼开关；不依赖固定 Tab 次数。
+    // 从当前焦点逐次 Tab，直到真正到达第一枚暖光开关；不依赖固定 Tab 次数。
     let mut tabs_to_first_comfort = 0usize;
     while cx.update(|window, cx| window.focused(cx)) != Some(daylight_focus.clone()) {
         assert!(
@@ -13495,12 +13495,12 @@ fn run_spaces_comfort_keyboard_flow(
 
     cx.simulate_keystrokes("tab");
     settle(&mut cx);
-    assert_focused_and_visible(&mut cx, &warm_focus, "toggle-warm-filter", "护眼暖光滤镜");
+    assert_focused_and_visible(&mut cx, &warm_focus, "toggle-warm-filter", "夜间暖光滤镜");
     press(&mut cx, "space");
     app.read_with(&mut cx, |app, _| {
         assert!(
             app.store.state.warm_filter,
-            "Tab 的下一站必须是「护眼暖光滤镜」，Space 可切换"
+            "Tab 的下一站必须是「夜间暖光滤镜」，Space 可切换"
         );
     });
 
@@ -13598,12 +13598,12 @@ fn run_spaces_comfort_keyboard_flow(
     });
     cx.simulate_keystrokes("shift-tab");
     settle(&mut cx);
-    assert_focused_and_visible(&mut cx, &warm_focus, "toggle-warm-filter", "护眼暖光滤镜");
+    assert_focused_and_visible(&mut cx, &warm_focus, "toggle-warm-filter", "夜间暖光滤镜");
     press(&mut cx, "space");
     app.read_with(&mut cx, |app, _| {
         assert!(
             !app.store.state.warm_filter,
-            "Shift+Tab 必须回到「护眼暖光滤镜」"
+            "Shift+Tab 必须回到「夜间暖光滤镜」"
         );
     });
     cx.simulate_keystrokes("shift-tab");
@@ -13624,7 +13624,7 @@ fn run_spaces_comfort_keyboard_flow(
 
     // 正向再走回输入框并 Tab 到保存，回车提交清空 → 默认 UA。
     for (expected, selector, label) in [
-        (&warm_focus, "toggle-warm-filter", "护眼暖光滤镜"),
+        (&warm_focus, "toggle-warm-filter", "夜间暖光滤镜"),
         (&reduced_focus, "toggle-reduced-motion", "减少动态与粒子"),
         (
             &input_focus,

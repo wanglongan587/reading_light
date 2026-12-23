@@ -1316,10 +1316,10 @@ impl ReadingApp {
                 self.configure(cx);
                 self.save();
                 self.notice = Some(if self.store.state.warm_filter {
-                    self.tr("已开启夜间暖光护眼滤镜。", "Warm eye-care tint enabled.")
+                    self.tr("已开启夜间暖光滤镜。", "Warm light filter enabled.")
                         .into()
                 } else {
-                    self.tr("已关闭暖光护眼滤镜。", "Warm eye-care tint disabled.")
+                    self.tr("已关闭夜间暖光滤镜。", "Warm light filter disabled.")
                         .into()
                 });
             }

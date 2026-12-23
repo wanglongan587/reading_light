@@ -955,8 +955,8 @@ impl ReadingApp {
             PaletteItem {
                 zh_title: "主题 · 夏风樟树下（林荫晴雨）",
                 en_title: "Theme · Camphor Grove",
-                zh_desc: "原创古樟树荫与林间晴雨 · 护眼治愈绿",
-                en_desc: "Soft forest canopy green for gentle eye relief",
+                zh_desc: "原创古樟树荫与林间晴雨 · 柔和绿荫",
+                en_desc: "Soft forest canopy green with a shaded, quiet page",
                 keywords: "theme space green forest totoro leaf",
                 icon: IconName::Leaf,
                 action: Action::PickTheme(4),
@@ -1000,7 +1000,7 @@ impl ReadingApp {
             PaletteItem {
                 zh_title: "主题 · 素纸晨光",
                 en_title: "Theme · Warm Paper",
-                zh_desc: "温润护眼古典纸页",
+                zh_desc: "温润古典纸页",
                 en_desc: "Classic ivory parchment with crisp charcoal ink",
                 keywords: "theme space paper light ivory",
                 icon: IconName::Sun,
@@ -1018,8 +1018,8 @@ impl ReadingApp {
             PaletteItem {
                 zh_title: "主题 · 月夜星砂",
                 en_title: "Theme · Moonlit Slate",
-                zh_desc: "低饱和深蓝灰护眼暗夜空间",
-                en_desc: "Muted slate blue dark theme tuned for eye comfort",
+                zh_desc: "低饱和深蓝灰暗夜空间",
+                en_desc: "Muted slate blue dark theme for late-night pages",
                 keywords: "theme space slate prism dark night",
                 icon: IconName::Moon,
                 action: Action::PickTheme(3),
@@ -1207,7 +1207,7 @@ impl ReadingApp {
                 action: Action::StartFocusTimer(25),
             },
             PaletteItem {
-                zh_title: "阅读 · 切换护眼暖光滤镜",
+                zh_title: "阅读 · 切换夜间暖光滤镜",
                 en_title: "Reader · Toggle Warm Paper Tint",
                 zh_desc: "柔和过滤冷蓝光",
                 en_desc: "Softly reduces harsh blue light",
@@ -1363,7 +1363,7 @@ impl ReadingApp {
             PaletteItem {
                 zh_title: "光影 · 切换昼夜自然光影随动",
                 en_title: "Display · Toggle Circadian Daylight",
-                zh_desc: "依本地晨光/晴午/暮色/深夜自动调节暖光护眼",
+                zh_desc: "依本地晨光/晴午/暮色/深夜自动调节暖光",
                 en_desc: "Adapts paper warmth gently to time of day",
                 keywords: "daylight circadian auto warm light",
                 icon: IconName::Sun,
@@ -2504,7 +2504,7 @@ impl ReadingApp {
         let pt = &preview.theme;
         let size_kb = preview.archive_bytes.div_ceil(1024);
         let contrast_grade = if preview.text_contrast >= 7.0 {
-            self.tr("WCAG AAA 护眼级", "WCAG AAA Comfort")
+            self.tr("WCAG AAA 对比度", "WCAG AAA Contrast")
         } else {
             self.tr("WCAG AA 达标", "WCAG AA Compliant")
         };
