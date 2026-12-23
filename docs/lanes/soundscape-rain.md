@@ -32,10 +32,11 @@
   一行未改）与 `rain_bubbles(frame)`（`:1407`），`step_rain` 只是把两层相加（`:1382`）。
 - **采样率无关**：半径、权重、极点到帧的换算全部按传入 `fs` 计算（48 kHz 用例通过）。
 
-### ② CPU 实测（dev profile 实测已出，release 复测见「验证证据」）——【已验证通过】
+### ② CPU 实测（dev + release 两个 profile 都量了）——【已验证通过】
 
-- 新增 `six_tracks_synthesise_faster_than_realtime`（`:2921`）：六轨全部 1.0，量 20 s 音频的合成墙钟时间，
-  另量「五轨不含雨」与「只有雨」作对照。
+- `six_tracks_synthesise_faster_than_realtime`（`:2921`）：六轨全部 1.0，量 20 s 音频的合成墙钟时间，
+  另量「五轨不含雨」与「只有雨」作对照；并在引擎层单独量**雨滴层**与**铺底层**（不经过混音器），
+  这样新气泡群的成本能直接读出来。
 
 ### ③ 断言更新 ——【已验证通过】
 
@@ -59,9 +60,11 @@
 cargo fmt --all
 RUST_MIN_STACK=8388608 cargo check -p glow-reading --features ui-test --locked --all-targets   # Finished dev profile，仅剩 app/tests.rs 的既有 warning
 RUST_MIN_STACK=8388608 cargo test  -p glow-reading --features ui-test --locked -- soundscape --nocapture
+RUST_MIN_STACK=8388608 cargo test  -p glow-reading --features ui-test --release --locked -- soundscape --nocapture
+RUST_MIN_STACK=8388608 cargo clippy -p glow-reading --features ui-test --locked --all-targets -- -D warnings
 ```
 
-真实输出（**27 passed / 0 failed**，14.1 s）：
+dev profile 真实输出（**27 passed / 0 failed**，11.1 s）：
 
 ```
 rain population: 42642 events in 60s = 710.7/s (mean Λ 707/s, Λ range 614–980), max 12 of 64 resonators ringing at once
@@ -73,10 +76,27 @@ soundscape Breeze: rms=0.2180 (-13.2 dBFS), peak=0.7429
 soundscape Cosmos: rms=0.1980 (-14.1 dBFS), peak=0.5111
 soundscape Train: rms=0.1630 (-15.8 dBFS), peak=0.6488
 soundscape Piano: rms=0.1811 (-14.8 dBFS), peak=0.5583
-soundscape CPU: six tracks synthesises 20s in 6.614s = 3.0x realtime (33.1% of one core)
-soundscape CPU: five tracks without rain synthesises 20s in 4.735s = 4.2x realtime (23.7% of one core)
-soundscape CPU: rain alone synthesises 20s in 1.215s = 16.5x realtime (6.1% of one core)
-test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 226 filtered out; finished in 14.11s
+soundscape CPU: six tracks synthesises 20s in 4.522s = 4.4x realtime (22.6% of one core)
+soundscape CPU: five tracks without rain synthesises 20s in 3.363s = 5.9x realtime (16.8% of one core)
+soundscape CPU: rain alone synthesises 20s in 0.962s = 20.8x realtime (4.8% of one core)
+soundscape CPU: rain bubble population alone = 3.74% of one core (26.7x realtime), rain bed alone = 2.25% (44.5x realtime)
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 226 filtered out; finished in 11.13s
+```
+
+**release profile（生产构建）连量两次，输出逐字一致：**
+
+```
+soundscape CPU: six tracks synthesises 20s in 1.070s = 18.7x realtime (5.3% of one core)
+soundscape CPU: five tracks without rain synthesises 20s in 0.894s = 22.4x realtime (4.5% of one core)
+soundscape CPU: rain alone synthesises 20s in 0.538s = 37.2x realtime (2.7% of one core)
+soundscape CPU: rain bubble population alone = 1.77% of one core (56.5x realtime), rain bed alone = 0.59% (168.3x realtime)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 252 filtered out; finished in 3.10s
+
+soundscape CPU: six tracks synthesises 20s in 1.093s = 18.3x realtime (5.5% of one core)
+soundscape CPU: five tracks without rain synthesises 20s in 0.940s = 21.3x realtime (4.7% of one core)
+soundscape CPU: rain alone synthesises 20s in 0.555s = 36.1x realtime (2.8% of one core)
+soundscape CPU: rain bubble population alone = 1.84% of one core (54.3x realtime), rain bed alone = 0.65% (153.0x realtime)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 252 filtered out; finished in 3.21s
 ```
 
 - **事件率**：60 s 内 42 642 个事件 = **710.7 /s**，实测 Λ 落在 614–980 /s（全程在 400–1000 内），与当帧生效的
@@ -84,10 +104,16 @@ test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 226 filtered out; f
 - **池大小**：同时在响的谐振器**最多 12 个**（池 64 个），取 64（区间下限）留了 5 倍余量，没有削声。
 - **电平**：雨轨整体 rms 0.1757（改前 0.1751）、peak 0.6069（改前 0.6015），`rms ∈ [0.14, 0.38]` 断言未动；
   分层量得雨滴层 rms 0.0180（−34.9 dBFS）、铺底 0.1462（−16.7 dBFS）。
-- **CPU（dev profile，未优化构建）**：六轨 3.0× 实时 = 单核 33.1 %；五轨不含雨 4.2×（23.7 %）；只有雨 16.5×
-  （6.1 %）。也就是新雨层在未优化构建里多占约 **6 个百分点**（33.1 − 23.7 约 9.4 个百分点，含铺底与粉噪）。
-  实时余量 3.0×，**未超预算，因此没有降低 Λ 或池大小**。
+- **CPU（release，生产构建）**：六轨同时开启 = **单核 5.3–5.5 %**，**实时余量 18.3–18.7 倍**；
+  新气泡群单独 **1.8 %** 单核（54–56 倍实时），雨铺底单独 0.6 %。
+  机器同时有别的 lane 在编译时量到过 6.3 % 与 14.8 % 两个偏高的数（同一用例、同一二进制），最坏值 14.8 %
+  仍对应 6.8 倍实时余量。**未超预算，因此没有降低 Λ，也没有降低池大小。**
+- **CPU（dev profile，未优化构建）**：六轨 4.4 倍实时 = 单核 22.6 %（另一次量到 3.0 倍 / 33.1 %），气泡群单独 3.7 %。
 - 48 kHz 源（`soundscape_source_honours_an_explicit_device_sample_rate`，只开雨）通过。
+- **clippy**：`cargo clippy -p glow-reading --features ui-test --locked --all-targets -- -D warnings` 报 27 条 error，
+  **全部在 `crates/desktop/src/app/tests.rs`（26 条）与 `app/shelf.rs`（1 条）**，本 lane 的 `soundscape.rs` 零条
+  （按文件归类：`--> crates\desktop\src\app\tests.rs` × 26、`app\shelf.rs` × 1）。这两处不在本 lane 的文件范围内，
+  未动。
 
 ## 需要修订 DESIGN.md 的条目（收尾 lane 统一写）
 
@@ -105,6 +131,8 @@ test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 226 filtered out; f
 
 1. 集成阶段请重建 `web/dist`（本 lane 未碰 web）。
 2. 试听：需要一个能听的人确认雨层电平（见「未完成与风险」第 1 条）。
+3. `cargo clippy -D warnings` 目前在 `app/tests.rs` / `app/shelf.rs` 上有 27 条既有 error（非本 lane 文件），
+   `task lint:rust` 因此不会绿；请拥有这两个文件的人处理。
 
 ## 未完成与风险
 
