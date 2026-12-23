@@ -1,0 +1,152 @@
+// 第六轮并行 lane（7 条）。每条在自己的 git worktree 里工作，只改自己拥有的文件。
+// 纪律与任务书全文见 docs/lanes/round6/README.md。
+const PRE = [
+  "你是「微光阅读 Glow Reading」（E:/reading_light，Windows + Git Bash）的第六轮 lane 负责人。你在自己的 git worktree 里工作（当前工作目录就是你的 worktree 根）。",
+  "",
+  "## 背景",
+  "第五轮已合并进 main（见 docs/lanes/GATES.md）。本轮收口第五轮**如实登记为未落地**的项。研究依据在 docs/research/round4/，唯一真源是 DESIGN.md（首行 v2.4 + v2.5 / v2.6 就地修订），契约 docs/UI_TRIAGE_CONTRACT.md，agent 契约 AGENTS.md。",
+  "",
+  "## 硬约束（违反即回滚）",
+  "- 原生面禁止 HTML/CSS/Shader/WebGL；正文只用一个 EPUB WebView；静止态严格 0 FPS。",
+  "- 动效只动 transform / opacity / clip-path，进入 140ms、退出 100ms，曲线 --ease-out cubic-bezier(.22,1,.36,1) / --ease-move cubic-bezier(.2,0,.38,.9) / --ease-exit cubic-bezier(.2,0,1,.9)；禁止 transition: all、逐帧改宽高边距、动画库。",
+  "- 每套空间只有一个功能强调色且 HSL 饱和度 < 80%；禁止霓虹/发光投影/渐变堆叠/纯黑底（电台点云画布除外）；圆角 6–8px；分隔线是 text 12% 不透明度 1px。",
+  "- 禁止宠物/吉祥物/徽章/胶囊/统计条/排名/虚构热度/完读编号/打卡连胜/庆祝动效/成功 Toast/运营横幅/封面墙/emoji 标题/装饰性双语眉题；字体只有两套角色。",
+  "- 首屏预算：书房 ≤ 6、书页 ≤ 4（听书期间 5）、专注 ≤ 2、手账 ≤ 5、锁态 ≤ 3；不新增常驻控件；全书进度只有正文页脚一处。",
+  "- crates/core/src/bridge.rs 是冻结 v1：不新增必需变体/必需字段、不改信封、不改 BRIDGE_PROTOCOL_VERSION；允许新增**可选**变体与在既有结构上追加**可选**字段，必须同时满足 §7.1 三条件：① 缺省不传/不发，旧宿主与旧正文可安全忽略；② 重新生成 web/src/bridge.generated.ts 并通过契约门禁；③ 在 DESIGN.md §7.1 如实登记（本轮由收尾 lane 统一写，你只需在报告里给出建议条文）。",
+  "- 文案：只显示当前语言；动词开头、先说最重要的；删掉「你可以…」「请…」「…即可」；说明 ≤ 65ch；**不承诺疗效**——禁用词：护眼 / 助眠 / 减压 / 恢复注意力 / 放松大脑 / 正念疗效 / 研究表明 / 疗愈 / 脑波 / 432 Hz。",
+  "",
+  "## 纪律",
+  "1. **只改你「拥有的文件」**；需要别人文件时写进报告的「需要别人配合」，不要动手。",
+  "2. 不要改 DESIGN.md / AGENTS.md 契约条文（收尾 lane 统一做），但报告里必须写清「需要修订哪一节、建议条文」。",
+  "3. **不要 git push**。在自己的 worktree 里 `git add` + `git commit`，**每完成一项就提交一次**（第五轮有 lane 攒到最后被超时杀死、crates 侧改动全丢）。",
+  "4. **报告在完成第一项时就用 write 创建，之后每完成一项就更新**（docs/lanes/<lane>.md），保证任何时刻被杀都有可读交付。",
+  "5. 不要提交 web/dist/**（集成阶段统一重建）；不要 npm install / npm ci；不要跑 task test:visual；不要改 web/tests/visual.spec.ts 与 web/tests/__screenshots__/。",
+  "6. worktree 里建联接：`cmd //c mklink /J web\\\\node_modules E:\\\\reading_light\\\\web\\\\node_modules` 与 `cmd //c mklink /J target E:\\\\reading_light\\\\target`（共享 target，cargo 会排队等文件锁，属预期；**不要删除 target 下的任何东西**）。",
+  "7. Rust 命令带 RUST_MIN_STACK=8388608 与 --locked；改 Rust 后 `cargo fmt --all`。",
+  "8. **不得**放宽断言、删断言、test.skip、把等待缩短到「能过」来变绿。",
+  "9. 结论必须来自真实命令输出或真实渲染；类型检查通过不算证据。",
+  "10. **顺手清理**：你拥有的文件里若出现禁用词（尤其「护眼」），改成「夜间暖光」/「暖光」等不承诺疗效的说法，中英同步。",
+  "11. **时间预算**：目标 45 分钟内收口；做不完的写进「未完成与风险」并给裁决建议，不要无限延长。",
+  "",
+  "## 交付",
+  "docs/lanes/<你的 lane 名>.md（中文，≤180 行）：## 做了什么（逐条 + file:line） / ## 验证证据（真实命令与输出摘要） / ## 需要修订 DESIGN.md 的条目 / ## 需要别人配合 / ## 未完成与风险 / ## 规格增量登记。最终回复 12 行以内要点。",
+].join("\n");
+
+const LANES = [
+  {
+    key: "quotecard-ui",
+    label: "书摘卡 UI 接线 + 命令面板键帽/导航",
+    files: "`crates/desktop/src/quotecard.rs`、`crates/desktop/src/app/modals.rs`、`crates/desktop/src/app/reader.rs`、`crates/desktop/src/app/actions.rs`、`crates/desktop/src/app/mod.rs`、`crates/desktop/src/app/tests.rs`",
+    read: "`docs/lanes/quotecard-palette.md`、`docs/lanes/quotecard.md`、`docs/research/round4/R07-highlight-annotation-cards.md`、`R02-feature-matrix-gaps.md`（#2）、`R27-command-palette-keyboard.md`、`DESIGN.md` §4.4/§1.2",
+    tasks: [
+      "**① 命令面板键帽统一**（R27 #1）：用 GPUI 的 `Keystroke::display(os)` / `KeybindingKeystroke` 渲染键帽，替换手写 `\"Ctrl\"` / `\"⌘\"` / `\"Ctrl + K\"`；Windows 必须显示 `Ctrl`，macOS 显示 `⌘`。",
+      "**② 面板键盘导航补齐**（R27 #4）：`Home`/`End`、`PageUp`/`PageDown`、`Esc` 退子页、指针**移动**才改选中（点击才执行）、选中项滚入视口留 8px。",
+      "**③ 书摘卡 UI 接线**（DESIGN §4.4 自述「UI 未接线」）：把已实现的模板（纸签 / 明信片 / 夜色）+ 长图导出接进 UI。入口放在**划线抽屉**（`app/reader.rs`）与**手账时间线条目**；**不得新增首屏常驻控件**。版式选择做成**可键盘操作的单选组**（不是五个并列导出按钮），选中后模态里的预览随版式变化，导出是唯一主操作。锁态下不读草稿、不导出（复用 `from_journal` + `journal_lock_epoch` 口径）。",
+      "**④ 第 5 套宽幅 16:9 画幅**（R07 #3）。",
+      "**⑤ 样张与对比度（必须真的看图）**：跑 `dump_quotecard_shots`（默认 ignored）产出 PNG，**逐张用 read 工具看图**；用真实像素复算对比度（`template_text_and_decoration_meet_contrast_on_real_pixels`）。报告里写清「看了哪几张、发现什么」。",
+      "**验证**：`cargo fmt --all`；`cargo check -p glow-reading --features ui-test --locked --all-targets`；`RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked -- quotecard modal palette reader`；`cargo test -p glow-core --all-features --locked`（若动 core）。",
+    ],
+  },
+  {
+    key: "bridge-radio",
+    label: "可选桥接变体 set_muted + 电台静音 + 顶栏胶囊可读性",
+    files: "`crates/core/src/bridge.rs`、`crates/desktop/src/app/radio_view.rs`、`web/src/radio/**`、`web/src/bridge.generated.ts`（生成物，**禁止手改**）",
+    read: "`docs/lanes/radio.md`、`docs/lanes/radio-fix.md`、`docs/research/round4/R08-radio-ambient-stage.md`、`R22-performance-zero-fps.md`、`DESIGN.md` §6.1–§6.4/§7.1",
+    tasks: [
+      "**① 真静音（可选事件变体）**：现状 `RadioBridgeEvent` 只有 `set_volume`，宿主把音量 `clamp(0.05, 1.0)`，所以 `M` 无法真正静音。按 §7.1 三条件新增**可选**变体 `set_muted { muted: boolean }`（缺省不传、旧宿主与旧正文可安全忽略），宿主侧落地（静音态记忆；静音时滑块显示 0 但保留原音量值；取消静音恢复原值；状态进 `aria-pressed` / `aria-label`），web 侧接 `M` 键与静音按钮（`ui.ts` 里已有预留的空方法 `emitMuted()`）。**不得**改信封、**不得**改 `BRIDGE_PROTOCOL_VERSION`、**不得**新增必需字段；配一条反序列化兼容单测。",
+      "**② 顶栏 / 纯享 / 入场胶囊纳入可读性求解**（R08 #2）：把 `.top-btn` / `#pure-glow-pill` / `#entry-ritual-hint` 接到 `ui.ts::applyCardGlassFloor()` 的同一个 floor 求解（明亮底景下限 0.62），保证图标与文字 ≥ 3:1。",
+      "**③ 玻璃成本封顶的实测数据**（R22 #4，**只给数据不改规格**）：测「同时启用 SVG 色散的表面 ≤ 2」对帧时间的影响，把结论写进报告供收尾 lane 裁决是否修订 §6.2。",
+      "**验证**：`cargo fmt --all`；`cargo run -q -p glow-core --example export_bridge -- web/src/bridge.generated.ts` + `node scripts/check-generated-sync.mjs -- web/src/bridge.generated.ts`；`cargo test -p glow-core --all-features --locked bridge`；`RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked -- radio`；`cd web && npx tsc --noEmit && npm run build`；`npx playwright test --project=radio-webgl --project=radio-fallback`；`node scripts/check-shader-origin.mjs`（若动 shaders）。",
+    ],
+  },
+  {
+    key: "reader-finish",
+    label: "阅读面收尾：纸纹接线 + 墨条收条 + 跨章标签",
+    files: "`web/src/reader.ts`、`web/src/reader.css`、`web/src/index.html`、`web/tests/reader-*.lane.spec.ts`",
+    read: "`docs/lanes/web-css.md`、`docs/lanes/web-ts.md`、`docs/lanes/web-fix.md`、`docs/research/round4/R06-reader-paper-typography.md`、`R07-highlight-annotation-cards.md`、`R22-performance-zero-fps.md`、`DESIGN.md` §2.2/§2.3/§2.4/§4.1/§6.3",
+    tasks: [
+      "**① 纸纹层接线（当前是死代码）**：`web/src/index.html` 的 `#paper-grain` 与 `reader.css` 的 `--glow-grain` / `html[data-grain=\"yes\"]` 开关都已写好，但**没有任何代码写 `html[data-grain]`**，iframe 内也未注入（`styles()` 里没有纸纹规则，iframe 的 html/body 仍不透明）。要求：默认开启；主题「减少动效」/ `GLOW_EINK` / 系统减动 / 强制颜色下关闭（与 §2.2 v2.5「去材质总开关」同口径）；**同时注入章节 iframe 且纹理永远在文字之下**；强度 ≤ 3.5% 墨色；**必须验证静止态 0 FPS**（纹理是静态层，不得有 animation），并用 `web/tools/idle-frames.mjs` 实测。",
+      "**② 墨条在原生操作时收条**（评审 §3 低、R03 #2）：容器尺寸变化（侧栏展开 / 抽屉开合会让 WebView 矩形变化）、窗口失焦、页面隐藏时都要收掉微墨条（当前只有 WebView 内的选区变化 / 滚动 / Esc 才收）。用 `ResizeObserver` + `blur` + `visibilitychange`，**不要**为此产生持续帧。",
+      "**③ 跨章划线的「跨 N 章」标签（本地显示）**：`requestHighlight()` 现在按 `all` 作用域拆成每章一条；用**本次实际写出的条数**在墨条上显示「跨 N 章」（不需要新增桥接字段）。",
+      "**④ 补 lane 用例**（`web/tests/reader-finish.lane.spec.ts`）：纸纹层存在且 `getAnimations()` 为空、减动/强制颜色下消失、iframe 内有纹理且在文字之下；容器 resize / blur / hidden 时墨条收起；跨章选区显示「跨 N 章」。",
+      "**验证**：`cd web && npx tsc --noEmit && npm run build`；`npx playwright test --project=reader`（全绿，含既有 restore / 分页 / 划线用例）；`npx playwright test --project=a11y`；`npx playwright test --project=lane tests/reader-finish.lane.spec.ts`；`node web/tools/idle-frames.mjs`（静止 10 秒 rAF 增量 0）。",
+    ],
+  },
+  {
+    key: "tts-finish",
+    label: "听书补完：静音裁剪、停顿三档、OpenAI 退役、读到本章末",
+    files: "`crates/desktop/src/tts.rs`、`crates/core/src/tts.rs`、`crates/core/src/segment.rs`",
+    read: "`docs/lanes/tts.md`、`docs/lanes/audio.md`、`docs/research/round4/R09-tts-listening-2026.md`、`R25-delight-proposals.md`（读到本章末）、`DESIGN.md` §8 第 17/18 项",
+    tasks: [
+      "**① 首尾静音裁剪 + 停顿三档**（R09 #2）：按 −40 dB 相对口径裁掉每段首尾静音（保留 head 50 ms，不吃起音），再叠加 350 / 700 / 1200 ms 三档停顿，消除「逐句合成 + 固定 350 ms」的双停顿。",
+      "**② OpenAI 轨道退役处理**（R09 #3）：`TtsRuntimeConfig` 默认 `model = \"tts-1\"` 会在 **2027-01-06** 关停后对 OpenAI 端点全线失败。默认模型不再写死；host 为 `api.openai.com` 时提示关停日期；云端音色披露「合成语音」；401/404 自动落系统语音。",
+      "**③ 「读到本章末」睡眠定时**（R25 #2）：听书定时新增「本章末」档（复用既有睡眠定时与渐弱链路）。",
+      "**验证**：`cargo fmt --all`；`cargo check -p glow-reading --features ui-test --locked --all-targets`；`RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked -- tts`；`cargo test -p glow-core --all-features --locked tts`。",
+    ],
+  },
+  {
+    key: "soundscape-rain",
+    label: "声景细雨事件率（Λ 400–1000/s）+ CPU 实测",
+    files: "`crates/desktop/src/soundscape.rs`",
+    read: "`docs/lanes/soundscape.md`、`docs/lanes/audio.md`、`docs/research/round4/R10-soundscape-ui-audio.md`、`R06-reader-paper-typography.md`（van den Doel）、`DESIGN.md` §8 第 19 项",
+    tasks: [
+      "**① 细雨事件率**（R10 #4）：现状 `RAIN_DROP_RATE_HZ = 44100/8100 ≈ 5.4 次/秒`，而 van den Doel 的「轻雨」量级是 Λ ≤ 1000/s（差约两个数量级）。改为 64–128 个二阶谐振器池，速率按 `1/r^γ`（γ=5）分布，Λ 取 400–1000/s。",
+      "**② CPU 实测（必须）**：给出 6 轨同时开启时的实测 CPU 占用与实时余量；若超出预算，降低 Λ 或池大小并在报告里写清取舍。",
+      "**③ 断言更新**：既有单测的 `rms ∈ [0.14, 0.38]` 之类断言若因新实现失效，按**真实新值**更新并在报告里写明（不得放宽到无意义）。",
+      "**验证**：`cargo fmt --all`；`cargo check -p glow-reading --features ui-test --locked --all-targets`；`RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked -- soundscape`。声景只做统计 / 数值验证时，报告必须写「听感待人工试听」。",
+    ],
+  },
+  {
+    key: "native-finish",
+    label: "原生面收尾：占位符 aria-hidden、月度日历过滤、首启 7 vs 6、书房窗景强度",
+    files: "`crates/desktop/src/app/mood_journal.rs`、`crates/desktop/src/app/shelf.rs`、`crates/desktop/src/app/sidebar.rs`、`crates/desktop/src/app/theme_meta.rs`、`crates/desktop/src/app/themes_view.rs`、`crates/core/src/db.rs`、`crates/core/src/journey.rs`",
+    read: "`docs/lanes/native-ui.md`、`docs/research/round4/R26-onboarding-copy.md`、`R05-shelf-study-page.md`、`DESIGN.md` §1.2/§3.1/§3.3/§3.6",
+    tasks: [
+      "**① 手账自绘占位符层补 `aria-hidden`**（原生面报告登记的缺口）：内建 `Textarea` 占位符已置空，自绘层必须 `aria-hidden=\"true\"`，避免读屏读两遍；并补一条 ui-test 断言。",
+      "**② 月度静读日历过滤未翻开的示范书**（DESIGN §3.1 v2.5 要求）：旅程五段 / 阅读记录 / 会话已过滤，但 `crates/core/src/db.rs::monthly_reading_summary()` 按日 SUM、无法按书归属。请给出实现（SQL 排除或按「该书尚无真实阅读位置」过滤），并补单测：未翻开的示范书不进日历、已翻开的照常计入。",
+      "**③ 首启可交互项 7 vs 6 的裁决与修正**：现状首启有 7 个可交互项（「载入公版示例」文字链接不计入按钮数、且无 `track_focus`）。按 DESIGN §1.2「首屏 ≤ 6」修正——要么让该文字链接不进入首屏预算口径（写清判据并补 ui-test 计数断言），要么把它移出首启；**在报告里给出你的裁决与理由**。",
+      "**④ 书房窗景强度下调**：主会话实测书房背景插画不透明度远高于 DESIGN §3.1「窗景是环境光」的定位（亮色约 20% / 暗色约 13%），整屏读起来像壁纸而不是书房。把书房窗景降到规格口径，并出**前后对比截图**（`scripts/dev/capture-window.ps1` + read 真的看图）。若你判断这属于品牌识别变更（AGENTS §1.1），**不要改**，写进报告的「需要修订 DESIGN.md」。",
+      "**验证**：`cargo fmt --all`；`cargo check -p glow-reading --features ui-test --locked --all-targets`；`RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked -- shelf sidebar journal theme journey`；`cargo test -p glow-core --all-features --locked journey db`；改了颜色再跑 `node scripts/check-contrast.mjs`。",
+    ],
+  },
+  {
+    key: "copy-gate",
+    label: "禁用词清理 + 文案门禁",
+    files: "`crates/core/src/formats.rs`、`crates/core/src/i18n.rs`、`crates/desktop/src/app/features.rs`、`web/src/shared/i18n.ts`、`scripts/check-copy.mjs`（新建）、`design/copy-exemptions.json`（新建）、`AGENTS.md`（**仅** §6 门禁表新增一行）",
+    read: "`docs/research/round4/R26-onboarding-copy.md`、`R28-chinese-aesthetics.md`、`R14-healing-psychology.md`、`DESIGN.md` §2.3/§9、`AGENTS.md` §6",
+    tasks: [
+      "**① 禁用词清理（你拥有的文件）**：`grep -rn 护眼 crates web/src` 等方式找出你拥有文件里的「护眼 / 助眠 / 减压 / 恢复注意力 / 放松大脑 / 正念疗效 / 研究表明 / 疗愈 / 脑波 / 432 Hz」，改成不承诺疗效的说法（暖光只写「缓解视疲劳症状」；电台与声景只写「陪你待一会儿」），中英同步。**别人拥有的文件不要改**，在报告里列出文件与行号，由对应 lane 顺手清理。",
+      "**② 文案门禁 `scripts/check-copy.mjs`**（零依赖）：校验 zh / en 同 key、按钮长度（最多两三个短词）、禁用词表、中西文空格（盘古之白 ≤ 1/4 汉字宽、行首行尾不加）、标题与按钮标点（按钮与标签不加句号）、绩效化禁用词（太棒了 / 恭喜 / 加油 / 坚持 / 连续 / 打卡 / 排名 / 超过了）。**首跑先出基线与带理由豁免**（`design/copy-exemptions.json`），先非阻塞；登记进 `AGENTS.md` §6 门禁表（只加这一行，不要动 tooling lane 已写的其它条目）。",
+      "**③ 反向对照**：临时构造一个含禁用词与超长按钮的 fixture，证明脚本会红（退出码 1）。",
+      "**验证**：`node scripts/check-copy.mjs`（退出码 0）；`cargo test -p glow-core --all-features --locked`；`RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked -- features`；`cd web && npx tsc --noEmit && npm run build`。",
+    ],
+  },
+];
+
+const laneRuns = LANES.map((l) => ({
+  key: l.key + "-r6",
+  label: "lane/" + l.key + " — " + l.label,
+  agent: "worker",
+  worktree: true,
+  task: [
+    PRE,
+    "",
+    "## 你的 lane：" + l.label + "（" + l.key + "）",
+    "**你拥有的文件（只改这些）**：" + l.files,
+    "**必读**：" + l.read,
+    "",
+    "## 任务（按顺序做，每完成一项立刻提交 + 更新报告）",
+    l.tasks.map((t, i) => (i + 1) + ". " + t).join("\n"),
+    "",
+    "## 报告路径",
+    "`docs/lanes/" + l.key + ".md`（**第一项完成时就创建**，之后持续更新）",
+  ].join("\n"),
+}));
+
+const results = await runs.all(laneRuns);
+return results.map((r, i) => ({
+  key: LANES[i].key,
+  ok: r.ok,
+  runId: r.runId,
+  output: (r.output || "").slice(0, 1500),
+}));
