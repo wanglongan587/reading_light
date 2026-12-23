@@ -1129,17 +1129,36 @@ impl ReadingApp {
                 },
             );
         }
-        entries
+        // 命中分级（标题优先于描述）：标题完全匹配 > 标题前缀 > 标题包含 > 描述 / 关键词包含。
+        // 同级保持声明顺序（`sort_by_key` 稳定），空查询不重排。
+        let rank_of = |item: &PaletteItem| -> Option<u8> {
+            if query.is_empty() {
+                return Some(0);
+            }
+            let zh_title = item.zh_title.to_lowercase();
+            let en_title = item.en_title.to_lowercase();
+            if zh_title == query || en_title == query {
+                return Some(1);
+            }
+            if zh_title.starts_with(&query) || en_title.starts_with(&query) {
+                return Some(2);
+            }
+            if zh_title.contains(&query) || en_title.contains(&query) {
+                return Some(3);
+            }
+            let in_desc_or_keywords = item.en_desc.to_lowercase().contains(&query)
+                || item.zh_desc.to_lowercase().contains(&query)
+                || item.keywords.contains(&query);
+            in_desc_or_keywords.then_some(4)
+        };
+        let mut ranked: Vec<(u8, PaletteItem)> = entries
             .into_iter()
-            .filter(|item| {
-                query.is_empty()
-                    || item.en_title.to_lowercase().contains(&query)
-                    || item.en_desc.to_lowercase().contains(&query)
-                    || item.zh_title.to_lowercase().contains(&query)
-                    || item.zh_desc.to_lowercase().contains(&query)
-                    || item.keywords.contains(&query)
-            })
-            .map(|item| {
+            .filter_map(|item| rank_of(&item).map(|rank| (rank, item)))
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked
+            .into_iter()
+            .map(|(_, item)| {
                 if en {
                     (item.en_title, item.en_desc, item.icon, item.action)
                 } else {
@@ -3476,6 +3495,49 @@ mod tests {
             "列表高度 {list_h} 应当小于内容总高 {}（可纵向滚动）",
             row_h * count as f32
         );
+    }
+
+    /// 排序回归（主会话实测缺陷）：搜「手账」时第一条必须是标题命中的手账命令；
+    /// 只在描述里含「手账」的「备份 · 导出完整备份包」不能因为声明顺序靠前而排到第一。
+    #[gpui::test]
+    fn palette_ranks_title_matches_above_description_matches(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.state.privacy_seen = true;
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::TogglePalette, window, cx);
+            app.palette_input
+                .update(cx, |s, cx| s.set_value("手账", window, cx));
+        });
+        app.read_with(cx, |app, cx| {
+            let cmds = app.filtered_palette_commands(cx);
+            assert!(!cmds.is_empty(), "搜「手账」必须有命中");
+            let hit_title =
+                |title: &str| title.contains("手账") || title.to_lowercase().contains("journal");
+            let (first_title, _, _, first_action) = &cmds[0];
+            assert!(
+                !matches!(first_action, Action::ExportFullBackup),
+                "备份导出只是描述里含「手账」，不能排第一：{first_title}"
+            );
+            assert!(
+                hit_title(first_title),
+                "第一条必须是标题命中手账的命令，实际是 {first_title}"
+            );
+            // 描述命中的备份命令仍然留在结果里（不丢命中），但排在所有标题命中之后。
+            if let Some(pos) = cmds
+                .iter()
+                .position(|(_, _, _, action)| matches!(action, Action::ExportFullBackup))
+            {
+                for (title, _, _, _) in &cmds[..pos] {
+                    assert!(
+                        hit_title(title),
+                        "标题未命中的命令排到了标题命中之前：{title}"
+                    );
+                }
+            }
+        });
     }
 
     /// 隐私说明是就地便签：只在书房页、没有弹层时出现；点「知道了」写入 `privacy_seen`。
