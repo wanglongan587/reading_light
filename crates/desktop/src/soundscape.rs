@@ -915,10 +915,10 @@ const CHIME_CONTACT_SECONDS: f64 = 0.000_35;
 const CHIME_STRIKE_AMP: f32 = 0.17;
 
 /// Event rates in events per second, converted from the previous uniform gaps so the
-/// event density of every track is unchanged:
-/// rain `3_200 + U[0, 9_800)` → mean 8_100 frames; fireplace `3_400 + U[0, 13_500)` →
-/// 10_150; cosmos `28_000 + U[0, 44_000)` → 50_000; piano `36_000 + U[0, 22_000)` → 47_000.
-const RAIN_DROP_RATE_HZ: f64 = 44_100.0 / 8_100.0;
+/// event density of these tracks is unchanged: fireplace `3_400 + U[0, 13_500)` →
+/// mean 10_150 frames; cosmos `28_000 + U[0, 44_000)` → 50_000; piano
+/// `36_000 + U[0, 22_000)` → 47_000. Rain is no longer one drip process: it is a
+/// bubble population with a total rate Λ (see [`RAIN_RADIUS_BINS`]).
 const FIREPLACE_CRACKLE_RATE_HZ: f64 = 44_100.0 / 10_150.0;
 const COSMOS_CHIME_RATE_HZ: f64 = 44_100.0 / 50_000.0;
 const PIANO_NOTE_RATE_HZ: f64 = 44_100.0 / 47_000.0;
@@ -966,13 +966,107 @@ impl BiquadBp {
     }
 }
 
-#[derive(Default, Clone)]
-struct VoicePing {
-    phase: f32,
-    freq: f32,
-    amp: f32,
-    decay: f32,
-    pan: f32,
+/// Rain is a population of bubbles, not a single drip (van den Doel, *Physically-based
+/// Models for Liquid Sounds*, ACM TAP 2(4), 2005, §5–§6; R10 声景参数表 v3「细雨」行):
+/// `RAIN_RADIUS_BINS` log-spaced radius bins, **each an independent Poisson process**
+/// whose rate is proportional to `1/r^γ`. γ = 5 is what makes the texture read as rain
+/// (γ = 0–3 reads as a stream), and a drizzle runs at a total rate Λ of 400–1000 events
+/// per second — about two orders of magnitude above the 5.4 /s drip this replaced.
+const RAIN_RADIUS_BINS: usize = 50;
+const RAIN_RADIUS_MIN_MM: f64 = 0.5;
+const RAIN_RADIUS_MAX_MM: f64 = 7.0;
+/// Exponent γ of the rate law `λ̄ = 1/r^γ`.
+const RAIN_GAMMA: f64 = 5.0;
+/// Total event rate Λ (events/s) wanders inside this band on a slow random process, so
+/// the drizzle thickens and thins instead of sitting at one stationary density.
+const RAIN_LAMBDA_MIN_HZ: f64 = 400.0;
+const RAIN_LAMBDA_MAX_HZ: f64 = 1_000.0;
+/// Λ redraws its target every 5–20 s (a 0.05–0.2 Hz random process) and eases towards it.
+const RAIN_LAMBDA_REDRAW_MIN_SECONDS: f64 = 5.0;
+const RAIN_LAMBDA_REDRAW_MAX_SECONDS: f64 = 20.0;
+const RAIN_LAMBDA_SMOOTH_HZ: f64 = 0.33;
+/// Second-order resonator pool the bubbles are allocated to.
+const RAIN_RESONATORS: usize = 64;
+/// Bubble amplitude `a = D·r^1.5` with the depth factor `D = u^10` (van den Doel 2005,
+/// eq. (4) and (5): β = 10 "works best in most situations with an audible effect").
+/// The scale keeps the drizzle layer under the bed: measured −34.9 dBFS against the
+/// bed's −16.7 dBFS (`docs/lanes/soundscape-rain.md`); it is the one knob to turn if
+/// the listening pass finds the layer too faint or too sharp.
+const RAIN_BUBBLE_AMP_SCALE: f32 = 0.6;
+const RAIN_DEPTH_EXPONENT: i32 = 10;
+/// Ceiling of a single bubble. Very large bubbles are rare at γ = 5 and van den Doel
+/// reports that a very large bubble on its own sounds "obviously unnatural", so one
+/// that would slam the bed is capped at the amplitude the drip used to have.
+const RAIN_DROP_AMP_MAX: f32 = 0.26;
+/// A ring that has fallen below this level (−74 dBFS) frees its resonator.
+const RAIN_EVENT_FLOOR: f64 = 2.0e-4;
+/// Every bubble gets its own position in the stereo field.
+const RAIN_PAN_MIN: f32 = 0.1;
+const RAIN_PAN_MAX: f32 = 0.9;
+
+/// Minnaert resonance of a bubble: `f = 3 / r` with r in metres (van den Doel 2005,
+/// eq. (1)) — 0.5 mm → 6 kHz, 7 mm → 428 Hz.
+fn bubble_freq_hz(radius_mm: f64) -> f64 {
+    3_000.0 / radius_mm
+}
+
+/// Radius of bin `bin`, log-spaced between the two ends (van den Doel 2005, §6).
+fn rain_radius_mm(bin: usize) -> f64 {
+    RAIN_RADIUS_MIN_MM
+        * (RAIN_RADIUS_MAX_MM / RAIN_RADIUS_MIN_MM).powf(bin as f64 / (RAIN_RADIUS_BINS - 1) as f64)
+}
+
+/// Relative event rate of a radius bin: `λ̄ = 1/r^γ` (γ = 5 → mostly small bubbles).
+fn rain_rate_weight(radius_mm: f64) -> f64 {
+    1.0 / radius_mm.powf(RAIN_GAMMA)
+}
+
+/// Amplitude of one bubble of `radius_mm` whose depth factor is `depth_u`.
+fn bubble_amp(radius_mm: f64, depth_u: f32) -> f32 {
+    RAIN_BUBBLE_AMP_SCALE
+        * radius_mm.powf(1.5) as f32
+        * depth_u.clamp(0.0, 1.0).powi(RAIN_DEPTH_EXPONENT)
+}
+
+/// One bubble of the rain population: the two-pole resonator
+/// `y[n+1] = 2R·cos(w)·y[n] − R²·y[n−1]` started from `y[0] = 0`, `y[1] = a·R·sin(w)`,
+/// i.e. the bubble impulse response `ι(t) = a·sin(2πft)·e^(−dt)` with the pole radius R
+/// of the frequency-dependent damping. The slot is only ticked while its ring is above
+/// [`RAIN_EVENT_FLOOR`], so an idle resonator costs one comparison per frame.
+#[derive(Default, Clone, Copy)]
+struct BubbleSlot {
+    /// y[n] — the sample this frame outputs.
+    y: f32,
+    /// y[n−1].
+    y_prev: f32,
+    /// `2·R·cos(w)` and `R²`.
+    c1: f32,
+    c2: f32,
+    pan_l: f32,
+    pan_r: f32,
+    /// Frame at which the ring has fallen below the floor; the slot is free from then on.
+    end_frame: u64,
+}
+
+impl BubbleSlot {
+    fn start(&mut self, radius_mm: f64, amp: f32, pan: f32, frame: u64, fs: f64) {
+        let freq = bubble_freq_hz(radius_mm).min(0.45 * fs);
+        let t60 = bubble_t60(freq);
+        let r = (-LN_1000 / (t60 * fs)).exp();
+        let w = std::f64::consts::TAU * freq / fs;
+        self.c1 = (2.0 * r * w.cos()) as f32;
+        self.c2 = (r * r) as f32;
+        self.y = (amp as f64 * r * w.sin()) as f32;
+        self.y_prev = 0.0;
+        self.pan_l = 1.0 - pan;
+        self.pan_r = pan;
+        let frames = if amp as f64 > RAIN_EVENT_FLOOR {
+            (RAIN_EVENT_FLOOR / amp as f64).ln() / r.ln()
+        } else {
+            0.0
+        };
+        self.end_frame = frame + frames.max(1.0) as u64;
+    }
 }
 
 /// Measured field-cricket calling song (Hirtenlehner & Römer 2014, *Gryllus
@@ -1079,10 +1173,8 @@ impl Cricket {
 /// amplitude makes every event equally loud, which is the "too perfect" giveaway in
 /// listening tests. Many quiet events plus a few loud ones is what a real source does.
 /// The floor keeps an event from vanishing into the bed (−40 dB relative to `a_max`).
+/// Rain has its own physically based law now ([`bubble_amp`]).
 const EVENT_AMP_FLOOR_DB: f32 = -40.0;
-/// Rain drop amplitude: was `0.14 + u·0.12` (uniform 0.14–0.26).
-const RAIN_DROP_AMP_MAX: f32 = 0.26;
-const RAIN_DROP_AMP_EXPONENT: i32 = 4;
 /// Fireplace crackle amplitude: was `0.42 + u·0.46` (uniform 0.42–0.88).
 const FIRE_CRACKLE_AMP_MAX: f32 = 0.88;
 const FIRE_CRACKLE_AMP_EXPONENT: i32 = 4;
@@ -1112,7 +1204,22 @@ struct TrackEngine {
     bp_r: BiquadBp,
     bp_hi_l: BiquadBp,
     bp_hi_r: BiquadBp,
-    pings: [VoicePing; 4],
+    bubbles: [BubbleSlot; RAIN_RESONATORS],
+    /// Next event frame of every radius bin, and the earliest of them (one comparison
+    /// per frame instead of fifty).
+    rain_bin_next: [u64; RAIN_RADIUS_BINS],
+    rain_next_frame: u64,
+    /// Rate weights of the radius bins, normalised so they sum to one.
+    rain_weights: [f32; RAIN_RADIUS_BINS],
+    /// Current total rate Λ (events/s) and the slow random process that moves it.
+    rain_lambda_hz: f64,
+    rain_lambda_target_hz: f64,
+    rain_lambda_coeff: f32,
+    rain_lambda_redraw_frames: u64,
+    #[cfg(test)]
+    rain_bin_events: [u32; RAIN_RADIUS_BINS],
+    #[cfg(test)]
+    rain_max_active: u32,
     voices: [ModalVoice; 6],
     crickets: [Cricket; CRICKET_COUNT],
     reflections: EarlyReflections,
@@ -1136,7 +1243,7 @@ struct TrackEngine {
 
 impl TrackEngine {
     fn new(seed: u64, fs: f64) -> Self {
-        Self {
+        let mut engine = Self {
             fs,
             rng: Rng::new(seed),
             pink_l: PinkFilter::new(fs, seed ^ 0x9E37_79B9_7F4A_7C15),
@@ -1149,7 +1256,18 @@ impl TrackEngine {
             bp_r: BiquadBp::default(),
             bp_hi_l: BiquadBp::default(),
             bp_hi_r: BiquadBp::default(),
-            pings: Default::default(),
+            bubbles: [BubbleSlot::default(); RAIN_RESONATORS],
+            rain_bin_next: [0; RAIN_RADIUS_BINS],
+            rain_next_frame: 0,
+            rain_weights: [0.0; RAIN_RADIUS_BINS],
+            rain_lambda_hz: 0.5 * (RAIN_LAMBDA_MIN_HZ + RAIN_LAMBDA_MAX_HZ),
+            rain_lambda_target_hz: 0.5 * (RAIN_LAMBDA_MIN_HZ + RAIN_LAMBDA_MAX_HZ),
+            rain_lambda_coeff: one_pole_coeff(RAIN_LAMBDA_SMOOTH_HZ, fs),
+            rain_lambda_redraw_frames: 0,
+            #[cfg(test)]
+            rain_bin_events: [0; RAIN_RADIUS_BINS],
+            #[cfg(test)]
+            rain_max_active: 0,
             voices: std::array::from_fn(|_| ModalVoice::new(fs)),
             crickets: std::array::from_fn(|i| Cricket::new(i, fs)),
             reflections: EarlyReflections::new(fs),
@@ -1169,7 +1287,23 @@ impl TrackEngine {
             train_brown_pole: leaky_pole(56.3, fs),
             // The crackle pop kept its 15.6 ms T60.
             crackle_decay: decay_per_sample(0.0156, fs),
+        };
+        // Rain population: normalised `1/r^γ` weights, and a first gap per bin so the
+        // drizzle starts in a stationary state instead of with fifty bubbles at once.
+        let mut total = 0.0_f64;
+        for bin in 0..RAIN_RADIUS_BINS {
+            let weight = rain_rate_weight(rain_radius_mm(bin));
+            engine.rain_weights[bin] = weight as f32;
+            total += weight;
         }
+        for bin in 0..RAIN_RADIUS_BINS {
+            engine.rain_weights[bin] /= total as f32;
+            let rate = engine.rain_lambda_hz * engine.rain_weights[bin] as f64;
+            let gap = poisson_gap_frames(engine.rng.unit_open(), rate, fs);
+            engine.rain_bin_next[bin] = gap.max(1.0) as u64;
+        }
+        engine.rain_next_frame = *engine.rain_bin_next.iter().min().unwrap_or(&0);
+        engine
     }
 
     #[inline]
@@ -1178,14 +1312,16 @@ impl TrackEngine {
         (phase * std::f64::consts::TAU).sin() as f32
     }
 
-    fn quietest_ping(&mut self) -> &mut VoicePing {
+    /// A free resonator, or — when the whole pool is still ringing — the one whose ring
+    /// ends soonest, i.e. the quietest one left.
+    fn free_bubble(&mut self) -> &mut BubbleSlot {
         let mut best = 0usize;
-        for i in 1..self.pings.len() {
-            if self.pings[i].amp < self.pings[best].amp {
+        for i in 1..self.bubbles.len() {
+            if self.bubbles[i].end_frame < self.bubbles[best].end_frame {
                 best = i;
             }
         }
-        &mut self.pings[best]
+        &mut self.bubbles[best]
     }
 
     fn quietest_voice(&mut self) -> &mut ModalVoice {
@@ -1198,22 +1334,30 @@ impl TrackEngine {
         &mut self.voices[best]
     }
 
-    /// Single decaying sinusoid per rain drop — a bubble, with the frequency-dependent
-    /// damping that makes it read as liquid.
-    fn advance_pings(&mut self) -> (f32, f32) {
-        let fs = self.fs as f32;
+    /// Tick every bubble of the rain population that is still ringing. A bubble is a
+    /// second-order resonator with the frequency-dependent damping that makes it read
+    /// as liquid; an idle resonator costs one comparison per frame.
+    fn advance_bubbles(&mut self, frame: u64) -> (f32, f32) {
         let mut l = 0.0_f32;
         let mut r = 0.0_f32;
-        for slot in &mut self.pings {
-            if slot.amp > 0.0002 {
-                let s = (slot.phase * std::f32::consts::TAU).sin() * slot.amp;
-                slot.phase = (slot.phase + slot.freq / fs) % 1.0;
-                slot.amp *= slot.decay;
-                l += s * (1.0 - slot.pan);
-                r += s * slot.pan;
-            } else {
-                slot.amp = 0.0;
+        #[cfg(test)]
+        let mut active = 0u32;
+        for slot in &mut self.bubbles {
+            if frame < slot.end_frame {
+                #[cfg(test)]
+                {
+                    active += 1;
+                }
+                let s = slot.y;
+                slot.y = slot.c1 * s - slot.c2 * slot.y_prev;
+                slot.y_prev = s;
+                l += s * slot.pan_l;
+                r += s * slot.pan_r;
             }
+        }
+        #[cfg(test)]
+        {
+            self.rain_max_active = self.rain_max_active.max(active);
         }
         (l, r)
     }
@@ -1237,6 +1381,14 @@ impl TrackEngine {
     }
 
     fn step_rain(&mut self, frame: u64, t: f64) -> (f32, f32) {
+        let (bed_l, bed_r) = self.rain_bed(t);
+        let (dl, dr) = self.rain_bubbles(frame);
+        (bed_l + dl, bed_r + dr)
+    }
+
+    /// The pink-noise bed under the drizzle (kept as it was: low-passed pink noise plus
+    /// an "air" band, swelling slowly).
+    fn rain_bed(&mut self, t: f64) -> (f32, f32) {
         let w_l = self.rng.signed();
         let w_r = self.rng.signed();
         let p_l = self.pink_l.process();
@@ -1248,25 +1400,51 @@ impl TrackEngine {
         let swell = 0.84 + 0.16 * (t * 0.42).sin() as f32;
         let bed_l = ((self.lp_l * 0.85 + self.lp_r * 0.15) * 1.15 + air_l * 0.28) * swell;
         let bed_r = ((self.lp_r * 0.85 + self.lp_l * 0.15) * 1.15 + air_r * 0.28) * swell;
+        (bed_l, bed_r)
+    }
 
-        if frame >= self.next_event_frame {
-            let gap = poisson_gap_frames(self.rng.unit_open(), RAIN_DROP_RATE_HZ, self.fs);
-            self.next_event_frame = frame + gap.max(1.0) as u64;
-            let freq = 740.0 + self.rng.unit() * 1_180.0;
-            let amp = heavy_tail_amp(self.rng.unit(), RAIN_DROP_AMP_MAX, RAIN_DROP_AMP_EXPONENT);
-            let pan = 0.12 + self.rng.unit() * 0.76;
-            // Damping follows the bubble frequency–damping law instead of a fixed T60,
-            // so a high drop is a short tick and a low drop rings longer.
-            let decay = decay_per_sample(bubble_t60(freq as f64), self.fs);
-            let slot = self.quietest_ping();
-            slot.phase = 0.0;
-            slot.freq = freq;
-            slot.amp = amp;
-            slot.decay = decay;
-            slot.pan = pan;
+    /// The bubble population: fires the radius bins that are due on this frame and
+    /// ticks the resonators that are still ringing.
+    fn rain_bubbles(&mut self, frame: u64) -> (f32, f32) {
+        // Λ wanders inside 400–1000 events/s on a slow random process (no LFO), so the
+        // drizzle thickens and thins instead of sitting at one stationary density.
+        self.rain_lambda_hz +=
+            (self.rain_lambda_target_hz - self.rain_lambda_hz) * self.rain_lambda_coeff as f64;
+        if self.rain_lambda_redraw_frames == 0 {
+            self.rain_lambda_target_hz = RAIN_LAMBDA_MIN_HZ
+                + (RAIN_LAMBDA_MAX_HZ - RAIN_LAMBDA_MIN_HZ) * self.rng.unit() as f64;
+            self.rain_lambda_redraw_frames = ((RAIN_LAMBDA_REDRAW_MIN_SECONDS
+                + (RAIN_LAMBDA_REDRAW_MAX_SECONDS - RAIN_LAMBDA_REDRAW_MIN_SECONDS)
+                    * self.rng.unit() as f64)
+                * self.fs) as u64;
+        } else {
+            self.rain_lambda_redraw_frames -= 1;
         }
-        let (dl, dr) = self.advance_pings();
-        (bed_l + dl, bed_r + dr)
+
+        if frame >= self.rain_next_frame {
+            // Every radius bin is its own Poisson process (`λ_k = Λ·w_k`); the bins due
+            // on this frame fire, each draws its next gap from the current Λ.
+            let fs = self.fs;
+            let mut earliest = u64::MAX;
+            for bin in 0..RAIN_RADIUS_BINS {
+                if frame >= self.rain_bin_next[bin] {
+                    let rate = self.rain_lambda_hz * self.rain_weights[bin] as f64;
+                    let gap = poisson_gap_frames(self.rng.unit_open(), rate, self.fs);
+                    self.rain_bin_next[bin] = frame + gap.max(1.0) as u64;
+                    let radius = rain_radius_mm(bin);
+                    let amp = bubble_amp(radius, self.rng.unit()).min(RAIN_DROP_AMP_MAX);
+                    let pan = RAIN_PAN_MIN + self.rng.unit() * (RAIN_PAN_MAX - RAIN_PAN_MIN);
+                    self.free_bubble().start(radius, amp, pan, frame, fs);
+                    #[cfg(test)]
+                    {
+                        self.rain_bin_events[bin] += 1;
+                    }
+                }
+                earliest = earliest.min(self.rain_bin_next[bin]);
+            }
+            self.rain_next_frame = earliest;
+        }
+        self.advance_bubbles(frame)
     }
 
     fn step_fireplace(
@@ -1915,15 +2093,14 @@ mod tests {
     fn event_amplitudes_are_heavy_tailed_instead_of_uniform() {
         let mut rng = Rng::new(0xA3B1_C2D3_E4F5_0617);
         let n = 20_000usize;
-        for (name, a_max, exponent, old_min) in [
-            ("rain", RAIN_DROP_AMP_MAX, RAIN_DROP_AMP_EXPONENT, 0.14_f32),
-            (
-                "fireplace",
-                FIRE_CRACKLE_AMP_MAX,
-                FIRE_CRACKLE_AMP_EXPONENT,
-                0.42_f32,
-            ),
-        ] {
+        // Rain left this law when it became a bubble population (`a = D·r^1.5`,
+        // `D = u^10` — see `rain_bubbles_...`); the fireplace crackle still uses it.
+        for (name, a_max, exponent, old_min) in [(
+            "fireplace",
+            FIRE_CRACKLE_AMP_MAX,
+            FIRE_CRACKLE_AMP_EXPONENT,
+            0.42_f32,
+        )] {
             let mut amps: Vec<f32> = (0..n)
                 .map(|_| heavy_tail_amp(rng.unit(), a_max, exponent))
                 .collect();
@@ -2493,7 +2670,6 @@ mod tests {
         let mut rng = Rng::new(0xC0FF_EE11_2233_4455);
         let count = 20_000usize;
         for (name, rate) in [
-            ("rain", RAIN_DROP_RATE_HZ),
             ("fireplace", FIREPLACE_CRACKLE_RATE_HZ),
             ("cosmos", COSMOS_CHIME_RATE_HZ),
         ] {
@@ -2529,9 +2705,10 @@ mod tests {
 
     #[test]
     fn event_rates_preserve_the_previous_uniform_gap_means() {
-        // The old gaps were `A + rng % B` frames at 44.1 kHz, mean `A + B/2`.
+        // The old gaps were `A + rng % B` frames at 44.1 kHz, mean `A + B/2`. Rain is
+        // deliberately not in this list any more: its event density moved from one drip
+        // every 8_100 frames to a bubble population of Λ = 400–1000 events/s.
         for (name, rate, mean_frames) in [
-            ("rain", RAIN_DROP_RATE_HZ, 3_200.0 + 9_800.0 / 2.0),
             (
                 "fireplace",
                 FIREPLACE_CRACKLE_RATE_HZ,
@@ -2550,6 +2727,276 @@ mod tests {
         // averages to the old interval.
         let shifted_mean = PIANO_MIN_GAP_SECONDS + 1.0 / PIANO_GAP_RATE_HZ;
         assert!((shifted_mean - 1.0 / PIANO_NOTE_RATE_HZ).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rain_bubbles_follow_a_fifty_bin_inverse_fifth_power_population() {
+        // Radius bins: 50, log-spaced 0.5–7 mm, so `f = 3/r` spans 6 kHz … 428 Hz.
+        assert_eq!(RAIN_RADIUS_BINS, 50);
+        assert!((rain_radius_mm(0) - 0.5).abs() < 1e-12);
+        assert!((rain_radius_mm(RAIN_RADIUS_BINS - 1) - 7.0).abs() < 1e-9);
+        let ratio = rain_radius_mm(1) / rain_radius_mm(0);
+        for bin in 1..RAIN_RADIUS_BINS {
+            let step = rain_radius_mm(bin) / rain_radius_mm(bin - 1);
+            assert!(
+                (step - ratio).abs() < 1e-9 * ratio,
+                "bin {bin} is not log-spaced: step {step} vs {ratio}"
+            );
+        }
+        assert!((bubble_freq_hz(0.5) - 6_000.0).abs() < 1e-9);
+        assert!((bubble_freq_hz(7.0) - 428.571).abs() < 0.01);
+
+        let fs = 44_100.0;
+        let mut engine = TrackEngine::new(0x5EED_0A11, fs);
+        // Weights: `1/r^5`, normalised so the bins sum to one.
+        let mut total = 0.0_f64;
+        for bin in 0..RAIN_RADIUS_BINS {
+            let weight = engine.rain_weights[bin] as f64;
+            total += weight;
+            let expected = (rain_radius_mm(0) / rain_radius_mm(bin)).powf(RAIN_GAMMA);
+            let got = weight / engine.rain_weights[0] as f64;
+            assert!(
+                (got - expected).abs() < 1e-4 * expected,
+                "bin {bin}: weight ratio {got} vs 1/r^5 {expected}"
+            );
+        }
+        assert!((total - 1.0).abs() < 1e-5, "weights sum to {total}");
+        // γ = 5 is the rain end of the scale (γ = 0–3 reads as a stream): the smallest
+        // bubble is the most frequent one by a wide margin.
+        assert!(engine.rain_weights[0] > 20.0 * engine.rain_weights[RAIN_RADIUS_BINS - 1]);
+
+        // One minute of the population: the event rate stays inside Λ = 400–1000/s, the
+        // total matches the Λ that was actually in force, and every bin's count follows
+        // its Poisson expectation.
+        let frames = (60.0 * fs) as u64;
+        let mut lambda_sum = 0.0_f64;
+        let mut lambda_min = f64::MAX;
+        let mut lambda_max = 0.0_f64;
+        for frame in 0..frames {
+            let _ = engine.rain_bubbles(frame);
+            lambda_sum += engine.rain_lambda_hz;
+            lambda_min = lambda_min.min(engine.rain_lambda_hz);
+            lambda_max = lambda_max.max(engine.rain_lambda_hz);
+        }
+        let seconds = frames as f64 / fs;
+        let mean_lambda = lambda_sum / frames as f64;
+        let events: u64 = engine.rain_bin_events.iter().map(|c| *c as u64).sum();
+        let measured = events as f64 / seconds;
+        eprintln!(
+            "rain population: {events} events in {seconds:.0}s = {measured:.1}/s (mean Λ {mean_lambda:.0}/s, Λ range {lambda_min:.0}–{lambda_max:.0}), max {} of {RAIN_RESONATORS} resonators ringing at once",
+            engine.rain_max_active
+        );
+        assert!(
+            lambda_min >= RAIN_LAMBDA_MIN_HZ - 1e-6 && lambda_max <= RAIN_LAMBDA_MAX_HZ + 1e-6,
+            "Λ left the 400–1000/s band: {lambda_min}–{lambda_max}"
+        );
+        assert!(
+            (RAIN_LAMBDA_MIN_HZ..=RAIN_LAMBDA_MAX_HZ).contains(&measured),
+            "measured event rate {measured:.1}/s outside 400–1000/s"
+        );
+        assert!(
+            (measured - mean_lambda).abs() < 0.05 * mean_lambda,
+            "measured rate {measured:.1}/s vs mean Λ {mean_lambda:.1}/s"
+        );
+        // The pool must never run out of resonators.
+        assert!(
+            engine.rain_max_active < RAIN_RESONATORS as u32,
+            "pool saturated: {} of {RAIN_RESONATORS} ringing at once",
+            engine.rain_max_active
+        );
+        for bin in 0..RAIN_RADIUS_BINS {
+            let expected = mean_lambda * engine.rain_weights[bin] as f64 * seconds;
+            let got = engine.rain_bin_events[bin] as f64;
+            let tolerance = 5.0 * expected.sqrt() + 10.0;
+            assert!(
+                (got - expected).abs() < tolerance,
+                "bin {bin} (r={:.2} mm): {got} events vs Poisson {expected:.1}",
+                rain_radius_mm(bin)
+            );
+        }
+    }
+
+    #[test]
+    fn rain_bubble_amplitudes_grow_with_the_radius_and_a_heavy_tailed_depth() {
+        // a = D·r^1.5 with D = u^10: four times the radius is eight times the amplitude.
+        for u in [0.1_f32, 0.5, 0.9, 1.0] {
+            let small = bubble_amp(1.0, u);
+            let big = bubble_amp(4.0, u);
+            assert!(big > small);
+            assert!(
+                (big / small - 8.0).abs() < 1e-3,
+                "u={u}: 4 mm / 1 mm amplitude ratio {} is not r^1.5",
+                big / small
+            );
+        }
+        // Depth factor: u^10 is heavy-tailed (median 0.5^10 ≈ 1e-3 against a mean of 1/11).
+        let mut rng = Rng::new(0xA3B1_C2D3_E4F5_0617);
+        let n = 20_000usize;
+        let mut amps: Vec<f32> = (0..n).map(|_| bubble_amp(1.0, rng.unit())).collect();
+        let mean = amps.iter().map(|a| *a as f64).sum::<f64>() / n as f64;
+        amps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = amps[n / 2] as f64;
+        assert!(
+            median < 0.02 * mean,
+            "rain depth factor is not heavy-tailed: median {median:.5} vs mean {mean:.5}"
+        );
+        assert!(
+            (median / mean - 0.5_f64.powi(10) * 11.0).abs() < 0.005,
+            "median/mean {} does not match u^10",
+            median / mean
+        );
+        // The largest of 20 000 draws sits just under the u = 1 end of the law.
+        assert!(amps[n - 1] <= RAIN_BUBBLE_AMP_SCALE);
+        assert!(
+            amps[n - 1] > 0.99 * RAIN_BUBBLE_AMP_SCALE,
+            "largest sample {} is not at the top of the law",
+            amps[n - 1]
+        );
+
+        // How often does the ceiling bind? Draw bubbles the way the population does
+        // (radius from the rate weights, depth uniform) and count the capped ones.
+        let engine = TrackEngine::new(0x5EED_0A11, 44_100.0);
+        let mut capped = 0usize;
+        for _ in 0..n {
+            let pick = rng.unit() as f64;
+            let mut acc = 0.0_f64;
+            let mut bin = RAIN_RADIUS_BINS - 1;
+            for (b, w) in engine.rain_weights.iter().enumerate() {
+                acc += *w as f64;
+                if pick < acc {
+                    bin = b;
+                    break;
+                }
+            }
+            if bubble_amp(rain_radius_mm(bin), rng.unit()) > RAIN_DROP_AMP_MAX {
+                capped += 1;
+            }
+        }
+        let fraction = capped as f64 / n as f64;
+        eprintln!(
+            "rain population: {fraction:.3} of the bubbles reach the {RAIN_DROP_AMP_MAX} ceiling"
+        );
+        assert!(
+            fraction < 0.10,
+            "the amplitude ceiling binds for {fraction:.3} of the bubbles"
+        );
+    }
+
+    #[test]
+    fn rain_drizzle_layer_is_audible_and_stays_under_the_bed() {
+        let fs = 44_100.0;
+        let warmup = (2.0 * fs) as u64;
+        let frames = (20.0 * fs) as u64;
+        let mut bubbles = TrackEngine::new(0x5EED_0A11, fs);
+        let mut bed = TrackEngine::new(0x5EED_0A12, fs);
+        let mut bubble_energy = 0.0_f64;
+        let mut bed_energy = 0.0_f64;
+        for frame in 0..frames {
+            let (dl, dr) = bubbles.rain_bubbles(frame);
+            let (bl, br) = bed.rain_bed(frame as f64 / fs);
+            if frame < warmup {
+                continue;
+            }
+            bubble_energy += (dl as f64).powi(2) + (dr as f64).powi(2);
+            bed_energy += (bl as f64).powi(2) + (br as f64).powi(2);
+        }
+        let counted = 2.0 * (frames - warmup) as f64;
+        let bubble_rms = (bubble_energy / counted).sqrt();
+        let bed_rms = (bed_energy / counted).sqrt();
+        eprintln!(
+            "rain layers: drizzle rms={bubble_rms:.4} ({:.1} dBFS), bed rms={bed_rms:.4} ({:.1} dBFS)",
+            20.0 * bubble_rms.log10(),
+            20.0 * bed_rms.log10()
+        );
+        assert!(
+            bubble_rms > 0.01,
+            "the drizzle layer is inaudible: rms={bubble_rms:.4}"
+        );
+        assert!(
+            bubble_rms < bed_rms,
+            "the drizzle layer swamps the bed: {bubble_rms:.4} vs {bed_rms:.4}"
+        );
+    }
+
+    #[test]
+    fn six_tracks_synthesise_faster_than_realtime() {
+        use std::time::Instant;
+        let all = SoundscapeMix {
+            rain: 1.0,
+            fireplace: 1.0,
+            breeze: 1.0,
+            cosmos: 1.0,
+            train: 1.0,
+            piano: 1.0,
+            recipe: None,
+        };
+        let mut without_rain = all.clone();
+        without_rain.rain = 0.0;
+        let rain_only = SoundscapeMix {
+            rain: 1.0,
+            fireplace: 0.0,
+            breeze: 0.0,
+            cosmos: 0.0,
+            train: 0.0,
+            piano: 0.0,
+            recipe: None,
+        };
+        for (name, mix) in [
+            ("six tracks", &all),
+            ("five tracks without rain", &without_rain),
+            ("rain alone", &rain_only),
+        ] {
+            let seconds = 20.0_f64;
+            let (mut src, _handle) = SoundscapeSource::with_mix_handle(mix);
+            // One second of warm-up, then time the synthesis of `seconds` of audio.
+            for _ in 0..44_100 * 2 {
+                let _ = src.next().unwrap();
+            }
+            let frames = (seconds * 44_100.0) as usize;
+            let start = Instant::now();
+            for _ in 0..frames * 2 {
+                let _ = src.next().unwrap();
+            }
+            let elapsed = start.elapsed().as_secs_f64();
+            let factor = seconds / elapsed;
+            eprintln!(
+                "soundscape CPU: {name} synthesises {seconds:.0}s in {elapsed:.3}s = {factor:.1}x realtime ({:.1}% of one core)",
+                100.0 / factor
+            );
+            if name == "six tracks" {
+                assert!(
+                    factor > 1.0,
+                    "six tracks cannot keep up with realtime: {factor:.2}x"
+                );
+            }
+        }
+
+        // The two rain layers on their own, so the cost of the bubble population can be
+        // read off directly (engine level, no mixer, no ducking envelope).
+        let frames = 44_100 * 20;
+        let mut bubbles = TrackEngine::new(0x5EED_0A11, 44_100.0);
+        let mut bed = TrackEngine::new(0x5EED_0A12, 44_100.0);
+        for frame in 0..44_100 {
+            let _ = bubbles.rain_bubbles(frame as u64);
+            let _ = bed.rain_bed(frame as f64 / 44_100.0);
+        }
+        let start = Instant::now();
+        for frame in 0..frames {
+            let _ = bubbles.rain_bubbles(frame as u64);
+        }
+        let bubble_seconds = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        for frame in 0..frames {
+            let _ = bed.rain_bed(frame as f64 / 44_100.0);
+        }
+        let bed_seconds = start.elapsed().as_secs_f64();
+        eprintln!(
+            "soundscape CPU: rain bubble population alone = {:.2}% of one core ({:.1}x realtime), rain bed alone = {:.2}% ({:.1}x realtime)",
+            100.0 * bubble_seconds / 20.0,
+            20.0 / bubble_seconds,
+            100.0 * bed_seconds / 20.0,
+            20.0 / bed_seconds
+        );
     }
 
     #[test]
