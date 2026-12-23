@@ -196,6 +196,7 @@ const status=document.querySelector<HTMLElement>('#status')!;
 const liveFeedback=document.querySelector<HTMLElement>('#live-feedback');
 const footnoteMissDesc=document.querySelector<HTMLElement>('#footnote-miss-desc');
 const pill=document.querySelector<HTMLElement>('#selection-pill')!;
+const pillScope=document.querySelector<HTMLElement>('#pill-scope');
 const hlPalette=document.querySelector<HTMLElement>('.hl-palette');
 const echo=document.querySelector<HTMLButtonElement>('#echo')!;
 const excerptBtn=document.querySelector<HTMLButtonElement>('#excerpt-btn')!;
@@ -281,6 +282,12 @@ const ambientScrollDriven=typeof CSS!=='undefined'
  &&CSS.supports('animation-timeline','scroll()')
  &&CSS.supports('timeline-scope','--glow-scroll');
 document.documentElement.dataset.ambient=ambientScrollDriven?'scroll':'static';
+// The paper-grain layer is on by default and follows the 「去材质总开关」; each of the three media
+// queries can change while the reader is open and re-syncs once (no polling, no frame).
+syncGrainAttributes();
+for(const query of ['(prefers-reduced-motion: reduce)','(forced-colors: active)','(monochrome)']){
+ try{window.matchMedia?.(query).addEventListener('change',()=>{syncGrainEverywhere();});}catch{}
+}
 // `.epub-container` only registers the scroll timeline in scrolled mode; a paginated container
 // has no scroll range, so the light must not be scrubbed by a page turn.
 function syncModeAttribute(){document.documentElement.dataset.glowMode=mode;}
@@ -521,6 +528,15 @@ function hideEcho(){
  activeDictEntry=null;
  activeSelectionDoc=null;
  activeSelectionContent=null;
+}
+// Native-side operations move the WebView's own rectangle (sidebar, drawers), take focus away or
+// hide the surface. A bar anchored to a selection the reader can no longer see is worse than no
+// bar, so it goes down for those too. Event-driven only: nothing is polled and no frame is
+// requested (DESIGN §6.3 静止态严格 0 FPS). The iframe selection itself is left alone, exactly
+// like the in-WebView scroll collapse.
+function collapseInkBar(){
+ if(!isManualPopoverOpen(pill)&&!isManualPopoverOpen(footnoteCard))return;
+ hideEcho();
 }
 // After a TOC / search / bookmark / postcard jump the reader may want to return to the exact
 // line they were on. A temporary bar offers that for 15 seconds and then leaves, so the
@@ -1490,6 +1506,64 @@ function syncIframeCssVars(doc:Document){
  root.style.setProperty('--glow-width',`${theme.width}px`);
  root.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
  root.dataset.bookStyle=theme.book_style?'yes':'no';
+ // The chapter's own copy of the paper-grain tile (reader.css owns the only definition) and of the
+ // on/off switch, so a theme change can turn the layer off without re-injecting the stylesheet.
+ const tile=hostGrainTile();
+ if(tile)root.style.setProperty('--glow-grain',tile);
+ root.dataset.grain=grainWanted()?'yes':'no';
+}
+// --- Paper grain (R06 #1 / DESIGN §2.2 v2.6) -------------------------------------------------
+// One tile, one place: reader.css owns `:root{--glow-grain}` (a mask, not a colour). The chapter
+// iframe gets the same token value copied in, so the host layer and the chapter layer cannot drift.
+function hostGrainTile():string{
+ try{return getComputedStyle(document.documentElement).getPropertyValue('--glow-grain').trim();}catch{return '';}
+}
+// 「去材质总开关」同口径（DESIGN §2.2 v2.5）：主题「减少动效」、系统减动、GLOW_EINK、强制颜色，任一
+// 为真即整层不画。GLOW_EINK 是宿主环境变量，页面拿不到，这里读它随 WebView 地址带过来的 `?eink=1`
+// （桌面壳需在 crates/desktop/src/platform.rs 的地址上追加），并把单色屏 `(monochrome)` 视作同一条开关。
+function einkRequested():boolean{
+ try{
+  const query=new URLSearchParams(location.search);
+  for(const key of ['eink','GLOW_EINK']){
+   const raw=(query.get(key)||'').trim().toLowerCase();
+   if(raw==='1'||raw==='true'||raw==='yes')return true;
+  }
+ }catch{}
+ return Boolean(window.matchMedia?.('(monochrome)').matches);
+}
+function grainWanted():boolean{
+ if(theme?.reduced_motion)return false;
+ if(einkRequested())return false;
+ if(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)return false;
+ if(window.matchMedia?.('(forced-colors: active)').matches)return false;
+ // Without a tile the layer would degrade into a flat ink wash over the whole page, so it only
+ // switches on when the tile really resolved.
+ return hostGrainTile()!=='';
+}
+function syncGrainAttributes(){
+ const root=document.documentElement;
+ root.dataset.eink=einkRequested()?'yes':'no';
+ root.dataset.grain=grainWanted()?'yes':'no';
+}
+function syncGrainEverywhere(){
+ syncGrainAttributes();
+ if(!rendition)return;
+ for(const content of rendition.getContents?.()||[]){
+  const doc:Document|undefined=content?.document;
+  if(doc)syncIframeCssVars(doc);
+ }
+}
+// The grain layer owns `body::before`; a publisher that already decorates it keeps its own
+// decoration and simply gets no grain in that chapter (a silent override would drop book art).
+function markGrainLayerState(doc:Document){
+ const root=doc?.documentElement;
+ if(!root||!doc.body)return;
+ let taken=false;
+ try{
+  const content=getComputedStyle(doc.body,'::before').content;
+  taken=Boolean(content)&&content!=='none'&&content!=='normal';
+ }catch{}
+ root.dataset.grainBody=taken?'taken':'free';
 }
 function styles(){
  const value:Record<string,Record<string,string>>={
@@ -1538,6 +1612,13 @@ function styles(){
   'html[data-book-style="yes"] :is(blockquote,li,dd,td,th) p':{'text-indent':'0'},
   'html[data-book-style="yes"] p[data-glow-align="center"]':{'text-indent':'0','text-align':'center'},
   'html[data-book-style="yes"] p[data-glow-align="end"]':{'text-indent':'0','text-align':'end'},
+  // Paper grain (R06 #1): the tile is painted on `body::before` with `z-index:-1` inside the
+  // isolation context `body` creates for exactly this purpose, so it sits above the chapter's own
+  // opaque paper background and below every glyph. `body` itself keeps its paper colour (the
+  // chapter's layout and computed styles are untouched); no animation and no transition, so a
+  // resting reader paints no frame for the layer (DESIGN §6.3 静止态严格 0 FPS).
+  'html[data-grain="yes"] body':{'isolation':'isolate'},
+  'html[data-grain="yes"][data-grain-body="free"] body::before':{'content':'""','position':'fixed','inset':'0','z-index':'-1','pointer-events':'none','background-color':'var(--glow-ink)','opacity':'.035','-webkit-mask-image':'var(--glow-grain)','mask-image':'var(--glow-grain)','-webkit-mask-size':'180px 180px','mask-size':'180px 180px','-webkit-mask-repeat':'repeat','mask-repeat':'repeat'},
  };
  return value;
 }
@@ -1546,6 +1627,10 @@ function styleText(){
  const extra=[
   `@supports not (scrollbar-color:auto){html{scrollbar-width:auto}::-webkit-scrollbar{width:10px;height:10px;background:var(--glow-paper) !important}::-webkit-scrollbar-thumb{background:color-mix(in oklab, var(--glow-ink) 22%, transparent) !important;border-radius:999px;border:2px solid var(--glow-paper)}::-webkit-scrollbar-button{display:none;width:0;height:0}}`,
   `@media (prefers-contrast:more){html{scrollbar-width:auto;scrollbar-color:auto}}`,
+  // The two media-query halves of the 「去材质总开关」, same specificity as the switch-on rule and
+  // later in source order, so they win without an override flag.
+  `@media (prefers-reduced-motion:reduce){html[data-grain="yes"][data-grain-body="free"] body::before{display:none}}`,
+  `@media (forced-colors:active){html[data-grain="yes"][data-grain-body="free"] body::before{display:none}}`,
   `@media (forced-colors:active){html,body{background:Canvas !important;color:CanvasText !important;scrollbar-width:auto;scrollbar-color:auto}body *:not(pre):not(code):not(blockquote){color:CanvasText !important;background-color:transparent !important}a{color:LinkText !important}}`,
   // Locate pulse: a one-shot ink mark painted through the CSS Custom Highlight API. The alpha is a
   // registered custom property so the mark can step down without touching text or layout; it is
@@ -1654,6 +1739,9 @@ function syncSelectionFromDoc(doc:Document,content:any,explicit=false){
  updateFootnoteButtonState();
  closeFootnoteCard();
  echo.hidden=false;
+ // Set before the bar is measured, so the placement geometry already includes the label width.
+ const targets=highlightTargets();
+ syncPillScope(targets.length>1&&targets.every(target=>target.cfi)?targets.length:0);
  openSelectionPill();
  positionSelectionPill(geom,true);
  updateStableAnchor(currentCfi,captureLiveSelection());
@@ -1768,6 +1856,7 @@ async function applyTheme(inPlaceOnly=false){
  document.documentElement.dataset.dark=dark?'yes':'no';
  document.documentElement.dataset.reducedMotion=theme.reduced_motion?'yes':'no';
  document.documentElement.dataset.warmFilter=theme.warm_filter?'yes':'no';
+ syncGrainAttributes();
  syncModeAttribute();
  const focus=Boolean(theme.focus_mode);
  document.documentElement.dataset.focus=focus?'yes':'no';
@@ -1973,6 +2062,7 @@ async function prepareContent(content:any){
   // Read the publisher's own alignment before our stylesheet exists, so book style can keep
   // centred / right-aligned paragraphs flush instead of forcing them into justified body text.
   markBookStyleAlignment(doc);
+  markGrainLayerState(doc);
   content.addStylesheetCss(styleText(),'glow-theme');
   doc.documentElement.dataset.glowStyled='yes';
  }
@@ -2237,6 +2327,32 @@ function requestExcerpt(){
  hideEcho();
  returnFocusToSelection();
 }
+// The entries one highlight stroke writes: one per chapter that still holds a live selection,
+// deduplicated by range CFI exactly the way requestHighlight() writes them, so the number shown on
+// the bar before the click is the number of highlight events that will actually be sent.
+function highlightTargets():{text:string;cfi:string}[]{
+ const live=collectLiveSelections('all');
+ const raw=live.length?live.map(part=>({text:part.text,cfi:part.fullCfi})):[{text:selectedText,cfi:selectedCfi}];
+ const seen=new Set<string>();
+ const targets:{text:string;cfi:string}[]=[];
+ for(const target of raw){
+  if(seen.has(target.cfi))continue;
+  seen.add(target.cfi);
+  targets.push(target);
+ }
+ return targets;
+}
+// 「跨 N 章」标签（本地显示）：N 是这一笔实际写出的条数。桥接不新增字段，宿主仍按 range CFI 幂等。
+function syncPillScope(count:number){
+ if(!pillScope)return;
+ if(count>1){
+  pillScope.textContent=t(`跨 ${count} 章`,`Across ${count} chapters`);
+  pillScope.hidden=false;
+  return;
+ }
+ pillScope.textContent='';
+ pillScope.hidden=true;
+}
 function requestHighlight(color:string|null,openNote:boolean){
  if(!selectedText||!selectedCfi)return;
  // One highlight per chapter that holds a selection. The bridge has no cross-chapter field, so the
@@ -2244,11 +2360,11 @@ function requestHighlight(color:string|null,openNote:boolean){
  // Every rendered chapter counts here, not only the ones on screen: a chapter whose selection has
  // been scrolled out of view is still part of the reader's selection, and dropping it would leave
  // only the first chapter highlighted without saying so.
- const live=collectLiveSelections('all');
- const targets=live.length?live.map(part=>({text:part.text,cfi:part.fullCfi})):[{text:selectedText,cfi:selectedCfi}];
+ const targets=highlightTargets();
  // A part without a CFI cannot be written at all: refuse the whole request and say so, never drop
  // it silently and never write a wrong range (DESIGN §4.1).
  if(targets.some(target=>!target.cfi)){
+  syncPillScope(0);
   announceLive(t(
    '跨章选区无法整段划线。分章选中后再划线。',
    'This selection crosses chapters and cannot be highlighted at once. Select one chapter at a time.',
@@ -2257,11 +2373,8 @@ function requestHighlight(color:string|null,openNote:boolean){
  }
  const existingIdx=bookHighlights.findIndex(h=>h.cfi===selectedCfi);
  const resolvedColor=color||(existingIdx>=0&&bookHighlights[existingIdx].color)||'amber';
- const seen=new Set<string>();
  let written=0;
  for(const target of targets){
-  if(seen.has(target.cfi))continue;
-  seen.add(target.cfi);
   const targetIdx=bookHighlights.findIndex(h=>h.cfi===target.cfi);
   const item:Highlight={id:`local-${Date.now()}-${written}`,cfi:target.cfi,text:target.text,color:resolvedColor};
   if(targetIdx>=0)bookHighlights[targetIdx]={...bookHighlights[targetIdx],color:resolvedColor,text:target.text};
@@ -2270,6 +2383,9 @@ function requestHighlight(color:string|null,openNote:boolean){
   send({kind:'highlight',text:target.text,cfi:target.cfi,color:resolvedColor,open_note:openNote});
   written++;
  }
+ // The label keeps the count this stroke really wrote (the bar closes, the next selection
+ // recomputes it), so the local display can never disagree with the events that were sent.
+ syncPillScope(written);
  if(color)rememberInk(color);
  if(!openNote){
   announceLive(written>1
@@ -4315,6 +4431,9 @@ new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{
  if(!rendition||document.hidden||w<=0||h<=0)return;
  const widthChanged=w!==lastObservedW;
  const heightChanged=h!==lastObservedH;
+ // A native sidebar / drawer changed the WebView's own rectangle: the bar's anchor coordinates are
+ // stale the moment that happens, so it goes down before anything else is recomputed.
+ if(widthChanged||heightChanged)collapseInkBar();
  lastObservedW=w; lastObservedH=h;
  const hasActiveOverlayOrSel=Boolean(captureLiveSelection(true)||isManualPopoverOpen(pill)||isManualPopoverOpen(footnoteCard));
  if(!pendingReflow&&!pendingModeRemount&&!widthChanged&&(mode==='scrolled'&&!(heightChanged&&hasActiveOverlayOrSel)||!heightChanged)){
@@ -4331,7 +4450,10 @@ new ResizeObserver(()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{
  queue=queue.then(()=>{failureContext='cmd=resize-restore';return reflow({version:1,session,request_id:0,kind:'restore'});}).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
 },24);}).observe(reader);
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden)return;
+ if(document.hidden){
+  collapseInkBar();
+  return;
+ }
  if(!rendition)return;
  if(pendingReflow||pendingModeRemount){
   queue=queue.then(()=>{failureContext='cmd=visibility-restore';return reflow({version:1,session,request_id:0,kind:'restore'});}).catch(reason=>{console.error('[GLOW_FAILURE] '+failureContext);failure(reason);});
@@ -4349,6 +4471,17 @@ window.visualViewport?.addEventListener('resize',()=>{
   positionSelectionPill(geom,false);
   if(isManualPopoverOpen(footnoteCard))positionFootnoteCard(false);
  }
+});
+window.addEventListener('blur',()=>{
+ // Focus moving into a chapter iframe is the reader selecting inside that frame, not the window
+ // losing focus; only a real window-level blur (host UI, another window) takes the bar down.
+ const active=document.activeElement;
+ if(active instanceof HTMLIFrameElement&&reader.contains(active)){
+  let innerFocus=false;
+  try{innerFocus=active.contentWindow?.document.hasFocus()??false;}catch{}
+  if(innerFocus)return;
+ }
+ collapseInkBar();
 });
 window.addEventListener('beforeunload',()=>{disposed=true;clearTimeout(resizeTimer);if(markerSyncRaf)cancelAnimationFrame(markerSyncRaf);if(scrollFrameRaf)cancelAnimationFrame(scrollFrameRaf);rendition?.destroy();book?.destroy();});
 send({kind:'ready'});

@@ -375,6 +375,11 @@ test('the paper grain is a static layer that stays out of the text column', asyn
       };
     });
 
+  // 纸纹层本轮已接线（reader.ts 写 html[data-grain]），默认开启；这里先确认显式关掉时整层不画，
+  // 再打开量它的静态契约。
+  await page.evaluate(() => {
+    document.documentElement.dataset.grain = 'no';
+  });
   const off = await read();
   expect(off.display).toBe('none');
 
