@@ -2480,7 +2480,8 @@ test('quoted text carries a 12% structural ink line, selection uses ink, and kno
  });
  expect(quote.borderWidth).toBe('1px');
  expect(quote.borderStyle).toBe('solid');
- expect(parseFloat(quote.paddingStart)).toBeCloseTo(parseFloat(quote.fontSize),1);
+ // The quote block is indented by two characters (2em), matching the 2em body indent of §2.4.
+ expect(parseFloat(quote.paddingStart)).toBeCloseTo(parseFloat(quote.fontSize)*2,1);
  expect(quote.background).toBe('rgba(0, 0, 0, 0)');
  // The quote line is the 12% structural ink line (DESIGN §2.2), with no background added
  expect(quote.borderColor).toMatch(/\/ 0\.12\)$/);
