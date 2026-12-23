@@ -22,7 +22,10 @@ use theme_meta::*;
 use crate::{
     platform,
     prism::{self, MotionEngine, MotionSnapshot, ThemeAtmosphere},
-    quotecard::{self, CompletionTicketDraft, QuoteCardDraft, QuoteCardPalette, QuoteCardStyle},
+    quotecard::{
+        self, CompletionTicketDraft, QuoteCardDraft, QuoteCardExport, QuoteCardPalette,
+        QuoteCardStyle, QuoteCardTemplate, QuoteLongImageDraft,
+    },
     radio,
     soundscape::{ChimeSource, SoundscapeHandle, SoundscapePreset, SoundscapeSource},
     tts,
@@ -326,6 +329,7 @@ enum Action {
     ExportJournalMarkdown,
     OpenQuoteCard(Box<QuoteCardDraft>),
     QuoteCardStyle(QuoteCardStyle),
+    QuoteCardExport(QuoteCardExport),
     SaveQuoteCardPng,
     CopyQuoteCardText,
     CloseQuoteCard,
@@ -1157,6 +1161,16 @@ pub struct ReadingApp {
     test_utc_now: Option<time::OffsetDateTime>,
     quote_card_from_journal: bool,
     quote_card_companion_bound: Option<ReadPositionKey>,
+    /// 书摘卡模态里选中的导出形态（四套版式 + 长图）。
+    quote_card_export: QuoteCardExport,
+    /// 长图草稿：只在划线抽屉（同一本书 3–8 条划线）打开时可用；手账来源为 `None`。
+    quote_card_long_draft: Option<QuoteLongImageDraft>,
+    /// 当前选中导出形态的真实渲染预览（与导出走同一条渲染路径）。
+    quote_card_preview: Option<Arc<RenderImage>>,
+    /// 预览渲染失败的原因（导出仍可重试）。
+    quote_card_preview_error: Option<String>,
+    /// 预览提示（例如摘录较长、导出时会续页）。
+    quote_card_preview_note: Option<String>,
     last_discarded_ai_reason: Option<String>,
     mood_scroll: ScrollHandle,
     journey: journey::JourneyState,
@@ -1981,6 +1995,11 @@ impl ReadingApp {
             test_utc_now: None,
             quote_card_from_journal: false,
             quote_card_companion_bound: None,
+            quote_card_export: QuoteCardExport::Template(QuoteCardTemplate::Classic),
+            quote_card_long_draft: None,
+            quote_card_preview: None,
+            quote_card_preview_error: None,
+            quote_card_preview_note: None,
             last_discarded_ai_reason: None,
             mood_scroll: ScrollHandle::new(),
             journey: journey::JourneyState::new(),
@@ -2279,6 +2298,19 @@ impl ReadingApp {
             app.store.state.radio.custom_bg_file.as_deref(),
         );
         app.install_native_theme(cx);
+        // 命令面板的 Home / End / PageUp / PageDown 必须在 keymap 派发之前拦下
+        // （搜索框的 `Input` 上下文绑定与根部的翻页绑定都会先吃掉它们）。
+        let modal_view = cx.weak_entity();
+        let modal_keys = cx.intercept_keystrokes(move |event, _window, cx| {
+            let Some(view) = modal_view.upgrade() else {
+                return;
+            };
+            view.update(cx, |this, cx| {
+                this.intercept_palette_navigation_key(&event.keystroke, cx);
+                this.intercept_quote_card_keys(&event.keystroke, cx);
+            });
+        });
+        app._window_subscriptions.push(modal_keys);
         window.focus(&app.focus, cx);
         if let Some(tracer) = &app.perf_tracer {
             let features = if cfg!(feature = "smoke-test") {
@@ -3391,6 +3423,11 @@ impl ReadingApp {
         if matches!(self.active_modal, Some(ActiveModal::QuoteCard(_))) {
             self.quote_card_from_journal = false;
             self.quote_card_companion_bound = None;
+            self.quote_card_long_draft = None;
+            self.quote_card_preview = None;
+            self.quote_card_preview_error = None;
+            self.quote_card_preview_note = None;
+            self.quote_card_export = QuoteCardExport::Template(QuoteCardTemplate::Classic);
         }
         if let Some(modal_err) = self.modal_error.take()
             && self.error.as_deref() == Some(modal_err.as_str())
