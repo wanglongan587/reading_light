@@ -129,13 +129,49 @@ impl JourneySnapshot {
     }
 }
 
+/// 随程序附带的示范短篇：标题命中内置示范条目（`forest-slow` / `lantern-bilingual-notes`）
+/// 且作者以「微光阅读」开头（`install_sample()` 装入的那本与公版馆里的同一本）。
+/// 读者自己导入的同名书不会命中（作者不同）。
+pub fn is_bundled_demo_book(book: &Book) -> bool {
+    book.author.trim().starts_with("微光阅读")
+        && crate::catalog::CATALOG_BOOKS
+            .iter()
+            .filter(|entry| matches!(entry.id, "forest-slow" | "lantern-bilingual-notes"))
+            .any(|entry| entry.title == book.title)
+}
+
+/// 示范书是否「尚未真正翻开」：没有真实阅读位置、进度、划线，也没有读完。
+/// DESIGN §3.1 v2.5：翻开之前不计入阅读史、旅程与任何统计；一旦翻开就按普通书处理。
+pub fn demo_book_is_unopened(book: &Book) -> bool {
+    is_bundled_demo_book(book)
+        && book.location.is_none()
+        && book.progress.is_none()
+        && book.highlights.is_empty()
+        && book.finished_at.is_none()
+}
+
+/// 本库里「尚未翻开」的示范书 id（旅程五段与阅读记录据此排除）。
+pub fn unopened_demo_book_ids(state: &State) -> HashSet<String> {
+    state
+        .books
+        .iter()
+        .filter(|book| demo_book_is_unopened(book))
+        .map(|book| book.id.clone())
+        .collect()
+}
+
 /// 读者是否留下过任何可回望的痕迹（会话、划线或读完的书）。
 pub fn has_reading_trace(state: &State) -> bool {
-    !state.reading_sessions.is_empty()
-        || state
-            .books
-            .iter()
-            .any(|book| !book.highlights.is_empty() || book.finished_at.is_some())
+    let unopened = unopened_demo_book_ids(state);
+    state.reading_sessions.iter().any(|session| {
+        !session
+            .book_id
+            .as_deref()
+            .is_some_and(|id| unopened.contains(id))
+    }) || state.books.iter().any(|book| {
+        !unopened.contains(book.id.as_str())
+            && (!book.highlights.is_empty() || book.finished_at.is_some())
+    })
 }
 
 /// 取时间戳前 10 个字符作为本地日期；不是 `YYYY-MM-DD` 时返回 `None`。
@@ -214,9 +250,11 @@ fn source_space(state: &State, book_id: &str) -> Option<Theme> {
 /// 书脊墙：只有真实落库了 `finished_at` 的书才算读完；按读完日期升序（先读完的在前）。
 /// 不排本数、不显示序号；`finished_at` 解析不出日期的书不进书脊墙（不伪造读完日）。
 pub fn finished_spines(state: &State, current: &Theme) -> Vec<JourneySpine> {
+    let unopened = unopened_demo_book_ids(state);
     let mut spines: Vec<JourneySpine> = state
         .books
         .iter()
+        .filter(|book| !unopened.contains(book.id.as_str()))
         .filter_map(|book: &Book| {
             let finished_on = date_prefix(book.finished_at.as_deref()?)?;
             let (fill, ink) = spine_colors(source_space(state, &book.id).as_ref(), current);
@@ -248,8 +286,16 @@ pub fn reading_river(state: &State, today: &str, months: usize) -> Vec<JourneyMo
         None => return Vec::new(),
     };
     let mut daily: BTreeMap<String, u32> = BTreeMap::new();
+    let unopened = unopened_demo_book_ids(state);
     for session in &state.reading_sessions {
         if parse_ymd(&session.date).is_none() {
+            continue;
+        }
+        if session
+            .book_id
+            .as_deref()
+            .is_some_and(|id| unopened.contains(id))
+        {
             continue;
         }
         let entry = daily.entry(session.date.clone()).or_insert(0);
@@ -336,7 +382,11 @@ fn subtract_months(date: time::Date, months: usize) -> time::Date {
 pub fn recent_sentences(state: &State, limit: usize) -> Vec<JourneySentence> {
     let mut all: Vec<JourneySentence> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    let unopened = unopened_demo_book_ids(state);
     for book in &state.books {
+        if unopened.contains(book.id.as_str()) {
+            continue;
+        }
         for highlight in &book.highlights {
             let text = highlight.text.trim();
             if text.is_empty() || !valid_cfi(&highlight.cfi) {
@@ -375,6 +425,7 @@ pub fn opening(state: &State) -> JourneyOpening {
     let earliest = state
         .books
         .iter()
+        .filter(|book| !demo_book_is_unopened(book))
         .flat_map(|book| {
             book.highlights.iter().filter_map(move |highlight| {
                 let text = highlight.text.trim();
@@ -663,5 +714,74 @@ mod tests {
             contrast(&spines[0].fill, &current.paper) >= 3.0,
             "书脊对当前纸面必须 ≥3:1"
         );
+    }
+
+    fn bundled_demo(id: &str) -> Book {
+        let mut demo = book(id, "在林间，慢慢来", None);
+        demo.author = "微光阅读 · 原创示例".into();
+        demo
+    }
+
+    /// DESIGN §3.1 v2.5：示范书翻开之前不计入阅读史与旅程五段；翻开之后按普通书处理。
+    #[test]
+    fn unopened_demo_book_leaves_no_trace_until_it_is_really_opened() {
+        let mut state = state_with(
+            vec![bundled_demo("demo")],
+            vec![session("2026-12-10", 20, Some("demo"), None)],
+        );
+        assert!(is_bundled_demo_book(&state.books[0]));
+        assert!(demo_book_is_unopened(&state.books[0]));
+        assert!(!has_reading_trace(&state), "未翻开的示范书不留痕迹");
+        let snapshot = build_journey(&state, "2026-12-19", JOURNEY_MONTHS, &Theme::default());
+        assert!(snapshot.is_empty(), "五段全空：{snapshot:?}");
+        assert!(!snapshot.has_river());
+        assert!(!snapshot.has_spines());
+        assert!(!snapshot.has_sentences());
+
+        // 真正翻开（产生真实阅读位置）之后照常计入。
+        state.books[0].location = Some(crate::model::Location {
+            book_id: "demo".into(),
+            cfi: "epubcfi(/6/2!/4/6/1:0)".into(),
+        });
+        assert!(!demo_book_is_unopened(&state.books[0]));
+        assert!(has_reading_trace(&state));
+        let snapshot = build_journey(&state, "2026-12-19", JOURNEY_MONTHS, &Theme::default());
+        assert_eq!(snapshot.opening, JourneyOpening::Trace);
+        assert!(snapshot.has_river());
+        assert_eq!(snapshot.months[0].days[9].minutes, 20);
+    }
+
+    /// 读者自己导入的同名书（作者不同）不是示范书，照常计入。
+    #[test]
+    fn a_readers_own_book_with_the_demo_title_is_not_treated_as_the_demo() {
+        let mut own = book("own", "在林间，慢慢来", None);
+        own.author = "某位作者".into();
+        let state = state_with(
+            vec![own],
+            vec![session("2026-12-10", 20, Some("own"), None)],
+        );
+        assert!(!is_bundled_demo_book(&state.books[0]));
+        assert!(!demo_book_is_unopened(&state.books[0]));
+        assert!(has_reading_trace(&state));
+    }
+
+    /// 旧 `state.json`（没有四个新开关）照常读取：周快照 / 字数 / 节气窗景默认开，速度默认关。
+    #[test]
+    fn legacy_state_without_metric_switches_keeps_reading_pace_off() {
+        let legacy = serde_json::json!({
+            "version": 2,
+            "books": [],
+            "journal": [],
+            "theme": Theme::default(),
+            "custom_themes": [],
+            "mode": "scrolled",
+            "last_book": null,
+            "privacy_seen": true,
+        });
+        let state: State = serde_json::from_value(legacy).expect("旧 state.json 必须照常读取");
+        assert!(state.show_weekly_snapshot);
+        assert!(state.show_word_count);
+        assert!(!state.show_reading_pace, "阅读速度默认不外泄");
+        assert!(state.seasonal_window_scene);
     }
 }

@@ -1235,12 +1235,11 @@ impl ReadingApp {
         #[cfg(all(test, feature = "ui-test"))]
         self.record_rendered_button_id(&id);
         let button = Button::new(SharedString::from(id))
-            .label(label.to_owned())
-            .icon(icon)
             .custom(style)
             .rounded(px(10.))
             .w_full()
-            .h(px(38.))
+            // 侧栏几何（DESIGN §1.2 v2.6）：行高 36px、图标槽 40×40；选中态样式不变。
+            .h(px(36.))
             .font_family(self.ui_font())
             .text_size(px(TEXT_BODY))
             .font_weight(if active {
@@ -1250,11 +1249,29 @@ impl ReadingApp {
             })
             .toggled(active)
             .disabled(self.busy)
+            .accessibility_label(label.to_owned())
             .debug_selector({
                 let selector = selector.to_owned();
                 move || selector.clone()
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| this.act(action.clone(), window, cx)))
+            .child(
+                div()
+                    .size(px(40.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(icon).size(px(16.)).text_color(foreground)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(label.to_owned()),
+            );
         div()
             .relative()
             .w_full()

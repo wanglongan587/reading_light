@@ -1930,32 +1930,15 @@ impl ReadingApp {
                 return self.perform(Action::Page(Page::Journal), window, cx);
             }
             Action::ToggleBreathing => {
+                // 呼吸室自身已有就地文案（`breath_room_intro` / `breath_room_ending`）；
+                // 不再发成功 Toast（AGENTS §1.4）。
                 if self.breathing_started.is_some() {
                     self.breathing_started = None;
                     self.journal_breathing_open = false;
-                    self.notice = Some(
-                        self.tr(
-                            "已结束呼吸引导，随时可以再坐一会儿。",
-                            "Breathing guide ended. Return whenever you need a pause.",
-                        )
-                        .into(),
-                    );
                 } else {
                     self.journal_breathing_open = true;
                     self.breathing_started = Some(Instant::now());
                     self.schedule_motion_frame(window, cx);
-                    // 节奏随所选模式生成（默认每分钟 6 次），只承诺「帮你把呼吸放慢」。
-                    let pattern = mood_journal::breath_pattern_from_flags(
-                        self.spoilers.iter().map(String::as_str),
-                    );
-                    let (cadence_zh, cadence_en) = mood_journal::breath_pattern_cadence(&pattern);
-                    self.notice = Some(if self.locale().is_english() {
-                        format!(
-                            "Breathing started: {cadence_en}. It only helps you slow your breathing down."
-                        )
-                    } else {
-                        format!("已开始呼吸：{cadence_zh}。只帮你把呼吸放慢。")
-                    });
                 }
             }
             Action::ToggleTimerPicker => {
@@ -3034,6 +3017,25 @@ impl ReadingApp {
                 if !self.drawer.is_empty() {
                     self.drawer_opened_at = Instant::now();
                 }
+            }
+            Action::ToggleReadingMetric(metric) => {
+                match metric {
+                    ReadingMetric::WeeklySnapshot => {
+                        self.store.state.show_weekly_snapshot =
+                            !self.store.state.show_weekly_snapshot
+                    }
+                    ReadingMetric::WordCount => {
+                        self.store.state.show_word_count = !self.store.state.show_word_count
+                    }
+                    ReadingMetric::ReadingPace => {
+                        self.store.state.show_reading_pace = !self.store.state.show_reading_pace
+                    }
+                }
+                self.save();
+            }
+            Action::ToggleSeasonalWindowScene => {
+                self.store.state.seasonal_window_scene = !self.store.state.seasonal_window_scene;
+                self.save();
             }
             other => {
                 let is_locale = matches!(other, Action::SetLocale(_));

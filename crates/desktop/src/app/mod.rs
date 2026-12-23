@@ -152,6 +152,17 @@ enum SettingsTab {
     General,
 }
 
+/// 阅读记录里可单独关闭的三项指标（R01 #2「指标逐项可关、速度默认不外泄」）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadingMetric {
+    /// 近 7 / 30 天汇总（周快照）。
+    WeeklySnapshot,
+    /// 字数。
+    WordCount,
+    /// 阅读速度（字 / 分钟），默认关闭。
+    ReadingPace,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SliderTarget {
     ReaderFontSize,
@@ -462,6 +473,10 @@ enum Action {
     ToggleDaylightAuto,
     /// 书籍体例（首行缩进 + 两端对齐）：写入 `State::reader_book_style` 并经 `BridgeTheme.book_style` 下发。
     ToggleBookStyle,
+    /// 阅读记录指标开关：写入 `State::show_weekly_snapshot` / `show_word_count` / `show_reading_pace`。
+    ToggleReadingMetric(ReadingMetric),
+    /// 书海窗景随二十四节气换季：写入 `State::seasonal_window_scene`。
+    ToggleSeasonalWindowScene,
     // Polish: Theme package inspection, custom theme editing/export/deletion, TTS engine config & cache, catalog filter
     InspectThemePackage(PathBuf),
     ConfirmImportThemePackage,
@@ -1256,6 +1271,8 @@ pub struct ReadingApp {
     active_modal: Option<ActiveModal>,
     modal_return_focus: Option<FocusHandle>,
     mixer_trigger_focus: FocusHandle,
+    /// 侧栏「深夜电台」文字入口的独立焦点（DESIGN §1.2「尾端电台键有独立焦点和名称」）。
+    radio_trigger_focus: FocusHandle,
     modal_error: Option<String>,
     settings_tab: SettingsTab,
     themes_scroll: ScrollHandle,
@@ -1444,11 +1461,10 @@ impl ReadingApp {
             if en { en_text } else { zh }
         };
         let mood_input = cx.new(|cx| {
+            // 占位符由书写区自绘（`mood_journal.rs::journal` 的 `journal-writer-placeholder`：
+            // ui_font 15px + --muted-ink、aria-hidden），内建占位符置空避免读屏读两遍。
             TextareaState::new(window, cx)
-                .placeholder(ph(
-                    "想说的话，可以写在这里（选填）",
-                    "Write what is on your mind (optional)",
-                ))
+                .placeholder("")
                 .auto_grow(4, 8)
         });
         cx.observe(&mood_input, |_, _, cx| cx.notify()).detach();
@@ -2065,6 +2081,7 @@ impl ReadingApp {
             active_modal: None,
             modal_return_focus: None,
             mixer_trigger_focus: cx.focus_handle(),
+            radio_trigger_focus: cx.focus_handle(),
             modal_error: None,
             settings_tab: SettingsTab::Spaces,
             themes_scroll,
@@ -2507,14 +2524,8 @@ impl ReadingApp {
             if en { en_text } else { zh }
         };
         self.mood_input.update(cx, |s, cx| {
-            s.set_placeholder(
-                ph(
-                    "想说的话，可以写在这里（选填）",
-                    "Write what is on your mind (optional)",
-                ),
-                window,
-                cx,
-            );
+            // 内建占位符恒为空：书写区自绘（见 `ReadingApp::new` 里的同一条注释）。
+            s.set_placeholder("", window, cx);
         });
         self.highlight_note_input.update(cx, |s, cx| {
             s.set_placeholder(
@@ -2870,6 +2881,18 @@ impl ReadingApp {
     pub(super) fn record_reader_seconds(&mut self, secs: u64) {
         // The explicit focus timer logs its own full span; do not double count.
         if self.focus_timer_started.is_some() || secs == 0 {
+            return;
+        }
+        // DESIGN §3.1 v2.5：示范书在产生真实阅读位置之前不计入阅读史
+        // （时间河流 / 月度静读日历 / 阅读记录）；一旦翻开就按普通书处理。
+        if self
+            .store
+            .state
+            .last_book
+            .as_deref()
+            .and_then(|id| self.store.state.books.iter().find(|book| book.id == id))
+            .is_some_and(glow_core::journey::demo_book_is_unopened)
+        {
             return;
         }
         let total = self.reader_session_carry_secs.saturating_add(secs);
