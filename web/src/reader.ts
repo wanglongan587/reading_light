@@ -2189,7 +2189,10 @@ function excerptBody():string{
  const selection=doc?.getSelection?.();
  if(!doc||!selection||selection.isCollapsed||!selection.rangeCount)return selectedText;
  const range=selection.getRangeAt(0);
- const raw=range.toString();
+ // `selection.toString()` (not `range.toString()`) is the text the reader sees selected: only it
+ // keeps the line break between two paragraphs, so a quote copied across a paragraph boundary
+ // still reads as paragraphs instead of one glued run of sentences.
+ const raw=selection.toString();
  const selected=raw.trim();
  if(!selected)return '';
  let before='';
@@ -2238,7 +2241,10 @@ function requestHighlight(color:string|null,openNote:boolean){
  if(!selectedText||!selectedCfi)return;
  // One highlight per chapter that holds a selection. The bridge has no cross-chapter field, so the
  // parts travel as separate highlight events; the write side is idempotent by range CFI (§7.2).
- const live=collectLiveSelections();
+ // Every rendered chapter counts here, not only the ones on screen: a chapter whose selection has
+ // been scrolled out of view is still part of the reader's selection, and dropping it would leave
+ // only the first chapter highlighted without saying so.
+ const live=collectLiveSelections('all');
  const targets=live.length?live.map(part=>({text:part.text,cfi:part.fullCfi})):[{text:selectedText,cfi:selectedCfi}];
  // A part without a CFI cannot be written at all: refuse the whole request and say so, never drop
  // it silently and never write a wrong range (DESIGN §4.1).
@@ -2367,7 +2373,12 @@ function extractSelectionActiveEnd(doc:Document,content:any,selection:Selection)
 // Every chapter that currently holds a live selection, in reading order. A browser selection
 // cannot span two iframe documents, so a reader who keeps selecting across a chapter boundary ends
 // up with one selection per chapter; returning only the first one silently dropped the rest (R07 #1).
-function collectLiveSelections(allowOutOfViewport=false):SavedSelection[]{
+// The scope says which of those selections count: `viewport` (the ink bar follows what the reader
+// can see), `section` (only the chapter being read, used when a reflow has to restore a selection)
+// and `all` (every rendered chapter, used when a highlight is written so that no chapter is dropped
+// just because it is scrolled out of view).
+type LiveSelectionScope='viewport'|'section'|'all';
+function collectLiveSelections(scope:LiveSelectionScope='viewport'):SavedSelection[]{
  if(!rendition)return [];
  const containerRect=reader.getBoundingClientRect();
  const hasViewport=containerRect.width>0&&containerRect.height>0;
@@ -2377,14 +2388,13 @@ function collectLiveSelections(allowOutOfViewport=false):SavedSelection[]{
   try{
    const doc:Document=content.document;
    const sel=doc?.getSelection?.();
-   if((window as any).__glowDbg)console.log('[DBG content]',content.sectionIndex,!!doc,!!sel,sel?.isCollapsed,sel?.rangeCount,(sel?.toString()||'').slice(0,12),JSON.stringify(containerRect));
    if(!sel||sel.isCollapsed||!sel.rangeCount)continue;
    const text=sel.toString().trim();
    if(!text)continue;
    const range=sel.getRangeAt(0);
-   if(allowOutOfViewport){
+   if(scope==='section'){
     if(typeof currentSectionIdx==='number'&&content.sectionIndex!==currentSectionIdx)continue;
-   }else if(hasViewport){
+   }else if(scope==='viewport'&&hasViewport){
     const frameEl=content?.window?.frameElement as HTMLElement|null;
     const frameRect=frameEl?.getBoundingClientRect();
     const focusRect=(sel.focusNode?getFocusPointRect(doc,sel.focusNode,sel.focusOffset):null)||range.getBoundingClientRect();
@@ -2396,12 +2406,11 @@ function collectLiveSelections(allowOutOfViewport=false):SavedSelection[]{
     if(bottom<=containerRect.top+1||top>=containerRect.bottom-1||right<=containerRect.left+1||left>=containerRect.right-1){
      continue;
     }
-   }else if(typeof currentSectionIdx==='number'&&content.sectionIndex!==currentSectionIdx){
+   }else if(scope==='viewport'&&typeof currentSectionIdx==='number'&&content.sectionIndex!==currentSectionIdx){
     continue;
    }
    const fullCfi=content.cfiFromRange(range)||'';
    const {reversed,activeEndCfi}=extractSelectionActiveEnd(doc,content,sel);
-   if((window as any).__glowDbg)console.log('[DBG part]',content.sectionIndex,JSON.stringify({text:text.slice(0,12),fullCfi,frameTop:(content?.window?.frameElement as HTMLElement|null)?.getBoundingClientRect().top}));
    parts.push({
     doc,
     content,
@@ -2422,7 +2431,7 @@ function collectLiveSelections(allowOutOfViewport=false):SavedSelection[]{
 // The selection the reading surface acts on: the chapter the reader touched last while it still
 // holds a live selection, otherwise the first one in reading order.
 function captureLiveSelection(allowOutOfViewport=false):SavedSelection|null{
- const parts=collectLiveSelections(allowOutOfViewport);
+ const parts=collectLiveSelections(allowOutOfViewport?'section':'viewport');
  if(!parts.length)return null;
  return (activeSelectionDoc?parts.find(part=>part.doc===activeSelectionDoc):undefined)??parts[0];
 }
@@ -3864,6 +3873,30 @@ async function highlightTtsSentence(sentence:string, allowScroll=true){
   }catch{}
  }
 }
+// A new sentence is real work, so it is applied inside a frame: locating it and drawing the
+// annotation read layout, and a burst of sentence changes then costs one frame instead of one
+// layout pass per command. The host's once-per-second re-send of the same sentence never reaches
+// here (the caller skips it), so a resting reader still requests no frame at all (DESIGN §6.3).
+let ttsSentenceRaf=0;
+let ttsPendingSentence='';
+let ttsPendingScroll=false;
+function scheduleTtsSentence(sentence:string,allowScroll:boolean){
+ ttsPendingSentence=sentence;
+ ttsPendingScroll=allowScroll;
+ if(ttsSentenceRaf)return;
+ ttsSentenceRaf=requestAnimationFrame(()=>{
+  ttsSentenceRaf=0;
+  const pending=ttsPendingSentence;
+  const scroll=ttsPendingScroll;
+  ttsPendingSentence='';
+  if(!pending)return;
+  void highlightTtsSentence(pending,scroll).catch(()=>{});
+ });
+}
+function cancelTtsSentence(){
+ if(ttsSentenceRaf){cancelAnimationFrame(ttsSentenceRaf);ttsSentenceRaf=0;}
+ ttsPendingSentence='';
+}
 // The DOM lib types HighlightRegistry with forEach only; the reader needs set/delete/has.
 type PulseWindow=Window&{
  CSS?:{highlights?:{set:(name:string,value:unknown)=>void;delete:(name:string)=>boolean;has?:(name:string)=>boolean}};
@@ -4053,7 +4086,7 @@ window.glowReceive=(cmd)=>{
   if(disposed)return;
   failureContext=`cmd=${cmd.kind}#`+cmd.request_id;
   switch(cmd.kind){
-   case 'open':clearTtsHighlight();ttsLastSentence='';clearLocatePulse();hideJumpBack();await open(cmd);break;
+   case 'open':cancelTtsSentence();clearTtsHighlight();ttsLastSentence='';clearLocatePulse();hideJumpBack();await open(cmd);break;
    case 'configure':await reflow(cmd);break;
    case 'locate':{
     const originCfi=currentCfi;
@@ -4130,11 +4163,13 @@ window.glowReceive=(cmd)=>{
     // 只有句子换了才允许滚动；仅状态（暂停/语速/提示）变化时不打断阅读位置。
     // 睡眠定时开着时宿主每秒重发同一条（指纹含 sleep_remaining_secs）：句子没变且高亮还在，
     // 就只刷新状态条，不重跑全文档搜句与高亮重建（视觉上高亮不再每秒闪一次）。
-    if(!(same&&ttsActiveCfi))await highlightTtsSentence(sentence,!same);
+    // 换了句子（或高亮丢了）才排队一帧去重画高亮，状态条本身立刻更新。
+    if(!(same&&ttsActiveCfi))scheduleTtsSentence(sentence,!same);
     updateTtsBar(cmd);
     break;
    }
    case 'tts_clear':
+    cancelTtsSentence();
     clearTtsHighlight();
     ttsLastSentence='';
     hideTtsBar();

@@ -273,6 +273,13 @@ pub(super) fn writer_privacy_note() -> (&'static str, &'static str) {
     )
 }
 
+/// 书写区自绘占位符的文案（round4 视觉·手账 / R12 #3）。
+/// 内建 `Textarea` 占位符已置空（见 `mod.rs`），占位文案只由这一层承担；
+/// 渲染与测试共用这一处，避免两层各写一份而漂移。
+pub(super) fn writer_placeholder() -> (&'static str, &'static str) {
+    ("写下随笔后可以保存", "Write a note to save it")
+}
+
 /// 不带研究主张的写法建议（评审：原文「研究里的做法是…」无可查证来源）。
 pub(super) fn writer_pace_note() -> (&'static str, &'static str) {
     (
@@ -361,7 +368,7 @@ pub(super) fn append_prompt_seen(root: &std::path::Path, excerpt: &str) {
         return;
     }
     let mut seen = read_prompt_seen(root);
-    if seen.iter().any(|line| *line == key) {
+    if seen.contains(&key) {
         return;
     }
     seen.push(key);
@@ -2615,10 +2622,11 @@ impl ReadingApp {
                                 )),
                         )
                     })
-                    .child(
+                    .child({
                         // 占位符自绘（round4 视觉·手账）：UI 字体 15px + --muted-ink，无 id 无 role
                         // → 不进无障碍树；内建占位符已置空（`mod.rs`），读屏不会读两遍。
                         // 叠在透明底的输入框下层，不拦截点击，也不遮住光标与已输入的字。
+                        let (placeholder_zh, placeholder_en) = writer_placeholder();
                         div()
                             .relative()
                             .w_full()
@@ -2632,7 +2640,7 @@ impl ReadingApp {
                                         .text_size(px(15.))
                                         .font_family(self.ui_font())
                                         .text_color(rgb(hex(&t.muted)))
-                                        .child(self.tr("写下随笔后可以保存", "Write a note to save it")),
+                                        .child(self.tr(placeholder_zh, placeholder_en)),
                                 )
                             })
                             .child(
@@ -2644,8 +2652,8 @@ impl ReadingApp {
                                     .text_size(px(TEXT_HEADING))
                                     .bg(Hsla::transparent_black())
                                     .w_full(),
-                            ),
-                    )
+                            )
+                    })
                     .when(mood_picker_open, |el| {
                         let mut chips = h_flex().gap_1p5().flex_wrap().items_center();
                         chips = chips.child(

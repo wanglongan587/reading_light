@@ -211,6 +211,18 @@ test('the four ink dots share one frame and one visual size', async ({ page }) =
 test('the current ink dot gets an accent ring without moving anything', async ({ page }) => {
   await open(page);
   await selectFirstParagraph(page);
+  // Measure only once the bar's enter transition (140ms) has settled, otherwise `before` is a
+  // mid-transition frame (scale .98 -> 1) and the comparison below measures the animation.
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const pill = document.querySelector<HTMLElement>('#selection-pill');
+        if (!pill) return false;
+        const transform = getComputedStyle(pill).transform;
+        return transform === 'none' || transform === 'matrix(1, 0, 0, 1, 0, 0)';
+      }),
+    )
+    .toBe(true);
   const before = await page.evaluate(() => {
     const pill = document.querySelector<HTMLElement>('#selection-pill')!;
     const dot = document.querySelector<HTMLElement>('.hl-dot[data-color="rose"]')!;

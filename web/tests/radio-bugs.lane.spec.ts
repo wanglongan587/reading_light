@@ -10,6 +10,11 @@ import { requiredCardMaskAlpha } from '../src/radio/ui';
 
 const SESSION = 'pw-radio-bugs';
 
+// Software GL plus the embedded fonts makes a radio page slow to boot, and case 8 boots two of them
+// in one test. The lane project allows 180 s; radio.spec.ts allows 300 s for the same reason, and
+// this file follows that convention instead of failing in teardown on a loaded machine.
+test.describe.configure({ timeout: 300000 });
+
 function makeStations(baseURL: string): RadioStationSummary[] {
   return [
     {

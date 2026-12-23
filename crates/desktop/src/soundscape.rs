@@ -1034,7 +1034,7 @@ impl Cricket {
 
     /// Envelope of one pulse: 2 ms raised-cosine rise and fall, flat in between.
     fn pulse_envelope(tp: f64) -> f64 {
-        if tp < 0.0 || tp >= CRICKET_PULSE_SECONDS {
+        if !(0.0..CRICKET_PULSE_SECONDS).contains(&tp) {
             return 0.0;
         }
         if tp < CRICKET_RISE_SECONDS {
@@ -2009,7 +2009,7 @@ mod tests {
     #[test]
     fn crickets_chirp_in_four_23ms_pulses_on_a_measured_carrier() {
         let fs = 44_100.0;
-        for index in 0..CRICKET_COUNT {
+        for (index, params) in CRICKETS.iter().enumerate().take(CRICKET_COUNT) {
             let mut cricket = Cricket::new(index, fs);
             let mut rng = Rng::new(0xC41C_7E57 + index as u64);
             let total = (6.0 * fs) as usize;
@@ -2019,7 +2019,7 @@ mod tests {
                 let (l, r) = cricket.tick(frame, frame as f64 / fs, fs, &mut rng);
                 if l.abs() + r.abs() > 1e-5 {
                     // 固定声像：全程左右比例不变。
-                    pan_error = pan_error.max((r / (l + r) - CRICKETS[index].2).abs());
+                    pan_error = pan_error.max((r / (l + r) - params.2).abs());
                 }
                 mono.push(l + r);
             }

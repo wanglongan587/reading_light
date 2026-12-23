@@ -9,11 +9,15 @@
 @font-face{font-family:"LXGW WenKai";src:url("fonts/Newsreader16pt-Medium.ttf") format("truetype");font-weight:500;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
 @font-face{font-family:"Newsreader";src:url("fonts/Newsreader16pt-Regular.ttf") format("truetype");font-weight:400;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
 @font-face{font-family:"Newsreader";src:url("fonts/Newsreader16pt-Medium.ttf") format("truetype");font-weight:500;font-display:swap;unicode-range:U+0000-024F,U+1E00-1EFF}
-:root{color-scheme:light dark;--paper:#f8fcff;--ink:#1a324c;--muted-ink:#4a627a;--accent:#1f66a6;--font:"Newsreader","LXGW WenKai","Source Han Serif SC","Songti SC","Noto Serif CJK SC",serif;--size:19px;--leading:1.85;--width:680px;--progress:0%;--hl-amber:#9e5e16;--hl-sage:#2c7352;--hl-rose:#af4556;--hl-prism:#4d5e91;/* Motion tokens: --ease-out is the fade-in curve, --ease-move carries an ease-in segment and is
+:root{color-scheme:light dark;--paper:#f8fcff;--ink:#1a324c;--muted-ink:#425f7d;--accent:#1f66a6;--font:"Newsreader","LXGW WenKai","Source Han Serif SC","Songti SC","Noto Serif CJK SC",serif;--size:19px;--leading:1.85;--width:680px;--progress:0%;--hl-amber:#9e5e16;--hl-sage:#2c7352;--hl-rose:#af4556;--hl-prism:#4d5e91;/* Motion tokens: --ease-out is the fade-in curve, --ease-move carries an ease-in segment and is
    for displacement, --ease-exit accelerates out. A closed overlay declares the exit parameters in
    its base state and the open state declares the enter parameters, because a CSS transition uses
    the transition of the state it is changing *to*. */--ease-out:cubic-bezier(.22,1,.36,1);--ease-move:cubic-bezier(.2,0,.38,.9);--ease-exit:cubic-bezier(.2,0,1,.9);--dur-enter:140ms;--dur-exit:100ms}
-html[data-dark="yes"]{--muted-ink:#b4c2bc;--hl-amber:#e0a854;--hl-sage:#6cc096;--hl-rose:#df8a97;--hl-prism:#92a8d6}
+/* `--muted-ink` is deliberately absent here: the three dark spaces have three different muted
+   tones (night #9FB8AF / lantern #C4B09D / prism #9BA9BC in design/tokens/glow.tokens.json), so a
+   single dark value was a token drift. reader.ts writes the per-space tone on the root element
+   (`--muted-ink`) from `THEME_MUTED`; this block only carries the dark ink hues. */
+html[data-dark="yes"]{--hl-amber:#e0a854;--hl-sage:#6cc096;--hl-rose:#df8a97;--hl-prism:#92a8d6}
 *{box-sizing:border-box}
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--paper);color:var(--ink);font-family:"Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",system-ui,sans-serif;-webkit-font-smoothing:antialiased;scrollbar-width:thin;scrollbar-color:var(--sb-thumb) var(--paper)}
 /* The scrollbar thumb is a quiet ink wash, never the accent (AGENTS §1.2: one functional accent,
@@ -39,29 +43,54 @@ body::after{inset-block-end:0;background:linear-gradient(to top,var(--paper),col
 #reader.page-settling{opacity:.94}
 #reader iframe{border:0!important}
 #paper-vignette{position:fixed;inset:0;pointer-events:none;z-index:26;opacity:0}
-/* Healing ambient: a window light over the paper edges. It never reaches the reading column
-   (the centre stays transparent), so text contrast is untouched. The drift is scroll-driven, not
-   time-driven (DESIGN §6.3 静止态严格 0 FPS / 灯光全部静态, WCAG 2.2 SC 2.2.2): a scroll timeline
-   produces no frame at all while the reader is not scrolling, and the layer is a static gradient
-   under reduced motion or on a runtime without scroll timelines. The layer is position:fixed, so
-   the container's timeline is hoisted to <body> with timeline-scope. */
+/* Healing ambient: a window light over the paper edges. The gradient alone still reached the
+   reading column (about 6% alpha at its top-left corner in a 1280px window), so the layer is
+   masked to alpha 0 across the column plus a 32px guard band: the scroll-driven drift moves the
+   layer by up to 1.5% of its own width and scales it by at least 1.02, and the guard keeps the
+   column clear through that whole range. The drift is scroll-driven, not time-driven (DESIGN §6.3
+   静止态严格 0 FPS / 灯光全部静态, WCAG 2.2 SC 2.2.2): a scroll timeline produces no frame at all
+   while the reader is not scrolling, and the layer is a static gradient under reduced motion or
+   on a runtime without scroll timelines. The layer is position:fixed, so the container's timeline
+   is hoisted to <body> with timeline-scope. */
 body{timeline-scope:--glow-scroll}
 html[data-glow-mode="scrolled"] .epub-container{scroll-timeline:--glow-scroll block}
 #ambient-light{position:fixed;inset:-6%;pointer-events:none;z-index:25;background:radial-gradient(120% 90% at 10% 6%,rgba(255,206,146,.075),transparent 62%),radial-gradient(110% 80% at 92% 90%,rgba(150,196,255,.065),transparent 60%)}
 html[data-dark="yes"] #ambient-light{background:radial-gradient(120% 90% at 10% 6%,rgba(255,190,120,.055),transparent 62%),radial-gradient(110% 80% at 92% 90%,rgba(120,170,255,.05),transparent 60%)}
+/* Column guard: alpha 0 from 32px outside the left column edge to 32px outside the right one,
+   feathering back to full alpha over the next 48px. `--glow-width` is the §2.4 upper bound of the
+   column (the iframe uses min(--glow-width, 44em)), so the masked band is never narrower than
+   the text. */
+#ambient-light{-webkit-mask-image:linear-gradient(to right,#000 calc(50% - var(--glow-width,680px)/2 - 80px),transparent calc(50% - var(--glow-width,680px)/2 - 32px),transparent calc(50% + var(--glow-width,680px)/2 + 32px),#000 calc(50% + var(--glow-width,680px)/2 + 80px));mask-image:linear-gradient(to right,#000 calc(50% - var(--glow-width,680px)/2 - 80px),transparent calc(50% - var(--glow-width,680px)/2 - 32px),transparent calc(50% + var(--glow-width,680px)/2 + 32px),#000 calc(50% + var(--glow-width,680px)/2 + 80px))}
 @supports (animation-timeline:scroll()) and (timeline-scope:--glow-scroll){
  #ambient-light{animation:glow-ambient-drift auto linear both;animation-timeline:--glow-scroll}
 }
 @keyframes glow-ambient-drift{from{transform:translate3d(-1.5%,-1%,0) scale(1.02)}to{transform:translate3d(1.5%,1%,0) scale(1.06)}}
 html[data-theme="paper"] #paper-vignette{opacity:1;background:radial-gradient(ellipse at 50% 50%,transparent 70%,rgba(138,94,59,.035) 100%)}
 html[data-theme="lantern"] #paper-vignette{opacity:1;box-shadow:inset 0 0 42px rgba(8,6,14,.14)}
-#warm-filter{position:fixed;inset:0;pointer-events:none;z-index:38;opacity:0;transition:opacity 180ms cubic-bezier(.22,1,.36,1)}
-html[data-warm-filter="yes"] #warm-filter{opacity:1;background:rgba(255,196,118,.12);mix-blend-mode:multiply}
-html[data-dark="yes"][data-warm-filter="yes"] #warm-filter{opacity:1;background:rgba(255,184,96,.06);mix-blend-mode:screen}
+/* Paper grain (R06 #1): one static ink-coloured noise layer, written for this project (an
+   feTurbulence tile rasterised once into the mask; no third-party code, no image request, no
+   animation, so a resting reader still paints no frame). It is display:none unless
+   html[data-grain="yes"] is set, sits below the reading surface (the EPUB iframe is opaque today,
+   so the host copy only shows where host paper is visible) and is masked out of the text column,
+   so it can never sit on top of glyphs. The same tile is meant to be injected into the chapter
+   iframe by reader.ts styles() (html paints the paper, body stays transparent). */
+:root{--glow-grain:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='g' x='0' y='0' width='100%25' height='100%25'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='2' stitchTiles='stitch' seed='11'/%3E%3CfeColorMatrix type='matrix' values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.33 0.33 0.33 0 0'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23g)'/%3E%3C/svg%3E")}
+#paper-grain{display:none;position:fixed;inset:0;pointer-events:none;z-index:0;background-color:var(--ink);opacity:.035;-webkit-mask-image:var(--glow-grain),linear-gradient(to right,#000 calc(50% - var(--glow-width,680px)/2 - 80px),transparent calc(50% - var(--glow-width,680px)/2 - 32px),transparent calc(50% + var(--glow-width,680px)/2 + 32px),#000 calc(50% + var(--glow-width,680px)/2 + 80px));mask-image:var(--glow-grain),linear-gradient(to right,#000 calc(50% - var(--glow-width,680px)/2 - 80px),transparent calc(50% - var(--glow-width,680px)/2 - 32px),transparent calc(50% + var(--glow-width,680px)/2 + 32px),#000 calc(50% + var(--glow-width,680px)/2 + 80px));-webkit-mask-composite:source-in;mask-composite:intersect;-webkit-mask-size:180px 180px,100% 100%;mask-size:180px 180px,100% 100%;-webkit-mask-repeat:repeat,no-repeat;mask-repeat:repeat,no-repeat}
+html[data-grain="yes"] #paper-grain{display:block}
+html[data-grain="no"] #paper-grain,html[data-reduced-motion="yes"] #paper-grain,html[data-eink="yes"] #paper-grain{display:none}
+/* Warm filter: the base state carries the exit parameters and the switched-on state the enter
+   parameters, because a transition uses the timing of the state it is changing *to* (the old
+   single 180ms declaration was neither the 140ms enter nor the 100ms exit of the v2.5 table). */
+#warm-filter{position:fixed;inset:0;pointer-events:none;z-index:38;opacity:0;transition:opacity var(--dur-exit) var(--ease-exit)}
+html[data-warm-filter="yes"] #warm-filter{opacity:1;background:rgba(255,196,118,.12);mix-blend-mode:multiply;transition:opacity var(--dur-enter) var(--ease-out)}
+html[data-dark="yes"][data-warm-filter="yes"] #warm-filter{opacity:1;background:rgba(255,184,96,.06);mix-blend-mode:screen;transition:opacity var(--dur-enter) var(--ease-out)}
 /* Thin clickable right-margin color markers for persisted highlights */
 #margin-markers{position:fixed;inset:0;pointer-events:none;z-index:40}
-.margin-mark{position:fixed;right:max(2px, calc((100vw - var(--glow-width)) / 2 - 40px));inline-size:32px;block-size:32px;padding:0;margin:0;border:0;background:transparent;cursor:pointer;pointer-events:auto;display:inline-flex;align-items:center;justify-content:flex-end;padding-inline-end:6px;border-radius:6px;transition:transform 140ms cubic-bezier(.22,1,.36,1),opacity 140ms cubic-bezier(.22,1,.36,1)}
-.margin-mark::before{content:"";display:block;inline-size:3px;block-size:20px;border-radius:999px;background:var(--hl-amber);opacity:.88;transition:inline-size 140ms cubic-bezier(.22,1,.36,1),opacity 140ms ease}
+.margin-mark{position:fixed;right:max(2px, calc((100vw - var(--glow-width)) / 2 - 40px));inline-size:32px;block-size:32px;padding:0;margin:0;border:0;background:transparent;cursor:pointer;pointer-events:auto;display:inline-flex;align-items:center;justify-content:flex-end;padding-inline-end:6px;border-radius:6px;transition:transform var(--dur-enter) var(--ease-out),opacity var(--dur-enter) var(--ease-out)}
+/* The hover state scales the mark (transform: scaleX(1.4)), so the only transitions are the two
+   compositable properties; the old `inline-size` transition never fired (hover no longer changes
+   the width) and `ease` is not one of the three v2.5 curves. */
+.margin-mark::before{content:"";display:block;inline-size:3px;block-size:20px;border-radius:999px;background:var(--hl-amber);opacity:.88;transition:transform var(--dur-enter) var(--ease-out),opacity var(--dur-enter) var(--ease-out)}
 .margin-mark[data-color="amber"]::before{background:var(--hl-amber)}
 .margin-mark[data-color="sage"]::before{background:var(--hl-sage)}
 .margin-mark[data-color="rose"]::before{background:var(--hl-rose)}
@@ -82,7 +111,7 @@ html[data-focus="yes"][data-zen-top="yes"] #zen-bar,html[data-focus="yes"] #zen-
 #zen-chapter{font-size:12px;color:color-mix(in oklab,var(--ink) 68%,transparent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px;pointer-events:none}
 #zen-chapter:empty{display:none}
 .zen-actions{display:flex;align-items:center;gap:6px;flex:none;pointer-events:none}
-.zen-btn{display:inline-flex;align-items:center;justify-content:center;min-inline-size:32px;min-block-size:32px;border:1px solid color-mix(in oklab,var(--ink) 12%,transparent);border-radius:6px;background:transparent;color:var(--ink);padding:5px 11px;cursor:pointer;pointer-events:none;font:500 12px/1.2 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;transition:background-color 140ms ease,border-color 140ms ease,transform 100ms ease}
+.zen-btn{display:inline-flex;align-items:center;justify-content:center;min-inline-size:32px;min-block-size:32px;border:1px solid color-mix(in oklab,var(--ink) 12%,transparent);border-radius:6px;background:transparent;color:var(--ink);padding:5px 11px;cursor:pointer;pointer-events:none;font:500 12px/1.2 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;transition:transform var(--dur-enter) var(--ease-out)}
 html[data-focus="yes"][data-zen-top="yes"] #zen-bar .zen-btn,html[data-focus="yes"] #zen-bar:focus-within .zen-btn,html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar .zen-btn,html[data-focus="yes"] #zen-bottom-bar:focus-within .zen-btn{pointer-events:auto}
 .zen-btn:active{transform:scale(.97);background:color-mix(in oklab,var(--accent) 20%,transparent)}
 .zen-btn-primary{background:var(--accent);border-color:var(--accent);color:var(--paper)}
@@ -115,8 +144,11 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
 @starting-style{#selection-pill:popover-open{opacity:0;transform:translateY(4px) scale(.98)}}
 @supports not selector(:popover-open){#selection-pill[data-popover-open="yes"]{display:flex;opacity:1;transform:translateY(0) scale(1);transition:opacity var(--dur-enter) var(--ease-out),transform var(--dur-enter) var(--ease-move)}}
 .hl-palette{display:flex;align-items:center;gap:2px;padding:0 2px}
-.hl-dot{position:relative;display:inline-grid;place-items:center;min-inline-size:32px;min-block-size:32px;padding:0;border:0;border-radius:6px;background:transparent;cursor:pointer;transition:transform 120ms cubic-bezier(.22,1,.36,1)}
-.hl-dot::before{content:"";display:block;inline-size:18px;block-size:18px;border-radius:999px;border:2px solid color-mix(in oklab,var(--paper) 90%,transparent);box-shadow:0 0 0 1px color-mix(in oklab,var(--ink) 16%,transparent);transition:transform 120ms cubic-bezier(.22,1,.36,1),box-shadow 120ms ease}
+.hl-dot{position:relative;display:inline-grid;place-items:center;min-inline-size:32px;min-block-size:32px;padding:0;border:0;border-radius:6px;background:transparent;cursor:pointer;transition:transform var(--dur-enter) var(--ease-out)}
+/* The 18px ink dot plus its frame: a 2px paper-toned stroke and a 1px ink hairline outside it.
+   Colour changes are instantaneous (no transition on a paint property); the only motion is the
+   button's own transform. */
+.hl-dot::before{content:"";display:block;position:relative;z-index:2;inline-size:18px;block-size:18px;border-radius:999px;border:2px solid color-mix(in oklab,var(--paper) 90%,transparent);box-shadow:0 0 0 1px color-mix(in oklab,var(--ink) 16%,transparent)}
 .hl-dot[data-color="amber"]::before{background:var(--hl-amber)}
 .hl-dot[data-color="sage"]::before{background:var(--hl-sage)}
 .hl-dot[data-color="rose"]::before{background:var(--hl-rose)}
@@ -126,12 +158,31 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
 .hl-dot[data-color="sage"]::before{border-radius:3px}
 .hl-dot[data-color="rose"]::before{border-radius:0;border:0;box-shadow:none;clip-path:polygon(50% 2%,98% 96%,2% 96%)}
 .hl-dot[data-color="prism"]::before{border-radius:0;border:0;box-shadow:none;clip-path:polygon(50% 0,100% 50%,50% 100%,0 50%)}
-.hl-dot[data-color="rose"],.hl-dot[data-color="prism"]{filter:drop-shadow(0 0 1px color-mix(in oklab,var(--ink) 45%,transparent))}
-.hl-dot:active::before{transform:scale(.94)}
+/* The two clipped shapes cannot carry the stroke themselves (clip-path cuts a border and a
+   box-shadow away), so the same frame is drawn by two unclipped layers underneath the ink:
+   `.hl-ink` is the 2px paper-toned stroke and `::after` is the 1px ink hairline, both as the
+   ink shape dilated by a 2px / 3px disc (uniform thickness, rounded corners, so the outer box
+   grows by exactly 3px per side like the circle and the square). The boxes are scaled to equal
+   visual area instead of equal box size: 18px x 1.17 for the triangle and 18px x 1.11 for the
+   diamond, which keeps the framed outlines within 10% of the 24px circle / square. */
+.hl-dot .hl-ink{position:absolute;inset:0;margin:auto;pointer-events:none;z-index:1;background:color-mix(in oklab,var(--paper) 90%,transparent)}
+.hl-dot[data-color="rose"]::after,.hl-dot[data-color="prism"]::after{content:"";position:absolute;inset:0;margin:auto;pointer-events:none;z-index:0;background:color-mix(in oklab,var(--ink) 16%,transparent)}
+.hl-dot[data-color="rose"]::before{inline-size:20.88px;block-size:20.88px}
+.hl-dot[data-color="rose"] .hl-ink{inline-size:32.04px;block-size:32.04px;clip-path:polygon(44.44% 15.88%,45.42% 14.48%,46.74% 13.40%,48.31% 12.71%,50.00% 12.48%,51.69% 12.71%,53.26% 13.40%,54.58% 14.48%,55.56% 15.88%,86.84% 77.14%,87.38% 78.64%,87.52% 80.22%,87.26% 81.79%,86.60% 83.24%,85.61% 84.48%,84.33% 85.42%,82.86% 86.02%,81.28% 86.22%,18.72% 86.22%,17.14% 86.02%,15.67% 85.42%,14.39% 84.48%,13.40% 83.24%,12.74% 81.79%,12.48% 80.22%,12.62% 78.64%,13.16% 77.14%)}
+.hl-dot[data-color="rose"]::after{inline-size:32.04px;block-size:32.04px;clip-path:polygon(41.66% 14.46%,43.13% 12.36%,45.11% 10.73%,47.46% 9.71%,50.00% 9.36%,52.54% 9.71%,54.89% 10.73%,56.87% 12.36%,58.34% 14.46%,89.62% 75.72%,90.43% 77.96%,90.64% 80.34%,90.24% 82.69%,89.27% 84.87%,87.77% 86.72%,85.86% 88.15%,83.65% 89.04%,81.28% 89.34%,18.72% 89.34%,16.35% 89.04%,14.14% 88.15%,12.23% 86.72%,10.73% 84.87%,9.76% 82.69%,9.36% 80.34%,9.57% 77.96%,10.38% 75.72%)}
+.hl-dot[data-color="prism"]::before{inline-size:19.98px;block-size:19.98px}
+.hl-dot[data-color="prism"] .hl-ink{inline-size:31.98px;block-size:31.98px;clip-path:polygon(45.58% 14.34%,46.53% 13.56%,47.61% 12.98%,48.78% 12.63%,50.00% 12.51%,51.22% 12.63%,52.39% 12.98%,53.47% 13.56%,54.42% 14.34%,85.66% 45.58%,86.44% 46.53%,87.02% 47.61%,87.37% 48.78%,87.49% 50.00%,87.37% 51.22%,87.02% 52.39%,86.44% 53.47%,85.66% 54.42%,54.42% 85.66%,53.47% 86.44%,52.39% 87.02%,51.22% 87.37%,50.00% 87.49%,48.78% 87.37%,47.61% 87.02%,46.53% 86.44%,45.58% 85.66%,14.34% 54.42%,13.56% 53.47%,12.98% 52.39%,12.63% 51.22%,12.51% 50.00%,12.63% 48.78%,12.98% 47.61%,13.56% 46.53%,14.34% 45.58%)}
+.hl-dot[data-color="prism"]::after{inline-size:31.98px;block-size:31.98px;clip-path:polygon(43.37% 12.13%,44.79% 10.96%,46.41% 10.09%,48.17% 9.56%,50.00% 9.38%,51.83% 9.56%,53.59% 10.09%,55.21% 10.96%,56.63% 12.13%,87.87% 43.37%,89.04% 44.79%,89.91% 46.41%,90.44% 48.17%,90.62% 50.00%,90.44% 51.83%,89.91% 53.59%,89.04% 55.21%,87.87% 56.63%,56.63% 87.87%,55.21% 89.04%,53.59% 89.91%,51.83% 90.44%,50.00% 90.62%,48.17% 90.44%,46.41% 89.91%,44.79% 89.04%,43.37% 87.87%,12.13% 56.63%,10.96% 55.21%,10.09% 53.59%,9.56% 51.83%,9.38% 50.00%,9.56% 48.17%,10.09% 46.41%,10.96% 44.79%,12.13% 43.37%)}
+.hl-dot:active{transform:scale(.94)}
 .pill-sep{display:block;inline-size:0;block-size:18px;border-inline-start:1px solid color-mix(in oklab,var(--ink) 12%,transparent);margin:0 2px}
-.pill-action{display:inline-flex;align-items:center;gap:5px;min-inline-size:32px;min-block-size:32px;border:0;border-radius:6px;background:transparent;color:var(--ink);padding:5px 9px;cursor:pointer;font:500 12.5px/1 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;letter-spacing:.01em;transition:background-color 140ms ease,color 140ms ease,transform 100ms ease}
+/* Hover / active paint changes are instantaneous (no transition on background, border or colour:
+   those are not compositable and `ease` is not one of the three v2.5 curves); only the press
+   scale keeps a transition, on the enter tokens. */
+.pill-action{display:inline-flex;align-items:center;gap:5px;min-inline-size:32px;min-block-size:32px;border:0;border-radius:6px;background:transparent;color:var(--ink);padding:5px 9px;cursor:pointer;font:500 12.5px/1 "Microsoft YaHei UI","PingFang SC","Noto Sans CJK SC",sans-serif;letter-spacing:.01em;transition:transform var(--dur-enter) var(--ease-out)}
 .pill-action svg{width:14px;height:14px;color:var(--accent);flex:none}
-.pill-action[aria-disabled="true"]{opacity:1;color:var(--muted-ink);border:1px dashed color-mix(in oklab,var(--muted-ink) 45%,transparent);cursor:pointer}
+/* Disabled = quieter ink and no frame. A dashed border reads as "drop target / broken" in the
+   shared visual language, so it is not used here. */
+.pill-action[aria-disabled="true"]{opacity:1;color:var(--muted-ink);cursor:pointer}
 .pill-action[aria-disabled="true"] svg{color:var(--muted-ink)}
 .pill-action:active{transform:scale(.97);background:color-mix(in oklab,var(--accent) 18%,transparent)}
 .pill-action:focus-visible,.hl-dot:focus-visible,.zen-btn:focus-visible,#fn-close:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
@@ -157,10 +208,22 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
  html[data-focus="yes"] #zen-bar:has(.zen-btn:hover) .zen-btn,html[data-focus="yes"] #zen-bottom-bar:has(.zen-btn:hover) .zen-btn{pointer-events:auto}
  .zen-btn:hover{background:color-mix(in oklab,var(--accent) 12%,transparent);border-color:color-mix(in oklab,var(--accent) 42%,transparent)}
  .zen-btn-primary:hover{background:color-mix(in oklab,var(--accent) 88%,var(--ink) 12%);border-color:var(--accent)}
- .hl-dot:hover::before{transform:scale(1.16);box-shadow:0 0 0 3px color-mix(in oklab,var(--accent) 22%,transparent)}
+ .hl-dot:hover{transform:scale(1.16)}
+ .hl-dot:hover::before{box-shadow:0 0 0 3px color-mix(in oklab,var(--accent) 22%,transparent)}
+ .hl-dot[data-color="rose"]:hover::after,.hl-dot[data-color="prism"]:hover::after{background:color-mix(in oklab,var(--accent) 22%,transparent)}
+ .hl-dot[data-color="rose"]:hover::after{clip-path:polygon(36.10% 11.62%,38.55% 8.12%,41.85% 5.41%,45.77% 3.70%,50.00% 3.11%,54.23% 3.70%,58.15% 5.41%,61.45% 8.12%,63.90% 11.62%,95.18% 72.88%,96.52% 76.62%,96.87% 80.58%,96.22% 84.50%,94.59% 88.13%,92.10% 91.22%,88.91% 93.59%,85.22% 95.08%,81.28% 95.58%,18.72% 95.58%,14.78% 95.08%,11.09% 93.59%,7.90% 91.22%,5.41% 88.13%,3.78% 84.50%,3.13% 80.58%,3.48% 76.62%,4.82% 72.88%)}
+ .hl-dot[data-color="prism"]:hover::after{clip-path:polygon(38.94% 7.71%,41.31% 5.76%,44.02% 4.32%,46.95% 3.43%,50.00% 3.13%,53.05% 3.43%,55.98% 4.32%,58.69% 5.76%,61.06% 7.71%,92.29% 38.94%,94.24% 41.31%,95.68% 44.02%,96.57% 46.95%,96.87% 50.00%,96.57% 53.05%,95.68% 55.98%,94.24% 58.69%,92.29% 61.06%,61.06% 92.29%,58.69% 94.24%,55.98% 95.68%,53.05% 96.57%,50.00% 96.87%,46.95% 96.57%,44.02% 95.68%,41.31% 94.24%,38.94% 92.29%,7.71% 61.06%,5.76% 58.69%,4.32% 55.98%,3.43% 53.05%,3.13% 50.00%,3.43% 46.95%,4.32% 44.02%,5.76% 41.31%,7.71% 38.94%)}
  .pill-action:hover,#fn-close:hover{background:color-mix(in oklab,var(--accent) 12%,transparent)}
  .margin-mark:hover::before{opacity:1;transform:scaleX(1.4)}
 }
+/* Current-ink indicator: a 2px accent ring that takes the place of the 1px hairline outside the
+   paper-toned stroke. It is a box-shadow / an outline layer, so it neither changes the layout nor
+   covers the ink. `aria-pressed` is written by reader.ts; this block only supplies the styling and
+   sits after the hover rules so a hovered *and* current dot shows the current-ink ring. */
+.hl-dot[aria-pressed="true"]::before{box-shadow:0 0 0 2px var(--accent)}
+.hl-dot[data-color="rose"][aria-pressed="true"]::after,.hl-dot[data-color="prism"][aria-pressed="true"]::after{background:var(--accent)}
+.hl-dot[data-color="rose"][aria-pressed="true"]::after{clip-path:polygon(38.88% 13.04%,40.84% 10.24%,43.48% 8.07%,46.61% 6.70%,50.00% 6.23%,53.39% 6.70%,56.52% 8.07%,59.16% 10.24%,61.12% 13.04%,92.40% 74.30%,93.47% 77.29%,93.76% 80.46%,93.23% 83.59%,91.93% 86.50%,89.94% 88.97%,87.38% 90.87%,84.43% 92.06%,81.28% 92.46%,18.72% 92.46%,15.57% 92.06%,12.62% 90.87%,10.06% 88.97%,8.07% 86.50%,6.77% 83.59%,6.24% 80.46%,6.53% 77.29%,7.60% 74.30%)}
+.hl-dot[data-color="prism"][aria-pressed="true"]::after{clip-path:polygon(41.16% 9.92%,43.05% 8.36%,45.21% 7.21%,47.56% 6.49%,50.00% 6.25%,52.44% 6.49%,54.79% 7.21%,56.95% 8.36%,58.84% 9.92%,90.08% 41.16%,91.64% 43.05%,92.79% 45.21%,93.51% 47.56%,93.75% 50.00%,93.51% 52.44%,92.79% 54.79%,91.64% 56.95%,90.08% 58.84%,58.84% 90.08%,56.95% 91.64%,54.79% 92.79%,52.44% 93.51%,50.00% 93.75%,47.56% 93.51%,45.21% 92.79%,43.05% 91.64%,41.16% 90.08%,9.92% 58.84%,8.36% 56.95%,7.21% 54.79%,6.49% 52.44%,6.25% 50.00%,6.49% 47.56%,7.21% 45.21%,8.36% 43.05%,9.92% 41.16%)}
 @media (pointer:coarse){
  .hl-dot,.margin-mark{min-inline-size:44px;min-block-size:44px}
  .zen-btn,.pill-action,#fn-close{min-block-size:44px;padding-inline:14px}
@@ -179,6 +242,7 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
 @media (forced-colors:active){
  html,body,#reader,.epub-container{scrollbar-width:auto;scrollbar-color:auto;background:Canvas;color:CanvasText}
  #paper-vignette,#warm-filter{display:none}
+ html[data-grain="yes"] #paper-grain{display:none}
  body::before,body::after{display:none}
  #zen-bar,#zen-bottom-bar,#selection-pill,#footnote-card,#status,#jump-back{background:Canvas;color:CanvasText;border:1px solid CanvasText;box-shadow:none}
  .zen-btn,.pill-action,#fn-close,#jump-back-go,#jump-back-close,#jump-back-pin{background:ButtonFace;color:ButtonText;border:1px solid ButtonText;forced-color-adjust:auto}
@@ -187,14 +251,21 @@ html[data-focus="yes"][data-zen-bottom="yes"] #zen-bottom-bar,html[data-focus="y
  .pill-sep{border-inline-start-color:CanvasText}
  .hl-dot,.margin-mark{border:1px solid ButtonText;background:ButtonFace}
  .hl-dot::before,.margin-mark::before{forced-color-adjust:none;border-color:CanvasText;box-shadow:none}
- /* The clipped triangle / diamond lose their hairline to clip-path, so the system text colour
-    outlines them here; the four shapes stay distinguishable without any author ink colour. */
- .hl-dot[data-color="rose"],.hl-dot[data-color="prism"],.margin-mark[data-color="rose"],.margin-mark[data-color="prism"]{filter:drop-shadow(0 0 1px CanvasText)}
+ /* The clipped triangle / diamond draw their stroke with the two unclipped layers below the ink:
+    the paper-toned stroke becomes the 2px system text colour ring (the same ring the circle and
+    the square get from their border) and the hairline layer is switched off, so the four shapes
+    stay distinguishable without any author ink colour. */
+ .hl-dot .hl-ink,.hl-dot[data-color="rose"]::after,.hl-dot[data-color="prism"]::after{forced-color-adjust:none}
+ .hl-dot .hl-ink{background:CanvasText}
+ .hl-dot[data-color="rose"]::after,.hl-dot[data-color="prism"]::after{background:transparent}
+ .hl-dot[aria-pressed="true"]::before{box-shadow:0 0 0 2px Highlight}
+ .hl-dot[data-color="rose"][aria-pressed="true"]::after,.hl-dot[data-color="prism"][aria-pressed="true"]::after{background:Highlight}
+ .margin-mark[data-color="rose"],.margin-mark[data-color="prism"]{filter:drop-shadow(0 0 1px CanvasText)}
  .pill-action:focus-visible,.hl-dot:focus-visible,.zen-btn:focus-visible,.margin-mark:focus-visible,#fn-close:focus-visible,#jump-back-go:focus-visible,#jump-back-close:focus-visible,#jump-back-pin:focus-visible{outline:2px solid Highlight;outline-offset:2px}
 }
 html[data-reduced-motion="yes"] *,html[data-reduced-motion="yes"] *::before,html[data-reduced-motion="yes"] *::after{transition:none!important;animation:none!important}
-html[data-reduced-motion="yes"] .zen-btn:active,html[data-reduced-motion="yes"] .pill-action:active,html[data-reduced-motion="yes"] .hl-dot:hover::before,html[data-reduced-motion="yes"] .hl-dot:active::before,html[data-reduced-motion="yes"] .margin-mark:hover::before{transform:none!important}
-@media (prefers-reduced-motion:reduce){#reader,#warm-filter,#selection-pill,#footnote-card,.pill-action,.hl-dot,.hl-dot::before,.margin-mark,.margin-mark::before,#zen-bar,#zen-bottom-bar,.zen-btn,#jump-back{transition:none!important}.zen-btn:active,.pill-action:active,.hl-dot:hover::before,.hl-dot:active::before,.margin-mark:hover::before{transform:none!important}}
+html[data-reduced-motion="yes"] .zen-btn:active,html[data-reduced-motion="yes"] .pill-action:active,html[data-reduced-motion="yes"] .hl-dot:hover,html[data-reduced-motion="yes"] .hl-dot:active,html[data-reduced-motion="yes"] .margin-mark:hover::before{transform:none!important}
+@media (prefers-reduced-motion:reduce){#reader,#warm-filter,#selection-pill,#footnote-card,.pill-action,.hl-dot,.hl-dot::before,.margin-mark,.margin-mark::before,#zen-bar,#zen-bottom-bar,.zen-btn,#jump-back{transition:none!important}.zen-btn:active,.pill-action:active,.hl-dot:hover,.hl-dot:active,.margin-mark:hover::before{transform:none!important}}
 /* Reduced motion keeps a <=100ms page-settle dissolve instead of the instant darkening that
    `transition:none` produced (Fluent 2 "avoid flicker"), and the ambient light stays a static
    gradient with no timeline at all. */

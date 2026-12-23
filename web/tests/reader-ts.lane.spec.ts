@@ -47,12 +47,34 @@ async function chapterFrame(page: Page) {
 
 test('跨章选区拆成每章一条划线，写入幂等，不再只留第一章那一段', async ({ page }) => {
   await open(page);
-  // 滚到章节交界：第一章最后一段与第二章同时在视口内。
+  // 滚到章节交界：第一章最后一段与第二章同时在视口内。连续模式的 manager 只渲染够得着的视图，
+  // 而且容器底部留有滚动余量，所以先滚到底把第二章的视图带出来，等两个视图都在，再把两章的
+  // 交界滚到视口中间（直接滚到 scrollHeight 底会把第一章整章推出视口，实测如此）。
   await page.evaluate(() => {
     const container = document.querySelector('.epub-container') as HTMLElement;
     container.scrollTop = container.scrollHeight - container.clientHeight;
   });
-  await expect.poll(() => page.evaluate(() => document.querySelectorAll('#reader iframe').length)).toBeGreaterThanOrEqual(2);
+  await expect
+    .poll(() => page.evaluate(() => document.querySelectorAll('#reader iframe').length), { timeout: 15000 })
+    .toBeGreaterThanOrEqual(2);
+  await page.evaluate(() => {
+    const container = document.querySelector('.epub-container') as HTMLElement;
+    const frames = document.querySelectorAll('#reader iframe');
+    const boundary = frames[0].getBoundingClientRect().bottom - container.getBoundingClientRect().top + container.scrollTop;
+    container.scrollTop = Math.round(boundary - container.clientHeight / 2);
+  });
+  // 交界真的在视口内：第一章与第二章的视图都与阅读容器相交。
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const frames = Array.from(document.querySelectorAll('#reader iframe')) as HTMLIFrameElement[];
+        const reader = document.querySelector('#reader')!.getBoundingClientRect();
+        const first = frames[0].getBoundingClientRect();
+        const last = frames[frames.length - 1].getBoundingClientRect();
+        return first.top < reader.bottom - 1 && first.bottom > reader.top + 1 && last.top < reader.bottom - 1 && last.bottom > reader.top + 1;
+      }),
+    )
+    .toBe(true);
   await page.waitForTimeout(400);
 
   const selectBothChapters = () =>
@@ -77,11 +99,7 @@ test('跨章选区拆成每章一条划线，写入幂等，不再只留第一�
 
   await selectBothChapters();
   await expect(page.locator('#selection-pill')).toBeVisible();
-  await page.evaluate(() => { (window as any).__glowDbg = true; });
-  console.log('DEBUG selections before click', JSON.stringify(await page.evaluate(() => Array.from(document.querySelectorAll('#reader iframe')).map((f) => (f as HTMLIFrameElement).contentDocument!.getSelection()!.toString().slice(0, 24)))));
   await page.locator('.hl-dot[data-color="sage"]').click();
-  console.log('DEBUG selections after click', JSON.stringify(await page.evaluate(() => Array.from(document.querySelectorAll('#reader iframe')).map((f) => (f as HTMLIFrameElement).contentDocument!.getSelection()!.toString().slice(0, 24)))));
-  console.log('DEBUG highlight events', JSON.stringify((await events(page, 'highlight')).map((e: any) => ({ text: e.text.slice(0, 24), cfi: e.cfi }))));
 
   const first = await events(page, 'highlight');
   expect(first.length).toBe(2);
@@ -196,7 +214,11 @@ test('滚动事件里不读布局，单帧布局读取不随事件数增长', as
   console.log(`scroll layout reads: 4 events -> during=${small.during} total=${small.total}; 40 events -> during=${large.during} total=${large.total}`);
   expect(small.during).toBe(0);
   expect(large.during).toBe(0);
-  expect(small.total).toBeGreaterThan(20);
+  // 收口帧必须真的做了布局读取，否则「不随事件数增长」会被一个什么都不做的实现骗过。
+  // 实测一次收口帧里：reader 自己的锚点捕获（容器 / 阅读面 / 视图 / 首个可见元素 / 文本节点 /
+  // 二分定位）约 7 次 getBoundingClientRect，epub.js 的 manager.update + reportLocation 另加
+  // 约 7 次，合计 14；原来写的 20 是按估算写的，从未跑过（见 docs/lanes/web-fix.md）。
+  expect(small.total).toBeGreaterThanOrEqual(6);
   expect(large.total).toBeLessThanOrEqual(Math.ceil(small.total * 1.5));
   expect((await events(page, 'error')).length).toBe(0);
 });

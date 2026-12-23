@@ -21,6 +21,7 @@
 4. 禁止：emoji 标题、宠物 / 吉祥物 / 表情 / 火花 / 拖尾、徽章 / 胶囊 / 统计条、读者排名与虚构热度、任何完读编号（`#001` / `No.0001` / `NO.0007`）、装饰双语眉题、打卡连胜、庆祝动效、成功 Toast、运营横幅与封面墙（完整清单见 `docs/DESIGN_REVIEW.md` §2）。
 5. 字体只有两套角色（DESIGN §2.3）。禁用 Inter、SimSun、Times New Roman、Georgia、Garamond、Palatino。
 6. 已装的 `frontend-design` 与 `gemini-frontend-design` 会把"暖纸面 / 米色"判成 AI 痕迹。那是既定品牌识别，不是待修问题；不要据此换掉 paper / ink。
+7. **新增或更换字体前必须先取许可原文**，并把「文件 / 字体与版本 / 来源地址 / sha256 / 许可 / 保留名称 / 再分发义务」逐文件登记进 [`assets/fonts/FONTS.md`](assets/fonts/FONTS.md)（真源是 `assets/SOURCES.md` 与 `assets/fonts/OFL-*.txt`，不得凭记忆填写）。内嵌字体一律**不子集化、不改字形、不改家族名**；一旦改为子集或换格式，必须按 OFL 改用其他家族名并同步更新该登记。
 
 ## 2　动效
 
@@ -49,13 +50,17 @@
 
 | 改了什么 | 必跑 |
 |---|---|
-| `web/src/**` | `cd web && npm run build`；`task test:web`；`task test:a11y` |
-| `web/src/**` 里的手写颜色 / 曲线 / 时长 / 圆角 / 字体 / `!important` | `node scripts/check-css-audit.mjs`（**非阻塞基线**：现状逐条登记在 `design/slop-exemptions.json`，每条带 `reason` 与 `deleteWhen`；退出码 1 = 有未登记的新违规、豁免腐烂或豁免表非法。不得为了变绿放宽规则） |
-| 任何颜色 / `design/tokens/**` | `node scripts/tokens-build.mjs --check`（漂移就跑 `node scripts/tokens-build.mjs` 重新生成并提交生成物）；`node scripts/check-contrast.mjs`；`node scripts/check-token-drift.mjs` |
-| `web/src/radio/shaders/**` | `node scripts/check-shader-origin.mjs`（已接进 CI 的 `design-gates`，阻塞） |
-| `crates/**` | `cargo fmt --all`；`cargo clippy --workspace --all-targets --locked -- -D warnings`；`cargo test -p glow-core --all-features --locked`；`cargo test -p glow-reading --features ui-test --locked` |
+| `web/src/**` | `cd web && npm run build`（= `task lint:web` 的 `tsc --noEmit` + esbuild）；`task test:web`；`task test:a11y` |
+| `web/src/**` 里的手写颜色 / 曲线 / 时长 / 圆角 / 字体 / `!important` | `task check:css-audit`（= `node scripts/check-css-audit.mjs`；**非阻塞基线**：现状逐条登记在 `design/slop-exemptions.json`，每条带 `reason` 与 `deleteWhen`；退出码 1 = 有未登记的新违规、豁免腐烂或豁免表非法。不得为了变绿放宽规则。**每修一处必须同步调低对应条目的 `count`**，否则报「豁免腐烂」） |
+| 任何颜色 / `design/tokens/**` | `task check:tokens-build`（= `node scripts/tokens-build.mjs --check`；漂移就跑 `node scripts/tokens-build.mjs` 重新生成并提交生成物）；`task check:contrast`（= `node scripts/check-contrast.mjs`）；`task check:tokens`（= `node scripts/check-token-drift.mjs`） |
+| `web/src/radio/shaders/**` | `task check:shaders`（= `node scripts/check-shader-origin.mjs`；已接进 CI 的 `design-gates`，**阻塞**；也在 `task ci` 与 `task test:all` 里） |
+| `crates/**` | `cargo fmt --all`（`task fmt:check`）；`cargo clippy --workspace --all-targets --locked -- -D warnings`（`task lint:rust`）；`cargo test -p glow-core --all-features --locked`（`task test:core`）；`cargo test -p glow-reading --features ui-test --locked`（`task test:ui`） |
 | 桥接字段 | `task check:contracts`；`cargo test -p glow-core --all-features --locked bridge` |
+| 生成物（`web/dist`、`web/src/bridge.generated.ts`） | `task check:web-dist`（= `task build:web` + `node scripts/check-generated-sync.mjs -- web/dist`）；`task check:contracts`（= `task contracts:generate` + `check-generated-sync -- web/src/bridge.generated.ts`）。生成物不得手改 |
+| 本机技能（**与机器绑定，不进 CI**） | `task check:skills`（= `node scripts/verify-skills.mjs`）；`task check:skill-ioc`（= `node scripts/scan-skill-ioc.mjs`） |
 | 界面截图相关 | `task test:visual`（基线与机器绑定；`--update-snapshots` 只允许在基线机由人执行，CI 禁止运行）。基线机的机器指纹（OS、Chromium 构建、GPU 或软件 GL、电源模式、分辨率与缩放）必须随基线记录在案；未登记指纹的机器不得更新基线 |
+
+**本地一键入口**　`task ci`（= CI 在 Linux 上跑的那一套，不含 Windows 原生 smoke 与机器绑定的视觉基线）与 `task test:all`（本地全量）。两者都**不含** `check:css-audit` / `check:skills` / `check:skill-ioc` / `test:visual`；这四条必须单独跑。`task --list` 列出全部入口。
 
 1. 门禁退出码非 0 一律算未通过。变绿只有两条路：修实现，或登记带删除条件的豁免。**不得**放宽阈值、缩减测试集合、把 `retry` 当放行。
 2. `web/node_modules` 是共享目录：**禁止** `npm install` / `npm ci`。需要新依赖时单独立项。

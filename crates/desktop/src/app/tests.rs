@@ -3795,9 +3795,16 @@ fn phase4_bilingual_en_us_palette_radio_modals_and_placeholders_work(cx: &mut Te
         assert!(contains_cjk(
             app.palette_input.read(cx).presentation().placeholder()
         ));
-        assert!(contains_cjk(
-            app.mood_input.read(cx).presentation().placeholder()
-        ));
+        // 手账书写区：内建占位符恒为空（自绘层接管，见 `mod.rs`），文案在自绘层里。
+        assert!(
+            app.mood_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .is_empty()
+        );
+        let (placeholder_zh, _) = super::mood_journal::writer_placeholder();
+        assert!(contains_cjk(placeholder_zh));
         assert!(contains_cjk(
             app.search_input.read(cx).presentation().placeholder()
         ));
@@ -3808,12 +3815,22 @@ fn phase4_bilingual_en_us_palette_radio_modals_and_placeholders_work(cx: &mut Te
     });
     app.read_with(cx, |app, cx| {
         assert!(app.locale().is_english());
-        let placeholders = [
+        // 手账书写区的内建占位符同样为空；自绘层的英文文案里不能有中文。
+        assert!(
             app.mood_input
                 .read(cx)
                 .presentation()
                 .placeholder()
-                .to_string(),
+                .is_empty()
+        );
+        let (_, placeholder_en) = super::mood_journal::writer_placeholder();
+        assert!(!placeholder_en.is_empty());
+        assert!(
+            !contains_cjk(placeholder_en),
+            "unexpected CJK leaked in en-US writer placeholder: {placeholder_en}"
+        );
+        // 其余输入框仍走内建占位符：非空且不含中文。
+        let placeholders = [
             app.highlight_note_input
                 .read(cx)
                 .presentation()
@@ -4076,6 +4093,24 @@ fn phase4_bilingual_en_us_palette_radio_modals_and_placeholders_work(cx: &mut Te
         assert!(contains_cjk(
             app.palette_input.read(cx).presentation().placeholder()
         ));
+    });
+
+    // 4b. 手账书写区（en-US）：自绘占位符层真的画出来了，且内建占位符仍为空。
+    app.update_in(cx, |app, window, cx| {
+        app.act(Action::SetLocale("en-US".into()), window, cx);
+        app.act(Action::Page(Page::Journal), window, cx);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("journal-writer-placeholder").is_some());
+    app.read_with(cx, |app, cx| {
+        assert!(app.locale().is_english());
+        assert!(
+            app.mood_input
+                .read(cx)
+                .presentation()
+                .placeholder()
+                .is_empty()
+        );
     });
 
     // 5. Phase 4 anti-regression checks on web source & DESIGN.md compliance
@@ -10767,10 +10802,23 @@ fn ordinary_reading_seconds_accumulate_and_focus_timer_guard_prevents_double_cou
     });
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path().into()).unwrap();
+    // 普通书（公版馆《桃花源记》）用来验证普通阅读秒数的累加；
+    // 随程序附带的示范书在翻开之前不计入阅读史（DESIGN §3.1 v2.5），在本用例末尾单独验证。
     store.install_sample().unwrap();
+    let demo_id = store.state.books[0].id.clone();
+    let book_id = store.install_catalog_book("taohuayuan").unwrap();
     store.state.privacy_seen = true;
-    let book_id = store.state.books[0].id.clone();
     let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+
+    fn minutes_of(app: &ReadingApp, id: &str) -> u32 {
+        app.store
+            .state
+            .books
+            .iter()
+            .find(|book| book.id == id)
+            .expect("book in state")
+            .total_reading_minutes
+    }
 
     app.update_in(cx, |app, _window, _cx| {
         app.active_book = Some(book_id.clone());
@@ -10784,7 +10832,7 @@ fn ordinary_reading_seconds_accumulate_and_focus_timer_guard_prevents_double_cou
         assert_eq!(app.store.state.reading_sessions.len(), 1);
         assert_eq!(app.store.state.reading_sessions[0].minutes, 1);
         assert_eq!(app.reader_session_carry_secs, 5);
-        assert_eq!(app.store.state.books[0].total_reading_minutes, 1);
+        assert_eq!(minutes_of(app, &book_id), 1);
 
         // While the explicit focus timer owns the span, ordinary reading seconds
         // must not be written again (the focus timer logs its own full span).
@@ -10798,7 +10846,32 @@ fn ordinary_reading_seconds_accumulate_and_focus_timer_guard_prevents_double_cou
         assert_eq!(app.store.state.reading_sessions.len(), 2);
         assert_eq!(app.store.state.reading_sessions[1].minutes, 1);
         assert_eq!(app.reader_session_carry_secs, 0);
-        assert_eq!(app.store.state.books[0].total_reading_minutes, 2);
+        assert_eq!(minutes_of(app, &book_id), 2);
+
+        // 示范书翻开之前：同样的秒数不产生会话，也不涨那本书的累计分钟。
+        app.active_book = Some(demo_id.clone());
+        app.store.state.last_book = Some(demo_id.clone());
+        app.record_reader_seconds(600);
+        assert_eq!(app.store.state.reading_sessions.len(), 2);
+        assert_eq!(app.reader_session_carry_secs, 0);
+        assert_eq!(minutes_of(app, &demo_id), 0);
+
+        // 一旦真正翻开（有了真实阅读位置），示范书按普通书处理。
+        if let Some(book) = app
+            .store
+            .state
+            .books
+            .iter_mut()
+            .find(|book| book.id == demo_id)
+        {
+            book.location = Some(glow_core::model::Location {
+                book_id: demo_id.clone(),
+                cfi: "epubcfi(/6/2!/4/6/1:0)".into(),
+            });
+        }
+        app.record_reader_seconds(60);
+        assert_eq!(app.store.state.reading_sessions.len(), 3);
+        assert_eq!(minutes_of(app, &demo_id), 1);
     });
 }
 
@@ -12702,15 +12775,30 @@ fn breathing_copy_only_promises_slower_breathing(cx: &mut TestAppContext) {
         app.active_book = Some(book_id.clone());
         app.act(Action::Page(Page::Journal), window, cx);
         app.act(Action::ToggleBreathing, window, cx);
-        let started = app.notice.clone().unwrap_or_default();
-        assert!(!started.contains("4-7-8"), "start notice: {started}");
+        // 成功不发 Toast（AGENTS §1.4）：开始呼吸不再写 notice，承诺只在呼吸室自身的就地文案里。
         assert!(
-            started.contains("吸气 4 秒 · 呼气 6 秒"),
-            "default cadence is 6 breaths per minute: {started}"
+            app.notice.is_none(),
+            "starting breathing must not raise a success toast: {:?}",
+            app.notice
+        );
+        assert!(app.journal_breathing_open);
+        // 呼吸室的就地文案：默认每分钟 6 次，且只承诺「把呼吸放慢」，不写节奏名。
+        let pattern =
+            super::mood_journal::breath_pattern_from_flags(app.spoilers.iter().map(String::as_str));
+        let (cadence_zh, _) = super::mood_journal::breath_pattern_cadence(&pattern);
+        assert!(
+            !cadence_zh.contains("4-7-8"),
+            "breath room cadence: {cadence_zh}"
         );
         assert!(
-            started.contains("只帮你把呼吸放慢"),
-            "start notice: {started}"
+            cadence_zh.contains("吸气 4 秒 · 呼气 6 秒"),
+            "default cadence is 6 breaths per minute: {cadence_zh}"
+        );
+        let (intro_zh, _) = super::mood_journal::breath_room_intro();
+        assert!(!intro_zh.contains("4-7-8"), "breath room intro: {intro_zh}");
+        assert!(
+            intro_zh.contains("只帮你把呼吸放慢"),
+            "breath room intro: {intro_zh}"
         );
 
         // 60 秒完成提示：同样不写节奏名、不做疗效宣称。

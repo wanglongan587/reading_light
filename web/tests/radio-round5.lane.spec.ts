@@ -286,12 +286,21 @@ test.describe('radio round-5 lane', () => {
     expect(await dial.getAttribute('aria-valuenow')).toBe('98.6');
 
     // Five notches in a row: the preview moves, nothing is committed while the wheel is turning.
+    // The burst is dispatched inside one task and read back in the same task. Each
+    // `page.mouse.wheel` round-trip waits for a software-GL frame, so five separate round-trips land
+    // 80-300 ms apart on a loaded machine — wider than the 150 ms "input stopped" window, and a
+    // commit between two notches would then be correct behaviour rather than a bug.
     await clearEvents(page);
     await page.mouse.move(box.x + box.width * 0.5, y);
-    for (let i = 0; i < 5; i++) {
-      await page.mouse.wheel(0, 120);
-    }
-    expect(await events(page, 'tune_mhz'), 'no commit while the wheel is turning').toHaveLength(0);
+    const commitsWhileTurning = await page.evaluate(() => {
+      const dial = document.getElementById('fm-dial')!;
+      for (let i = 0; i < 5; i++) {
+        dial.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true }));
+      }
+      // Same task as the notches: the 150 ms commit timer cannot have fired yet.
+      return (window.__glowRadioEvents ?? []).filter((e) => e.kind === 'tune_mhz').length;
+    });
+    expect(commitsWhileTurning, 'no commit while the wheel is turning').toBe(0);
     const preview = Number(await dial.getAttribute('aria-valuenow'));
     expect(preview).toBeCloseTo(99.6, 1);
 

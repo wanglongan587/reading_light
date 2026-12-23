@@ -3,7 +3,7 @@
   "baseline": {
     "capturedAt": "2026-12-23",
     "command": "node scripts/check-css-audit.mjs",
-    "note": "首跑基线：284 处命中全部逐条登记，规则本身先非阻塞（AGENTS.md §6）。count 是当时该 rule+file 的命中条数；现状变多即新增违规，变少即豁免腐烂，两边都要改这张表。"
+    "note": "首跑基线（2026-12-23，tooling lane）：284 处命中全部逐条登记，规则本身先非阻塞（AGENTS.md §6）。2026-12-23 第五轮合并后按真实计数重新基线化：web-css / web-ts / radio 三条 lane 改动了 web/src，count 是该 rule+file 的**当前**命中条数；现状变多即新增违规，变少即豁免腐烂，两边都要改这张表。"
   },
   "exemptions": [
     {
@@ -16,8 +16,8 @@
     {
       "rule": "hand-written-color",
       "file": "web/src/reader.css",
-      "count": 21,
-      "reason": "reader.css:12-16 的 :root / html[data-dark] 自带一套颜色变量（--paper / --ink / --muted-ink / --accent / --hl-*），与 design/tokens/glow.tokens.json 的 forest 空间同值，但 web/src/tokens.generated.css 尚未被任何样式表 import（生成物头注释自述「Not imported by the reader yet」）。属 docs/DESIGN_REVIEW.md §6 末段已登记的「web 侧手写副本」。",
+      "count": 28,
+      "reason": "reader.css:12-16 的 :root / html[data-dark] 自带一套颜色变量（--paper / --ink / --muted-ink / --accent / --hl-*），与 design/tokens/glow.tokens.json 的 forest 空间同值，但 web/src/tokens.generated.css 尚未被任何样式表 import（生成物头注释自述「Not imported by the reader yet」）。属 docs/DESIGN_REVIEW.md §6 末段已登记的「web 侧手写副本」。 第五轮 web-css lane 新增 7 处：纸纹层与环境光遮罩用 #000 作 alpha 参照（mask-image 的不透明/透明端，不是界面颜色）、lantern 空间纸面暗角 rgba(8,6,14,.14)、暖光滤镜两条 rgba(255,196,118,.12) / rgba(255,184,96,.06)。",
       "deleteWhen": "web lane 完成 docs/lanes/web-quality.md 的令牌迁移、reader.css 改为消费 tokens.generated.css 后删除；迁移每完成一批就把 count 调低。"
     },
     {
@@ -30,8 +30,8 @@
     {
       "rule": "hand-written-color",
       "file": "web/src/radio/radio.css",
-      "count": 86,
-      "reason": "电台舞台自带一套 :root 颜色变量与 63 处 rgba() 插值（玻璃遮罩、阴影、调频带），舞台色由 DESIGN §6.2 的场景与灯色派生，不走阅读面令牌；迁移到令牌需要先由 docs lane 决定舞台是否纳入 tokens 真源。",
+      "count": 87,
+      "reason": "电台舞台自带一套 :root 颜色变量与 63 处 rgba() 插值（玻璃遮罩、阴影、调频带），舞台色由 DESIGN §6.2 的场景与灯色派生，不走阅读面令牌；迁移到令牌需要先由 docs lane 决定舞台是否纳入 tokens 真源。 第五轮 radio lane 新增 1 处：右栏玻璃底 rgba(255,255,255,0.05)（舞台材质，不走阅读面令牌）。",
       "deleteWhen": "docs lane 决定把电台舞台色纳入 design/tokens/glow.tokens.json 并由 web lane 接线后删除。"
     },
     {
@@ -51,8 +51,8 @@
     {
       "rule": "hardcoded-duration",
       "file": "web/src/reader.css",
-      "count": 7,
-      "reason": "现状基线：60ms（reader.css:22 选区浮层淡入）、180ms（:58）、120ms×2（:118-119 墨点位移）、50ms×2（:201-202 减动分支的 #reader 淡入）。AGENTS §2.1 的 v2.5 令牌表只允许进入 140ms / 退出 100ms，这些值需要 web lane 逐条对齐令牌或由 docs lane 裁决。",
+      "count": 3,
+      "reason": "第五轮 web-css lane 已把 hover/active 与 #warm-filter 对齐到 v2.5 令牌（进入 140ms / 退出 100ms），基线从 7 条降到 3 条；剩余 3 条是 #reader 的 60ms 首帧淡入与减动分支的 50ms 淡入（DESIGN §6.3 允许的 ≤100ms 减动淡入）。",
       "deleteWhen": "web lane 把这些时长改成 var(--dur-*) 或 100ms / 140ms 后删除；每对齐一条就把 count 调低。"
     },
     {
@@ -61,13 +61,6 @@
       "count": 8,
       "reason": "现状基线：200ms×4（:180 顶栏淡入、:1710 调频按钮三段过渡）、1200ms（:572 调频指针扫动，属 DESIGN §6.3 的转场而非微交互）、320ms（:1340 入场仪式动画）、0.08s×2（:1426 / :1430 减动分支）。",
       "deleteWhen": "web lane 对齐到 100ms / 140ms 令牌，或 docs lane 为舞台转场补一条带数值的 DESIGN 条文后删除。"
-    },
-    {
-      "rule": "hardcoded-easing",
-      "file": "web/src/reader.css",
-      "count": 8,
-      "reason": "现状基线：reader.css:64 / :85 / :119 / :132 用的是 CSS 关键字 ease（不是 v2.5 令牌表的三条 cubic-bezier）。同一行里的曲线已是 cubic-bezier(.22,1,.36,1)，关键字属遗留写法。",
-      "deleteWhen": "web lane 把这些 ease 换成 var(--ease-out) / var(--ease-move) / var(--ease-exit) 后删除。"
     },
     {
       "rule": "radius-out-of-range",
@@ -86,8 +79,8 @@
     {
       "rule": "important-override",
       "file": "web/src/reader.ts",
-      "count": 32,
-      "reason": "reader.ts:1401-1434 注入 EPUB 章节 iframe 的强制样式：必须压过书内自带的 CSS（字号、行高、颜色、字体），否则公版书自带的样式会破坏阅读面版式。",
+      "count": 34,
+      "reason": "reader.ts:1401-1434 注入 EPUB 章节 iframe 的强制样式：必须压过书内自带的 CSS（字号、行高、颜色、字体），否则公版书自带的样式会破坏阅读面版式。 第五轮 web-ts lane 新增 2 处：强制颜色分支里对链接与背景的 !important 覆盖（forced-colors 下必须压过书内样式）。",
       "deleteWhen": "注入样式改为「只在书内样式缺失时生效」的层叠方案后删除。"
     },
     {

@@ -1636,11 +1636,16 @@ fn render_png_with_font_system(
     Ok(png)
 }
 
+/// `render_quote_traced` 的返回：PNG 字节、文字描迹、版式几何、溢出余字（续页用）。
+type TracedCard = (Vec<u8>, Vec<TracedText>, CardLayout, Option<String>);
+/// 模板版式（纸签 / 明信片 / 夜色）的同一份返回。
+type TracedTemplate = (Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>);
+
 fn render_quote_traced(
     draft: &QuoteCardDraft,
     opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, CardLayout, Option<String>)> {
+) -> Result<TracedCard> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染书摘卡文字，已中止导出以免生成空白图片。"
@@ -2898,12 +2903,15 @@ pub fn render_template_png(card: &QuoteCardDraft, template: QuoteCardTemplate) -
 }
 
 /// 书摘卡导出选择：四套版式 + 长图（同一本书的 3–8 条划线）。
+// 书摘卡 UI 入口尚未接线：导出选择组保留待接线，删掉会丢掉本轮已实现的导出能力。
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuoteCardExport {
     Template(QuoteCardTemplate),
     LongImage,
 }
 
+#[allow(dead_code)]
 impl QuoteCardExport {
     pub const ALL: [Self; 5] = [
         Self::Template(QuoteCardTemplate::Classic),
@@ -2943,10 +2951,13 @@ impl QuoteCardExport {
 }
 
 /// 续页上限：超出直接报错，不静默丢字。
+// 以下续页导出 API 同样待 UI 入口接线（见 `QuoteCardExport` 的同一条理由）。
+#[allow(dead_code)]
 pub const TEMPLATE_MAX_PAGES: usize = 24;
 
 /// 续页渲染：正文装不下时把余下文字交给下一页，**不截断成省略号**。
 /// 批注只属于第一页；超过 `TEMPLATE_MAX_PAGES` 页直接报错。
+#[allow(dead_code)]
 pub fn render_template_pages(
     card: &QuoteCardDraft,
     template: QuoteCardTemplate,
@@ -2981,6 +2992,7 @@ pub fn render_template_pages(
 }
 
 /// 续页导出：第一页写 `path`，后续页写同目录的 `<stem>-<页码>.<ext>`；返回实际写出的路径。
+#[allow(dead_code)]
 pub fn save_template_pages(
     card: &QuoteCardDraft,
     template: QuoteCardTemplate,
@@ -3002,6 +3014,7 @@ pub fn save_template_pages(
 }
 
 /// 续页文件名：`<stem>-<页码>.<ext>`（页码从 2 起）。
+#[allow(dead_code)]
 fn page_path(base: &Path, page: usize) -> std::path::PathBuf {
     let stem = base
         .file_stem()
@@ -3043,7 +3056,7 @@ fn render_template_traced(
     template: QuoteCardTemplate,
     opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>)> {
+) -> Result<TracedTemplate> {
     match template {
         QuoteCardTemplate::Classic => {
             let (png, trace, layout, overflow) = render_quote_traced(card, opts, font_system)?;
@@ -3113,6 +3126,9 @@ fn header_dot_color(surfaces: &[u32], accent: [u8; 3], ink: Option<&CardInk>) ->
 }
 
 /// 页眉胶囊：装饰圆点 + 实测文字宽度（与既有信笺版式同一套几何）。
+// 与下方 `draw_quote_group` 同一处理：参数逐个对应版式几何与颜色，收成结构体会把调用处的
+// 版式读法拆散，保留逐参形式并按仓库惯例放行。
+#[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 fn draw_header_pill(
     canvas: &mut Canvas,
@@ -3382,7 +3398,7 @@ fn render_slip_traced(
     card: &QuoteCardDraft,
     opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>)> {
+) -> Result<TracedTemplate> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染纸签文字，已中止导出以免生成空白图片。"
@@ -3545,7 +3561,7 @@ fn render_postcard_traced(
     card: &QuoteCardDraft,
     opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>)> {
+) -> Result<TracedTemplate> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染明信片文字，已中止导出以免生成空白图片。"
@@ -3747,7 +3763,7 @@ fn render_nightfall_traced(
     card: &QuoteCardDraft,
     opts: CardRenderOptions<'_>,
     font_system: &mut FontSystem,
-) -> Result<(Vec<u8>, Vec<TracedText>, TemplateLayout, Option<String>)> {
+) -> Result<TracedTemplate> {
     ensure!(
         font_system.db().faces().next().is_some(),
         "未找到可用系统字体，无法渲染夜色卡文字，已中止导出以免生成空白图片。"

@@ -946,6 +946,15 @@ export class RadioUiController {
   private applyLyricHoldState(): void {
     this.btnLyricHold.setAttribute('aria-checked', String(this.lyricHold));
     this.lyricLine.setAttribute('aria-live', this.lyricHold ? 'off' : 'polite');
+    if (this.lyricHold && this.lyricTimer !== undefined) {
+      // The card keeps the sentence it has: a debounced update that is still in flight must not
+      // land after the switch. `lastLyricText` follows the DOM again so releasing the hold can
+      // still apply the line the host has moved on to.
+      clearTimeout(this.lyricTimer);
+      this.lyricTimer = undefined;
+      this.pendingLyricText = null;
+      this.lastLyricText = this.lyricLine.textContent ?? '';
+    }
   }
 
   /** Reason line under the lyric: why the card is not updating (never a blank card). */

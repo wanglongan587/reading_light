@@ -6,9 +6,11 @@ const theme={paper:'#FAF6EA',text:'#353E35',accent:'#536A49',font:'serif',font_s
 async function command(page:Page,value:object){await page.evaluate(value=>(window as any).glowReceive(value),value);}
 async function open(page:Page,mode='scrolled',url='/book.epub',settings=theme){
  await page.goto('/index.html?session=test');
- await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='ready'))).toBeTruthy();
+ // Same budget as the sibling lane specs (reader-css / reader-ts): a book with the embedded
+ // 27.8 MB fonts under software GL can take well over the 5 s default before it reports `opened`.
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='ready')),{timeout:30000}).toBeTruthy();
  await command(page,{version:1,session:'test',request_id:1,kind:'open',url,theme:settings,mode});
- await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='opened'))).toBeTruthy();
+ await expect.poll(()=>page.evaluate(()=>(window as any).__events?.some((e:any)=>e.kind==='opened')),{timeout:60000}).toBeTruthy();
 }
 async function transitionsOf(page:Page,selector:string){
  return page.evaluate(sel=>{
@@ -149,7 +151,10 @@ test('a locate pulse costs a handful of style recalcs, not one per frame',async(
  const target=entries.at(-1)!;
 
  await command(page,{version:1,session:'test',request_id:2,kind:'locate',href:target.href,pulse:'希望像 一粒种子'});
- await expect.poll(()=>page.evaluate(()=>(window as any).__glowDebug().pulse.count)).toBe(1);
+ // The pulse lands only after the locate has displayed and rendered the target chapter, which
+ // takes seconds under software GL with the embedded fonts (measured ~5.5s here), so it gets the
+ // same budget as `opened` instead of the 5s default.
+ await expect.poll(()=>page.evaluate(()=>(window as any).__glowDebug().pulse.count),{timeout:30000}).toBe(1);
  const applied=await read();
  await page.waitForTimeout(1700);
  const removed=await read();

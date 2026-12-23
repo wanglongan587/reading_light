@@ -226,7 +226,10 @@ test('the jump-back bar pauses while hovered or focused and can be pinned open',
   expect(frame).toBeTruthy();
   const entries = await page.evaluate(() => (window as any).__events.find((e: any) => e.kind === 'toc').entries);
   await command(page, { version: 1, session: 'lane-a11y', request_id: 2, kind: 'locate', href: entries.at(-1).href });
-  await expect(page.locator('#jump-back')).toBeVisible();
+  // The bar appears once the locate has displayed and rendered the target chapter, which takes
+  // seconds under software GL with the embedded fonts (measured ~5.5s), so it gets the same budget
+  // as `opened` instead of the 5s default.
+  await expect(page.locator('#jump-back')).toBeVisible({ timeout: 30000 });
 
   // Keyboard focus on the bar pauses the countdown; the pin switch keeps it for good.
   await page.locator('#jump-back-pin').focus();

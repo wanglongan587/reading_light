@@ -46,7 +46,7 @@
 
 ### R-05　动效预算
 
-- **判定标准**　一般转场 140–200ms、`cubic-bezier(0.22, 1, 0.36, 1)`；只动 `transform` / `opacity` / `clip-path`；几何一次提交，禁止逐帧改宽高、边距或 `transition: all`。系统或应用任一开启减动时取消位移与缩放，只留 ≤ 100ms 淡入或立即呈现。加载骨架、纸纹、灯光、播放状态图标全部静态（DESIGN §6.3）。
+- **判定标准**　**曲线与时长以 DESIGN §6.3 的 v2.5 令牌表为准**：进入 140ms（`--dur-enter`）、退出 100ms（`--dur-exit`），淡入 `--ease-out: cubic-bezier(.22,1,.36,1)`、位移 `--ease-move: cubic-bezier(.2,0,.38,.9)`、退出 `--ease-exit: cubic-bezier(.2,0,1,.9)`。本条原先的「一般转场 140–200ms + 单一曲线」是 v2.4 之前的摘要，已被令牌表取代（与 `AGENTS.md` §2.1 同源）。只动 `transform` / `opacity` / `clip-path`；几何一次提交，禁止逐帧改宽高、边距或 `transition: all`。系统或应用任一开启减动时取消位移与缩放，只留 ≤ 100ms 淡入或立即呈现。加载骨架、纸纹、灯光、播放状态图标全部静态（DESIGN §6.3）。**2026-12-23 补**：hover / active 的绘制属性（`background` / `border-color` / `box-shadow`）变化按 DESIGN §6.3 v2.6 条为**瞬时、不参与过渡**，只留 `transform`。
 - **取证**　在 `web/src/**/*.css|ts` 与原生动效代码里 grep `transition` / `animation` / `@keyframes`；同时看 `@media (prefers-reduced-motion: reduce)` 与 `html[data-reduced-motion="yes"]` 两条路径。
 - **反例**　骨架屏呼吸闪烁；hover 同时缩放加阴影动画；`transition: all 300ms`；用 JS 逐帧改 `height` 做展开。
 - **常见误判**　只验系统减动，漏掉应用内「减少动态」开关。
@@ -144,6 +144,8 @@ cd web && npx tsc --noEmit
 cd web && GLOW_E2E_PORT=<任务指定端口> npx playwright test --project=reader   # 项目：reader / radio-webgl / radio-fallback
 ```
 
+- 其余门禁（令牌生成物 / 对比度 / Rust 颜色漂移 / 着色器来源 / CSS 审计 / 本机技能完整性与 IOC）见 §7 的「命令」与「本地入口」列，不在此重复。
+
 - Playwright 必须用任务指定的 `GLOW_E2E_PORT`；`web/node_modules` 为共享目录，**禁止** `npm install` / `npm ci`。
 - 规格条款 → 代码锚点：对比度与主题校验 `crates/core/src/theme.rs`；桥接契约 `crates/core/src/bridge.rs`；阅读面 `web/src/reader.ts` / `web/src/reader.css` / `web/src/index.html`；电台舞台 `web/src/radio/engine.ts`、调频盘 `web/src/radio/ui.ts` / `web/src/radio/index.html`；帧计数 `crates/desktop/src/app/mod.rs`；留存契约锚点见 `docs/UI_TRIAGE_CONTRACT.md` 各表的「锚点」列。
 
@@ -187,7 +189,7 @@ cd web && GLOW_E2E_PORT=<任务指定端口> npx playwright test --project=reade
 
 **接线范围（如实记录）**　第三轮新增 `design-gates`、`web-a11y`、`web-visual` 三个 job 与 `changes` 的 `design` 过滤器，并把 `design-gates` / `web-a11y` 加进 `ci-ok` 的聚合。本轮（tooling lane）在此基础上：① 把已绿的 `check-shader-origin` 接进 `design-gates`（阻塞）并补全 `changes.design` 过滤器；② `design-gates` 追加一个非阻塞的 `check-css-audit` 步骤；③ `task test:all` 补上 `check:tokens-build` / `check:contrast` / `check:shaders` / `test:a11y`，`task ci` 补上 `check:shaders`；④ 给 `verify-skills` 与新的 IOC 排查脚本各加一个本地 task 入口（都不进 CI）。`rust-crates`、`e2e-integration`、`gpui-ui`、`web-e2e`、`smoke-windows` 的行为未改；`web-visual` 与 `check-css-audit` 有意不进 `ci-ok`。
 
-**口径差异（待 docs lane 裁决）**　`check-css-audit` 的时长白名单按 `AGENTS.md` §2.1 的 v2.5 令牌表（进入 140ms / 退出 100ms），而本文件 R-05 仍写「一般转场 140–200ms」；两者不一致，以 `AGENTS.md` §2.1 为准，R-05 的措辞需要同步修订。
+**口径差异（2026-12-23 docs lane 已收口 R-05）**　`check-css-audit` 的时长白名单按 `AGENTS.md` §2.1 的 v2.5 令牌表（进入 140ms / 退出 100ms）；本文件 R-05 原先写的「一般转场 140–200ms」已按 DESIGN §6.3 的 v2.5 令牌表改写，三者现同源。**仍待主会话裁决**（tooling lane 提出，均不阻塞）：① 舞台转场时长（`radio.css` 的 1200ms 调频指针扫动、320ms 入场仪式、200ms 顶栏与调频按钮）不在令牌表内，`hardcoded-duration` 会长期命中；② 玻璃表面圆角（`radio.css` 9 处 10 / 12 / 18px 与 1 处 2px）不在 DESIGN §2.3 的纸面 6–8px 内，`radius-out-of-range` 会长期命中；③ `reader.css` 的 `.hl-dot[data-color="sage"]::before{border-radius:3px}` 是「苔藓＝方」的形状标记，不适用 6–8px。收口方式（写进 DESIGN §6.2 / §2.3，或由 web lane 收回）由主会话裁决。
 
 **治理规则**
 
