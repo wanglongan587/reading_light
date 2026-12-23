@@ -75,3 +75,13 @@
 - **颜色 / 令牌**：未改 `design/tokens/**`；新增的运行时 CSS 变量只有 `--pill-glass-floor`（`ui.ts` 写，CSS 兜底 0.54）。新增 CSS 无手写颜色 / 曲线 / 时长 / 圆角 / `!important`。
 - **着色器**：未触碰 `web/src/radio/shaders/**`。
 - **新增门禁**：无。新增单测 2 条（`bridge.rs:1602`、`radio.rs:3203`），均挂在既有 `cargo test` 入口下。
+
+---
+
+## 收尾裁决（合并后，2026-12-23 · 详见 `docs/lanes/round6-closeout.md` §4.2）
+
+- **③ 玻璃成本封顶：按 DESIGN 裁决为「不实现」（不把「同时启用 SVG 色散的表面 ≤ 2」写进代码或规格）。**
+  - 核对：DESIGN §6.2 明文「歌词、调频带和控制台用玻璃表面」「支持时开启 SVG 色散，软件渲染、减动、`renderScale < 0.8` 或用户关闭时回退普通磨砂并准确呈现开关状态」，v2.5 ⑤ 固定色散滤镜链；没有表面数上限，也没有每帧玻璃重算的帧预算条文。
+  - 证据状态：R22 #4 是读码 + 推断、未实测，且 R22 自己写明不要据此修订 §6.2。本机 Playwright 走 SwiftShader 软件渲染，不能代表真机 GPU / WebView2。
+  - 裁决：维持现状（用户可用 `G` 开关 + 四条自动回退）。后续若在真机用 `?glass=dispersion` 测出「全部表面」对「仅词卡 + 调频带」超帧预算，先修订 §6.2 再改 `radio.css` / `glass.ts`。
+- 合并后 `node scripts/check-css-audit.mjs` exit 0（282 / 282 / 0 违规）；`node scripts/check-copy.mjs` exit 0。

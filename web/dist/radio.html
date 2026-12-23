@@ -45,7 +45,7 @@
         </button>
         <button id="btn-freeze" class="top-btn" type="button" aria-pressed="false" data-i18n-text="freezeFrame" data-i18n-title="freezeFrame">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4v16"/><path d="M14 4v16"/></svg>
-          <span class="btn-text">静帧护眼</span>
+          <span class="btn-text">静帧暖光</span>
         </button>
         <button id="btn-pure-glow" class="top-btn" type="button" aria-pressed="false" data-i18n-text="pureGlowEnter" data-i18n-title="pureGlowEnter">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>
@@ -134,9 +134,12 @@
       </div>
       <div id="fm-readout" class="tabular" aria-live="off">98.6 MHz</div>
       <div id="volume-wrap">
-        <label for="volume-slider" class="vol-icon-label">
-          <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
-        </label>
+        <!-- Mute is a state, not a volume: the host keeps the remembered level and the sinks go to
+             0. The slider keeps its own aria-label, so this icon no longer needs to be a <label>. -->
+        <button id="btn-mute" class="vol-icon-label" type="button" aria-pressed="false" data-shortcut="M" aria-label="静音" title="静音">
+          <svg class="icon-vol-on" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+          <svg class="icon-vol-muted" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>
+        </button>
         <input id="volume-slider" type="range" min="0.05" max="1" step="0.01" value="0.7" aria-label="电台音量" aria-valuetext="70%">
         <output id="volume-readout" for="volume-slider" class="tabular">70%</output>
       </div>

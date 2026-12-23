@@ -166,3 +166,13 @@ RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked --
 - 宽幅竖分隔线用对比度安全的 `decor` 色（≥3:1），不用低透明度 `border`（R07 S3 只写了 2px，未指定颜色）。
 - 书摘卡模态的版式单选组：圆点 + 文字，选中态 = 实心圆点 + accent 边框 + 10% 底（形状 + 颜色双提示）。
 - 预览与导出同源：预览走 `render_template_pages` 首页，导出走同一函数的全部分页。
+
+---
+
+## 收尾（合并后，2026-12-23 · 详见 `docs/lanes/round6-closeout.md` §3）
+
+- **「Esc 退子页」裁决：不新造子页。** DESIGN §1.2 只规定「`Esc` 每次只退一层」；命令面板是顶层单层弹层（`active_modal` 单值，`run_palette_command` 先关面板再跳转），没有可退的面板子页，R27 G-12 的子页 / 面包屑只是研究建议、DESIGN 未采纳为条文。页脚维持「Esc 或点击空白处关闭」。
+- **专属 ui-test 已补**（`crates/desktop/src/app/modals.rs` 的 tests 模块）：
+  - `palette_escape_backs_out_one_layer_without_touching_lower_layers`：面板带输入打开、下层侧栏 + 专注同时在场，第一次 Esc 只关面板、第二次才收侧栏、第三次才退专注。
+  - `quote_card_wiring_switches_layouts_by_keyboard_and_gates_long_image_and_lock`：开模态 → 默认信笺真实预览非空 → ←/→ 逐档切 5 套模板（每次重渲预览、不翻页、不关模态）→ 1 条划线时长图不可用且被跳过 → 3 条划线后重开长图可选且预览非空 → `commit_save_quote_card_export` 锁态 / `journal_lock_epoch` 不符拒绝且不写文件、正常写出真实 PNG。
+- **验证**：`RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked` 269 passed / 0 failed / 1 ignored（含上述 2 条）。

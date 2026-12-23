@@ -589,7 +589,30 @@ html[data-pure-glow="true"] #fm-ribbon {
 .vol-icon-label {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-inline-size: 32px;
+  min-block-size: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
   color: var(--ink-muted);
+  cursor: pointer;
+}
+
+.vol-icon-label .icon-vol-muted {
+  display: none;
+}
+
+.vol-icon-label[aria-pressed="true"] {
+  color: var(--ink-primary);
+}
+
+.vol-icon-label[aria-pressed="true"] .icon-vol-on {
+  display: none;
+}
+
+.vol-icon-label[aria-pressed="true"] .icon-vol-muted {
+  display: block;
 }
 
 #volume-slider {
@@ -1447,6 +1470,7 @@ input[type="range"]:focus-visible,
   .popover-close,
   .slot-save-btn,
   .switch-row,
+  .vol-icon-label,
   .entry-hint-close {
     min-inline-size: 44px;
     min-block-size: 44px;
@@ -1536,6 +1560,7 @@ input[type="range"]:focus-visible,
   .slot-apply-btn,
   .slot-save-btn,
   .switch-row,
+  .vol-icon-label,
   .entry-hint-close {
     background: ButtonFace;
     color: ButtonText;
@@ -1695,11 +1720,13 @@ html[data-reduced-motion="true"] .glass-popover {
 }
 
 /* Pills float over whatever the station artwork shows: keep them smoked enough (and give the
-   labels a soft shadow) that they stay readable on a bright daytime picture too. */
+   labels a soft shadow) that they stay readable on a bright daytime picture too. The alpha is
+   written by ui.ts::applyCardGlassFloor() (0.54 on the dark procedural stages, >= 0.62 behind a
+   bright picture, solved at the same 3:1 target as the right toolbar). */
 .top-btn,
 #pure-glow-pill,
 #entry-ritual-hint {
-  background: rgba(16, 12, 10, 0.54);
+  background: rgba(16, 12, 10, var(--pill-glass-floor, 0.54));
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
 }
 
@@ -1722,7 +1749,7 @@ html[data-renderer="canvas2d"] #lyric-card {
   backdrop-filter: var(--glass-filter-fallback);
 }
 
-/* 静帧护眼 is a WCAG 2.2.2 pause: the lyric may still change, but it must not animate. */
+/* 静帧暖光 is a WCAG 2.2.2 pause: the lyric may still change, but it must not animate. */
 html[data-frozen="true"] #lyric-stage,
 html[data-frozen="true"] #lyric-card,
 html[data-frozen="true"] #lyric-line {

@@ -4,20 +4,6 @@
   "exemptions": [
     {
       "rule": "banned-claim",
-      "file": "crates/desktop/src/app/actions.rs",
-      "count": 4,
-      "reason": "第六轮基线：DESIGN §8 第 09 项已判「名称里不得出现『护眼』」，实现侧未清理（「已开启 / 已关闭夜间暖光护眼滤镜」+ EN \"Warm eye-care tint\"）。文件归 quotecard-ui lane。",
-      "deleteWhen": "该文件里的「护眼 / eye-care」清零后删除本条"
-    },
-    {
-      "rule": "banned-claim",
-      "file": "crates/desktop/src/app/modals.rs",
-      "count": 7,
-      "reason": "第六轮基线：主题 zh_desc / zh_title 与「WCAG AAA 护眼级」里的「护眼」，以及 EN \"tuned for eye comfort\"。文件归 quotecard-ui lane。",
-      "deleteWhen": "该文件里的「护眼 / eye comfort」清零后删除本条"
-    },
-    {
-      "rule": "banned-claim",
       "file": "crates/desktop/src/app/mood_journal.rs",
       "count": 4,
       "reason": "第六轮基线：呼吸室心情词表里的「疗愈」「助眠」（DESIGN §9.4 禁用词）。文件归 native-finish lane。",
@@ -32,38 +18,10 @@
     },
     {
       "rule": "banned-claim",
-      "file": "crates/desktop/src/app/reader.rs",
-      "count": 3,
-      "reason": "第六轮基线：「护眼暖光」「护眼暖光滤镜」+ EN \"Warm Eye-Care Filter\"。文件归 quotecard-ui lane。",
-      "deleteWhen": "该文件里的「护眼 / Eye-Care」清零后删除本条"
-    },
-    {
-      "rule": "banned-claim",
-      "file": "crates/desktop/src/app/theme_meta.rs",
-      "count": 2,
-      "reason": "第六轮基线：主题描述「温柔护眼」「护眼夜读」。文件归 native-finish lane。",
-      "deleteWhen": "该文件里的「护眼」清零后删除本条"
-    },
-    {
-      "rule": "banned-claim",
-      "file": "crates/desktop/src/app/themes_view.rs",
-      "count": 7,
-      "reason": "第六轮基线：「护眼与动效」「护眼暖光滤镜」+ EN \"Eye comfort & motion\" / \"Warm Eye-Care Tint\"。文件归 native-finish lane。",
-      "deleteWhen": "该文件里的「护眼 / eye comfort / Eye-Care」清零后删除本条"
-    },
-    {
-      "rule": "banned-claim",
       "file": "crates/desktop/src/radio.rs",
       "count": 2,
       "reason": "第六轮基线：频段副标题「助眠和弦」+ EN \"Offline healing synth\"。该文件不在第六轮任何 lane 的拥有清单里，交收尾 lane。",
       "deleteWhen": "该文件里的「助眠 / healing」清零后删除本条"
-    },
-    {
-      "rule": "banned-claim",
-      "file": "web/src/radio/index.html",
-      "count": 1,
-      "reason": "第六轮基线：`#btn-freeze` 的静态初始文本「静帧护眼」。copy-gate 已把 web/src/shared/i18n.ts 的 freezeFrame 改成「定格画面」；HTML 归 bridge-radio lane。",
-      "deleteWhen": "index.html 的初始文本改成「定格画面」后删除本条"
     },
     {
       "rule": "banned-claim",
@@ -82,8 +40,8 @@
     {
       "rule": "button-length",
       "file": "crates/desktop/src/app/modals.rs",
-      "count": 5,
-      "reason": "第六轮基线：R26 C1「按钮文字最多两三个短词」；DESIGN §9.5 只写「最多两三个短词」，本脚本阈值（ZH ≤ 6 字 / EN ≤ 3 词）取自 R26 S3，待收尾 lane 写进 DESIGN §9.5 后再决定改短还是调阈值。按钮文案归对应 lane。",
+      "count": 4,
+      "reason": "第六轮基线（合并后收紧）：R26 C1「按钮文字最多两三个短词」；DESIGN §9.5 只写「最多两三个短词」，本脚本阈值（ZH ≤ 6 字 / EN ≤ 3 词）取自 R26 S3，待收尾 lane 写进 DESIGN §9.5 后再决定改短还是调阈值。按钮文案归对应 lane（quotecard-ui 清理后 5 → 4）。",
       "deleteWhen": "该文件的按钮文字全部 ≤ 阈值（或 DESIGN §9.5 修订阈值）后删除本条"
     },
     {

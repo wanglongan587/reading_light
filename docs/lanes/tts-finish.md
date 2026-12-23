@@ -52,3 +52,15 @@
 ## 规格增量登记
 
 （待补）
+
+---
+
+## 收尾（合并后补做，2026-12-23）
+
+> 详见 [`docs/lanes/round6-closeout.md`](round6-closeout.md) §2。`7754bf4` 实际已同时落地「首尾静音裁剪 + 句/段/章三档停顿」；合并后补做剩余三项：
+
+- **② 停顿三档 350 / 700 / 1200 ms**：已在 `7754bf4` 落地，本次复核无误（`boundary_after` / `pause_for_boundary` 两条回归继续通过）。
+- **③ OpenAI 轨道退役处理**（`crates/core/src/tts.rs`、`crates/core/src/model.rs`、`app/{features,modals,mod,actions}.rs`）：默认模型不再写死 `tts-1`（`TtsRuntimeConfig::default` / `from_store` / `TtsSettings::default` / `SaveTtsSettings` 均留空，空串不发 `model` 字段）；host 为 `api.openai.com` 时设置页 / 听书抽屉提示 2027-01-06 关停日期（本地 Kokoro 不提示）；云端音色在设置页、抽屉、首次开始朗读时各披露「这是合成语音，不是真人录音。」（离线系统语音不披露）；401 / 404 自动落本机离线系统语音并把本会话后续段落钉在系统语音上、状态条提示一次。新增 core 单测 6 条（含回环 HTTP stub 实测 401/404/500）。
+- **④ 听书定时「读到本章末」档**（`crates/desktop/src/tts.rs`、`app/{mod,actions,modals,features}.rs`）：`ChapterEndSleep` / `chapter_passed` / `remaining_chapter_chars` / `sleep_fade_factor`；播放器在锚定章末段播完后停播并在 `TtsExtra.chapter_end_stopped` 打标；宿主 tick 复用静读计时末 60 s 渐弱公式与完成收尾链（恢复音量、淡出声景、记阅读时长、提示）；静读计时面板与听书抽屉都有「读到本章末 / End of Chapter」pill；与静读计时互斥；状态条睡眠余量给估算秒数。新增桌面单测 3 条 + ui-test 1 条。
+- **验证**：`cargo fmt --all -- --check` exit 0；`cargo clippy --workspace --all-targets --locked -- -D warnings` 通过；`cargo test -p glow-core --all-features --locked` 227 passed / 0 failed；`RUST_MIN_STACK=8388608 cargo test -p glow-reading --features ui-test --locked` 269 passed / 0 failed / 1 ignored。
+- **越出原 lane 文件所有权**：为接线设置页 / 抽屉 / 焦点计时面板 / 动作与状态，收尾会话改了 `crates/core/src/model.rs`、`crates/desktop/src/app/{mod,actions,features,modals,tests}.rs`（合并后主会话统一收口，非原 lane 行为）。
