@@ -1,6 +1,7 @@
 pub use glow_core::tts::*;
 
 use glow_core::book_context::TtsSegment;
+use rodio::Source;
 use std::{
     io::Cursor,
     sync::{
@@ -11,12 +12,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// 句间静音：段与段之间留一次呼吸（可配置，0 表示紧贴）。
-pub const DEFAULT_SEGMENT_GAP_MS: u64 = 350;
+/// 句间停顿（毫秒）：同一段落里读完一句、接着读下一句时叠加的停顿。
+pub const SENTENCE_PAUSE_MS: u64 = 350;
+/// 段间停顿（毫秒）：读完一段、下一段在下一个段落时叠加的停顿。
+pub const PARAGRAPH_PAUSE_MS: u64 = 700;
+/// 章间停顿（毫秒）：读完一章、下一段在下一章时叠加的停顿。
+pub const CHAPTER_PAUSE_MS: u64 = 1_200;
+/// 历史名字：句间停顿（三档里的「句」档），保留给既有调用方与回归用例。
+pub const DEFAULT_SEGMENT_GAP_MS: u64 = SENTENCE_PAUSE_MS;
 /// 等待当前段音频超过这个时间、且预取没赶上时，状态条给一次「合成稍慢」的温和提示。
 pub const DEGRADED_HINT_AFTER_MS: u64 = 400;
 /// 连续这么多段失败才停止整本书；单段失败只跳过该段。
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// 首尾静音裁剪的相对门限：只裁「最响 10 ms 帧低于**同段**最响帧 −40 dB」的区间。
+/// 用相对口径而不是绝对 dBFS，安静的一段不会被整段吃掉。
+pub const SILENCE_TRIM_REL_DB: f32 = -40.0;
+/// 量能量用的帧长（毫秒）。
+pub const SILENCE_FRAME_MS: u32 = 10;
+/// 起音前保留的余量（毫秒）：裁剪不吃字头。
+pub const HEAD_KEEP_MS: u32 = 50;
+/// 收尾后保留的余量（毫秒）：裁剪不把尾音切干净。
+pub const TAIL_KEEP_MS: u32 = 120;
 
 /// 听书时声景压低的目标与时间参数的真源在声景侧（`crate::soundscape`）：
 /// −12 dB、600 ms 斜坡、停止后 1.2 s 保持、600 ms 恢复，由音频线程的 `DuckRamp` 执行。
@@ -156,6 +173,131 @@ pub fn should_flag_degraded(waited: Duration, played_any: bool) -> bool {
 /// 句间静音时长（钳制在 0–2000 ms）。
 pub fn segment_gap(ms: u64) -> Duration {
     Duration::from_millis(ms.min(2_000))
+}
+
+/// 读完一段之后与下一段之间的边界类型，决定叠加哪一档停顿。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentBoundary {
+    /// 同一段落里的下一句。
+    Sentence,
+    /// 下一段在下一个段落（同章，字符偏移不接）。
+    Paragraph,
+    /// 下一段在下一章。
+    Chapter,
+    /// 后面没有段了（整本读完）。
+    BookEnd,
+}
+
+/// 判定 `current` 读完后的边界类型。
+///
+/// 判定只用片段表自带的偏移与章节号：
+/// - 章节号不同 → 章；
+/// - 同章且 `next.char_start > current.char_end` → 段（宿主分句时段落之间占 1 个分隔字符，
+///   同一段落内的片段一定首尾相接）；
+/// - 其余 → 句。
+pub fn boundary_after(current: &TtsSegment, next: Option<&TtsSegment>) -> SegmentBoundary {
+    let Some(next) = next else {
+        return SegmentBoundary::BookEnd;
+    };
+    if next.chapter_index != current.chapter_index {
+        SegmentBoundary::Chapter
+    } else if next.char_start > current.char_end {
+        SegmentBoundary::Paragraph
+    } else {
+        SegmentBoundary::Sentence
+    }
+}
+
+/// 边界对应的停顿时长。`sentence_pause_ms` 是句档（宿主可配置），段 / 章两档固定。
+pub fn pause_for_boundary(boundary: SegmentBoundary, sentence_pause_ms: u64) -> Duration {
+    match boundary {
+        SegmentBoundary::Sentence => segment_gap(sentence_pause_ms),
+        SegmentBoundary::Paragraph => segment_gap(PARAGRAPH_PAUSE_MS),
+        SegmentBoundary::Chapter => segment_gap(CHAPTER_PAUSE_MS),
+        SegmentBoundary::BookEnd => Duration::ZERO,
+    }
+}
+
+/// 一个 10 ms 能量帧占多少个交错采样（声道数 × 每声道采样数，至少 1）。
+pub fn frame_len_samples(channels: u16, sample_rate: u32) -> usize {
+    let per_channel = (sample_rate as usize * SILENCE_FRAME_MS as usize) / 1_000;
+    per_channel.max(1) * channels.max(1) as usize
+}
+
+/// 逐帧取各声道的最大绝对值（跳过非有限采样，避免 NaN 污染门限）。
+pub fn frame_peaks(samples: &[f32], frame_len: usize) -> Vec<f32> {
+    if frame_len == 0 {
+        return Vec::new();
+    }
+    samples
+        .chunks(frame_len)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .filter(|s| s.is_finite())
+                .fold(0.0_f32, |acc, s| acc.max(s.abs()))
+        })
+        .collect()
+}
+
+/// 按 −40 dB 相对口径算出要保留的帧区间 `[start, end)`。
+///
+/// 只裁首尾静音：最响帧的峰值为基准，峰值低于基准 −40 dB 的帧算静音；
+/// 首尾各保留 `HEAD_KEEP_MS` / `TAIL_KEEP_MS` 余量。全静音或空输入原样保留。
+pub fn trim_silence_frames(peaks: &[f32]) -> (usize, usize) {
+    if peaks.is_empty() {
+        return (0, 0);
+    }
+    let loudest = peaks.iter().copied().fold(0.0_f32, f32::max);
+    if loudest <= 0.0 {
+        return (0, peaks.len());
+    }
+    let threshold = loudest * 10f32.powf(SILENCE_TRIM_REL_DB / 20.0);
+    let Some(first) = peaks.iter().position(|p| *p >= threshold) else {
+        return (0, peaks.len());
+    };
+    let last = peaks.iter().rposition(|p| *p >= threshold).unwrap_or(first);
+    let head = (HEAD_KEEP_MS / SILENCE_FRAME_MS) as usize;
+    let tail = (TAIL_KEEP_MS / SILENCE_FRAME_MS) as usize;
+    let start = first.saturating_sub(head);
+    let end = (last + 1 + tail).min(peaks.len());
+    (start, end)
+}
+
+/// 把帧区间折算成采样区间 `[start, end)`（交错采样，`end` 不含）。
+pub fn trim_silence_bounds(samples: &[f32], channels: u16, sample_rate: u32) -> (usize, usize) {
+    let frame_len = frame_len_samples(channels, sample_rate);
+    if samples.len() < frame_len {
+        return (0, samples.len());
+    }
+    let peaks = frame_peaks(samples, frame_len);
+    let (start_frame, end_frame) = trim_silence_frames(&peaks);
+    let start = start_frame * frame_len;
+    let end = (end_frame * frame_len).min(samples.len());
+    if start >= end {
+        (0, samples.len())
+    } else {
+        (start, end)
+    }
+}
+
+/// 解码一段音频并裁掉首尾静音（相对 −40 dB 口径，保留 head 50 ms / tail 120 ms）。
+///
+/// 逐句合成时模型自己会带首尾静音；不裁就直接叠 350 ms 停顿会变成双停顿。
+fn decode_and_trim(audio: SynthAudio) -> Result<(u16, u32, Vec<f32>), String> {
+    let decoder = match audio {
+        SynthAudio::Mp3(bytes) => rodio::Decoder::new_mp3(Cursor::new(bytes)),
+        SynthAudio::Wav(bytes) => rodio::Decoder::new_wav(Cursor::new(bytes)),
+    }
+    .map_err(|err| format!("音频解码失败：{err}"))?;
+    let channels = decoder.channels();
+    let sample_rate = decoder.sample_rate();
+    if channels == 0 || sample_rate == 0 {
+        return Err("音频解码失败：声道或采样率无效".to_owned());
+    }
+    let samples: Vec<f32> = decoder.convert_samples::<f32>().collect();
+    let (start, end) = trim_silence_bounds(&samples, channels, sample_rate);
+    Ok((channels, sample_rate, samples[start..end].to_vec()))
 }
 
 enum TtsCommand {
@@ -326,7 +468,8 @@ impl TtsPlayer {
         let _ = self.cmd_tx.send(TtsCommand::SetRate(rate.clamp(0.5, 2.0)));
     }
 
-    /// 句间静音（毫秒，钳制在 0–2000）。宿主 UI 尚未暴露该开关，默认 [`DEFAULT_SEGMENT_GAP_MS`]。
+    /// 句档停顿（毫秒，钳制在 0–2000）；段 / 章两档固定为 700 / 1200 ms。
+    /// 宿主 UI 尚未暴露该开关，默认 [`SENTENCE_PAUSE_MS`]。
     #[allow(dead_code)]
     pub fn set_gap_ms(&self, ms: u64) {
         self.gap_ms.store(ms.min(2_000), Ordering::Relaxed);
@@ -613,6 +756,7 @@ fn tts_worker_loop(
             pb.playing = false;
             pb.played_any = true;
             pb.failures.record_success();
+            let finished = pb.current_idx;
             pb.current_idx += 1;
             if pb.current_idx >= pb.segments.len() {
                 pb.halt();
@@ -624,7 +768,10 @@ fn tts_worker_loop(
                 });
                 continue;
             }
-            pb.gap_until = Some(Instant::now() + segment_gap(gap_ms.load(Ordering::Relaxed)));
+            // 停顿分三档：句 / 段 / 章（首尾静音已在解码时裁掉，这里只叠一次）。
+            let boundary = boundary_after(&pb.segments[finished], pb.segments.get(pb.current_idx));
+            pb.gap_until =
+                Some(Instant::now() + pause_for_boundary(boundary, gap_ms.load(Ordering::Relaxed)));
             continue;
         }
 
@@ -698,15 +845,16 @@ fn tts_worker_loop(
                         continue;
                     };
                     let decode_res =
-                        match audio {
-                            SynthAudio::Mp3(bytes) => rodio::Decoder::new_mp3(Cursor::new(bytes))
-                                .map(|src| sink.append(src)),
-                            SynthAudio::Wav(bytes) => rodio::Decoder::new_wav(Cursor::new(bytes))
-                                .map(|src| sink.append(src)),
-                        };
+                        decode_and_trim(audio).map(|(channels, sample_rate, samples)| {
+                            sink.append(rodio::buffer::SamplesBuffer::new(
+                                channels,
+                                sample_rate,
+                                samples,
+                            ));
+                        });
                     match decode_res {
                         Ok(()) => Ok(engine_label),
-                        Err(err) => Err(format!("音频解码失败：{err}")),
+                        Err(err) => Err(err),
                     }
                 }
                 Err(_) => Err("未检测到可用的音频输出设备".to_owned()),
@@ -756,6 +904,7 @@ fn tts_worker_loop(
                     });
                     continue;
                 }
+                let failed = pb.current_idx;
                 pb.current_idx += 1;
                 if pb.current_idx >= pb.segments.len() {
                     pb.halt();
@@ -767,7 +916,11 @@ fn tts_worker_loop(
                     });
                     continue;
                 }
-                pb.gap_until = Some(Instant::now() + segment_gap(gap_ms.load(Ordering::Relaxed)));
+                let boundary =
+                    boundary_after(&pb.segments[failed], pb.segments.get(pb.current_idx));
+                pb.gap_until = Some(
+                    Instant::now() + pause_for_boundary(boundary, gap_ms.load(Ordering::Relaxed)),
+                );
                 update_state(&shared, |s, e| {
                     s.loading = true;
                     e.skipped = skipped;
@@ -860,5 +1013,172 @@ mod tests {
         assert!((gain - 0.251).abs() < 0.005, "gain={gain}");
         assert_eq!(DUCK_ATTACK_MS, 600);
         assert_eq!(DUCK_HOLD_MS, 1_200);
+    }
+
+    fn seg(chapter_index: usize, char_start: usize, char_end: usize) -> TtsSegment {
+        TtsSegment {
+            chapter_index,
+            chapter_title: format!("第 {chapter_index} 章"),
+            text: "一句。".to_owned(),
+            char_start,
+            char_end,
+        }
+    }
+
+    #[test]
+    fn boundary_after_tells_sentence_paragraph_and_chapter_apart() {
+        let same_para = seg(0, 0, 4);
+        let next_in_para = seg(0, 4, 8);
+        // 宿主分句时段落之间占 1 个分隔字符：下一段的起点比上一段的终点大 1。
+        let next_para = seg(0, 5, 9);
+        let next_chapter = seg(1, 0, 4);
+
+        assert_eq!(
+            boundary_after(&same_para, Some(&next_in_para)),
+            SegmentBoundary::Sentence
+        );
+        assert_eq!(
+            boundary_after(&same_para, Some(&next_para)),
+            SegmentBoundary::Paragraph
+        );
+        assert_eq!(
+            boundary_after(&same_para, Some(&next_chapter)),
+            SegmentBoundary::Chapter
+        );
+        assert_eq!(boundary_after(&same_para, None), SegmentBoundary::BookEnd);
+    }
+
+    #[test]
+    fn pause_for_boundary_uses_the_three_tiers_and_honours_the_sentence_override() {
+        assert_eq!(
+            pause_for_boundary(SegmentBoundary::Sentence, SENTENCE_PAUSE_MS),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            pause_for_boundary(SegmentBoundary::Paragraph, SENTENCE_PAUSE_MS),
+            Duration::from_millis(700)
+        );
+        assert_eq!(
+            pause_for_boundary(SegmentBoundary::Chapter, SENTENCE_PAUSE_MS),
+            Duration::from_millis(1_200)
+        );
+        // 整本读完不再叠停顿；句档可由宿主调小，段 / 章两档不动。
+        assert_eq!(
+            pause_for_boundary(SegmentBoundary::BookEnd, SENTENCE_PAUSE_MS),
+            Duration::ZERO
+        );
+        assert_eq!(
+            pause_for_boundary(SegmentBoundary::Sentence, 0),
+            Duration::ZERO
+        );
+        assert_eq!(
+            pause_for_boundary(SegmentBoundary::Paragraph, 0),
+            Duration::from_millis(700)
+        );
+    }
+
+    /// 10 ms 一帧的峰值序列：静音帧为 0，有声帧给一个幅度。
+    fn peaks(
+        silence_head: usize,
+        voiced: usize,
+        silence_tail: usize,
+        voiced_peak: f32,
+    ) -> Vec<f32> {
+        let mut out = vec![0.0_f32; silence_head];
+        out.extend(std::iter::repeat_n(voiced_peak, voiced));
+        out.extend(std::iter::repeat_n(0.0_f32, silence_tail));
+        out
+    }
+
+    #[test]
+    fn trim_silence_frames_cuts_head_and_tail_but_keeps_the_margins() {
+        // 200 ms 静音 + 100 ms 有声 + 300 ms 静音；保留 head 50 ms / tail 120 ms。
+        let frames = peaks(20, 10, 30, 0.5);
+        let (start, end) = trim_silence_frames(&frames);
+        assert_eq!(start, 15, "head 应保留 50 ms（5 帧）");
+        assert_eq!(end, 42, "tail 应保留 120 ms（12 帧）");
+        assert_eq!(end - start, 5 + 10 + 12);
+    }
+
+    #[test]
+    fn trim_uses_a_relative_threshold_not_an_absolute_floor() {
+        // 整段很轻（最响帧 0.02，相对 −40 dB 门限 = 0.0002）。
+        // 头部 0.001（−60 dBFS）高于相对门限：按绝对 −40 dBFS 会被当静音裁掉，相对口径下必须保留。
+        let mut frames = peaks(30, 10, 30, 0.02);
+        for frame in frames.iter_mut().take(30) {
+            *frame = 0.001;
+        }
+        let (start, end) = trim_silence_frames(&frames);
+        assert_eq!(start, 0, "轻底噪高于相对门限，不该被裁成静音");
+        assert_eq!(end, 52);
+
+        // 尾部 0.0001 低于相对门限：该裁的仍然裁到 tail 余量（12 帧）为止。
+        let mut frames = peaks(30, 10, 30, 0.02);
+        for frame in frames.iter_mut().skip(40) {
+            *frame = 0.0001;
+        }
+        let (start, end) = trim_silence_frames(&frames);
+        assert_eq!(start, 25);
+        assert_eq!(end, 52, "尾部 0.0001 低于相对门限，裁到 tail 余量为止");
+    }
+
+    #[test]
+    fn trim_keeps_silent_empty_and_short_audio_untouched() {
+        assert_eq!(trim_silence_frames(&[]), (0, 0));
+        assert_eq!(trim_silence_frames(&[0.0; 40]), (0, 40));
+        // 不够一帧的音频原样保留。
+        assert_eq!(trim_silence_bounds(&[0.5, 0.5], 1, 16_000), (0, 2));
+        // 起音就在第一帧：只裁尾部。
+        let frames = peaks(0, 10, 30, 0.5);
+        assert_eq!(trim_silence_frames(&frames), (0, 22));
+    }
+
+    /// 手写一个 16-bit PCM 单声道 WAV（不引入新依赖）。
+    fn wav_mono_16k(samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut out = Vec::with_capacity(44 + samples.len() * 2);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&16_000u32.to_le_bytes());
+        out.extend_from_slice(&(16_000u32 * 2).to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn decode_and_trim_cuts_the_padding_a_synthesizer_leaves_around_a_line() {
+        // 300 ms 静音 + 200 ms 有声 + 400 ms 静音：逐句合成自带的首尾静音。
+        let sr = 16_000usize;
+        let mut samples = vec![0i16; sr * 300 / 1_000];
+        samples.extend(std::iter::repeat_n(16_000i16, sr * 200 / 1_000));
+        samples.extend(vec![0i16; sr * 400 / 1_000]);
+        let original = samples.len();
+
+        let (channels, sample_rate, kept) =
+            decode_and_trim(SynthAudio::Wav(wav_mono_16k(&samples))).expect("decode");
+        assert_eq!(channels, 1);
+        assert_eq!(sample_rate, 16_000);
+
+        // 保留 head 50 ms + 有声 200 ms + tail 120 ms = 370 ms。
+        let expected = sr * 370 / 1_000;
+        let frame = sr * SILENCE_FRAME_MS as usize / 1_000;
+        assert!(
+            kept.len().abs_diff(expected) <= frame,
+            "kept={} expected≈{}",
+            kept.len(),
+            expected
+        );
+        assert!(kept.len() < original, "首尾静音必须被裁掉");
+        assert!(kept.iter().any(|s| s.abs() > 0.4), "有声部分必须保留");
     }
 }
