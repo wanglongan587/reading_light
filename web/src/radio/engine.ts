@@ -84,6 +84,12 @@ export interface RadioDebugSnapshot {
   rendererString: string;
   /** EWMA of the GPU fence latency in ms (the governor input); 0 on the Canvas2D fallback. */
   gpuFrameMs: number;
+  /** True when EXT_disjoint_timer_query_webgl2 is available and feeding the governor. */
+  gpuTimerQuery: boolean;
+  /** EWMA of the TIME_ELAPSED query in ms, or null when no valid sample has landed yet. */
+  gpuQueryMs: number | null;
+  /** Wall clock (performance.now) of the last downgrade; upgrades are locked out until it ages out. */
+  lastDowngradeAt: number;
   /** 95th-percentile relative luminance of the backdrop picture, or null when none is showing. */
   backdropLuma: number | null;
   /** Read-only Stage 08 diagnostics for zero-idle & video switching verification. */
@@ -176,6 +182,32 @@ const LAMP_COLORS: Record<string, LampColors> = {
 const RENDER_SCALE_STEPS = [1.0, 0.85, 0.72, 0.58, 0.50] as const;
 const EWMA_ALPHA = 2 / 21; // 20-frame EWMA
 
+/** Healthy frames the governor wants in a row before it gives resolution back (was 90). */
+export const GOVERNOR_UPGRADE_STREAK = 240;
+/** After a downgrade the governor stays put for this long: no "up 90 frames / down 20" saw-tooth. */
+export const GOVERNOR_UPGRADE_COOLDOWN_MS = 10_000;
+
+/** Next ladder value above `current`; the governor never lands between two steps. */
+export function nextRenderScaleUp(current: number): number {
+  // RENDER_SCALE_STEPS is descending, so the last step above `current` is the smallest one.
+  let next = 1.0;
+  for (const step of RENDER_SCALE_STEPS) {
+    if (step > current + 0.01) next = step;
+  }
+  return next;
+}
+
+/** Upgrade gate: enough healthy frames in a row, and the post-downgrade cooldown has passed. */
+export function governorAllowsUpgrade(nowMs: number, lastDowngradeAtMs: number, fastStreak: number): boolean {
+  return fastStreak >= GOVERNOR_UPGRADE_STREAK && nowMs - lastDowngradeAtMs > GOVERNOR_UPGRADE_COOLDOWN_MS;
+}
+
+/** The subset of EXT_disjoint_timer_query_webgl2 this renderer uses (Khronos registry, Rev 4). */
+interface DisjointTimerQueryExt {
+  TIME_ELAPSED_EXT: number;
+  GPU_DISJOINT_EXT: number;
+}
+
 /**
  * Decodes a backdrop image so that texture row 0 is the *bottom* of the picture.
  *
@@ -237,6 +269,8 @@ class WebGL2RadioRenderer implements RadioRenderer {
   // Performance governor
   private governorSamples = 0;
   private fastStreak = 0;
+  /** Wall clock of the last downgrade; upgrades stay locked out until the cooldown has passed. */
+  private lastDowngradeAt = 0;
 
   // Lifecycle & state (starts inactive until host explicitly sends set_active(true))
   private active = false;
@@ -434,6 +468,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.canvas.addEventListener('webglcontextrestored', this.handleContextRestored, false);
 
     this.detectSoftwareGl();
+    this.acquireTimerExt();
     this.initGpuResources();
     // Warm the GPU pipeline without drawing: link the default scene's programs and, when the
     // canvas already has a real viewport, allocate the framebuffers. A parked WebView has zero
@@ -460,6 +495,17 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.rendererString = 'unavailable';
       this.softwareGl = false;
     }
+  }
+
+  /**
+   * GPU timer queries (EXT_disjoint_timer_query_webgl2) measure real GPU time; without the
+   * extension the governor falls back to the fence latency, which is quantised by the display
+   * interval. Re-acquired after a context restore, because extension objects die with the context.
+   */
+  private acquireTimerExt(): void {
+    this.timerExt = (this.gl.getExtension('EXT_disjoint_timer_query_webgl2') as DisjointTimerQueryExt | null) ?? null;
+    this.gpuQuery = null;
+    this.gpuQueryMsEwma = null;
   }
 
   get kind(): RadioRendererKind {
@@ -1003,7 +1049,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
       this.videoFramesPresented += 1;
       if (!this.contextLost && !this.fallback && this.rafId === null && this.videoReady) {
         if (this.uploadVideoToTexture(this.videoEl)) {
-          this.renderFrame(0);
+          this.timedFrame(0);
         }
       }
       if (this.shouldPlayVideo()) {
@@ -1154,6 +1200,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
       softwareGl: this.softwareGl,
       rendererString: this.rendererString,
       gpuFrameMs: this.gpuFrameMsEwma,
+      gpuTimerQuery: this.timerExt !== null,
+      gpuQueryMs: this.gpuQueryMsEwma,
+      lastDowngradeAt: this.lastDowngradeAt,
       backdropLuma: this.backdropLuma,
       rafCount: this.rafCount,
       videoState: this.videoState,
@@ -1200,6 +1249,10 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.fbosInitialized = false;
     this.progScene.clear();
     this.gpuFence = null;
+    // Queries and extension objects belong to the lost context as well.
+    this.gpuQuery = null;
+    this.gpuQueryMsEwma = null;
+    this.timerExt = null;
     this.maskWidth = 0;
     this.maskHeight = 0;
     this.particleWidth = 0;
@@ -1251,6 +1304,7 @@ class WebGL2RadioRenderer implements RadioRenderer {
     if (this.destroyed || this.fallback) return;
     this.contextLost = false;
     this.fbosInitialized = false;
+    this.acquireTimerExt();
     this.initGpuResources();
     this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
     if (this.videoEl && this.videoReady) {
@@ -1754,6 +1808,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.ubo = null;
     this.progScene.clear();
     this.emptyVao = null;
+    this.gpuQuery = null;
+    this.gpuQueryMsEwma = null;
+    this.timerExt = null;
     this.progBackdrop = null;
     this.progRainMask = null;
     this.progRainGlass = null;
@@ -1784,6 +1841,13 @@ class WebGL2RadioRenderer implements RadioRenderer {
   private fenceIssuedAt = 0;
   /** EWMA of the GPU fence latency in ms: how long the GPU needed to finish a submitted frame. */
   private gpuFrameMsEwma = 16.0;
+  /** EXT_disjoint_timer_query_webgl2 when the runtime exposes it, otherwise null (fence fallback). */
+  private timerExt: DisjointTimerQueryExt | null = null;
+  /** Pending TIME_ELAPSED query; only one may be active at a time. */
+  private gpuQuery: WebGLQuery | null = null;
+  private gpuQueryIssuedAt = 0;
+  /** EWMA of TIME_ELAPSED in ms; null until a valid sample lands, and after every resize. */
+  private gpuQueryMsEwma: number | null = null;
   /** EWMA of the animation-frame interval in ms (the display cadence the stage must keep up with). */
   private rafIntervalMs = 16.7;
   private lastPollAt = 0;
@@ -1825,6 +1889,63 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.gpuFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     this.fenceIssuedAt = performance.now();
     gl.flush();
+  }
+
+  /** Open a TIME_ELAPSED query around one frame; false when the extension or a pending query says no. */
+  private beginGpuTimer(): boolean {
+    if (!this.timerExt || this.gpuQuery || this.contextLost || this.fallback) return false;
+    const gl = this.gl;
+    const query = gl.createQuery();
+    if (!query) return false;
+    gl.beginQuery(this.timerExt.TIME_ELAPSED_EXT, query);
+    this.gpuQuery = query;
+    this.gpuQueryIssuedAt = performance.now();
+    return true;
+  }
+
+  private endGpuTimer(): void {
+    if (!this.gpuQuery || !this.timerExt) return;
+    this.gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
+  }
+
+  /**
+   * Poll the pending TIME_ELAPSED query without ever blocking. A result only becomes available
+   * after the browser has had the GPU process back, so a sample can land several frames later; a
+   * disjoint result is discarded, as the Khronos extension requires. A query that never reports is
+   * dropped after 2 s so the governor cannot stall behind it.
+   */
+  private pollGpuTimer(): void {
+    const query = this.gpuQuery;
+    if (!query || !this.timerExt) return;
+    const gl = this.gl;
+    if (!gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE)) {
+      if (performance.now() - this.gpuQueryIssuedAt > 2000) {
+        gl.deleteQuery(query);
+        this.gpuQuery = null;
+      }
+      return;
+    }
+    const disjoint = Boolean(gl.getParameter(this.timerExt.GPU_DISJOINT_EXT));
+    if (!disjoint) {
+      const ns = Number(gl.getQueryParameter(query, gl.QUERY_RESULT));
+      const ms = ns / 1e6;
+      if (Number.isFinite(ms) && ms >= 0 && ms < 500) {
+        this.gpuQueryMsEwma =
+          this.gpuQueryMsEwma === null ? ms : this.gpuQueryMsEwma * (1 - EWMA_ALPHA) + ms * EWMA_ALPHA;
+      }
+    }
+    gl.deleteQuery(query);
+    this.gpuQuery = null;
+  }
+
+  /** renderFrame wrapped in a GPU timer query, so every call site measures the same way. */
+  private timedFrame(dt: number): void {
+    const timing = this.beginGpuTimer();
+    try {
+      this.renderFrame(dt);
+    } finally {
+      if (timing) this.endGpuTimer();
+    }
   }
 
   private syncLoopState(): void {
@@ -1880,8 +2001,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
     this.lastAmbientFrameAt = now;
     if (!this.active || this.frozen || this.isReducedMotion()) {
       this.lastStepTimeDelta = 0;
-      this.renderFrame(0);
+      this.timedFrame(0);
       this.markGpuFrame();
+      this.pollGpuTimer();
       return;
     }
 
@@ -1901,8 +2023,9 @@ class WebGL2RadioRenderer implements RadioRenderer {
 
     this.applyTelemetryWatchdog(now, dt);
 
-    this.renderFrame(dt);
+    this.timedFrame(dt);
     this.markGpuFrame();
+    this.pollGpuTimer();
     this.stepPerformanceGovernor();
 
     if (
@@ -1918,15 +2041,21 @@ class WebGL2RadioRenderer implements RadioRenderer {
   };
 
   /**
-   * Render-scale governor. Its input is the GPU fence latency (`gpuFrameMsEwma`), not the JS time
-   * spent submitting commands: a GPU-bound stage submits in 1-3 ms and would never scale down.
-   * The fence is polled once per animation frame, so a healthy GPU reads at least one display
-   * interval and both thresholds are expressed relative to the measured cadence.
+   * Render-scale governor. Its input is real GPU time when EXT_disjoint_timer_query_webgl2 is
+   * available, otherwise the GPU fence latency (`gpuFrameMsEwma`): a GPU-bound stage submits in
+   * 1-3 ms of JS and the JS time says nothing. The fence is polled once per animation frame, so a
+   * healthy GPU reads at least one display interval and both thresholds are expressed relative to
+   * the measured cadence.
+   *
+   * Hysteresis (R22 #2): every change rebuilds six FBOs, the mipmap chain and one full-screen
+   * redraw, so a downgrade now locks upgrades out for `GOVERNOR_UPGRADE_COOLDOWN_MS` and an upgrade
+   * lands on the next ladder value instead of +0.1.
    */
   private stepPerformanceGovernor(): void {
     if (this.options.renderScaleLock !== undefined) return;
     this.governorSamples += 1;
-    const gpuMs = this.gpuFrameMsEwma;
+    const gpuMs = this.gpuQueryMsEwma ?? this.gpuFrameMsEwma;
+    const now = performance.now();
 
     if (gpuMs > Math.max(24.0, this.rafIntervalMs * 1.5)) {
       // Extremely slow frames (software GL, overloaded GPU) converge in a few frames, not 20
@@ -1941,11 +2070,13 @@ class WebGL2RadioRenderer implements RadioRenderer {
         idx = Math.min(RENDER_SCALE_STEPS.length - 1, idx + steps - 1);
         this.renderScale = RENDER_SCALE_STEPS[idx];
         this.gpuFrameMsEwma = this.rafIntervalMs;
+        this.gpuQueryMsEwma = null;
         this.governorSamples = 0;
         this.fastStreak = 0;
+        this.lastDowngradeAt = now;
         this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
         // Resizing the canvas clears the drawing buffer: repaint now so no black frame is shown
-        this.renderFrame(0);
+        this.timedFrame(0);
       }
       return;
     }
@@ -1953,12 +2084,13 @@ class WebGL2RadioRenderer implements RadioRenderer {
     // GPU finishes inside one display frame: safe to give resolution back, conservatively.
     if (gpuMs < this.rafIntervalMs * 1.25) {
       this.fastStreak += 1;
-      if (this.fastStreak >= 90 && this.renderScale < 1.0) {
-        this.renderScale = Math.min(1.0, Math.round((this.renderScale + 0.1) * 100) / 100);
+      if (this.renderScale < 1.0 && governorAllowsUpgrade(now, this.lastDowngradeAt, this.fastStreak)) {
+        this.renderScale = nextRenderScaleUp(this.renderScale);
         this.fastStreak = 0;
         this.gpuFrameMsEwma = this.rafIntervalMs;
+        this.gpuQueryMsEwma = null;
         this.applyImmediateResize(this.logicalWidth, this.logicalHeight, this.dpr);
-        this.renderFrame(0);
+        this.timedFrame(0);
       }
     } else {
       this.fastStreak = 0;

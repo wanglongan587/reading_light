@@ -180,15 +180,12 @@ body {
   transition: opacity 200ms var(--ease-out);
 }
 
-html[data-top-idle="true"] #top-bar .top-btn > *,
-html[data-top-idle="true"] #top-bar .top-clock {
+html[data-top-idle="true"] #top-bar .top-btn > * {
   opacity: 0.80;
 }
 
 #top-bar:hover .top-btn > *,
-#top-bar:focus-within .top-btn > *,
-#top-bar:hover .top-clock,
-#top-bar:focus-within .top-clock {
+#top-bar:focus-within .top-btn > * {
   opacity: 1;
 }
 
@@ -245,12 +242,18 @@ html[data-top-idle="true"] #top-bar .top-clock {
   transform: scale(0.97);
 }
 
+/* The wall clock sits inside the sleep pill (round-4 audit §8), separated by a middot. */
 .top-clock {
   font-size: 13px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--ink-muted);
-  padding: 0 6px;
+}
+
+.top-clock::before {
+  content: "·";
+  margin-inline: 6px;
+  color: var(--border-strong);
 }
 
 /* Central lyric stage */
@@ -373,8 +376,13 @@ html[data-renderer="canvas2d"] #fm-ribbon {
 
 #now-playing-title:empty,
 #source-hint:empty,
-#stream-meta:empty {
+#stream-meta:empty,
+#lyric-reason:empty {
   display: none;
+}
+
+#lyric-reason {
+  color: var(--ink-primary);
 }
 
 /* Pure glow mode */
@@ -539,27 +547,8 @@ html[data-pure-glow="true"] #fm-ribbon {
   background: linear-gradient(90deg, transparent, rgba(244, 235, 221, 0.22) 12%, rgba(244, 235, 221, 0.22) 88%, transparent);
 }
 
-#fm-station-dots {
-  position: relative;
-  inline-size: 100%;
-  block-size: 100%;
-  pointer-events: none;
-}
-
-.fm-station-dot {
-  position: absolute;
-  inset-block-start: 9px;
-  inline-size: 5px;
-  block-size: 5px;
-  border-radius: 999px;
-  background: rgba(244, 235, 221, 0.50);
-  transform: translateX(-50%);
-}
-
-.fm-station-dot[data-active="true"] {
-  background: var(--accent);
-}
-
+/* One metaphor only (round-4 audit §8): ruler ticks + a plain pointer + the frequency readout.
+   No station dots and no glowing amber head, which read as a second and third metaphor. */
 #fm-needle {
   position: absolute;
   inset: 0;
@@ -581,7 +570,6 @@ html[data-pure-glow="true"] #fm-ribbon {
   inline-size: 2px;
   border-radius: 2px;
   background: var(--accent);
-  box-shadow: 0 0 8px rgba(217, 148, 78, 0.45);
 }
 
 #fm-readout {
@@ -755,6 +743,60 @@ html[data-pure-glow="true"] #fm-ribbon {
   box-shadow: inset 0 0 0 1px rgba(217, 148, 78, 0.55);
 }
 
+/* Binary setting (DESIGN §2.3: 二值用开关): 「不自动换句」 */
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-block-size: 32px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(244, 235, 221, 0.04);
+  color: var(--ink-primary);
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--dur-ui) var(--ease-out), border-color var(--dur-ui) var(--ease-out);
+}
+
+.switch-track {
+  position: relative;
+  flex: none;
+  inline-size: 30px;
+  block-size: 16px;
+  border-radius: 999px;
+  background: rgba(244, 235, 221, 0.18);
+  transition: background-color var(--dur-ui) var(--ease-out);
+}
+
+.switch-track::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 2px;
+  inset-inline-start: 2px;
+  inline-size: 12px;
+  block-size: 12px;
+  border-radius: 999px;
+  background: var(--ink-primary);
+  transition: transform var(--dur-ui) var(--ease-out);
+}
+
+.switch-row[aria-checked="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.switch-row[aria-checked="true"] .switch-track {
+  background: var(--accent);
+}
+
+.switch-row[aria-checked="true"] .switch-track::after {
+  transform: translateX(14px);
+}
+
 .sliders-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -780,12 +822,13 @@ html[data-pure-glow="true"] #fm-ribbon {
   color: var(--accent);
 }
 
-/* Scene-adaptive range sliders */
+/* Scene-adaptive range sliders. The hit area is 32px tall (DESIGN §2.3 desktop minimum); the
+   visible track stays 4px and the thumb 14px. */
 input[type="range"] {
   -webkit-appearance: none;
   appearance: none;
   inline-size: 100%;
-  block-size: 20px;
+  block-size: 32px;
   margin: 0;
   background: transparent;
   cursor: pointer;
@@ -1403,6 +1446,7 @@ input[type="range"]:focus-visible,
   .swatch-btn,
   .popover-close,
   .slot-save-btn,
+  .switch-row,
   .entry-hint-close {
     min-inline-size: 44px;
     min-block-size: 44px;
@@ -1422,6 +1466,9 @@ input[type="range"]:focus-visible,
   .seg-btn,
   .sub-action-btn,
   .station-item,
+  .switch-row,
+  .switch-track,
+  .switch-track::after,
   input[type="range"]::-webkit-slider-thumb {
     transition-duration: 0.08s;
   }
@@ -1488,11 +1535,23 @@ input[type="range"]:focus-visible,
   .station-item,
   .slot-apply-btn,
   .slot-save-btn,
+  .switch-row,
   .entry-hint-close {
     background: ButtonFace;
     color: ButtonText;
     border: 1px solid ButtonText;
     forced-color-adjust: auto;
+  }
+
+  .switch-track {
+    background: ButtonText;
+    border: 1px solid ButtonText;
+  }
+
+  .switch-row[aria-checked="true"] {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
   }
 
   .slot-name-input {
@@ -1528,8 +1587,7 @@ input[type="range"]:focus-visible,
     border: 1px solid CanvasText;
   }
 
-  #fm-needle::before,
-  .fm-station-dot[data-active="true"] {
+  #fm-needle::before {
     background: Highlight;
     box-shadow: none;
   }
@@ -1555,6 +1613,9 @@ html[data-reduced-motion="true"] .meta-icon-btn,
 html[data-reduced-motion="true"] .seg-btn,
 html[data-reduced-motion="true"] .sub-action-btn,
 html[data-reduced-motion="true"] .station-item,
+html[data-reduced-motion="true"] .switch-row,
+html[data-reduced-motion="true"] .switch-track,
+html[data-reduced-motion="true"] .switch-track::after,
 html[data-reduced-motion="true"] .glass-popover {
   transition: none !important;
 }
@@ -1636,11 +1697,17 @@ html[data-reduced-motion="true"] .glass-popover {
 /* Pills float over whatever the station artwork shows: keep them smoked enough (and give the
    labels a soft shadow) that they stay readable on a bright daytime picture too. */
 .top-btn,
-.top-clock,
 #pure-glow-pill,
 #entry-ritual-hint {
   background: rgba(16, 12, 10, 0.54);
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
+}
+
+/* Right toolbar: same solver as the lyric card, at the 3:1 necessary-graphics ratio, written by
+   ui.ts::applyCardGlassFloor() (0.38 on the dark procedural stages, >= 0.62 behind a bright
+   picture). The shared glass recipe above still supplies the rim and the shadow. */
+#right-toolbar {
+  background: rgba(16, 12, 10, var(--toolbar-glass-floor, 0.38));
 }
 
 /* Canvas2D fallback keeps a denser card so the lyric stays readable (ui.ts raises

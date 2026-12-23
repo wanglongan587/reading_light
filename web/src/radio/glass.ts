@@ -26,7 +26,6 @@ export const GLASS_SURFACES: readonly GlassSurface[] = [
   { key: 'dock', selector: '#right-toolbar', bevel: 10 },
   { key: 'ribbon', selector: '#fm-ribbon', bevel: 12 },
   { key: 'pill', selector: '.top-btn', bevel: 8 },
-  { key: 'clock', selector: '.top-clock', bevel: 8 },
   { key: 'popover', selector: '.glass-popover', bevel: 14 },
   { key: 'hint', selector: '#entry-ritual-hint', bevel: 8 },
   { key: 'glowpill', selector: '#pure-glow-pill', bevel: 8 },

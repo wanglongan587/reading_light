@@ -63,6 +63,46 @@ const CARD_MASK_FLOOR_CANVAS2D = 0.58;
 const CARD_MASK_MAX = 0.94;
 /** WCAG 1.4.3 body text; the margin absorbs the neutral-grey approximation of a colour backdrop. */
 const CARD_CONTRAST_TARGET = 4.6;
+/** Right-toolbar icons are necessary graphics (DESIGN §2.2: >= 3:1), not body text. */
+const TOOLBAR_CONTRAST_TARGET = 3.0;
+/** Mask alpha the right toolbar has always used on the near-black procedural stages. */
+const TOOLBAR_MASK_FLOOR_PROCEDURAL = 0.38;
+/** Behind a bright station artwork or custom picture the toolbar is never lighter than this. */
+const TOOLBAR_MASK_FLOOR_BRIGHT = 0.62;
+/** Wheel tuning previews while it turns and commits once, this long after the last notch. */
+const DIAL_WHEEL_COMMIT_MS = 150;
+/** Global ArrowUp / ArrowDown volume step (5 %). */
+const VOLUME_KEY_STEP = 0.05;
+
+/**
+ * Lane-local strings for the controls this lane added (the shared copy table in
+ * `web/src/shared/i18n.ts` belongs to another lane). Only the current locale is ever shown.
+ */
+const RADIO_LOCAL_COPY: Record<
+  RadioLocale,
+  {
+    lyricHold: string;
+    lyricHoldOn: string;
+    lyricReasonOffline: string;
+    lyricReasonEmpty: string;
+    volumeAnnouncement: (pct: number) => string;
+  }
+> = {
+  'zh-CN': {
+    lyricHold: '不自动换句',
+    lyricHoldOn: '已停止自动换句',
+    lyricReasonOffline: '离线中，金句暂不更新。',
+    lyricReasonEmpty: '这一台暂时没有可显示的段落。',
+    volumeAnnouncement: (pct) => `音量 ${pct}%`,
+  },
+  'en-US': {
+    lyricHold: 'Keep the current line',
+    lyricHoldOn: 'Line updates are paused',
+    lyricReasonOffline: 'Offline, so the line stays as it is.',
+    lyricReasonEmpty: 'This station has no line to show right now.',
+    volumeAnnouncement: (pct) => `Volume ${pct}%`,
+  },
+};
 
 function parseCssColor(value: string): [number, number, number] | null {
   const nums = value.match(/-?\d*\.?\d+/g);
@@ -78,16 +118,16 @@ function greyChannelForLuminance(luma: number): number {
 }
 
 /**
- * Smallest lyric-card mask alpha that keeps every text colour on the card at or above the WCAG
- * 1.4.3 body-text ratio, given the relative luminance of the picture behind the glass.
+ * Smallest mask alpha that keeps every given colour at or above `target`, given the relative
+ * luminance of the picture behind the glass.
  *
- * `textColors` are the computed `color` values of the card's text (CSS colours, so the lamp accent
- * is covered). The backdrop is modelled as a neutral grey at `backdropLuma` plus headroom: the stage
- * tone-maps and blurs the picture, so the measured value is a lower bound. Returns `CARD_MASK_MAX`
- * when a colour cannot be read, because an unknown text colour must never be trusted.
+ * `colors` are computed `color` values (CSS colours, so the lamp accent is covered). The backdrop
+ * is modelled as a neutral grey at `backdropLuma` plus headroom: the stage tone-maps and blurs the
+ * picture, so the measured value is a lower bound. Returns `CARD_MASK_MAX` when a colour cannot be
+ * read, because an unknown colour must never be trusted.
  */
-export function requiredCardMaskAlpha(backdropLuma: number, textColors: readonly string[]): number {
-  const parsed = textColors.map(parseCssColor);
+function requiredMaskAlpha(backdropLuma: number, colors: readonly string[], target: number): number {
+  const parsed = colors.map(parseCssColor);
   if (parsed.length === 0 || parsed.some((c) => c === null)) return CARD_MASK_MAX;
   const textLuma = (parsed as [number, number, number][]).map(relativeLuminance);
   const luma = Math.min(1, Math.max(0, backdropLuma) * 1.15 + 0.02);
@@ -98,11 +138,24 @@ export function requiredCardMaskAlpha(backdropLuma: number, textColors: readonly
       (i) => backdrop * (1 - alpha) + CARD_MASK_RGB[i] * alpha
     ) as [number, number, number];
     const bgLuma = relativeLuminance(composite);
-    if (textLuma.every((t) => contrastRatio(t, bgLuma) >= CARD_CONTRAST_TARGET)) {
+    if (textLuma.every((t) => contrastRatio(t, bgLuma) >= target)) {
       return alpha;
     }
   }
   return CARD_MASK_MAX;
+}
+
+/** Lyric-card text: WCAG 1.4.3 body text (4.5:1 plus a small margin for the grey approximation). */
+export function requiredCardMaskAlpha(backdropLuma: number, textColors: readonly string[]): number {
+  return requiredMaskAlpha(backdropLuma, textColors, CARD_CONTRAST_TARGET);
+}
+
+/**
+ * Same solver for the right toolbar, whose icons only have to clear the 3:1 necessary-graphics
+ * ratio (DESIGN §2.2). The card's 4.5:1 target would make the rail heavier than the card.
+ */
+export function requiredToolbarMaskAlpha(backdropLuma: number, iconColors: readonly string[]): number {
+  return requiredMaskAlpha(backdropLuma, iconColors, TOOLBAR_CONTRAST_TARGET);
 }
 
 type GlassMode = 'dispersion' | 'soft';
@@ -179,6 +232,12 @@ export class RadioUiController {
   private pendingVisualEmit = false;
   private activeDialPointerId: number | null = null;
   private dialDragging = false;
+  private dialDragStartX = 0;
+  private dialDragStartMhz = FM_MIN;
+  private dialWheelTimer: number | undefined;
+  private dialWheelPending = false;
+  /** Last MHz the host was told about; a commit that would not change it is not sent. */
+  private dialCommittedMhz = 98.6;
   private previewMhz = 98.6;
   private lastDialKeyChanged = false;
   private clockTimer: number | undefined;
@@ -187,6 +246,9 @@ export class RadioUiController {
   private lyricTimer: number | undefined;
   private pendingLyricText: string | null = null;
   private lastLyricText = '';
+  /** 「不自动换句」: the line stops updating on its own and leaves the polite live region. */
+  private lyricHold = false;
+  private lastLyricReason = '';
   private rendererKind: RadioRendererKind = 'webgl2';
   private backdropLuma: number | null = null;
   private backdropLumaObserver: MutationObserver | null = null;
@@ -204,6 +266,8 @@ export class RadioUiController {
   private readonly stationName = document.getElementById('station-name')!;
   private readonly statusBadge = document.getElementById('status-badge')!;
   private readonly lyricLine = document.getElementById('lyric-line')!;
+  private readonly lyricReason = document.getElementById('lyric-reason')!;
+  private readonly btnLyricHold = document.getElementById('btn-lyric-hold') as HTMLButtonElement;
   private readonly nowPlayingTitle = document.getElementById('now-playing-title')!;
   private readonly sourceHint = document.getElementById('source-hint')!;
   private readonly streamMeta = document.getElementById('stream-meta')!;
@@ -215,7 +279,6 @@ export class RadioUiController {
   private readonly stationPopover = document.getElementById('station-popover')!;
   private readonly stationList = document.getElementById('station-list')!;
   private readonly fmDial = document.getElementById('fm-dial')!;
-  private readonly fmStationDots = document.getElementById('fm-station-dots')!;
   private readonly fmNeedle = document.getElementById('fm-needle')!;
   private readonly fmReadout = document.getElementById('fm-readout')!;
   private readonly volumeSlider = document.getElementById('volume-slider') as HTMLInputElement;
@@ -274,6 +337,7 @@ export class RadioUiController {
     this.callbacks = callbacks;
     this.loadFxPrefs();
     this.applyLanguage('zh-CN');
+    this.applyLyricHoldState();
     this.bindActions();
     this.bindToolbarFocusgroupFallback();
     this.bindPopovers();
@@ -320,11 +384,12 @@ export class RadioUiController {
     try {
       const raw = window.localStorage.getItem(FX_PREFS_KEY);
       if (!raw) return;
-      const parsed = JSON.parse(raw) as { glass?: string; density?: string };
+      const parsed = JSON.parse(raw) as { glass?: string; density?: string; holdLyric?: boolean };
       if (parsed.glass === 'soft' || parsed.glass === 'dispersion') this.glassMode = parsed.glass;
       if (parsed.density === 'fine' || parsed.density === 'balanced' || parsed.density === 'eco') {
         this.densityMode = parsed.density;
       }
+      if (typeof parsed.holdLyric === 'boolean') this.lyricHold = parsed.holdLyric;
     } catch {
       // storage may be unavailable under the custom protocol origin; defaults apply
     }
@@ -334,7 +399,7 @@ export class RadioUiController {
     try {
       window.localStorage.setItem(
         FX_PREFS_KEY,
-        JSON.stringify({ glass: this.glassMode, density: this.densityMode })
+        JSON.stringify({ glass: this.glassMode, density: this.densityMode, holdLyric: this.lyricHold })
       );
     } catch {
       // ignore
@@ -469,10 +534,28 @@ export class RadioUiController {
   }
 
   /**
+   * Computed icon colours of the right toolbar. The primary play button is excluded: it paints its
+   * own accent fill, so its glyph is read against that fill and not against the glass.
+   */
+  private toolbarIconColors(): string[] {
+    const colors = new Set<string>();
+    for (const el of Array.from(
+      this.rightToolbar.querySelectorAll<HTMLElement>('.tool-btn:not(.tool-btn-primary)'),
+    )) {
+      const color = window.getComputedStyle(el).color;
+      if (color) colors.add(color);
+    }
+    return [...colors];
+  }
+
+  /**
    * The 词卡透光 slider owns the card density; this floor owns readability. On the procedural
    * (near-black) stages it stays at the historical recipe. Behind a station artwork or a custom
    * picture it rises to whatever keeps every text colour on the card at 4.5:1 against the measured
    * backdrop luminance.
+   *
+   * The right toolbar rides the same solver at the 3:1 necessary-graphics ratio, with a hard
+   * bright-backdrop minimum of `TOOLBAR_MASK_FLOOR_BRIGHT` (alpha 0.38 was ~2.1:1 over white).
    */
   private applyCardGlassFloor(): void {
     const mode = this.visual.backdrop_mode;
@@ -485,11 +568,19 @@ export class RadioUiController {
         : base;
     const floor = Math.min(CARD_MASK_MAX, Math.max(base, needed));
     this.root.style.setProperty('--card-glass-floor', floor.toFixed(3));
+
+    const solvedToolbar =
+      mediaBackdrop && this.backdropLuma !== null
+        ? requiredToolbarMaskAlpha(this.backdropLuma, this.toolbarIconColors())
+        : TOOLBAR_MASK_FLOOR_PROCEDURAL;
+    const toolbarFloor = mediaBackdrop
+      ? Math.min(CARD_MASK_MAX, Math.max(TOOLBAR_MASK_FLOOR_BRIGHT, solvedToolbar))
+      : TOOLBAR_MASK_FLOOR_PROCEDURAL;
+    this.root.style.setProperty('--toolbar-glass-floor', toolbarFloor.toFixed(3));
   }
 
   public syncStations(stations: RadioStationSummary[]): void {
     this.stations = stations;
-    this.renderStationDots();
     this.renderStationList();
   }
 
@@ -554,7 +645,13 @@ export class RadioUiController {
 
     this.stationFreq.textContent = `${state.frequency_mhz.toFixed(1)} MHz`;
     this.stationName.textContent = state.station_name || copy.noStationSelected;
-    this.syncLyricLine(state.current_line || copy.defaultLyricLine);
+    // Offline or no segment: the line stays as it is and #lyric-sub says why, instead of a card
+    // that silently stops moving (R08 #4). 「不自动换句」 is the same pause, on request.
+    const lineAvailable = Boolean(state.current_line) && !state.fallback_offline;
+    if (lineAvailable && !this.lyricHold) {
+      this.syncLyricLine(state.current_line);
+    }
+    this.syncLyricReason(state, lineAvailable);
     this.nowPlayingTitle.textContent = state.now_playing_title || '';
     this.sourceHint.textContent = state.source_hint || '';
     this.streamMeta.textContent = state.stream_meta || '';
@@ -564,8 +661,9 @@ export class RadioUiController {
     this.statusBadge.textContent = statusText;
     this.statusBadge.hidden = statusText.length === 0;
 
-    if (!this.dialDragging) {
-      this.previewMhz = roundMhz(state.frequency_mhz);
+    this.dialCommittedMhz = roundMhz(state.frequency_mhz);
+    if (!this.dialDragging && !this.dialWheelPending) {
+      this.previewMhz = this.dialCommittedMhz;
       this.renderFmDial(this.previewMhz);
     }
 
@@ -579,7 +677,6 @@ export class RadioUiController {
     this.syncParamLabels();
     this.renderVisualSlots();
     this.syncRangeVisuals();
-    this.renderStationDots();
     this.renderStationList();
     void this.syncFont(state.font_url, state.font_family);
 
@@ -619,8 +716,10 @@ export class RadioUiController {
     if (this.clockTimer !== undefined) clearInterval(this.clockTimer);
     if (this.lyricTimer !== undefined) clearTimeout(this.lyricTimer);
     if (this.dialHintTimer !== undefined) clearTimeout(this.dialHintTimer);
+    if (this.dialWheelTimer !== undefined) clearTimeout(this.dialWheelTimer);
     this.lyricTimer = undefined;
     this.dialHintTimer = undefined;
+    this.dialWheelTimer = undefined;
     this.backdropLumaObserver?.disconnect();
     this.backdropLumaObserver = null;
     for (const id of this.entryRitualTimers) clearTimeout(id);
@@ -696,10 +795,16 @@ export class RadioUiController {
     }
 
     this.slotNameInput.placeholder = copy.visualSlotNamePlaceholder;
+    const localCopy = RADIO_LOCAL_COPY[this.locale] ?? RADIO_LOCAL_COPY['zh-CN'];
+    const holdText = this.btnLyricHold.querySelector('.switch-text');
+    if (holdText) holdText.textContent = localCopy.lyricHold;
     this.updateFreezeButtonLabel();
     this.syncParamLabels();
     this.renderVisualSlots();
-    if (this.state) this.syncSleepHint(this.state);
+    if (this.state) {
+      this.syncSleepHint(this.state);
+      this.syncLyricReason(this.state, Boolean(this.state.current_line) && !this.state.fallback_offline);
+    }
   }
 
   private resolvedScene(): string {
@@ -832,6 +937,28 @@ export class RadioUiController {
       this.pendingLyricText = null;
       if (next !== null) this.lyricLine.textContent = next;
     }, LYRIC_DEBOUNCE_MS);
+  }
+
+  /**
+   * 「不自动换句」 (fx panel): a WCAG 2.2.2 pause for the line. While it is on the card keeps the
+   * sentence it has, and `#lyric-line` leaves the polite live region so nothing is announced.
+   */
+  private applyLyricHoldState(): void {
+    this.btnLyricHold.setAttribute('aria-checked', String(this.lyricHold));
+    this.lyricLine.setAttribute('aria-live', this.lyricHold ? 'off' : 'polite');
+  }
+
+  /** Reason line under the lyric: why the card is not updating (never a blank card). */
+  private syncLyricReason(state: RadioBridgeState, lineAvailable: boolean): void {
+    const copy = RADIO_LOCAL_COPY[this.locale] ?? RADIO_LOCAL_COPY['zh-CN'];
+    let reason = '';
+    if (state.fallback_offline) reason = copy.lyricReasonOffline;
+    else if (!lineAvailable) reason = copy.lyricReasonEmpty;
+    else if (this.lyricHold) reason = copy.lyricHoldOn;
+    if (reason === this.lastLyricReason) return;
+    this.lastLyricReason = reason;
+    this.lyricReason.textContent = reason;
+    this.lyricReason.hidden = reason.length === 0;
   }
 
   /**
@@ -1088,6 +1215,17 @@ export class RadioUiController {
     }
 
     this.btnDismissEntryHint.addEventListener('click', () => this.dismissEntryHint());
+
+    this.btnLyricHold.addEventListener('click', () => {
+      this.lyricHold = !this.lyricHold;
+      this.saveFxPrefs();
+      this.applyLyricHoldState();
+      if (!this.state) return;
+      const lineAvailable = Boolean(this.state.current_line) && !this.state.fallback_offline;
+      // Releasing the hold shows the line the host has moved on to in the meantime.
+      if (!this.lyricHold && lineAvailable) this.syncLyricLine(this.state.current_line);
+      this.syncLyricReason(this.state, lineAvailable);
+    });
   }
 
   private sceneLabelFor(scene: string): string {
@@ -1460,19 +1598,6 @@ export class RadioUiController {
     wireToggle(this.stationPopover, this.btnStationList, 'stationSwitcher');
   }
 
-  private renderStationDots(): void {
-    this.fmStationDots.replaceChildren();
-    const activeId = this.state?.station_id;
-    for (const station of this.stations) {
-      const dot = document.createElement('span');
-      dot.className = 'fm-station-dot';
-      dot.dataset.active = String(station.id === activeId);
-      const ratio = clamp((station.frequency_mhz - FM_MIN) / (FM_MAX - FM_MIN), 0, 1);
-      dot.style.setProperty('inset-inline-start', `${(ratio * 100).toFixed(2)}%`);
-      this.fmStationDots.appendChild(dot);
-    }
-  }
-
   private renderStationList(): void {
     this.stationList.replaceChildren();
     const copy = getCopy(this.locale);
@@ -1558,11 +1683,22 @@ export class RadioUiController {
     return prev ?? freqs[0];
   }
 
-  private mhzFromClientX(clientX: number): number {
+  /**
+   * Relative drag (R08 #1): pressing the ruler never jumps the needle to the pointer. The dial
+   * moves by the distance the pointer travels at the ruler's own scale (band width / track width).
+   */
+  private mhzFromDragDelta(clientX: number): number {
     const rect = this.fmDial.getBoundingClientRect();
     if (rect.width <= 1) return this.previewMhz;
-    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1);
-    return roundMhz(FM_MIN + ratio * (FM_MAX - FM_MIN));
+    const delta = ((clientX - this.dialDragStartX) / rect.width) * (FM_MAX - FM_MIN);
+    return roundMhz(this.dialDragStartMhz + delta);
+  }
+
+  /** Commit the previewed frequency once, and only when it differs from what the host already has. */
+  private commitDialPreview(): void {
+    if (this.previewMhz === this.dialCommittedMhz) return;
+    this.dialCommittedMhz = this.previewMhz;
+    this.callbacks.onEmit({ kind: 'tune_mhz', mhz: this.previewMhz });
   }
 
   private bindFmDial(): void {
@@ -1572,13 +1708,13 @@ export class RadioUiController {
       this.activeDialPointerId = event.pointerId;
       this.dialDragging = true;
       this.fmDial.setPointerCapture(event.pointerId);
-      this.previewMhz = this.mhzFromClientX(event.clientX);
-      this.renderFmDial(this.previewMhz);
+      this.dialDragStartX = event.clientX;
+      this.dialDragStartMhz = this.previewMhz;
     });
 
     this.fmDial.addEventListener('pointermove', (event) => {
       if (!this.dialDragging || event.pointerId !== this.activeDialPointerId) return;
-      this.previewMhz = this.mhzFromClientX(event.clientX);
+      this.previewMhz = this.mhzFromDragDelta(event.clientX);
       this.renderFmDial(this.previewMhz);
     });
 
@@ -1590,9 +1726,9 @@ export class RadioUiController {
         this.fmDial.releasePointerCapture(event.pointerId);
       }
       if (commit) {
-        this.previewMhz = this.mhzFromClientX(event.clientX);
+        this.previewMhz = this.mhzFromDragDelta(event.clientX);
         this.renderFmDial(this.previewMhz);
-        this.callbacks.onEmit({ kind: 'tune_mhz', mhz: this.previewMhz });
+        this.commitDialPreview();
       }
     };
 
@@ -1642,7 +1778,7 @@ export class RadioUiController {
     this.fmDial.addEventListener('keyup', () => {
       if (!this.lastDialKeyChanged) return;
       this.lastDialKeyChanged = false;
-      this.callbacks.onEmit({ kind: 'tune_mhz', mhz: this.previewMhz });
+      this.commitDialPreview();
     });
 
     this.fmDial.addEventListener(
@@ -1652,8 +1788,16 @@ export class RadioUiController {
         const dir = event.deltaY > 0 || event.deltaX > 0 ? 0.2 : -0.2;
         this.previewMhz = roundMhz(this.previewMhz + dir);
         this.renderFmDial(this.previewMhz);
-        this.callbacks.onEmit({ kind: 'tune_mhz', mhz: this.previewMhz });
         this.dismissDialHint();
+        // Wheel, drag and keyboard share one commit rule: preview while the input lasts, commit
+        // once it stops (150 ms of silence for the wheel, which has no release event).
+        this.dialWheelPending = true;
+        if (this.dialWheelTimer !== undefined) clearTimeout(this.dialWheelTimer);
+        this.dialWheelTimer = window.setTimeout(() => {
+          this.dialWheelTimer = undefined;
+          this.dialWheelPending = false;
+          this.commitDialPreview();
+        }, DIAL_WHEEL_COMMIT_MS);
       },
       { passive: false },
     );
@@ -1809,6 +1953,21 @@ export class RadioUiController {
         return;
       }
 
+      // Global volume: ArrowUp / ArrowDown move the volume slider by 5 %. The FM dial owns the
+      // arrow keys while it has focus (§6.4), the toolbar owns them for roving focus and the
+      // station list is a listbox; a focused range input or text field already handles them.
+      const arrowsOwnedElsewhere =
+        target === this.fmDial ||
+        (target instanceof HTMLElement &&
+          (this.rightToolbar.contains(target) || this.stationList.contains(target)));
+      if (!arrowsOwnedElsewhere && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+          event.preventDefault();
+          this.nudgeVolume(event.key === 'ArrowUp' ? VOLUME_KEY_STEP : -VOLUME_KEY_STEP);
+          return;
+        }
+      }
+
       if (event.key === ' ' && !(target instanceof HTMLButtonElement) && target !== this.fmDial) {
         event.preventDefault();
         this.emitAction('toggle_play');
@@ -1840,6 +1999,31 @@ export class RadioUiController {
     const hh = String(now.getHours()).padStart(2, '0');
     const mm = String(now.getMinutes()).padStart(2, '0');
     this.topClock.textContent = `${hh}:${mm}`;
+  }
+
+  /** Global ArrowUp / ArrowDown: same clamp and same event as the volume slider itself. */
+  private nudgeVolume(delta: number): void {
+    const current = clamp(Number(this.volumeSlider.value), 0.05, 1.0);
+    const next = clamp(Math.round((current + delta) * 100) / 100, 0.05, 1.0);
+    this.volumeSlider.value = next.toFixed(2);
+    this.volumeReadout.textContent = `${Math.round(next * 100)}%`;
+    this.syncVolumeValueText(next);
+    this.syncRangeVisuals();
+    this.callbacks.onEmit({ kind: 'set_volume', volume: next });
+    const copy = RADIO_LOCAL_COPY[this.locale] ?? RADIO_LOCAL_COPY['zh-CN'];
+    this.announce(copy.volumeAnnouncement(Math.round(next * 100)));
+  }
+
+  /**
+   * The one place that will send the mute state once the host grows an optional `set_muted` event
+   * (DESIGN §7.1: optional variant, omitted by default, old hosts ignore it). Not wired to any key
+   * yet: the frozen v1 bridge only carries `set_volume`, and the host clamps volume to >= 0.05, so
+   * a "mute" that merely drops the volume to 5 % would still be audible and would lie in the UI.
+   * TODO(native lane, see docs/lanes/radio.md 「需要别人配合」): emit `{ kind: 'set_muted', muted }`
+   * here and bind `M` to it.
+   */
+  private emitMuted(_muted: boolean): void {
+    // Intentionally empty until the optional bridge variant exists.
   }
 
   private announce(message: string): void {

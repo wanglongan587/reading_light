@@ -38,8 +38,11 @@
         <button id="btn-sleep-timer" class="top-btn" type="button" data-i18n-title="sleepTimer">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
           <span id="sleep-label" class="btn-text">定时关闭</span>
+          <!-- The wall clock lives inside the sleep pill (round-4 audit §8: a bare time floating
+               between two pills read as the most prominent thing in the bar). aria-hidden keeps
+               the pill's accessible name at its label. -->
+          <span id="top-clock" class="top-clock" aria-hidden="true">00:00</span>
         </button>
-        <span id="top-clock" class="top-clock" aria-hidden="true">00:00</span>
         <button id="btn-freeze" class="top-btn" type="button" aria-pressed="false" data-i18n-text="freezeFrame" data-i18n-title="freezeFrame">
           <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4v16"/><path d="M14 4v16"/></svg>
           <span class="btn-text">静帧护眼</span>
@@ -67,6 +70,8 @@
           <span id="now-playing-title"></span>
           <span id="source-hint"></span>
           <span id="stream-meta" hidden></span>
+          <!-- Why the line is not updating (offline / no segment / 「不自动换句」): never a blank card. -->
+          <span id="lyric-reason" hidden></span>
         </div>
       </div>
     </main>
@@ -125,7 +130,6 @@
       <p id="fm-dial-hint" class="fm-dial-hint" data-i18n-text="dialHint" data-visible="false" hidden></p>
       <div id="fm-dial" role="slider" tabindex="0" aria-label="调频频率" aria-describedby="fm-dial-hint" aria-valuemin="88.0" aria-valuemax="108.0" aria-valuenow="98.6" aria-valuetext="98.6 MHz">
         <div id="fm-ticks" aria-hidden="true"></div>
-        <div id="fm-station-dots" aria-hidden="true"></div>
         <div id="fm-needle" aria-hidden="true"></div>
       </div>
       <div id="fm-readout" class="tabular" aria-live="off">98.6 MHz</div>
@@ -368,6 +372,16 @@
           <button type="button" class="seg-btn" data-lamp-mode="breathe_478" aria-pressed="false" data-i18n-text="lampModeBreathe">四七八呼吸</button>
           <button type="button" class="seg-btn" data-lamp-mode="steady" aria-pressed="false" data-i18n-text="lampModeSteady">恒温长亮</button>
         </div>
+      </div>
+
+      <div class="control-block">
+        <span id="lyric-hold-label" class="control-label">金句</span>
+        <!-- WCAG 2.2.2 pause for the line: while it is on, the card keeps its sentence and
+             #lyric-line leaves the polite live region. -->
+        <button id="btn-lyric-hold" class="switch-row" type="button" role="switch" aria-checked="false">
+          <span class="switch-text">不自动换句</span>
+          <span class="switch-track" aria-hidden="true"></span>
+        </button>
       </div>
 
       <div class="control-block slots-section">
