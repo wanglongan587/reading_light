@@ -1,0 +1,108 @@
+{
+  "schema": 1,
+  "baseline": {
+    "capturedAt": "2026-12-23",
+    "command": "node scripts/check-css-audit.mjs",
+    "note": "首跑基线：284 处命中全部逐条登记，规则本身先非阻塞（AGENTS.md §6）。count 是当时该 rule+file 的命中条数；现状变多即新增违规，变少即豁免腐烂，两边都要改这张表。"
+  },
+  "exemptions": [
+    {
+      "rule": "cream-palette",
+      "file": "*",
+      "count": 3,
+      "reason": "暖纸面 / 米色是既定品牌识别（AGENTS.md §1.1、§1.6；DESIGN §2.1 九套空间里的 paper / walnut）。命中的是 web/src/radio/radio.css:54-55 的 --ink-primary #f4ebdd / --ink-muted #c4b09d 与 web/src/reader.ts:642 的空间封面暖灰 #c4b09d。规则保留只为让这处与通用反 slop 目录的冲突带理由地留在台账上，不是待修问题。",
+      "deleteWhen": "项目放弃暖纸面品牌识别，或该规则从 scripts/check-css-audit.mjs 的 RULES 里移除时删除。"
+    },
+    {
+      "rule": "hand-written-color",
+      "file": "web/src/reader.css",
+      "count": 21,
+      "reason": "reader.css:12-16 的 :root / html[data-dark] 自带一套颜色变量（--paper / --ink / --muted-ink / --accent / --hl-*），与 design/tokens/glow.tokens.json 的 forest 空间同值，但 web/src/tokens.generated.css 尚未被任何样式表 import（生成物头注释自述「Not imported by the reader yet」）。属 docs/DESIGN_REVIEW.md §6 末段已登记的「web 侧手写副本」。",
+      "deleteWhen": "web lane 完成 docs/lanes/web-quality.md 的令牌迁移、reader.css 改为消费 tokens.generated.css 后删除；迁移每完成一批就把 count 调低。"
+    },
+    {
+      "rule": "hand-written-color",
+      "file": "web/src/reader.ts",
+      "count": 20,
+      "reason": "reader.ts:21-30 的四色墨痕（亮 / 暗两套）、634-659 的空间封面主色、3470 的强调色都是 JS 侧常量副本，供注入 EPUB iframe 的样式与 Canvas 绘制使用；与 tokens.generated.css 并存属已知迁移缺口。",
+      "deleteWhen": "web lane 把这些常量改为从令牌生成物读取后删除。"
+    },
+    {
+      "rule": "hand-written-color",
+      "file": "web/src/radio/radio.css",
+      "count": 86,
+      "reason": "电台舞台自带一套 :root 颜色变量与 63 处 rgba() 插值（玻璃遮罩、阴影、调频带），舞台色由 DESIGN §6.2 的场景与灯色派生，不走阅读面令牌；迁移到令牌需要先由 docs lane 决定舞台是否纳入 tokens 真源。",
+      "deleteWhen": "docs lane 决定把电台舞台色纳入 design/tokens/glow.tokens.json 并由 web lane 接线后删除。"
+    },
+    {
+      "rule": "hand-written-color",
+      "file": "web/src/radio/fallback2d.ts",
+      "count": 63,
+      "reason": "Canvas2D 回退舞台的调色板（每场景 5 色 + #050609 背景）与 rgba() 渐变插值，是程序化绘图输入而非界面颜色；与 WebGL 着色器常量同属舞台资产。",
+      "deleteWhen": "电台舞台色纳入令牌真源后删除。"
+    },
+    {
+      "rule": "hand-written-color",
+      "file": "web/src/radio/glass.ts",
+      "count": 8,
+      "reason": "glass.ts:69-78 的 rgb(255,0,0) / rgb(128,0,0) / rgb(0,255,0) 等是 SVG feDisplacementMap 的通道位移标记（红 = x、绿 = y），不是界面颜色，改成 var(--…) 反而会破坏滤镜语义。",
+      "deleteWhen": "玻璃滤镜改用其它位移标记（例如纯数值 gradient）时删除。"
+    },
+    {
+      "rule": "hardcoded-duration",
+      "file": "web/src/reader.css",
+      "count": 7,
+      "reason": "现状基线：60ms（reader.css:22 选区浮层淡入）、180ms（:58）、120ms×2（:118-119 墨点位移）、50ms×2（:201-202 减动分支的 #reader 淡入）。AGENTS §2.1 的 v2.5 令牌表只允许进入 140ms / 退出 100ms，这些值需要 web lane 逐条对齐令牌或由 docs lane 裁决。",
+      "deleteWhen": "web lane 把这些时长改成 var(--dur-*) 或 100ms / 140ms 后删除；每对齐一条就把 count 调低。"
+    },
+    {
+      "rule": "hardcoded-duration",
+      "file": "web/src/radio/radio.css",
+      "count": 8,
+      "reason": "现状基线：200ms×4（:180 顶栏淡入、:1710 调频按钮三段过渡）、1200ms（:572 调频指针扫动，属 DESIGN §6.3 的转场而非微交互）、320ms（:1340 入场仪式动画）、0.08s×2（:1426 / :1430 减动分支）。",
+      "deleteWhen": "web lane 对齐到 100ms / 140ms 令牌，或 docs lane 为舞台转场补一条带数值的 DESIGN 条文后删除。"
+    },
+    {
+      "rule": "hardcoded-easing",
+      "file": "web/src/reader.css",
+      "count": 8,
+      "reason": "现状基线：reader.css:64 / :85 / :119 / :132 用的是 CSS 关键字 ease（不是 v2.5 令牌表的三条 cubic-bezier）。同一行里的曲线已是 cubic-bezier(.22,1,.36,1)，关键字属遗留写法。",
+      "deleteWhen": "web lane 把这些 ease 换成 var(--ease-out) / var(--ease-move) / var(--ease-exit) 后删除。"
+    },
+    {
+      "rule": "radius-out-of-range",
+      "file": "web/src/reader.css",
+      "count": 1,
+      "reason": "reader.css:126 的 .hl-dot[data-color=\"sage\"]::before{border-radius:3px} 是 DESIGN §2.3 v2.5 的墨痕形状（苔藓＝方），形状标记不是纸面圆角，不适用 6–8px。",
+      "deleteWhen": "墨痕形状改用其它实现（例如 clip-path）时删除。"
+    },
+    {
+      "rule": "radius-out-of-range",
+      "file": "web/src/radio/radio.css",
+      "count": 9,
+      "reason": "现状基线：18px×2（:273 词卡、:632 列表容器）、10px×4（:722 调频带、:901 / :922 / :942 控件）、12px×2（:1068 / :1703 面板）、2px（:582 滚动条细条）。DESIGN §2.3 只写了纸面圆角 6–8px，没有写玻璃表面圆角；这九处需要 docs lane 裁决「补规格」还是 web lane 收回 6–8px。",
+      "deleteWhen": "docs lane 在 DESIGN §6.2 写明玻璃表面圆角，或 web lane 收回 6–8px 后删除。"
+    },
+    {
+      "rule": "important-override",
+      "file": "web/src/reader.ts",
+      "count": 32,
+      "reason": "reader.ts:1401-1434 注入 EPUB 章节 iframe 的强制样式：必须压过书内自带的 CSS（字号、行高、颜色、字体），否则公版书自带的样式会破坏阅读面版式。",
+      "deleteWhen": "注入样式改为「只在书内样式缺失时生效」的层叠方案后删除。"
+    },
+    {
+      "rule": "important-override",
+      "file": "web/src/reader.css",
+      "count": 14,
+      "reason": "reader.css:32 / :40 / :153 的结构性覆盖（iframe 边框、横向溢出、隐藏态）与 :195-220 的减动分支（transition:none!important、#reader 50ms 淡入），后者是 DESIGN §6.3「减动时只留 ≤100ms 淡入」的实现手段。",
+      "deleteWhen": "减动分支改用更高特异度选择器、结构性覆盖改用 :where() 后删除。"
+    },
+    {
+      "rule": "important-override",
+      "file": "web/src/radio/radio.css",
+      "count": 4,
+      "reason": "radio.css:112 的 display:none 与 :1271 / :1559 / :1662 的 transition:none!important，都是冻结 / 减动分支里压过组件自身过渡的写法。",
+      "deleteWhen": "这些分支改用更高特异度选择器后删除。"
+    }
+  ]
+}
