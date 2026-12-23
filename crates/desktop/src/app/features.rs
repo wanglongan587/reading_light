@@ -2961,7 +2961,7 @@ impl ReadingApp {
                         format!(
                             "已开启昼夜自然光影（当前时段：{stage}{}）。",
                             if is_warm {
-                                " · 自动柔暖护眼"
+                                " · 自动暖光"
                             } else {
                                 " · 清澈日光"
                             }
@@ -5818,7 +5818,7 @@ impl ReadingApp {
                 .child(grid)
                 .child(self.render_switch_setting_row(
                     "daylight-auto-pill",
-                    self.tr("昼夜护眼随动", "Circadian daylight auto"),
+                    self.tr("昼夜随动", "Circadian daylight auto"),
                     self.tr(
                         "傍晚与深夜自动柔化色温，白天保持清透纸面",
                         "Softens paper warmth at dusk and night automatically",
