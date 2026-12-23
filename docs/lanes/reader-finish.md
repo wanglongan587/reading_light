@@ -31,6 +31,7 @@
    - 主题减动 / 系统减动 / 强制颜色 / `?eink=1` 四条关闭路径。
    - 容器 resize、窗口失焦、页面隐藏三条收条路径 + 焦点进入章节 iframe 时不收条 + 收条后 1 秒 rAF 增量 0。
    - 跨章选区显示「跨 2 章」，写入后标签与 2 条 `highlight` 事件一致；单章选区不显示。
+   - **改了一条既有 lane 用例**：`web/tests/reader-css.lane.spec.ts:361`「the paper grain is a static layer…」原来断言「打开书时 `#paper-grain` 是 `display:none`」——那是在编码未接线时的死代码状态。改为先显式写 `data-grain="no"` 断言整层不画、再打开量静态契约；其余断言（≤ 3.5%、无 animation、遮罩挖空正文列、减动 / 强制颜色下消失）一条未删未改。
 
 ## 验证证据
 
@@ -38,9 +39,12 @@
 |---|---|
 | `cd web && npx tsc --noEmit` | exit 0 |
 | `cd web && npm run build` | exit 0（重建 `web/dist`，**未提交**） |
-| `GLOW_E2E_PORT=4194 npx playwright test --project=lane tests/reader-finish.lane.spec.ts` | **4 passed**（49.5 s） |
-| `node web/tools/idle-frames.mjs`（默认主题 `reduced_motion:false`，即纸纹开启） | `rAF 申请 48 → 48（Δ 0）；LoAF Δ 0；setTimeout Δ 0；setInterval Δ 0`，判定「静止态零帧申请（OK）」，exit 0 |
-| `node scripts/check-css-audit.mjs` | 见下方「规格增量登记」 |
+| `GLOW_E2E_PORT=4194 npx playwright test --project=lane tests/reader-finish.lane.spec.ts` | **4 passed**（1.0 min） |
+| `npx playwright test --project=lane tests/reader-css.lane.spec.ts tests/reader-ts.lane.spec.ts tests/reader-motion.lane.spec.ts tests/reader-a11y.lane.spec.ts` | 25 passed / 1 failed → 唯一失败是上面那条纸纹用例的旧断言；改完后 `reader-css.lane.spec.ts` 单独跑 **7 passed** |
+| `npx playwright test --project=a11y` | **3 passed**（47 s） |
+| `npx playwright test --project=reader` | 49 passed / 3 failed（9.6 min）——见下方「未完成与风险」2，三条均为负载抖动 |
+| `node web/tools/idle-frames.mjs`（默认主题 `reduced_motion:false`，即纸纹开启） | `rAF 申请 56 → 56（Δ 0）；LoAF Δ 0；setTimeout Δ 0；setInterval Δ 0`，判定「静止态零帧申请（OK）」，exit 0 |
+| `node scripts/check-css-audit.mjs` | exit 0，282 命中 / 282 豁免 / 0 违规 / 0 豁免腐烂（基线未变） |
 
 真实渲染证据（不是读声明）：纸纹用例里的像素断言来自 `page.screenshot()` + 在空白页把 PNG 画回 canvas 读像素；「纹理在文字之下」用实心红探针层重拍后，段落矩形里存在未被红色盖住的墨色笔画。
 
@@ -60,6 +64,7 @@
 ## 未完成与风险
 
 1. **真实窗口失焦未能在本环境复现**：headless Chromium 不会因为另一个页面被带到前台而让本页失焦（实测 `bringToFront` 后两页 `document.hasFocus()` 仍为 true、且不触发 `blur`）。用例里「窗口失焦」是派发 `blur` 事件，「焦点进入章节 iframe 不收条」是真实焦点切换。生产环境里区分两者依赖 `active.contentWindow.document.hasFocus()`，**未在真实 WebView2 窗口里验证**。
+2. **`--project=reader` 全量 3 条红，均为负载抖动，未放宽任何断言**：`reader.spec.ts:434` / `:1025` 停在 `open()` 的 5s `opened` 默认 poll（与 `docs/lanes/web-fix.md` §4 记录的同因），`:1965`（locate pulse）量到 `alpha=0.4`（轮询晚于 1305ms 的保持窗口）。三条在单独复跑中全部通过：`-g "reading progress…|short-chapter…|a locate pulse marks the target line once" --repeat-each=2` 为 4 passed / 2 failed（各失败一次、第二次通过），pulse 单独 `--repeat-each=3` 为 **3 passed**。**我没有在基线提交上跑同样的全量**，因此「与本 lane 无关」依据的是同因记录 + 单独复跑全绿，而不是逐条基线对照。
 2. **页面隐藏同理**：`document.hidden` 由用例改写后派发 `visibilitychange`，不是真的把页面切到后台。
 3. **`?eink=1` 未接线**：宿主没传这个参数时，`GLOW_EINK=1` 不会关掉阅读面纸纹（只关原生封面材质）。
 4. **纹理只在 `data-grain-body="free"` 的章节画**：出版方自己用了 `body::before` 的章节没有纸纹（避免盖掉书内装饰）。
@@ -69,6 +74,6 @@
 
 - **桥接**：无。未改 `crates/core/src/bridge.rs`，未重新生成 `web/src/bridge.generated.ts`，无新增变体 / 字段。
 - **颜色令牌**：无新增手写色。纸纹用 `var(--ink)`（宿主）/ `var(--glow-ink)`（章节）；`.pill-scope` 用 `var(--muted-ink)`。
-- **动效**：无新增 transition / animation / 曲线 / 时长；未新增 `!important`（`design/slop-exemptions.json` 的 reader.ts 34 / reader.css 14 两条基线未变）。
+- **动效**：无新增 transition / animation / 曲线 / 时长；未新增 `!important`（`design/slop-exemptions.json` 的 reader.ts 34 / reader.css 14 两条基线未变，audit 仍 282/282/0）。**坑**：`check-css-audit` 按出现次数统计 `!important`，**注释里写出这个字面量也算一处**（本 lane 第一版就因为两句注释多了 2 处违规，已改成「override flag」）。
 - **着色器**：无。
 - **新增门禁**：无；新用例挂在既有 Playwright `lane` project。
