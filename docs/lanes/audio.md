@@ -16,6 +16,15 @@
 - `crates/desktop/src/tts.rs`：`DuckEnvelope` 改为**直通**（原来自带 1.2 s 宿主延迟；斜坡落地后两处都延迟会叠成 2.4 s）；`DUCK_ATTACK_MS` / `DUCK_HOLD_MS` / `duck_gain()` 改为从 `crate::soundscape` 转出（一个概念一处常量）。
 - 新增单测（`soundscape.rs`）：`ducking_ramps_over_600ms_holds_1200ms_and_releases_over_600ms`（44.1 kHz 与 48 kHz 两档断言：半程 = 中点、600 ms 到位、差 2 帧仍在斜坡上、保持期不动、保持 + 600 ms 回到 1.0）、`ducking_re_requested_during_a_release_resumes_from_the_current_level`、`soundscape_source_drives_its_duck_gain_from_the_handle`；`tts.rs` 的 `duck_envelope_*` 改为断言直通。
 
+### ② 夜虫层按实测蟋蟀重写（已提交 `a28b16a` + `9c2af4d`）
+
+- `crates/desktop/src/soundscape.rs`：删掉 `step_breeze` 里的「28 Hz 颤音 × 9.7 s 起伏 × 2.68/3.12 kHz 载波」，换成 4 只实测蟋蟀（`Cricket`，Hirtenlehner & Römer 2014）：
+  - 每组 **4 个脉冲 × 23 ms**、脉冲间隔 **16 ms**（整组 140 ms）、起落 2 ms（升余弦）；组周期 **400–600 ms**（四只分别 0.600 / 0.462 / 0.400 / 0.520 s，逐组 ±8 % 抖动）。
+  - 载波 **4.9 kHz**（最近的一只，雌虫听觉最佳频率）+ 4.7 / 5.3 / 4.4 kHz（实测 4.0–5.3 kHz 区间）。
+  - **各自固定声像** 0.38 / 0.15 / 0.85 / 0.62；距离衰减 −6 / −10 / −14 / −18 dB + 8 kHz 一阶低通；起始相位错开（0.11 s 起每只 +0.27 s）。
+  - `step_breeze` 签名加 `frame`（需要帧计数做调度），调用点同步改。
+- 新增单测 `crickets_chirp_in_four_23ms_pulses_on_a_measured_carrier`：逐只验证固定声像（左右比全程不变）、FFT 峰值落在载波（±1 %）、每组恰好 4 个脉冲、脉冲长 23 ms ±1.5 ms、脉冲间隔 16 ms ±1.5 ms、组间隔落在 400–600 ms ±8 % 且均值等于设定值。
+
 ## 验证证据
 
 命令（worktree 内 `target` 已联接到 `E:\reading_light\target`）：
@@ -32,6 +41,19 @@ RUST_MIN_STACK=8388608 cargo test  -p glow-reading --features ui-test --locked -
 - `soundscape::tests::rodio_default_output_pulls_real_frames_from_soundscape` 两次失败（`pulled=0` / `pulled=14`）为**环境抖动**：把 `soundscape.rs` / `tts.rs` 回退到 `HEAD~1` 复跑该用例 **ok**，回到 `HEAD` 复跑同样 **ok**（`1 passed`）。该用例依赖真实输出设备与机器负载，与本项改动无关。
 
 其余 soundscape / tts 用例全绿（含 `multi_track_recipe_and_tts_ducking_scale_cleanly`，其量电平窗口已按新斜坡改为等 600 ms 斜坡走完再量）。
+
+> **共享 target 的二进制串扰（实测）**：`target` 联接到 `E:\reading_light\target` 后，别的 worktree 会用同一个 `glow_reading-99c2e97cd5666494.exe` 覆盖本 worktree 的产物（出现过「跑起来没有本 lane 新测试」与 `LNK1104 无法打开文件…exe`）。**验证一律加 `smoke-test` feature 取本 worktree 独有的元数据哈希**（`glow_reading-22ceb589669535d0.exe`）。
+
+② 的真实输出（`--features ui-test,smoke-test -- soundscape --nocapture`）：**21 passed / 0 failed**，各轨电平与改前一致（夜虫层能量相对风声底噪很小）：
+
+```
+soundscape Rain: rms=0.1753 (-15.1 dBFS), peak=0.6015
+soundscape Fireplace: rms=0.1885 (-14.5 dBFS), peak=0.6876
+soundscape Breeze: rms=0.2180 (-13.2 dBFS), peak=0.7400
+soundscape Cosmos: rms=0.1975 (-14.1 dBFS), peak=0.5124
+soundscape Train: rms=0.1633 (-15.7 dBFS), peak=0.6510
+soundscape Piano: rms=0.1888 (-14.5 dBFS), peak=0.5486
+```
 
 ## 需要修订 DESIGN.md 的条目
 
