@@ -158,7 +158,7 @@ impl ReadingApp {
         if locale.is_english() {
             return match id {
                 "forest" => "Bright clouds & high-window desk, clear and airy",
-                "totoro" => "Ancient camphor shade & soft breeze, gentle on eyes",
+                "totoro" => "Ancient camphor shade & soft breeze, warm afternoon light",
                 "spirited" => "Shallow twilight sea & distant lighthouse, unhurried dusk",
                 "howl" => "Morning mist & alpine meadow, crisp and spacious",
                 "kiki" => "Red-tile harbor & sunlit sill, warm everyday calm",
@@ -171,14 +171,14 @@ impl ReadingApp {
         }
         match id {
             "forest" => "蓝天流云与高窗书桌，清澈舒展",
-            "totoro" => "古樟树荫与林间晴雨，温柔护眼",
+            "totoro" => "古樟树荫与林间晴雨，暖光午后",
             "spirited" => "浅海黄昏与远岸灯塔，卸下疲惫",
             "howl" => "晨雾花海与雪山微风，轻盈开阔",
             "kiki" => "红瓦海港与暖阳窗台，惬意日常",
-            "lantern" => "暖灯雨窗与静谧暮川，治愈夜读",
+            "lantern" => "暖灯雨窗与静谧暮川，夜间暖光",
             "paper" => "温润古典素纸，专注文字本身",
             "night" => "低亮度青墨夜色，静心深读",
-            "prism" => "低饱和深蓝灰护眼夜读，安静沉稳",
+            "prism" => "低饱和深蓝灰夜间暖光，安静沉稳",
             _ => "你亲手调制的私人阅读空间",
         }
     }
