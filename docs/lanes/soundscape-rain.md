@@ -12,29 +12,29 @@
 
 - **删掉**：`RAIN_DROP_RATE_HZ = 44_100 / 8_100 ≈ 5.4/s`（单一 Poisson 滴声）、`pings: [VoicePing; 4]`、
   `quietest_ping()`、`advance_pings()`、`RAIN_DROP_AMP_EXPONENT = 4`（雨不再用 `heavy_tail_amp`）。
-- **新增**（`soundscape.rs:970–1076`）：
-  - 50 档半径 `r ∈ [0.5, 7] mm` 对数分布（`rain_radius_mm`，`:1013`），`f = 3/r`（`bubble_freq_hz`，`:1008`）
+- **新增**（`soundscape.rs:970–1077`）：
+  - 50 档半径 `r ∈ [0.5, 7] mm` 对数分布（`rain_radius_mm`，`:1014`），`f = 3/r`（`bubble_freq_hz`，`:1009`）
     → 6 kHz … 428 Hz；
-  - 每档**独立 Poisson 过程**，速率 `λ_k = Λ · w_k`，`w_k ∝ 1/r^γ`、**γ = 5**（`rain_rate_weight`，`:1019`），
-    权重在 `TrackEngine::new` 里归一化（`:1273–1284`）；
+  - 每档**独立 Poisson 过程**，速率 `λ_k = Λ · w_k`，`w_k ∝ 1/r^γ`、**γ = 5**（`rain_rate_weight`，`:1020`），
+    权重在 `TrackEngine::new` 里归一化（`:1291–1303`）；
   - **Λ = 400–1000 /s**（`RAIN_LAMBDA_MIN_HZ` / `RAIN_LAMBDA_MAX_HZ`，`:982–983`），由 0.05–0.2 Hz 的慢随机过程
-    推动（目标值每 5–20 s 重抽、一阶平滑 0.33 Hz，`:1408–1421`；**不是正弦 LFO**）；
-  - **64 个二阶谐振器池**（`RAIN_RESONATORS`，`:989`；`BubbleSlot`，`:1036`）：每个气泡是
+    推动（目标值每 5–20 s 重抽、一阶平滑 0.33 Hz，`:1409–1422`；**不是正弦 LFO**）；
+  - **64 个二阶谐振器池**（`RAIN_RESONATORS`，`:989`；`BubbleSlot`，`:1037`）：每个气泡是
     `y[n+1] = 2R·cos(w)·y[n] − R²·y[n−1]`，初值 `y[0]=0, y[1]=a·R·sin(w)`，即
     `ι(t) = a·sin(2πft)·e^(−dt)`，R 由 `bubble_t60(f)`（van den Doel 频率–阻尼律）按采样率算出；
-    空闲谐振器每帧只花一次比较（`advance_bubbles`，`:1339`）；分配取「最早结束 = 最安静」的那一个
-    （`free_bubble`，`:1316`）；
-  - 幅度 `a = D·r^1.5`、`D = u^10`（`bubble_amp`，`:1024`；van den Doel 2005 式(4)(5)，β = 10）；
-    单气泡上限沿用旧滴声上限 `RAIN_DROP_AMP_MAX = 0.26`（`:999`），依据是原文「很大的气泡单独出现
+    空闲谐振器每帧只花一次比较（`advance_bubbles`，`:1340`）；分配取「最早结束 = 最安静」的那一个
+    （`free_bubble`，`:1317`）；
+  - 幅度 `a = D·r^1.5`、`D = u^10`（`bubble_amp`，`:1025`；van den Doel 2005 式(4)(5)，β = 10）；
+    单气泡上限沿用旧滴声上限 `RAIN_DROP_AMP_MAX = 0.26`（`:1000`），依据是原文「很大的气泡单独出现
     明显不自然」；实测只有 **1.3 %** 的气泡触到上限；
   - 每气泡随机声像 0.1–0.9（R10 参数表）。
-- **铺底不变**：`step_rain` 拆成 `rain_bed(t)`（`:1390`，粉噪 LP 2.5 kHz + 2.45 kHz 空气带 + 起伏，逻辑与参数
-  一行未改）与 `rain_bubbles(frame)`（`:1407`），`step_rain` 只是把两层相加（`:1382`）。
+- **铺底不变**：`step_rain` 拆成 `rain_bed(t)`（`:1391`，粉噪 LP 2.5 kHz + 2.45 kHz 空气带 + 起伏，逻辑与参数
+  一行未改）与 `rain_bubbles(frame)`（`:1408`），`step_rain` 只是把两层相加（`:1383`）。
 - **采样率无关**：半径、权重、极点到帧的换算全部按传入 `fs` 计算（48 kHz 用例通过）。
 
 ### ② CPU 实测（dev + release 两个 profile 都量了）——【已验证通过】
 
-- `six_tracks_synthesise_faster_than_realtime`（`:2921`）：六轨全部 1.0，量 20 s 音频的合成墙钟时间，
+- `six_tracks_synthesise_faster_than_realtime`（`:2922`）：六轨全部 1.0，量 20 s 音频的合成墙钟时间，
   另量「五轨不含雨」与「只有雨」作对照；并在引擎层单独量**雨滴层**与**铺底层**（不经过混音器），
   这样新气泡群的成本能直接读出来。
 
@@ -47,10 +47,10 @@
     并核对中位数/均值 = `0.5^10 × 11`）；
   - `poisson_event_gaps_follow_an_exponential_distribution`、`event_rates_preserve_the_previous_uniform_gap_means`：
     雨的「密度与历史一致」前提被本轮**故意打破**（5.4/s → 400–1000/s），壁炉 / 星穹 / 琴韵三行原样保留。
-- 新增 4 个用例：`rain_bubbles_follow_a_fifty_bin_inverse_fifth_power_population`（`:2732`）、
-  `rain_bubble_amplitudes_grow_with_the_radius_and_a_heavy_tailed_depth`（`:2819`）、
-  `rain_drizzle_layer_is_audible_and_stays_under_the_bed`（`:2885`）、
-  `six_tracks_synthesise_faster_than_realtime`（`:2921`）。
+- 新增 4 个用例：`rain_bubbles_follow_a_fifty_bin_inverse_fifth_power_population`（`:2733`）、
+  `rain_bubble_amplitudes_grow_with_the_radius_and_a_heavy_tailed_depth`（`:2820`）、
+  `rain_drizzle_layer_is_audible_and_stays_under_the_bed`（`:2886`）、
+  `six_tracks_synthesise_faster_than_realtime`（`:2922`）。
 
 ## 验证证据
 
@@ -143,7 +143,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 252 filtered out; fi
 1. **听感待人工试听**：本项只有统计 / 数值验证（事件率、逐档 Poisson、池占用、电平、实时余量），没有任何人工试听。
    雨滴层 rms 比铺底低约 18 dB（−34.9 vs −16.7 dBFS），事件大多落在 4–6 kHz（铺底在 2.5 kHz 低通之外，
    掩蔽小），预期能听见一层细密的「沙沙」而不是大颗雨点；**如果太弱或太刺，只改一个常量**：
-   `RAIN_BUBBLE_AMP_SCALE`（`soundscape.rs:994`，现 0.6）。研究者用同一模型算出的档位（供试听时参考，
+   `RAIN_BUBBLE_AMP_SCALE`（`soundscape.rs:995`，现 0.6）。研究者用同一模型算出的档位（供试听时参考，
    未落地）：0.6 → −34.8 dBFS / 上限触发 1.3 %；1.0 → −32.4 dBFS / 5.6 %；1.5 + 上限 0.6 → −27.1 dBFS / 1.7 %。
 2. **幅度上限 0.26 是安全阀而不是物理量**：γ = 5 下大泡极罕见，但一旦出现（`r = 7 mm, u → 1`）会远超铺底，
    故沿用旧滴声上限截断；触发比例 1.3 % 已量出。
