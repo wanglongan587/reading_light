@@ -1,6 +1,220 @@
 use super::*;
 
+/// PageUp / PageDown 在命令面板里跳的项数（R27 S1）。
+const PALETTE_PAGE_STEP: usize = 5;
+
+/// 键帽标签：GPUI 在 Windows / Linux 上把修饰键写成 `ctrl-` / `alt-` / `shift-`（带连字符），
+/// 键帽里去掉连字符并把首字母大写（`Ctrl` / `Alt` / `Shift`）；macOS 的符号（`⌃ ⌥ ⌘ ⇧`）原样保留。
+fn keycap_label(rendered: String) -> String {
+    let word = rendered.strip_suffix('-').unwrap_or(&rendered);
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() => {
+            first.to_ascii_uppercase().to_string() + chars.as_str()
+        }
+        _ => word.to_owned(),
+    }
+}
+
+/// 一个绑定渲染成的逐键键帽：修饰键在前、键在后，顺序与 GPUI 的 `display` 一致
+/// （control → alt → platform → shift → key）。
+///
+/// 每一枚键帽都走 GPUI 的 `Keystroke::display(os)`：macOS 得 `⌃ ⌥ ⌘ ⇧ ↑ ↓ ← → ⇥ ⎋`，
+/// Windows / Linux 得 `Ctrl` `Alt` `Shift` 与原样键名。键本身取 `KeybindingKeystroke` 的显示键
+/// （Windows 上 `ctrl-@` 的显示键是 `2`），因此键帽与实际生效的键一致，不再手写 `"Ctrl"` / `"⌘"`。
+fn keycap_chips(keystroke: &KeybindingKeystroke, os: OperatingSystem) -> Vec<String> {
+    let modifiers = *keystroke.modifiers();
+    let mut chips = Vec::new();
+    for (on, modifier) in [
+        (
+            modifiers.control,
+            Modifiers {
+                control: true,
+                ..Modifiers::none()
+            },
+        ),
+        (
+            modifiers.alt,
+            Modifiers {
+                alt: true,
+                ..Modifiers::none()
+            },
+        ),
+        (
+            modifiers.platform,
+            Modifiers {
+                platform: true,
+                ..Modifiers::none()
+            },
+        ),
+        (
+            modifiers.shift,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ),
+    ] {
+        if on {
+            let rendered = Keystroke {
+                modifiers: modifier,
+                key: String::new(),
+                key_char: None,
+            }
+            .display(os)
+            .to_string();
+            chips.push(keycap_label(rendered));
+        }
+    }
+    let key = Keystroke {
+        modifiers: Modifiers::none(),
+        key: keystroke.key().to_owned(),
+        key_char: None,
+    };
+    chips.push(keycap_label(key.display(os).to_string()));
+    chips
+}
+
+/// 某个动作在 `bindings()` 里**实际生效**的全部键帽组（每个绑定一组）。
+/// 直接读注册进 keymap 的 `KeyBinding`，键帽与生效键位不会各写各的。
+pub(super) fn binding_keycaps<A: gpui_kit::Action>(action: &A, cx: &App) -> Vec<Vec<String>> {
+    let os = cx.platform_info().os;
+    bindings()
+        .iter()
+        .filter(|binding| binding.action().partial_eq(action))
+        .map(|binding| {
+            binding
+                .keystrokes()
+                .iter()
+                .flat_map(|keystroke| keycap_chips(keystroke, os))
+                .collect()
+        })
+        .collect()
+}
+
 impl ReadingApp {
+    /// 一枚键帽 chip：纸面底 + 1px 结构边线 + muted 字（DESIGN §2.2：圆角 6–8px）。
+    fn keycap_chip(&self, label: String) -> AnyElement {
+        let t = self.theme();
+        div()
+            .flex_shrink_0()
+            .px_1p5()
+            .py_0p5()
+            .rounded(px(6.))
+            .bg(rgb(hex(&t.paper)).opacity(0.92))
+            .border_1()
+            .border_color(self.border_subtle())
+            .text_size(px(TEXT_SM))
+            .font_family(self.ui_font())
+            .text_color(rgb(hex(&t.muted)))
+            .child(label)
+            .into_any_element()
+    }
+
+    /// 一行键帽：每个绑定一组，组间用「·」分隔（组合键之间不写「+」，用间距表达）；
+    /// `path` 是跟在键帽后面的面板路径说明（如「→ 声景」）。
+    fn keycaps_row(&self, groups: Vec<Vec<String>>, path: Option<String>) -> AnyElement {
+        let t = self.theme();
+        let mut row = h_flex().flex_shrink_0().gap_1().items_center();
+        for (index, chips) in groups.into_iter().enumerate() {
+            if index > 0 {
+                row = row.child(
+                    div()
+                        .text_size(px(TEXT_SM))
+                        .font_family(self.ui_font())
+                        .text_color(rgb(hex(&t.muted)))
+                        .child("·"),
+                );
+            }
+            for chip in chips {
+                row = row.child(self.keycap_chip(chip));
+            }
+        }
+        if let Some(path) = path {
+            row = row.child(
+                div()
+                    .text_size(px(TEXT_SM))
+                    .font_family(self.ui_font())
+                    .text_color(rgb(hex(&t.muted)))
+                    .child(path),
+            );
+        }
+        row.into_any_element()
+    }
+
+    /// 选中项滚入视口，上下各留 8px（cmdk 的 `scroll-padding-block: 8px`）。
+    /// 列表还没布局（拿不到子项几何）时退回 GPUI 的 `scroll_to_item`。
+    fn scroll_palette_selection_into_view(&self, index: usize) {
+        const SCROLL_PADDING: f32 = 8.0;
+        let handle = &self.palette_scroll;
+        let Some(item) = handle.bounds_for_item(index) else {
+            handle.scroll_to_item(index);
+            return;
+        };
+        let viewport = handle.bounds();
+        let mut offset = handle.offset();
+        let item_top = item.top() + offset.y;
+        let item_bottom = item.bottom() + offset.y;
+        let view_top = viewport.top() + px(SCROLL_PADDING);
+        let view_bottom = viewport.bottom() - px(SCROLL_PADDING);
+        if item_top < view_top {
+            offset.y += view_top - item_top;
+        } else if item_bottom > view_bottom {
+            offset.y -= item_bottom - view_bottom;
+        } else {
+            return;
+        }
+        let max = handle.max_offset();
+        if max.y < px(0.) {
+            offset.y = offset.y.clamp(max.y, px(0.));
+        }
+        handle.set_offset(offset);
+    }
+
+    /// 命令面板打开期间的 Home / End / PageUp / PageDown（R27 #4）。
+    ///
+    /// 必须走应用级拦截器：keymap 派发先于元素级 `capture_key_down`，而搜索框的 `Input` 上下文
+    /// 绑定了这四个键（`home` / `end` / `pageup` / `pagedown`），根绑定又把 PageUp / PageDown 当翻页。
+    /// 拦截器在 keymap 派发之前运行，吃掉这四个键后不再向后传播。
+    pub(super) fn intercept_palette_navigation_key(
+        &mut self,
+        keystroke: &Keystroke,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_palette_open() {
+            return;
+        }
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.shift {
+            return;
+        }
+        // 输入法未完成时不抢键。
+        if keystroke.is_ime_in_progress() {
+            return;
+        }
+        if !matches!(
+            keystroke.key.as_str(),
+            "home" | "end" | "pageup" | "pagedown"
+        ) {
+            return;
+        }
+        let len = self.filtered_palette_commands(cx).len();
+        if len == 0 {
+            return;
+        }
+        let current = self.palette_selected.min(len - 1);
+        let target = match keystroke.key.as_str() {
+            "home" => 0,
+            "end" => len - 1,
+            "pagedown" => (current + PALETTE_PAGE_STEP).min(len - 1),
+            _ => current.saturating_sub(PALETTE_PAGE_STEP),
+        };
+        self.palette_selected = target;
+        self.scroll_palette_selection_into_view(target);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub(super) fn render_floating_toast(
         &self,
         t: &ReadingTheme,
@@ -1594,6 +1808,13 @@ impl ReadingApp {
                         rgb(0x000000).opacity(0.0)
                     })
                     .hover(|s| s.bg(rgb(hex(&t.accent)).opacity(0.18)))
+                    // 指针**移动**才改选中（不是 hover / enter），点击才执行（cmdk 的 onPointerMove 约定）。
+                    .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                        if this.palette_selected != idx {
+                            this.palette_selected = idx;
+                            cx.notify();
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.defer_palette_command(action_clone.clone(), window, cx);
                     }))
@@ -1659,6 +1880,8 @@ impl ReadingApp {
                     )),
             );
         }
+        // 列表底部留 8px：选中项滚到末项时底边不贴视口边（cmdk 的 `scroll-padding-block: 8px`）。
+        list = list.child(div().flex_shrink_0().h(px(8.)));
         // 命令面板的遮罩降到约 30%（通用模态遮罩是 48% / 72%，在暖纸面上偏重）。
         let palette_scrim = Hsla {
             a: 0.30,
@@ -1689,25 +1912,22 @@ impl ReadingApp {
                 if len == 0 {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "down" => {
-                        this.palette_selected = (this.palette_selected + 1) % len;
-                        this.palette_scroll.scroll_to_item(this.palette_selected);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
+                let current = this.palette_selected.min(len - 1);
+                let target = match event.keystroke.key.as_str() {
+                    "down" => (current + 1) % len,
                     "up" => {
-                        this.palette_selected = if this.palette_selected == 0 {
+                        if current == 0 {
                             len - 1
                         } else {
-                            this.palette_selected - 1
-                        };
-                        this.palette_scroll.scroll_to_item(this.palette_selected);
-                        cx.stop_propagation();
-                        cx.notify();
+                            current - 1
+                        }
                     }
-                    _ => {}
-                }
+                    _ => return,
+                };
+                this.palette_selected = target;
+                this.scroll_palette_selection_into_view(target);
+                cx.stop_propagation();
+                cx.notify();
             }))
             .child(
                 v_flex()
@@ -1742,22 +1962,8 @@ impl ReadingApp {
                             .gap_2()
                             .items_center()
                             .child(
-                                // 键帽：Windows 上是 Ctrl，不是 ⌘。
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(self.border_subtle())
-                                    .text_size(px(TEXT_SM))
-                                    .font_family(self.ui_font())
-                                    .text_color(rgb(hex(&t.muted)))
-                                    .child(if cfg!(target_os = "macos") {
-                                        "⌘"
-                                    } else {
-                                        "Ctrl"
-                                    }),
+                                // 键帽直接读 `bindings()` 里实际生效的绑定（Windows 是 Ctrl，macOS 是 ⌘）。
+                                self.keycaps_row(binding_keycaps(&Palette, cx), None),
                             )
                             .child(
                                 div()
@@ -1788,8 +1994,8 @@ impl ReadingApp {
                             .font_family(self.ui_font())
                             .text_color(rgb(hex(&t.muted)))
                             .child(self.tr(
-                                "↑ / ↓ 选择 · Enter 执行 · Esc 或点击空白处关闭",
-                                "↑ / ↓ Select · Enter Run · Esc or click outside to close",
+                                "↑ ↓ 选择 · Home / End 首末 · PgUp / PgDn 跳 5 项 · Enter 执行 · Esc 或点击空白处关闭",
+                                "↑ ↓ Select · Home / End · PgUp / PgDn jump 5 · Enter Run · Esc or click outside",
                             )),
                     ),
             )
@@ -2567,13 +2773,21 @@ impl ReadingApp {
         let t = self.theme();
         let is_dark = self.is_dark();
         let en = self.locale().is_english();
-        let mod_key = if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl"
+
+        /// 速查表一行：键帽组（来自 `bindings()` 里实际生效的绑定）+ 可选面板路径 + 动作说明。
+        struct ShortcutRow {
+            keys: Vec<Vec<String>>,
+            path: Option<String>,
+            desc: String,
+        }
+
+        let row = |keys: Vec<Vec<String>>, path: Option<String>, desc: String| ShortcutRow {
+            keys,
+            path,
+            desc,
         };
 
-        let render_group = |title: String, items: Vec<(String, String)>| {
+        let render_group = |title: String, items: Vec<ShortcutRow>| {
             let mut card = v_flex()
                 .flex_1()
                 .min_w(px(240.))
@@ -2590,7 +2804,7 @@ impl ReadingApp {
                         .text_color(rgb(hex(&t.accent)))
                         .child(title),
                 );
-            for (keys, desc) in items {
+            for item in items {
                 card = card.child(
                     h_flex()
                         .w_full()
@@ -2606,46 +2820,40 @@ impl ReadingApp {
                                 .font_family(self.ui_font())
                                 .line_height(relative(1.4))
                                 .text_color(rgb(hex(&t.text)))
-                                .child(desc),
+                                .child(item.desc),
                         )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(rgb(hex(&t.paper)).opacity(0.92))
-                                .border_1()
-                                .border_color(self.border_strong())
-                                .text_size(px(TEXT_SM))
-                                .font_family(self.ui_font())
-                                .text_color(rgb(hex(&t.muted)))
-                                .child(keys),
-                        ),
+                        .child(self.keycaps_row(item.keys, item.path)),
                 );
             }
             card
         };
 
+        let palette_keys = binding_keycaps(&Palette, cx);
+        let palette_path = |target: &str| Some(format!("→ {target}"));
+
         let nav_group = render_group(
             self.tr("全局与命令面板", "Global & Command Palette").into(),
             vec![
-                (
-                    format!("{mod_key} + K"),
+                row(
+                    palette_keys.clone(),
+                    None,
                     self.tr("打开 / 关闭命令面板", "Toggle Command Palette")
                         .into(),
                 ),
-                (
-                    format!("{mod_key} + / · F1"),
+                row(
+                    binding_keycaps(&Shortcuts, cx),
+                    None,
                     self.tr("打开快捷键速查表", "Open Shortcuts Cheat-Sheet")
                         .into(),
                 ),
-                (
-                    format!("{mod_key} + O"),
+                row(
+                    binding_keycaps(&Import, cx),
+                    None,
                     self.tr("快速导入本地书籍", "Import Local Books").into(),
                 ),
-                (
-                    "Esc".into(),
+                row(
+                    binding_keycaps(&Escape, cx),
+                    None,
                     self.tr(
                         "关闭当前弹窗 / 抽屉 / 专注模式",
                         "Close Modal / Drawer / Focus",
@@ -2659,17 +2867,24 @@ impl ReadingApp {
             self.tr("沉浸阅读与检索", "Immersive Reading & Search")
                 .into(),
             vec![
-                (
-                    format!("{mod_key} + F"),
+                row(
+                    binding_keycaps(&Search, cx),
+                    None,
                     self.tr("全书关键词检索", "Search Inside Book").into(),
                 ),
-                (
-                    "PageUp / ←".into(),
+                row(
+                    binding_keycaps(&Previous, cx),
+                    None,
                     self.tr("上一页", "Previous Page").into(),
                 ),
-                ("PageDown / →".into(), self.tr("下一页", "Next Page").into()),
-                (
-                    self.tr("拖入文件", "Drag & Drop").into(),
+                row(
+                    binding_keycaps(&Next, cx),
+                    None,
+                    self.tr("下一页", "Next Page").into(),
+                ),
+                row(
+                    vec![vec![self.tr("拖入文件", "Drag & Drop").into()]],
+                    None,
                     self.tr(
                         "导入 EPUB / TXT / PDF / DOCX / MD",
                         "Import EPUB / TXT / PDF / DOCX / MD",
@@ -2683,26 +2898,30 @@ impl ReadingApp {
             self.tr("声景、听书与手账", "Soundscapes, TTS & Journal")
                 .into(),
             vec![
-                (
-                    format!("{mod_key} + K → {}", self.tr("声景", "Soundscape")),
+                row(
+                    palette_keys.clone(),
+                    palette_path(self.tr("声景", "Soundscape")),
                     self.tr("一键开启/切换 6 轨自然声景", "Toggle 6-Track Soundscapes")
                         .into(),
                 ),
-                (
-                    format!("{mod_key} + K → {}", self.tr("听书", "Audio")),
+                row(
+                    palette_keys.clone(),
+                    palette_path(self.tr("听书", "Audio")),
                     self.tr("开启或暂停双轨伴听", "Play / Pause Dual-Track TTS")
                         .into(),
                 ),
-                (
-                    format!("{mod_key} + K → {}", self.tr("备份", "Backup")),
+                row(
+                    palette_keys.clone(),
+                    palette_path(self.tr("备份", "Backup")),
                     self.tr(
                         "导出加密完整备份 (.glowbackup)",
                         "Export Encrypted Backup (.glowbackup)",
                     )
                     .into(),
                 ),
-                (
-                    format!("{mod_key} + K → {}", self.tr("呼吸", "Breathing")),
+                row(
+                    palette_keys,
+                    palette_path(self.tr("呼吸", "Breathing")),
                     self.tr(
                         "启动呼吸引导或静读光瓶",
                         "Start the Breathing Guide or Focus Jar",
@@ -2816,7 +3035,7 @@ impl ReadingApp {
                                         )
                                     } else {
                                         format!(
-                                            "微光阅读 v{} · 提示：随时按 Esc 即可退回安静阅读界面。",
+                                            "微光阅读 v{} · 提示：随时按 Esc 退回安静阅读界面。",
                                             env!("CARGO_PKG_VERSION")
                                         )
                                     }),
@@ -3573,5 +3792,147 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("first-run-privacy-note").is_none());
+    }
+
+    /// ① 键帽统一：键帽由 `bindings()` 里**实际生效**的绑定经 GPUI 的
+    /// `KeybindingKeystroke` / `Keystroke::display(os)` 渲染，Windows 是 `Ctrl`、macOS 是 `⌘`；
+    /// 不再出现手写的 `"Ctrl"` / `"⌘"` / `"Ctrl + K"`。
+    #[gpui::test]
+    fn keycaps_render_from_the_registered_bindings_per_os(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.read_with(cx, |_, cx| {
+            let os = cx.platform_info().os;
+            let expected_mod = if os == OperatingSystem::Mac {
+                "⌘"
+            } else {
+                "Ctrl"
+            };
+            let palette = binding_keycaps(&Palette, cx);
+            assert!(!palette.is_empty(), "命令面板必须有生效的绑定");
+            assert!(
+                palette
+                    .iter()
+                    .any(|chips| chips.iter().map(String::as_str).collect::<Vec<_>>()
+                        == [expected_mod, "K"]),
+                "命令面板键帽必须是 [{expected_mod}, K]，实际 {palette:?}"
+            );
+            // 修饰键与键逐个成 chip：不写「+」，不写带连字符的 `ctrl-`。
+            for chips in binding_keycaps(&Shortcuts, cx)
+                .into_iter()
+                .chain(binding_keycaps(&ToggleSidebar, cx))
+                .chain(binding_keycaps(&Escape, cx))
+            {
+                assert!(!chips.is_empty(), "每个绑定至少一个键帽");
+                for chip in &chips {
+                    assert!(!chip.contains('+'), "键帽里不得手写「+」：{chip}");
+                    assert!(
+                        !chip.ends_with('-'),
+                        "键帽里不得残留 GPUI 的 `ctrl-` 写法：{chip}"
+                    );
+                    assert!(!chip.is_empty(), "键帽不得为空");
+                }
+            }
+            // 速查表在 Windows 上同时注册了 `ctrl-/` 与 `f1` 两个绑定。
+            let shortcuts = binding_keycaps(&Shortcuts, cx);
+            assert!(
+                shortcuts
+                    .iter()
+                    .any(|chips| chips.last().map(String::as_str) == Some("F1")),
+                "F1 绑定必须单独成一组：{shortcuts:?}"
+            );
+        });
+    }
+
+    /// ② 面板键盘导航：Home / End 到首末项、PageUp / PageDown 跳 5 项且不越界，
+    /// 面板打开期间 PageDown 被面板吃掉（根绑定是翻页），指针**移动**才改选中、点击才执行。
+    #[gpui::test]
+    fn palette_home_end_page_keys_and_pointer_move_selection(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.bind_keys(bindings());
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().to_path_buf()).unwrap();
+        store.state.privacy_seen = true;
+        let (app, cx) = cx.add_window_view(|window, cx| test_app(store, window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.act(Action::Page(Page::Reader), window, cx);
+            app.act(Action::TogglePalette, window, cx);
+            assert!(app.is_palette_open());
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let count = app.read_with(cx, |app, cx| app.filtered_palette_commands(cx).len());
+        assert!(
+            count > PALETTE_PAGE_STEP + 1,
+            "命令数不足以验证翻页：{count}"
+        );
+        let page_before = app.read_with(cx, |app, _| app.page.clone());
+
+        cx.simulate_keystrokes("end");
+        app.read_with(cx, |app, _| assert_eq!(app.palette_selected, count - 1));
+        cx.simulate_keystrokes("home");
+        app.read_with(cx, |app, _| assert_eq!(app.palette_selected, 0));
+        cx.simulate_keystrokes("pagedown");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.palette_selected, PALETTE_PAGE_STEP)
+        });
+        cx.simulate_keystrokes("pageup");
+        app.read_with(cx, |app, _| assert_eq!(app.palette_selected, 0));
+        // 到底不越界。
+        for _ in 0..(count / PALETTE_PAGE_STEP + 2) {
+            cx.simulate_keystrokes("pagedown");
+        }
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.palette_selected, count - 1);
+            assert!(app.is_palette_open(), "PageDown 不得关闭面板");
+            assert_eq!(app.page, page_before, "面板打开期间 PageDown 不得翻页");
+        });
+        // 选中项滚入视口且上下各留 8px（cmdk 的 `scroll-padding-block: 8px`）。
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        app.read_with(cx, |app, _| {
+            let handle = &app.palette_scroll;
+            let item = handle
+                .bounds_for_item(count - 1)
+                .expect("末项必须有布局几何");
+            let viewport = handle.bounds();
+            let offset = handle.offset();
+            assert!(
+                item.bottom() + offset.y <= viewport.bottom() - px(8.),
+                "末项底边 {} 超出视口底边减 8px {}",
+                item.bottom() + offset.y,
+                viewport.bottom() - px(8.)
+            );
+        });
+        // 向上滚：选中项顶边同样留 8px。
+        cx.simulate_keystrokes("pageup");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        app.read_with(cx, |app, _| {
+            let handle = &app.palette_scroll;
+            let index = app.palette_selected;
+            let item = handle.bounds_for_item(index).expect("选中项几何");
+            let viewport = handle.bounds();
+            let offset = handle.offset();
+            assert!(
+                item.top() + offset.y >= viewport.top() + px(8.),
+                "选中项顶边 {} 未留 8px（视口顶边 {}）",
+                item.top() + offset.y,
+                viewport.top()
+            );
+        });
+
+        // 指针移动改选中，但不执行（先回到列表顶部，让第 3 行落在可视区内）。
+        cx.simulate_keystrokes("home");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let row2 = cx.debug_bounds("palette-cmd-2").expect("third row");
+        cx.simulate_mouse_move(row2.center(), None, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.palette_selected, 2, "指针移动必须改选中");
+            assert!(app.is_palette_open(), "指针移动不得执行命令");
+        });
     }
 }

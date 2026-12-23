@@ -2279,6 +2279,18 @@ impl ReadingApp {
             app.store.state.radio.custom_bg_file.as_deref(),
         );
         app.install_native_theme(cx);
+        // 命令面板的 Home / End / PageUp / PageDown 必须在 keymap 派发之前拦下
+        // （搜索框的 `Input` 上下文绑定与根部的翻页绑定都会先吃掉它们）。
+        let palette_view = cx.weak_entity();
+        let palette_keys = cx.intercept_keystrokes(move |event, _window, cx| {
+            let Some(view) = palette_view.upgrade() else {
+                return;
+            };
+            view.update(cx, |this, cx| {
+                this.intercept_palette_navigation_key(&event.keystroke, cx);
+            });
+        });
+        app._window_subscriptions.push(palette_keys);
         window.focus(&app.focus, cx);
         if let Some(tracer) = &app.perf_tracer {
             let features = if cfg!(feature = "smoke-test") {
